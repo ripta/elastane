@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -31,6 +32,32 @@ class TestBuildParser:
         parser = build_parser()
         args = parser.parse_args(["init", "--non-interactive"])
         assert args.non_interactive is True
+
+
+class TestIngestDocsParser:
+    def test_ingest_docs_command(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["ingest-docs", "/some/dir"])
+        assert args.command == "ingest-docs"
+        assert args.directory == "/some/dir"
+        assert args.full is False
+        assert args.dry_run is False
+
+    def test_ingest_docs_with_full(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["ingest-docs", "/some/dir", "--full"])
+        assert args.full is True
+
+    def test_ingest_docs_with_dry_run(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["ingest-docs", "/some/dir", "--dry-run"])
+        assert args.dry_run is True
+
+    def test_ingest_docs_with_all_flags(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["ingest-docs", "/some/dir", "--full", "--dry-run"])
+        assert args.full is True
+        assert args.dry_run is True
 
 
 class TestMain:
@@ -63,6 +90,150 @@ class TestMain:
         with (
             patch("sys.argv", ["elastane", "init"]),
             patch("elastane.cli.run_init", side_effect=InitError("test error")),
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                main()
+            assert exc_info.value.code == 1
+
+
+class TestIngestDocsCommand:
+    def _mock_config(self, tmp_path: Path) -> MagicMock:
+        from elastane.config import DatabaseConfig, EmbeddingConfig, LlmConfig
+
+        config = MagicMock()
+        config.project_slug = "test-project"
+        config.llm = LlmConfig(model="openai:gpt-4o-mini")
+        config.embedding = EmbeddingConfig(provider="openai", model="text-embedding-3-small")
+        config.database = DatabaseConfig(base_dir=tmp_path)
+        config.user_id = "test-user"
+        config.db_path = tmp_path / "test-project.db"
+        return config
+
+    def test_ingest_docs_dispatches_correctly(self, tmp_path: Path) -> None:
+        from elastane.ingest import IngestResult
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+
+        config = self._mock_config(tmp_path)
+        mock_mm = MagicMock()
+        mock_result = IngestResult(files_processed=1, chunks_ingested=3, files_skipped=0)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-docs", str(docs)]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=mock_mm),
+            patch(
+                "elastane.ingest.ingest_documents", return_value=mock_result
+            ) as mock_ingest,
+        ):
+            main()
+            mock_ingest.assert_called_once()
+            call_kwargs = mock_ingest.call_args
+            assert call_kwargs[0][0] == docs  # directory
+            assert call_kwargs[0][1] is config
+            assert call_kwargs[1]["memory_manager"] is mock_mm
+            assert call_kwargs[1]["full"] is False
+            assert call_kwargs[1]["dry_run"] is False
+
+    def test_ingest_docs_full_flag_passed(self, tmp_path: Path) -> None:
+        from elastane.ingest import IngestResult
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+
+        config = self._mock_config(tmp_path)
+        mock_result = IngestResult(files_processed=0, chunks_ingested=0, files_skipped=0)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-docs", str(docs), "--full"]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+            patch(
+                "elastane.ingest.ingest_documents", return_value=mock_result
+            ) as mock_ingest,
+        ):
+            main()
+            assert mock_ingest.call_args[1]["full"] is True
+
+    def test_ingest_docs_dry_run_flag_passed(self, tmp_path: Path) -> None:
+        from elastane.ingest import IngestResult
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+
+        config = self._mock_config(tmp_path)
+        mock_result = IngestResult(files_processed=0, chunks_ingested=0, files_skipped=0)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-docs", str(docs), "--dry-run"]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+            patch(
+                "elastane.ingest.ingest_documents", return_value=mock_result
+            ) as mock_ingest,
+        ):
+            main()
+            assert mock_ingest.call_args[1]["dry_run"] is True
+
+    def test_ingest_docs_prints_summary(self, tmp_path: Path, capsys: object) -> None:
+        from elastane.ingest import IngestResult
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+
+        config = self._mock_config(tmp_path)
+        mock_result = IngestResult(
+            files_processed=2, chunks_ingested=5, files_skipped=1
+        )
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-docs", str(docs)]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+            patch("elastane.ingest.ingest_documents", return_value=mock_result),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "2 files" in captured.out
+        assert "5 chunks" in captured.out
+        assert "1 skipped" in captured.out
+
+    def test_ingest_docs_prints_errors(self, tmp_path: Path, capsys: object) -> None:
+        from elastane.ingest import IngestResult
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+
+        config = self._mock_config(tmp_path)
+        mock_result = IngestResult(
+            files_processed=1,
+            chunks_ingested=2,
+            files_skipped=0,
+            errors=["bad.md: LLM error"],
+        )
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-docs", str(docs)]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+            patch("elastane.ingest.ingest_documents", return_value=mock_result),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "1 error(s)" in captured.err
+        assert "bad.md: LLM error" in captured.err
+
+    def test_ingest_docs_invalid_directory(self, tmp_path: Path) -> None:
+        nonexistent = tmp_path / "nope"
+        config = self._mock_config(tmp_path)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-docs", str(nonexistent)]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
         ):
             with pytest.raises(SystemExit) as exc_info:
                 main()
