@@ -10,6 +10,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 grafeo = { version = "0.5", default-features = false, features = [
     "gql",
+    "lpg",
     "cdc",
     "storage",
     "vector-index",
