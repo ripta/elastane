@@ -1,0 +1,32 @@
+[project]
+name = "elastane"
+version = "0.1.0"
+description = "A Hybrid RAG system built on grafeo-memory"
+requires-python = ">=3.13"
+dependencies = [
+    "pydantic>=2.0",
+    "grafeo-memory[mcp]>=0.2.0",
+]
+
+[project.scripts]
+elastane = "elastane.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
