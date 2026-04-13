@@ -68,9 +68,7 @@ def validate_llm_model(value: str) -> str:
         )
     provider, model = value.split(":", 1)
     if not provider or not model:
-        raise ValueError(
-            f"LLM model must have non-empty provider and model name, got {value!r}"
-        )
+        raise ValueError(f"LLM model must have non-empty provider and model name, got {value!r}")
     return value
 
 

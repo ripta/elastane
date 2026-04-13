@@ -78,7 +78,7 @@ class TestRunInit:
         assert any("OPENAI_API_KEY" in w for w in result.warnings)
 
     def test_existing_config_overwrite_yes(self, tmp_path: Path) -> None:
-        (tmp_path / ".elastane.toml").write_text("[project]\nslug = \"old\"\n")
+        (tmp_path / ".elastane.toml").write_text('[project]\nslug = "old"\n')
         # "y" to overwrite, then 6 prompts
         responses = ["y", "", "", "", "", "", ""]
         result = run_init(
@@ -91,7 +91,7 @@ class TestRunInit:
         assert result.project_toml_path == tmp_path / ".elastane.toml"
 
     def test_existing_config_overwrite_no(self, tmp_path: Path) -> None:
-        (tmp_path / ".elastane.toml").write_text("[project]\nslug = \"old\"\n")
+        (tmp_path / ".elastane.toml").write_text('[project]\nslug = "old"\n')
         responses = ["n"]
         with pytest.raises(InitError, match="Aborted"):
             run_init(
@@ -103,7 +103,7 @@ class TestRunInit:
             )
 
     def test_existing_config_non_interactive_fails(self, tmp_path: Path) -> None:
-        (tmp_path / ".elastane.toml").write_text("[project]\nslug = \"old\"\n")
+        (tmp_path / ".elastane.toml").write_text('[project]\nslug = "old"\n')
         with pytest.raises(InitError, match="already exists"):
             run_init(
                 project_dir=tmp_path,
@@ -170,7 +170,7 @@ class TestRunInit:
     ) -> None:
         # Create a fake user config
         user_config = tmp_path / "user_config.toml"
-        user_config.write_text("[llm]\nmodel = \"openai:gpt-4o\"\n")
+        user_config.write_text('[llm]\nmodel = "openai:gpt-4o"\n')
 
         monkeypatch.setattr(
             "elastane.init.DEFAULT_USER_CONFIG_PATH",

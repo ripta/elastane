@@ -55,9 +55,7 @@ class TestInitSmoke:
         monkeypatch.setattr("elastane.init.DEFAULT_USER_CONFIG_PATH", user_config_path)
 
         # 6 prompts: slug, llm, embedding_provider, embedding_model, db_dir, user_id
-        monkeypatch.setattr(
-            "elastane.cli.run_init", _wrap_run_init(["", "", "", "", "", ""])
-        )
+        monkeypatch.setattr("elastane.cli.run_init", _wrap_run_init(["", "", "", "", "", ""]))
 
         with patch("sys.argv", ["elastane", "init", "--agent", "claude-code"]):
             main()
