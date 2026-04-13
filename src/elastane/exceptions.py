@@ -17,6 +17,10 @@ class ConfigValidationError(ConfigError):
     """Configuration values failed validation."""
 
 
+class AgentNotDetectedError(ElastaneError):
+    """No supported coding agent was detected."""
+
+
 class EmbeddingModelLockedError(ConfigError):
     """Attempted to change embedding model on a database that already has vectors."""
 
