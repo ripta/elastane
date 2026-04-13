@@ -1,0 +1,174 @@
+use std::fmt;
+
+use crate::Error;
+
+/// Unique identifier for a layer. Also serves as the Grafeo named-graph name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LayerId(String);
+
+impl LayerId {
+    /// Creates a new `LayerId`, rejecting empty strings.
+    pub fn new(id: impl Into<String>) -> crate::Result<Self> {
+        let id = id.into();
+        if id.is_empty() {
+            return Err(Error::InvalidLayerId {
+                id,
+                reason: "layer ID must not be empty".to_string(),
+            });
+        }
+        Ok(Self(id))
+    }
+
+    /// Returns the layer ID as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the Grafeo named-graph name for this layer.
+    pub fn graph_name(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for LayerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for LayerId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Layer priority for conflict resolution. Lower values indicate higher priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Priority(i32);
+
+impl Priority {
+    /// Creates a new priority value.
+    pub const fn new(value: i32) -> Self {
+        Self(value)
+    }
+
+    /// Returns the underlying priority value.
+    pub const fn value(&self) -> i32 {
+        self.0
+    }
+}
+
+impl fmt::Display for Priority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Tracks the origin and transfer history of an entity across layers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Provenance {
+    /// The layer this entity was originally created in.
+    pub origin_layer: LayerId,
+    /// Who created this entity.
+    pub created_by: String,
+    /// When this entity was created (UTC milliseconds since Unix epoch).
+    pub created_at: i64,
+    /// If promoted, which layer it came from.
+    pub promoted_from: Option<LayerId>,
+    /// If promoted, who performed the promotion.
+    pub promoted_by: Option<String>,
+    /// If demoted, which layer it came from.
+    pub demoted_from: Option<LayerId>,
+    /// If demoted, who performed the demotion.
+    pub demoted_by: Option<String>,
+    /// When the transfer (promotion or demotion) occurred.
+    pub transferred_at: Option<i64>,
+}
+
+impl Provenance {
+    /// Creates a new provenance record with no transfer history.
+    pub fn new(origin_layer: LayerId, created_by: impl Into<String>, created_at: i64) -> Self {
+        Self {
+            origin_layer,
+            created_by: created_by.into(),
+            created_at,
+            promoted_from: None,
+            promoted_by: None,
+            demoted_from: None,
+            demoted_by: None,
+            transferred_at: None,
+        }
+    }
+}
+
+/// Policy for resolving conflicts when the same entity exists in multiple layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ConflictPolicy {
+    /// Return the entity from the highest-priority (lowest value) layer.
+    #[default]
+    HigherPriorityWins,
+    /// Return the entity with the most recent `updated_at` timestamp.
+    MostRecentWins,
+    /// Return all versions, each tagged with its source layer.
+    ReturnAll,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_id_rejects_empty() {
+        let result = LayerId::new("");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn layer_id_accepts_valid() {
+        let id = LayerId::new("alice").unwrap();
+        assert_eq!(id.as_str(), "alice");
+        assert_eq!(id.graph_name(), "alice");
+        assert_eq!(id.to_string(), "alice");
+    }
+
+    #[test]
+    fn layer_id_equality_and_hash() {
+        use std::collections::HashSet;
+        let a = LayerId::new("shared").unwrap();
+        let b = LayerId::new("shared").unwrap();
+        assert_eq!(a, b);
+
+        let mut set = HashSet::new();
+        set.insert(a);
+        assert!(set.contains(&b));
+    }
+
+    #[test]
+    fn priority_ordering() {
+        let high = Priority::new(0);
+        let low = Priority::new(10);
+        assert!(high < low);
+    }
+
+    #[test]
+    fn priority_default_is_zero() {
+        assert_eq!(Priority::default().value(), 0);
+    }
+
+    #[test]
+    fn conflict_policy_default() {
+        assert_eq!(ConflictPolicy::default(), ConflictPolicy::HigherPriorityWins);
+    }
+
+    #[test]
+    fn provenance_new_has_no_transfer_history() {
+        let layer = LayerId::new("alice").unwrap();
+        let prov = Provenance::new(layer, "alice", 1_000_000);
+        assert!(prov.promoted_from.is_none());
+        assert!(prov.promoted_by.is_none());
+        assert!(prov.demoted_from.is_none());
+        assert!(prov.demoted_by.is_none());
+        assert!(prov.transferred_at.is_none());
+    }
+}

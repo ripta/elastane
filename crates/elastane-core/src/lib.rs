@@ -1,0 +1,13 @@
+//! Core types and traits for the elastane layered knowledge system.
+//!
+//! This crate defines the foundational abstractions that all other elastane
+//! crates depend on: layer identity, priority, provenance tracking, conflict
+//! resolution policy, and the read-only [`Layer`] trait.
+
+mod error;
+mod layer;
+mod types;
+
+pub use error::{Error, Result};
+pub use layer::Layer;
+pub use types::{ConflictPolicy, LayerId, Priority, Provenance};
