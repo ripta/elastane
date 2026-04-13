@@ -21,6 +21,10 @@ class AgentNotDetectedError(ElastaneError):
     """No supported coding agent was detected."""
 
 
+class InitError(ElastaneError):
+    """Error during the init wizard."""
+
+
 class EmbeddingModelLockedError(ConfigError):
     """Attempted to change embedding model on a database that already has vectors."""
 
