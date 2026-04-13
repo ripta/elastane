@@ -188,6 +188,156 @@ fn concurrent_reads_from_different_threads() {
     }
 }
 
+// ── insert_node ────────────────────────────────────────────────
+
+#[test]
+fn insert_node_persists_with_correct_label_and_properties() {
+    let db = new_db();
+    let l = layer(&db, "insert_node", 0);
+
+    let mut props = HashMap::new();
+    props.insert(
+        "canonical_id".to_owned(),
+        grafeo::Value::String("n-001".into()),
+    );
+    props.insert("title".to_owned(), grafeo::Value::String("Rust".into()));
+
+    let cid = l.insert_node("Concept", props).unwrap();
+    assert_eq!(cid, "n-001");
+
+    let result = l.node_by_canonical_id("n-001").unwrap();
+    assert!(result.is_some());
+
+    let result = l.nodes_by_label("Concept").unwrap();
+    assert_eq!(result.row_count(), 1);
+}
+
+#[test]
+fn insert_node_requires_canonical_id() {
+    let db = new_db();
+    let l = layer(&db, "insert_node_no_cid", 0);
+
+    let mut props = HashMap::new();
+    props.insert("title".to_owned(), grafeo::Value::String("Orphan".into()));
+
+    let result = l.insert_node("Thing", props);
+    assert!(result.is_err());
+    assert!(result.unwrap_err().to_string().contains("canonical_id"));
+}
+
+#[test]
+fn insert_node_is_isolated_between_layers() {
+    let db = new_db();
+    let a = layer(&db, "iso_a", 0);
+    let b = layer(&db, "iso_b", 0);
+
+    let mut props = HashMap::new();
+    props.insert(
+        "canonical_id".to_owned(),
+        grafeo::Value::String("x-1".into()),
+    );
+
+    a.insert_node("Item", props).unwrap();
+
+    assert_eq!(a.node_count().unwrap(), 1);
+    assert_eq!(b.node_count().unwrap(), 0);
+}
+
+// ── insert_edge ────────────────────────────────────────────────
+
+#[test]
+fn insert_edge_connects_two_nodes() {
+    let db = new_db();
+    let l = layer(&db, "insert_edge", 0);
+
+    l.insert("INSERT (:Person {canonical_id: 'p-1', name: 'Alice'})")
+        .unwrap();
+    l.insert("INSERT (:Person {canonical_id: 'p-2', name: 'Bob'})")
+        .unwrap();
+
+    l.insert_edge("p-1", "p-2", "KNOWS", HashMap::new())
+        .unwrap();
+
+    let result = l
+        .execute_query("MATCH (a)-[:KNOWS]->(b) RETURN a.name, b.name")
+        .unwrap();
+    assert_eq!(result.row_count(), 1);
+}
+
+#[test]
+fn insert_edge_with_properties() {
+    let db = new_db();
+    let l = layer(&db, "edge_props", 0);
+
+    l.insert("INSERT (:Node {canonical_id: 'a'})").unwrap();
+    l.insert("INSERT (:Node {canonical_id: 'b'})").unwrap();
+
+    let mut props = HashMap::new();
+    props.insert("weight".to_owned(), grafeo::Value::Int64(42));
+
+    l.insert_edge("a", "b", "LINKS_TO", props).unwrap();
+
+    let result = l
+        .execute_query("MATCH ()-[r:LINKS_TO]->() RETURN r.weight")
+        .unwrap();
+    assert_eq!(result.row_count(), 1);
+}
+
+// ── remove_node (soft delete) ──────────────────────────────────
+
+#[test]
+fn remove_node_sets_retired_at() {
+    let db = new_db();
+    let l = layer(&db, "remove_node", 0);
+
+    l.insert("INSERT (:Item {canonical_id: 'rm-1', title: 'Gone'})")
+        .unwrap();
+
+    let removed = l.remove_node("rm-1").unwrap();
+    assert!(removed);
+
+    // Node is invisible to read methods.
+    assert!(l.node_by_canonical_id("rm-1").unwrap().is_none());
+    assert_eq!(l.node_count().unwrap(), 0);
+
+    // But the node still exists with retired_at set.
+    let result = l
+        .execute_query("MATCH (n {canonical_id: 'rm-1'}) RETURN n.retired_at")
+        .unwrap();
+    assert_eq!(result.row_count(), 1);
+}
+
+#[test]
+fn remove_node_returns_false_for_missing() {
+    let db = new_db();
+    let l = layer(&db, "remove_miss", 0);
+
+    let removed = l.remove_node("does-not-exist").unwrap();
+    assert!(!removed);
+}
+
+#[test]
+fn removed_node_excluded_from_counts_and_lists() {
+    let db = new_db();
+    let l = layer(&db, "remove_filter", 0);
+
+    l.insert("INSERT (:A {canonical_id: 'keep-1'})").unwrap();
+    l.insert("INSERT (:A {canonical_id: 'drop-1'})").unwrap();
+
+    assert_eq!(l.node_count().unwrap(), 2);
+    assert_eq!(l.list_canonical_ids().unwrap().len(), 2);
+
+    l.remove_node("drop-1").unwrap();
+
+    assert_eq!(l.node_count().unwrap(), 1);
+
+    let ids = l.list_canonical_ids().unwrap();
+    assert_eq!(ids, vec!["keep-1"]);
+
+    let result = l.nodes_by_label("A").unwrap();
+    assert_eq!(result.row_count(), 1);
+}
+
 // ── list_graphs reflects created layers ─────────────────────────
 
 #[test]

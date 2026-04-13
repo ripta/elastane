@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use grafeo::{GrafeoDB, QueryResult, Value};
 
@@ -73,7 +74,7 @@ impl Layer for NamedGraphLayer {
     }
 
     fn nodes_by_label(&self, label: &str) -> elastane_core::Result<QueryResult> {
-        let query = format!("MATCH (n:{label}) RETURN n");
+        let query = format!("MATCH (n:{label}) WHERE n.retired_at IS NULL RETURN n");
         self.execute_query(&query)
     }
 
@@ -83,8 +84,10 @@ impl Layer for NamedGraphLayer {
     ) -> elastane_core::Result<Option<QueryResult>> {
         let mut params = HashMap::new();
         params.insert("cid".to_owned(), Value::String(canonical_id.into()));
-        let result =
-            self.execute_query_with_params("MATCH (n {canonical_id: $cid}) RETURN n", params)?;
+        let result = self.execute_query_with_params(
+            "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL RETURN n",
+            params,
+        )?;
         if result.is_empty() {
             Ok(None)
         } else {
@@ -93,8 +96,9 @@ impl Layer for NamedGraphLayer {
     }
 
     fn list_canonical_ids(&self) -> elastane_core::Result<Vec<String>> {
-        let result =
-            self.execute_query("MATCH (n) WHERE n.canonical_id IS NOT NULL RETURN n.canonical_id")?;
+        let result = self.execute_query(
+            "MATCH (n) WHERE n.canonical_id IS NOT NULL AND n.retired_at IS NULL RETURN n.canonical_id",
+        )?;
         let ids = result
             .rows()
             .iter()
@@ -107,10 +111,103 @@ impl Layer for NamedGraphLayer {
     }
 
     fn node_count(&self) -> elastane_core::Result<u64> {
-        let result = self.execute_query("MATCH (n) RETURN count(n)")?;
+        let result = self.execute_query("MATCH (n) WHERE n.retired_at IS NULL RETURN count(n)")?;
         match result.rows().first().and_then(|row| row.first()) {
             Some(Value::Int64(n)) => Ok(*n as u64),
             _ => Ok(0),
         }
+    }
+
+    fn insert_node(
+        &self,
+        label: &str,
+        properties: HashMap<String, Value>,
+    ) -> elastane_core::Result<String> {
+        let canonical_id = match properties.get("canonical_id") {
+            Some(Value::String(s)) => s.to_string(),
+            _ => {
+                return Err(elastane_core::Error::InvalidCanonicalId(
+                    "missing canonical_id property".into(),
+                ));
+            }
+        };
+
+        let mut prop_parts = Vec::new();
+        let mut params = HashMap::new();
+        for (i, (key, value)) in properties.iter().enumerate() {
+            let param_name = format!("p{i}");
+            prop_parts.push(format!("{key}: ${param_name}"));
+            params.insert(param_name, value.clone());
+        }
+        let props_str = prop_parts.join(", ");
+        let query = format!("INSERT (:{label} {{{props_str}}})");
+
+        let session = self.db.session();
+        session.use_graph(self.id.graph_name());
+        session.execute_with_params(&query, params)?;
+        Ok(canonical_id)
+    }
+
+    fn insert_edge(
+        &self,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+    ) -> elastane_core::Result<()> {
+        let mut params = HashMap::new();
+        params.insert(
+            "from_cid".to_owned(),
+            Value::String(from_canonical_id.into()),
+        );
+        params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
+
+        let query = if properties.is_empty() {
+            format!(
+                "MATCH (a {{canonical_id: $from_cid}}), (b {{canonical_id: $to_cid}}) \
+                 INSERT (a)-[:{edge_type}]->(b)"
+            )
+        } else {
+            let mut prop_parts = Vec::new();
+            for (i, (key, value)) in properties.iter().enumerate() {
+                let param_name = format!("ep{i}");
+                prop_parts.push(format!("{key}: ${param_name}"));
+                params.insert(param_name, value.clone());
+            }
+            let props_str = prop_parts.join(", ");
+            format!(
+                "MATCH (a {{canonical_id: $from_cid}}), (b {{canonical_id: $to_cid}}) \
+                 INSERT (a)-[:{edge_type} {{{props_str}}}]->(b)"
+            )
+        };
+
+        let session = self.db.session();
+        session.use_graph(self.id.graph_name());
+        session.execute_with_params(&query, params)?;
+        Ok(())
+    }
+
+    fn remove_node(&self, canonical_id: &str) -> elastane_core::Result<bool> {
+        // Check if the node exists and is not already retired.
+        if self.node_by_canonical_id(canonical_id)?.is_none() {
+            return Ok(false);
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_millis() as i64;
+
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+        params.insert("retired".to_owned(), Value::Int64(now_ms));
+
+        let session = self.db.session();
+        session.use_graph(self.id.graph_name());
+        session.execute_with_params(
+            "MATCH (n {canonical_id: $cid}) SET n.retired_at = $retired",
+            params,
+        )?;
+        Ok(true)
     }
 }

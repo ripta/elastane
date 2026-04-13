@@ -4,11 +4,15 @@ use grafeo::{QueryResult, Value};
 
 use crate::{LayerId, Priority, Result};
 
-/// A read-only view into a single knowledge layer.
+/// A knowledge layer backed by a Grafeo named graph.
 ///
 /// Each layer maps to a Grafeo named graph. Implementations create a fresh
 /// session per method call, scope it to the layer's named graph via
 /// `session.use_graph()`, and drop it on return.
+///
+/// Read methods exclude soft-deleted nodes (those with a `retired_at`
+/// property set). Use [`Self::execute_query`] to access retired nodes
+/// directly.
 pub trait Layer: Send + Sync {
     /// Returns the unique identifier for this layer.
     fn id(&self) -> &LayerId;
@@ -27,14 +31,46 @@ pub trait Layer: Send + Sync {
     ) -> Result<QueryResult>;
 
     /// Returns all nodes with the given label.
+    ///
+    /// Excludes soft-deleted nodes.
     fn nodes_by_label(&self, label: &str) -> Result<QueryResult>;
 
     /// Returns the node with the given `canonical_id`, or `None` if absent.
+    ///
+    /// Excludes soft-deleted nodes.
     fn node_by_canonical_id(&self, canonical_id: &str) -> Result<Option<QueryResult>>;
 
     /// Returns all `canonical_id` values present in this layer.
+    ///
+    /// Excludes soft-deleted nodes.
     fn list_canonical_ids(&self) -> Result<Vec<String>>;
 
     /// Returns the total number of nodes in this layer.
+    ///
+    /// Excludes soft-deleted nodes.
     fn node_count(&self) -> Result<u64>;
+
+    /// Inserts a node with the given label and properties.
+    ///
+    /// The `properties` map must contain a `canonical_id` key with a
+    /// [`Value::String`] value. Returns the canonical ID of the inserted
+    /// node.
+    fn insert_node(&self, label: &str, properties: HashMap<String, Value>) -> Result<String>;
+
+    /// Inserts a directed edge between two nodes identified by canonical ID.
+    ///
+    /// Both the source and target nodes must exist in this layer.
+    fn insert_edge(
+        &self,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+    ) -> Result<()>;
+
+    /// Soft-deletes a node by setting a `retired_at` timestamp property.
+    ///
+    /// Returns `Ok(true)` if the node was found and retired, `Ok(false)` if
+    /// no node with the given canonical ID exists.
+    fn remove_node(&self, canonical_id: &str) -> Result<bool>;
 }
