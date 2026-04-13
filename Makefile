@@ -1,4 +1,4 @@
-.PHONY: build build-python build-rust fmt fmt-python fmt-rust lint lint-python lint-rust fix fix-python fix-rust test test-python test-rust help
+.PHONY: build build-python build-rust bench-rust fmt fmt-python fmt-rust lint lint-python lint-rust fix fix-python fix-rust test test-python test-rust help
 
 build: build-python build-rust ## Build all components
 
@@ -36,6 +36,9 @@ test-rust: ## Run Rust tests
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings
+
+bench-rust: ## Run Rust benchmarks
+	cargo bench --workspace
 
 fix-rust: ## Fix Rust clippy warnings
 	cargo clippy --workspace --fix --allow-dirty -- -D warnings
