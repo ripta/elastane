@@ -99,7 +99,8 @@ fn node_by_canonical_id_finds_existing() {
     let db = new_db();
     let l = layer(&db, "canonical", 0);
 
-    l.insert("INSERT (:Concept {canonical_id: 'c-001', title: 'Rust'})").unwrap();
+    l.insert("INSERT (:Concept {canonical_id: 'c-001', title: 'Rust'})")
+        .unwrap();
 
     let result = l.node_by_canonical_id("c-001").unwrap();
     assert!(result.is_some());

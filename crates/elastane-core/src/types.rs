@@ -121,7 +121,12 @@ mod tests {
     fn layer_id_rejects_empty() {
         let result = LayerId::new("");
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("must not be empty"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("must not be empty")
+        );
     }
 
     #[test]
@@ -158,7 +163,10 @@ mod tests {
 
     #[test]
     fn conflict_policy_default() {
-        assert_eq!(ConflictPolicy::default(), ConflictPolicy::HigherPriorityWins);
+        assert_eq!(
+            ConflictPolicy::default(),
+            ConflictPolicy::HigherPriorityWins
+        );
     }
 
     #[test]

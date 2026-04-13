@@ -1,4 +1,4 @@
-.PHONY: fmt lint fix test build build-rust test-rust lint-rust
+.PHONY: build build-python build-rust fmt fmt-python fmt-rust lint lint-python lint-rust fix fix-python fix-rust test test-python test-rust help
 
 build: build-python build-rust ## Build all components
 
@@ -25,17 +25,20 @@ test-python: ## Run Python tests using pytest
 build-python: ## Build Python package
 	uv build
 
-build-rust:
-	@echo "Rust workspace not yet configured"
+build-rust: ## Build Rust workspace
+	cargo build --workspace
 
-test-rust:
-	@echo "Rust workspace not yet configured"
+fmt-rust: ## Format Rust code using rustfmt
+	cargo fmt --all
 
-lint-rust:
-	@echo "Rust workspace not yet configured"
+test-rust: ## Run Rust tests
+	cargo test --workspace
 
-fix-rust:
-	@echo "Rust workspace not yet configured"
+lint-rust: ## Lint Rust code using clippy
+	cargo clippy --workspace -- -D warnings
+
+fix-rust: ## Fix Rust clippy warnings
+	cargo clippy --workspace --fix --allow-dirty -- -D warnings
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
