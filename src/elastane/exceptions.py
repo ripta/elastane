@@ -25,6 +25,10 @@ class InitError(ElastaneError):
     """Error during the init wizard."""
 
 
+class IngestionError(ElastaneError):
+    """Error during document ingestion."""
+
+
 class EmbeddingModelLockedError(ConfigError):
     """Attempted to change embedding model on a database that already has vectors."""
 
