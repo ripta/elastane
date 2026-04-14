@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grafeo::Value;
+use grafeo::{QueryResult, Value};
+use rayon::prelude::*;
 
 use elastane_core::{
     ConflictPolicy, ConflictResolver, ImportResult, Layer, LayeredEntity, LayeredQueryResult,
@@ -120,17 +121,37 @@ impl LayerStack {
         }
     }
 
+    /// Fans out a query to all layers in parallel via rayon and returns
+    /// per-layer results in priority order (highest priority first).
+    fn fan_out(&self, gql: &str) -> Result<Vec<(&dyn Layer, QueryResult)>> {
+        let layers = self.layers_by_priority();
+
+        let results: Vec<Result<_>> = layers
+            .par_iter()
+            .map(|layer| {
+                let result = layer.execute_query(gql)?;
+                Ok((*layer, result))
+            })
+            .collect();
+
+        let mut collected = Vec::with_capacity(results.len());
+        for r in results {
+            collected.push(r?);
+        }
+        // Restore deterministic priority order after parallel execution.
+        collected.sort_by_key(|(layer, _)| layer.priority());
+        Ok(collected)
+    }
+
     /// `HigherPriorityWins`: first-seen canonical_id wins (layers are in
     /// priority order).
     fn query_higher_priority_wins(&self, gql: &str) -> Result<LayeredQueryResult> {
-        let layers = self.layers_by_priority();
+        let fan_out = self.fan_out(gql)?;
         let mut seen: HashMap<String, usize> = HashMap::new();
         let mut columns: Option<Vec<String>> = None;
         let mut entities: Vec<LayeredEntity> = Vec::new();
 
-        for layer in layers {
-            let result = layer.execute_query(gql)?;
-
+        for (layer, result) in fan_out {
             if columns.is_none() && !result.columns.is_empty() {
                 columns = Some(result.columns.clone());
             }
@@ -169,13 +190,11 @@ impl LayerStack {
     /// `ReturnAll`: no deduplication — every entity from every layer is
     /// included.
     fn query_return_all(&self, gql: &str) -> Result<LayeredQueryResult> {
-        let layers = self.layers_by_priority();
+        let fan_out = self.fan_out(gql)?;
         let mut columns: Option<Vec<String>> = None;
         let mut entities: Vec<LayeredEntity> = Vec::new();
 
-        for layer in layers {
-            let result = layer.execute_query(gql)?;
-
+        for (layer, result) in fan_out {
             if columns.is_none() && !result.columns.is_empty() {
                 columns = Some(result.columns.clone());
             }
@@ -268,15 +287,13 @@ impl LayerStack {
         Vec<(String, Vec<LayeredEntity>)>,
         Vec<LayeredEntity>,
     )> {
-        let layers = self.layers_by_priority();
+        let fan_out = self.fan_out(gql)?;
         let mut columns: Option<Vec<String>> = None;
         let mut group_order: Vec<String> = Vec::new();
         let mut groups: HashMap<String, Vec<LayeredEntity>> = HashMap::new();
         let mut no_cid: Vec<LayeredEntity> = Vec::new();
 
-        for layer in layers {
-            let result = layer.execute_query(gql)?;
-
+        for (layer, result) in fan_out {
             if columns.is_none() && !result.columns.is_empty() {
                 columns = Some(result.columns.clone());
             }

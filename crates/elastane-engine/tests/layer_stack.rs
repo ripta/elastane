@@ -891,6 +891,109 @@ fn query_custom_policy_skips_single_entity_groups() {
     assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
 }
 
+// ── Parallel fan-out tests ─────────────────────────────────────
+
+#[test]
+fn query_parallel_many_layers() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+
+    // 10 layers, each with a unique node.
+    for i in 0..10 {
+        let name = format!("layer-{i}");
+        stack.add_layer(Box::new(layer(&db, &name, i)));
+
+        let l = stack.get_layer(&name).unwrap();
+        insert_named_node(l, &format!("par-{i}"), "Concept", &format!("node-{i}"));
+    }
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    // Each node has a unique canonical_id, so all 10 should appear.
+    assert_eq!(result.entities.len(), 10);
+}
+
+#[test]
+fn query_parallel_dedup_across_many_layers() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+
+    // 10 layers, all containing the same canonical_id.
+    for i in 0..10 {
+        let name = format!("layer-{i}");
+        stack.add_layer(Box::new(layer(&db, &name, i)));
+
+        let l = stack.get_layer(&name).unwrap();
+        insert_named_node(l, "shared-id", "Concept", &format!("version-{i}"));
+    }
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    // HigherPriorityWins: only one entity (from layer-0, priority 0).
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(result.entities[0].layer.as_str(), "layer-0");
+    assert_eq!(
+        find_entity_name(&result, "shared-id"),
+        Some("version-0".to_string())
+    );
+}
+
+#[test]
+fn query_parallel_return_all_many_layers() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+
+    for i in 0..10 {
+        let name = format!("layer-{i}");
+        stack.add_layer(Box::new(layer(&db, &name, i)));
+
+        let l = stack.get_layer(&name).unwrap();
+        insert_named_node(l, "same-id", "Concept", &format!("version-{i}"));
+    }
+
+    stack.set_conflict_policy(ConflictPolicy::ReturnAll);
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    // ReturnAll: all 10 versions returned.
+    assert_eq!(result.entities.len(), 10);
+}
+
+#[test]
+fn query_parallel_most_recent_wins_many_layers() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+
+    for i in 0..10 {
+        let name = format!("layer-{i}");
+        stack.add_layer(Box::new(layer(&db, &name, i)));
+
+        let l = stack.get_layer(&name).unwrap();
+        // Layer with the highest index has the newest timestamp.
+        insert_timestamped_node(l, "ts-id", "Concept", &format!("version-{i}"), (i * 1000) as i64);
+    }
+
+    stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name, n.updated_at")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    // layer-9 has the newest timestamp (9000).
+    assert_eq!(result.entities[0].layer.as_str(), "layer-9");
+    assert_eq!(
+        find_entity_name(&result, "ts-id"),
+        Some("version-9".to_string())
+    );
+}
+
 // ── Policy switch test ─────────────────────────────────────────
 
 #[test]
