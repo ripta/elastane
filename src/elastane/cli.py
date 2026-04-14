@@ -73,6 +73,46 @@ def build_parser() -> argparse.ArgumentParser:
         help="Process commits but skip memory storage",
     )
 
+    install_hook_parser = sub.add_parser(
+        "install-hook", help="Install post-commit git hook for automatic ingestion"
+    )
+    install_hook_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the git repository (default: current directory)",
+    )
+
+    uninstall_hook_parser = sub.add_parser(
+        "uninstall-hook", help="Remove the elastane post-commit hook"
+    )
+    uninstall_hook_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the git repository (default: current directory)",
+    )
+
+    install_cron_parser = sub.add_parser(
+        "install-cron", help="Install cron job for periodic catch-up ingestion"
+    )
+    install_cron_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the git repository (default: current directory)",
+    )
+    install_cron_parser.add_argument(
+        "--interval",
+        type=int,
+        default=15,
+        help="Catch-up interval in minutes (default: 15)",
+    )
+
+    uninstall_cron_parser = sub.add_parser("uninstall-cron", help="Remove the elastane cron job")
+    uninstall_cron_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the git repository (default: current directory)",
+    )
+
     return parser
 
 
@@ -205,6 +245,44 @@ def cmd_ingest_commits(args: argparse.Namespace) -> None:
             print(f"  {err}", file=sys.stderr)
 
 
+def cmd_install_hook(args: argparse.Namespace) -> None:
+    from elastane.hooks import install_hook
+
+    repo_path = Path(args.repo).resolve()
+    hook_path = install_hook(repo_path)
+    print(f"Installed post-commit hook: {hook_path}")
+
+
+def cmd_uninstall_hook(args: argparse.Namespace) -> None:
+    from elastane.hooks import uninstall_hook
+
+    repo_path = Path(args.repo).resolve()
+    removed = uninstall_hook(repo_path)
+    if removed:
+        print("Removed elastane post-commit hook.")
+    else:
+        print("No elastane hook found; nothing to remove.")
+
+
+def cmd_install_cron(args: argparse.Namespace) -> None:
+    from elastane.hooks import install_cron
+
+    repo_path = Path(args.repo).resolve()
+    cron_line = install_cron(repo_path, interval_minutes=args.interval)
+    print(f"Installed cron job: {cron_line}")
+
+
+def cmd_uninstall_cron(args: argparse.Namespace) -> None:
+    from elastane.hooks import uninstall_cron
+
+    repo_path = Path(args.repo).resolve()
+    removed = uninstall_cron(repo_path)
+    if removed:
+        print("Removed elastane cron job.")
+    else:
+        print("No elastane cron job found; nothing to remove.")
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -220,6 +298,14 @@ def main() -> None:
             cmd_ingest_docs(args)
         elif args.command == "ingest-commits":
             cmd_ingest_commits(args)
+        elif args.command == "install-hook":
+            cmd_install_hook(args)
+        elif args.command == "uninstall-hook":
+            cmd_uninstall_hook(args)
+        elif args.command == "install-cron":
+            cmd_install_cron(args)
+        elif args.command == "uninstall-cron":
+            cmd_uninstall_cron(args)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except ElastaneError as e:

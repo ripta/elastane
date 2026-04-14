@@ -219,6 +219,104 @@ class TestIngestCommitsCommand:
         assert "abc1234: API error" in captured.err
 
 
+class TestInstallHookParser:
+    def test_default_repo(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["install-hook"])
+        assert args.command == "install-hook"
+        assert args.repo == "."
+
+    def test_with_repo(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["install-hook", "--repo", "/some/repo"])
+        assert args.repo == "/some/repo"
+
+
+class TestUninstallHookParser:
+    def test_default_repo(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["uninstall-hook"])
+        assert args.command == "uninstall-hook"
+        assert args.repo == "."
+
+    def test_with_repo(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["uninstall-hook", "--repo", "/some/repo"])
+        assert args.repo == "/some/repo"
+
+
+class TestInstallCronParser:
+    def test_defaults(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["install-cron"])
+        assert args.command == "install-cron"
+        assert args.repo == "."
+        assert args.interval == 15
+
+    def test_custom_interval(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["install-cron", "--interval", "5"])
+        assert args.interval == 5
+
+    def test_with_repo(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["install-cron", "--repo", "/r"])
+        assert args.repo == "/r"
+
+
+class TestUninstallCronParser:
+    def test_default_repo(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["uninstall-cron"])
+        assert args.command == "uninstall-cron"
+        assert args.repo == "."
+
+
+class TestInstallHookCommand:
+    def test_dispatches_to_install_hook(self, tmp_path: Path) -> None:
+        hook_path = tmp_path / ".git" / "hooks" / "post-commit"
+
+        with (
+            patch("sys.argv", ["elastane", "install-hook", "--repo", str(tmp_path)]),
+            patch("elastane.hooks.install_hook", return_value=hook_path) as mock_install,
+        ):
+            main()
+            mock_install.assert_called_once_with(tmp_path.resolve())
+
+
+class TestUninstallHookCommand:
+    def test_dispatches_to_uninstall_hook(self, tmp_path: Path) -> None:
+        with (
+            patch("sys.argv", ["elastane", "uninstall-hook", "--repo", str(tmp_path)]),
+            patch("elastane.hooks.uninstall_hook", return_value=True) as mock_uninstall,
+        ):
+            main()
+            mock_uninstall.assert_called_once_with(tmp_path.resolve())
+
+
+class TestInstallCronCommand:
+    def test_dispatches_to_install_cron(self, tmp_path: Path) -> None:
+        with (
+            patch(
+                "sys.argv",
+                ["elastane", "install-cron", "--repo", str(tmp_path), "--interval", "10"],
+            ),
+            patch("elastane.hooks.install_cron", return_value="*/10 * * * * ...") as mock_install,
+        ):
+            main()
+            mock_install.assert_called_once_with(tmp_path.resolve(), interval_minutes=10)
+
+
+class TestUninstallCronCommand:
+    def test_dispatches_to_uninstall_cron(self, tmp_path: Path) -> None:
+        with (
+            patch("sys.argv", ["elastane", "uninstall-cron", "--repo", str(tmp_path)]),
+            patch("elastane.hooks.uninstall_cron", return_value=True) as mock_uninstall,
+        ):
+            main()
+            mock_uninstall.assert_called_once_with(tmp_path.resolve())
+
+
 class TestIngestDocsCommand:
     def _mock_config(self, tmp_path: Path) -> MagicMock:
         from elastane.config import DatabaseConfig, EmbeddingConfig, LlmConfig
