@@ -10,4 +10,4 @@ mod types;
 
 pub use error::{Error, Result};
 pub use layer::Layer;
-pub use types::{ConflictPolicy, LayerId, Priority, Provenance};
+pub use types::{ConflictPolicy, ImportResult, LayerId, Priority, Provenance, Subgraph, SubgraphEdge};

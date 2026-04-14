@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::fmt;
+
+use grafeo::Value;
 
 use crate::Error;
 
@@ -111,6 +114,43 @@ pub enum ConflictPolicy {
     MostRecentWins,
     /// Return all versions, each tagged with its source layer.
     ReturnAll,
+}
+
+/// A single outgoing edge within a [`Subgraph`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubgraphEdge {
+    /// The canonical ID of the target node.
+    pub target_canonical_id: String,
+    /// The edge type (relationship label).
+    pub edge_type: String,
+    /// Edge properties.
+    pub properties: HashMap<String, Value>,
+}
+
+/// A portable representation of a node, its properties, and its immediate
+/// outgoing edges. Used as the transfer unit for promotion and demotion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subgraph {
+    /// The canonical ID of the node.
+    pub canonical_id: String,
+    /// The node's label.
+    pub label: String,
+    /// Node properties (excludes `canonical_id`, which is stored separately).
+    pub properties: HashMap<String, Value>,
+    /// Outgoing edges from this node.
+    pub edges: Vec<SubgraphEdge>,
+}
+
+/// Result of importing a [`Subgraph`] into a layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportResult {
+    /// The canonical ID of the imported node.
+    pub canonical_id: String,
+    /// Number of edges successfully imported.
+    pub edges_imported: usize,
+    /// Edges dropped because their target canonical IDs were not found in the
+    /// destination layer. Each entry is `(target_canonical_id, edge_type)`.
+    pub dropped_edges: Vec<(String, String)>,
 }
 
 #[cfg(test)]

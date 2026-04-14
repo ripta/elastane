@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use grafeo::GrafeoDB;
 
-use elastane_core::{Layer, LayerId, Priority};
+use elastane_core::{Layer, LayerId, Priority, Provenance, Subgraph, SubgraphEdge};
 use elastane_layer::NamedGraphLayer;
 
 fn new_db() -> Arc<GrafeoDB> {
@@ -349,4 +349,228 @@ fn list_graphs_includes_layer_graphs() {
     let graphs = db.list_graphs();
     assert!(graphs.contains(&"gamma".to_owned()));
     assert!(graphs.contains(&"delta".to_owned()));
+}
+
+// ── export_subgraph ─────────────────────────────────────────────
+
+#[test]
+fn export_subgraph_returns_node_with_properties() {
+    let db = new_db();
+    let l = layer(&db, "export_props", 0);
+
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), grafeo::Value::String("n-1".into()));
+    props.insert("title".to_owned(), grafeo::Value::String("Rust".into()));
+    props.insert("score".to_owned(), grafeo::Value::Int64(42));
+    l.insert_node("Concept", props).unwrap();
+
+    let sg = l.export_subgraph("n-1").unwrap();
+    assert_eq!(sg.canonical_id, "n-1");
+    assert_eq!(sg.label, "Concept");
+    assert_eq!(sg.properties.get("title"), Some(&grafeo::Value::String("Rust".into())));
+    assert_eq!(sg.properties.get("score"), Some(&grafeo::Value::Int64(42)));
+    assert!(!sg.properties.contains_key("canonical_id"));
+    assert!(sg.edges.is_empty());
+}
+
+#[test]
+fn export_subgraph_includes_outgoing_edges() {
+    let db = new_db();
+    let l = layer(&db, "export_edges", 0);
+
+    l.insert("INSERT (:Node {canonical_id: 'a', name: 'A'})").unwrap();
+    l.insert("INSERT (:Node {canonical_id: 'b', name: 'B'})").unwrap();
+
+    let mut edge_props = HashMap::new();
+    edge_props.insert("weight".to_owned(), grafeo::Value::Int64(10));
+    l.insert_edge("a", "b", "LINKS_TO", edge_props).unwrap();
+
+    let sg = l.export_subgraph("a").unwrap();
+    assert_eq!(sg.edges.len(), 1);
+    assert_eq!(sg.edges[0].target_canonical_id, "b");
+    assert_eq!(sg.edges[0].edge_type, "LINKS_TO");
+    assert_eq!(sg.edges[0].properties.get("weight"), Some(&grafeo::Value::Int64(10)));
+}
+
+#[test]
+fn export_subgraph_excludes_retired_nodes() {
+    let db = new_db();
+    let l = layer(&db, "export_retired", 0);
+
+    l.insert("INSERT (:Item {canonical_id: 'gone'})").unwrap();
+    l.remove_node("gone").unwrap();
+
+    let result = l.export_subgraph("gone");
+    assert!(result.is_err());
+}
+
+#[test]
+fn export_subgraph_returns_error_for_missing_node() {
+    let db = new_db();
+    let l = layer(&db, "export_missing", 0);
+
+    let result = l.export_subgraph("nonexistent");
+    assert!(result.is_err());
+}
+
+// ── import_subgraph ─────────────────────────────────────────────
+
+#[test]
+fn import_subgraph_inserts_node_with_provenance() {
+    let db = new_db();
+    let l = layer(&db, "import_prov", 0);
+
+    let sg = Subgraph {
+        canonical_id: "imp-1".to_string(),
+        label: "Concept".to_string(),
+        properties: {
+            let mut m = HashMap::new();
+            m.insert("title".to_owned(), grafeo::Value::String("Imported".into()));
+            m
+        },
+        edges: vec![],
+    };
+
+    let mut prov = Provenance::new(
+        LayerId::new("source_layer").unwrap(),
+        "alice",
+        1_000_000,
+    );
+    prov.promoted_from = Some(LayerId::new("source_layer").unwrap());
+    prov.promoted_by = Some("alice".to_string());
+    prov.transferred_at = Some(2_000_000);
+
+    let result = l.import_subgraph(&sg, &prov).unwrap();
+    assert_eq!(result.canonical_id, "imp-1");
+    assert_eq!(result.edges_imported, 0);
+    assert!(result.dropped_edges.is_empty());
+
+    // Verify node exists.
+    assert!(l.node_by_canonical_id("imp-1").unwrap().is_some());
+
+    // Verify provenance properties.
+    let qr = l
+        .execute_query(
+            "MATCH (n {canonical_id: 'imp-1'}) \
+             RETURN n._provenance_origin_layer, n._provenance_created_by, \
+                    n._provenance_created_at, n._provenance_promoted_from, \
+                    n._provenance_promoted_by, n._provenance_transferred_at",
+        )
+        .unwrap();
+    assert_eq!(qr.row_count(), 1);
+    let row = &qr.rows()[0];
+    assert_eq!(row[0], grafeo::Value::String("source_layer".into()));
+    assert_eq!(row[1], grafeo::Value::String("alice".into()));
+    assert_eq!(row[2], grafeo::Value::Int64(1_000_000));
+    assert_eq!(row[3], grafeo::Value::String("source_layer".into()));
+    assert_eq!(row[4], grafeo::Value::String("alice".into()));
+    assert_eq!(row[5], grafeo::Value::Int64(2_000_000));
+}
+
+#[test]
+fn import_subgraph_copies_edges_to_existing_targets() {
+    let db = new_db();
+    let l = layer(&db, "import_edges", 0);
+
+    // Pre-existing target node.
+    l.insert("INSERT (:Node {canonical_id: 'target-1', name: 'Target'})").unwrap();
+
+    let sg = Subgraph {
+        canonical_id: "src-1".to_string(),
+        label: "Node".to_string(),
+        properties: HashMap::new(),
+        edges: vec![SubgraphEdge {
+            target_canonical_id: "target-1".to_string(),
+            edge_type: "REFERENCES".to_string(),
+            properties: HashMap::new(),
+        }],
+    };
+
+    let prov = Provenance::new(LayerId::new("origin").unwrap(), "bob", 100);
+    let result = l.import_subgraph(&sg, &prov).unwrap();
+
+    assert_eq!(result.edges_imported, 1);
+    assert!(result.dropped_edges.is_empty());
+
+    // Verify edge exists.
+    let qr = l
+        .execute_query("MATCH (a {canonical_id: 'src-1'})-[:REFERENCES]->(b) RETURN b.canonical_id")
+        .unwrap();
+    assert_eq!(qr.row_count(), 1);
+}
+
+#[test]
+fn import_subgraph_drops_edges_to_missing_targets() {
+    let db = new_db();
+    let l = layer(&db, "import_drop", 0);
+
+    // Only one target exists.
+    l.insert("INSERT (:Node {canonical_id: 'exists'})").unwrap();
+
+    let sg = Subgraph {
+        canonical_id: "src-2".to_string(),
+        label: "Node".to_string(),
+        properties: HashMap::new(),
+        edges: vec![
+            SubgraphEdge {
+                target_canonical_id: "exists".to_string(),
+                edge_type: "LINKS".to_string(),
+                properties: HashMap::new(),
+            },
+            SubgraphEdge {
+                target_canonical_id: "missing".to_string(),
+                edge_type: "REFS".to_string(),
+                properties: HashMap::new(),
+            },
+        ],
+    };
+
+    let prov = Provenance::new(LayerId::new("origin").unwrap(), "carol", 200);
+    let result = l.import_subgraph(&sg, &prov).unwrap();
+
+    assert_eq!(result.edges_imported, 1);
+    assert_eq!(result.dropped_edges, vec![("missing".to_string(), "REFS".to_string())]);
+}
+
+#[test]
+fn export_then_import_roundtrip() {
+    let db = new_db();
+    let src = layer(&db, "rt_source", 0);
+    let dst = layer(&db, "rt_dest", 1);
+
+    // Set up source layer.
+    src.insert("INSERT (:Concept {canonical_id: 'c-1', title: 'Knowledge'})").unwrap();
+    src.insert("INSERT (:Concept {canonical_id: 'c-2', title: 'Graphs'})").unwrap();
+    src.insert_edge("c-1", "c-2", "RELATED_TO", HashMap::new()).unwrap();
+
+    // Pre-create target node in dest so edge can be imported.
+    dst.insert("INSERT (:Concept {canonical_id: 'c-2', title: 'Graphs'})").unwrap();
+
+    // Export from source.
+    let sg = src.export_subgraph("c-1").unwrap();
+    assert_eq!(sg.canonical_id, "c-1");
+    assert_eq!(sg.edges.len(), 1);
+
+    // Import into dest with provenance.
+    let mut prov = Provenance::new(LayerId::new("rt_source").unwrap(), "system", 500);
+    prov.promoted_from = Some(LayerId::new("rt_source").unwrap());
+    prov.promoted_by = Some("system".to_string());
+    prov.transferred_at = Some(600);
+
+    let result = dst.import_subgraph(&sg, &prov).unwrap();
+    assert_eq!(result.edges_imported, 1);
+    assert!(result.dropped_edges.is_empty());
+
+    // Verify node in dest.
+    assert!(dst.node_by_canonical_id("c-1").unwrap().is_some());
+
+    // Verify edge in dest.
+    let qr = dst
+        .execute_query("MATCH (a {canonical_id: 'c-1'})-[:RELATED_TO]->(b) RETURN b.canonical_id")
+        .unwrap();
+    assert_eq!(qr.row_count(), 1);
+
+    // Source is unchanged (copy semantics).
+    assert!(src.node_by_canonical_id("c-1").unwrap().is_some());
+    assert_eq!(src.node_count().unwrap(), 2);
 }

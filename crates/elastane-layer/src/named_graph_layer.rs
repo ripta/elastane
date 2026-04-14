@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use grafeo::{GrafeoDB, QueryResult, Value};
 
-use elastane_core::{Layer, LayerId, Priority};
+use elastane_core::{ImportResult, Layer, LayerId, Priority, Provenance, Subgraph, SubgraphEdge};
 
 use crate::Error;
 
@@ -209,5 +209,163 @@ impl Layer for NamedGraphLayer {
             params,
         )?;
         Ok(true)
+    }
+
+    fn export_subgraph(&self, canonical_id: &str) -> elastane_core::Result<Subgraph> {
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+
+        // Query node label and properties.
+        let node_result = self.execute_query_with_params(
+            "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL \
+             RETURN labels(n), properties(n)",
+            params.clone(),
+        )?;
+
+        let row = node_result.rows().first().ok_or_else(|| {
+            elastane_core::Error::InvalidCanonicalId(format!("node not found: {canonical_id}"))
+        })?;
+
+        let label = match &row[0] {
+            Value::List(labels) => match labels.first() {
+                Some(Value::String(s)) => s.to_string(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+
+        let mut properties = HashMap::new();
+        if let Value::Map(map) = &row[1] {
+            for (key, value) in map.as_ref() {
+                let key_str = key.to_string();
+                if key_str != "canonical_id" {
+                    properties.insert(key_str, value.clone());
+                }
+            }
+        }
+
+        // Query outgoing edges.
+        let edge_result = self.execute_query_with_params(
+            "MATCH (n {canonical_id: $cid})-[r]->(t) \
+             WHERE n.retired_at IS NULL AND t.retired_at IS NULL \
+             RETURN t.canonical_id, type(r), properties(r)",
+            params,
+        )?;
+
+        let mut edges = Vec::new();
+        for row in edge_result.rows() {
+            let target_cid = match &row[0] {
+                Value::String(s) => s.to_string(),
+                _ => continue,
+            };
+            let edge_type = match &row[1] {
+                Value::String(s) => s.to_string(),
+                _ => continue,
+            };
+            let mut edge_props = HashMap::new();
+            if let Value::Map(map) = &row[2] {
+                for (key, value) in map.as_ref() {
+                    edge_props.insert(key.to_string(), value.clone());
+                }
+            }
+            edges.push(SubgraphEdge {
+                target_canonical_id: target_cid,
+                edge_type,
+                properties: edge_props,
+            });
+        }
+
+        Ok(Subgraph {
+            canonical_id: canonical_id.to_string(),
+            label,
+            properties,
+            edges,
+        })
+    }
+
+    fn import_subgraph(
+        &self,
+        subgraph: &Subgraph,
+        provenance: &Provenance,
+    ) -> elastane_core::Result<ImportResult> {
+        // Build merged properties: subgraph props + canonical_id + provenance.
+        let mut props = subgraph.properties.clone();
+        props.insert(
+            "canonical_id".to_owned(),
+            Value::String(subgraph.canonical_id.clone().into()),
+        );
+
+        // Add provenance properties.
+        props.insert(
+            "_provenance_origin_layer".to_owned(),
+            Value::String(provenance.origin_layer.as_str().into()),
+        );
+        props.insert(
+            "_provenance_created_by".to_owned(),
+            Value::String(provenance.created_by.clone().into()),
+        );
+        props.insert(
+            "_provenance_created_at".to_owned(),
+            Value::Int64(provenance.created_at),
+        );
+        if let Some(ref layer_id) = provenance.promoted_from {
+            props.insert(
+                "_provenance_promoted_from".to_owned(),
+                Value::String(layer_id.as_str().into()),
+            );
+        }
+        if let Some(ref by) = provenance.promoted_by {
+            props.insert(
+                "_provenance_promoted_by".to_owned(),
+                Value::String(by.clone().into()),
+            );
+        }
+        if let Some(ref layer_id) = provenance.demoted_from {
+            props.insert(
+                "_provenance_demoted_from".to_owned(),
+                Value::String(layer_id.as_str().into()),
+            );
+        }
+        if let Some(ref by) = provenance.demoted_by {
+            props.insert(
+                "_provenance_demoted_by".to_owned(),
+                Value::String(by.clone().into()),
+            );
+        }
+        if let Some(at) = provenance.transferred_at {
+            props.insert("_provenance_transferred_at".to_owned(), Value::Int64(at));
+        }
+
+        self.insert_node(&subgraph.label, props)?;
+
+        // Process edges: only import those whose targets exist in this layer.
+        let mut edges_imported = 0;
+        let mut dropped_edges = Vec::new();
+
+        for edge in &subgraph.edges {
+            if self
+                .node_by_canonical_id(&edge.target_canonical_id)?
+                .is_some()
+            {
+                self.insert_edge(
+                    &subgraph.canonical_id,
+                    &edge.target_canonical_id,
+                    &edge.edge_type,
+                    edge.properties.clone(),
+                )?;
+                edges_imported += 1;
+            } else {
+                dropped_edges.push((
+                    edge.target_canonical_id.clone(),
+                    edge.edge_type.clone(),
+                ));
+            }
+        }
+
+        Ok(ImportResult {
+            canonical_id: subgraph.canonical_id.clone(),
+            edges_imported,
+            dropped_edges,
+        })
     }
 }

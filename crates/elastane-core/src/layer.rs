@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use grafeo::{QueryResult, Value};
 
-use crate::{LayerId, Priority, Result};
+use crate::{ImportResult, LayerId, Priority, Provenance, Result, Subgraph};
 
 /// A knowledge layer backed by a Grafeo named graph.
 ///
@@ -73,4 +73,18 @@ pub trait Layer: Send + Sync {
     /// Returns `Ok(true)` if the node was found and retired, `Ok(false)` if
     /// no node with the given canonical ID exists.
     fn remove_node(&self, canonical_id: &str) -> Result<bool>;
+
+    /// Exports a node and its immediate outgoing edges as a portable [`Subgraph`].
+    ///
+    /// Returns the node's label, properties, and all outgoing edges with their
+    /// types and properties. Excludes soft-deleted nodes.
+    fn export_subgraph(&self, canonical_id: &str) -> Result<Subgraph>;
+
+    /// Imports a [`Subgraph`] into this layer with provenance metadata.
+    ///
+    /// The node is inserted with all its properties plus provenance fields
+    /// (prefixed with `_provenance_`). Only edges whose target nodes already
+    /// exist in this layer (matched by `canonical_id`) are imported. Edges
+    /// to missing targets are dropped and reported in the [`ImportResult`].
+    fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> Result<ImportResult>;
 }
