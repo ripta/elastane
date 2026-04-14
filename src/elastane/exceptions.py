@@ -29,6 +29,10 @@ class IngestionError(ElastaneError):
     """Error during document ingestion."""
 
 
+class CommitReaderError(ElastaneError):
+    """Error reading git commit history."""
+
+
 class EmbeddingModelLockedError(ConfigError):
     """Attempted to change embedding model on a database that already has vectors."""
 
