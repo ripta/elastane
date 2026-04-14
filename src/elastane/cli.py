@@ -43,6 +43,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Process files but skip memory storage",
     )
 
+    commit_parser = sub.add_parser(
+        "ingest-commits", help="Ingest git commit history into grafeo-memory"
+    )
+    commit_parser.add_argument(
+        "--bulk",
+        action="store_true",
+        help="Ingest all commits from the beginning of history",
+    )
+    commit_parser.add_argument(
+        "--repo",
+        default=".",
+        help="Path to the git repository (default: current directory)",
+    )
+    commit_parser.add_argument(
+        "--no-filter",
+        action="store_true",
+        help="Disable trivial commit filtering",
+    )
+    commit_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Process commits but skip memory storage",
+    )
+
     return parser
 
 
@@ -67,9 +91,7 @@ def _build_memory_manager(config: object) -> object:
 
             embedder = MistralEmbedder(Mistral(), model=config.embedding.model)
         except ImportError as e:
-            raise IngestionError(
-                f"Mistral provider requires the mistralai package: {e}"
-            ) from e
+            raise IngestionError(f"Mistral provider requires the mistralai package: {e}") from e
     else:
         raise IngestionError(
             f"Unsupported embedding provider {provider!r}. Supported: openai, mistral"
@@ -132,6 +154,40 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
             print(f"  {err}", file=sys.stderr)
 
 
+def cmd_ingest_commits(args: argparse.Namespace) -> None:
+    from elastane.commit_ingest import CommitIngestResult, ingest_commits
+    from elastane.commits import Commit
+    from elastane.config import load_config
+
+    if not args.bulk:
+        raise IngestionError("A mode flag is required: --bulk")
+
+    repo_path = Path(args.repo).resolve()
+    if not repo_path.is_dir():
+        raise IngestionError(f"Not a directory: {repo_path}")
+
+    config = load_config()
+    memory_manager = _build_memory_manager(config)
+
+    def on_progress(commit: Commit, idx: int, total: int) -> None:
+        print(f"[{idx + 1}/{total}] {commit.sha[:7]} {commit.subject}")
+
+    result: CommitIngestResult = ingest_commits(
+        repo_path,
+        config,
+        memory_manager=memory_manager,
+        no_filter=args.no_filter,
+        dry_run=args.dry_run,
+        on_progress=on_progress,
+    )
+
+    print(f"\nDone: {result.commits_processed} commits ingested, {result.commits_skipped} skipped")
+    if result.errors:
+        print(f"{len(result.errors)} error(s):", file=sys.stderr)
+        for err in result.errors:
+            print(f"  {err}", file=sys.stderr)
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -145,6 +201,8 @@ def main() -> None:
             cmd_init(args)
         elif args.command == "ingest-docs":
             cmd_ingest_docs(args)
+        elif args.command == "ingest-commits":
+            cmd_ingest_commits(args)
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except ElastaneError as e:

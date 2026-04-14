@@ -96,6 +96,128 @@ class TestMain:
             assert exc_info.value.code == 1
 
 
+class TestIngestCommitsParser:
+    def test_ingest_commits_command(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["ingest-commits", "--bulk"])
+        assert args.command == "ingest-commits"
+        assert args.bulk is True
+        assert args.repo == "."
+        assert args.no_filter is False
+        assert args.dry_run is False
+
+    def test_ingest_commits_with_repo(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["ingest-commits", "--bulk", "--repo", "/some/repo"])
+        assert args.repo == "/some/repo"
+
+    def test_ingest_commits_with_no_filter(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["ingest-commits", "--bulk", "--no-filter"])
+        assert args.no_filter is True
+
+    def test_ingest_commits_with_dry_run(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["ingest-commits", "--bulk", "--dry-run"])
+        assert args.dry_run is True
+
+    def test_ingest_commits_all_flags(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(
+            ["ingest-commits", "--bulk", "--repo", "/r", "--no-filter", "--dry-run"]
+        )
+        assert args.bulk is True
+        assert args.repo == "/r"
+        assert args.no_filter is True
+        assert args.dry_run is True
+
+
+class TestIngestCommitsCommand:
+    def _mock_config(self, tmp_path: Path) -> MagicMock:
+        from elastane.config import DatabaseConfig, EmbeddingConfig, LlmConfig
+
+        config = MagicMock()
+        config.project_slug = "test-project"
+        config.llm = LlmConfig(model="openai:gpt-4o-mini")
+        config.embedding = EmbeddingConfig(provider="openai", model="text-embedding-3-small")
+        config.database = DatabaseConfig(base_dir=tmp_path)
+        config.user_id = "test-user"
+        config.db_path = tmp_path / "test-project.db"
+        return config
+
+    def test_ingest_commits_dispatches_correctly(self, tmp_path: Path) -> None:
+        from elastane.commit_ingest import CommitIngestResult
+
+        config = self._mock_config(tmp_path)
+        mock_mm = MagicMock()
+        mock_result = CommitIngestResult(commits_processed=3, commits_skipped=1)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-commits", "--bulk", "--repo", str(tmp_path)]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=mock_mm),
+            patch("elastane.commit_ingest.ingest_commits", return_value=mock_result) as mock_ingest,
+        ):
+            main()
+            mock_ingest.assert_called_once()
+            call_kwargs = mock_ingest.call_args
+            assert call_kwargs[0][0] == tmp_path.resolve()
+            assert call_kwargs[0][1] is config
+            assert call_kwargs[1]["memory_manager"] is mock_mm
+            assert call_kwargs[1]["no_filter"] is False
+            assert call_kwargs[1]["dry_run"] is False
+
+    def test_ingest_commits_no_mode_flag_errors(self, tmp_path: Path) -> None:
+        config = self._mock_config(tmp_path)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-commits", "--repo", str(tmp_path)]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+        ):
+            with pytest.raises(SystemExit) as exc_info:
+                main()
+            assert exc_info.value.code == 1
+
+    def test_ingest_commits_prints_summary(self, tmp_path: Path, capsys: object) -> None:
+        from elastane.commit_ingest import CommitIngestResult
+
+        config = self._mock_config(tmp_path)
+        mock_result = CommitIngestResult(commits_processed=5, commits_skipped=2)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-commits", "--bulk", "--repo", str(tmp_path)]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+            patch("elastane.commit_ingest.ingest_commits", return_value=mock_result),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "5 commits ingested" in captured.out
+        assert "2 skipped" in captured.out
+
+    def test_ingest_commits_prints_errors(self, tmp_path: Path, capsys: object) -> None:
+        from elastane.commit_ingest import CommitIngestResult
+
+        config = self._mock_config(tmp_path)
+        mock_result = CommitIngestResult(
+            commits_processed=1, commits_skipped=0, errors=["abc1234: API error"]
+        )
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-commits", "--bulk", "--repo", str(tmp_path)]),
+            patch("elastane.config.load_config", return_value=config),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+            patch("elastane.commit_ingest.ingest_commits", return_value=mock_result),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "1 error(s)" in captured.err
+        assert "abc1234: API error" in captured.err
+
+
 class TestIngestDocsCommand:
     def _mock_config(self, tmp_path: Path) -> MagicMock:
         from elastane.config import DatabaseConfig, EmbeddingConfig, LlmConfig
@@ -123,9 +245,7 @@ class TestIngestDocsCommand:
             patch("sys.argv", ["elastane", "ingest-docs", str(docs)]),
             patch("elastane.config.load_config", return_value=config),
             patch("elastane.cli._build_memory_manager", return_value=mock_mm),
-            patch(
-                "elastane.ingest.ingest_documents", return_value=mock_result
-            ) as mock_ingest,
+            patch("elastane.ingest.ingest_documents", return_value=mock_result) as mock_ingest,
         ):
             main()
             mock_ingest.assert_called_once()
@@ -149,9 +269,7 @@ class TestIngestDocsCommand:
             patch("sys.argv", ["elastane", "ingest-docs", str(docs), "--full"]),
             patch("elastane.config.load_config", return_value=config),
             patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
-            patch(
-                "elastane.ingest.ingest_documents", return_value=mock_result
-            ) as mock_ingest,
+            patch("elastane.ingest.ingest_documents", return_value=mock_result) as mock_ingest,
         ):
             main()
             assert mock_ingest.call_args[1]["full"] is True
@@ -169,9 +287,7 @@ class TestIngestDocsCommand:
             patch("sys.argv", ["elastane", "ingest-docs", str(docs), "--dry-run"]),
             patch("elastane.config.load_config", return_value=config),
             patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
-            patch(
-                "elastane.ingest.ingest_documents", return_value=mock_result
-            ) as mock_ingest,
+            patch("elastane.ingest.ingest_documents", return_value=mock_result) as mock_ingest,
         ):
             main()
             assert mock_ingest.call_args[1]["dry_run"] is True
@@ -183,9 +299,7 @@ class TestIngestDocsCommand:
         docs.mkdir()
 
         config = self._mock_config(tmp_path)
-        mock_result = IngestResult(
-            files_processed=2, chunks_ingested=5, files_skipped=1
-        )
+        mock_result = IngestResult(files_processed=2, chunks_ingested=5, files_skipped=1)
 
         with (
             patch("sys.argv", ["elastane", "ingest-docs", str(docs)]),
