@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use grafeo::{GrafeoDB, Value};
 
-use elastane_core::{Layer, LayerId, LayeredQueryResult, Priority};
+use elastane_core::{ConflictPolicy, Layer, LayerId, LayeredQueryResult, Priority};
 use elastane_engine::LayerStack;
 use elastane_layer::NamedGraphLayer;
 
@@ -682,4 +682,240 @@ fn query_mixed_dedup_and_no_dedup() {
 
     // mix-1 deduped to 1, plus 2 Tag nodes without canonical_id = 3 total.
     assert_eq!(result.entities.len(), 3);
+}
+
+// ── MostRecentWins tests ───────────────────────────────────────
+
+/// Inserts a node with a name and an `updated_at` timestamp.
+fn insert_timestamped_node(
+    layer: &dyn Layer,
+    canonical_id: &str,
+    label: &str,
+    name: &str,
+    updated_at: i64,
+) {
+    let mut props = HashMap::new();
+    props.insert(
+        "canonical_id".to_owned(),
+        Value::String(canonical_id.into()),
+    );
+    props.insert("name".to_owned(), Value::String(name.into()));
+    props.insert("updated_at".to_owned(), Value::Int64(updated_at));
+    layer.insert_node(label, props).unwrap();
+}
+
+#[test]
+fn query_most_recent_wins() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
+
+    // Shared has older timestamp; private has newer.
+    let shared = stack.get_layer("shared").unwrap();
+    insert_timestamped_node(shared, "mrw-1", "Concept", "shared-old", 1000);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_timestamped_node(private, "mrw-1", "Concept", "private-new", 2000);
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name, n.updated_at")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    // Private layer has newer updated_at, so it should win despite lower priority.
+    assert_eq!(result.entities[0].layer.as_str(), "private");
+    assert_eq!(
+        find_entity_name(&result, "mrw-1"),
+        Some("private-new".to_string())
+    );
+}
+
+#[test]
+fn query_most_recent_wins_higher_priority_breaks_tie() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
+
+    // Same timestamp in both layers — higher priority (shared) should win.
+    let shared = stack.get_layer("shared").unwrap();
+    insert_timestamped_node(shared, "tie-1", "Concept", "shared-ver", 1000);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_timestamped_node(private, "tie-1", "Concept", "private-ver", 1000);
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name, n.updated_at")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(result.entities[0].layer.as_str(), "shared");
+}
+
+#[test]
+fn query_most_recent_wins_falls_back_without_timestamps() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
+
+    // Neither has updated_at — both get i64::MIN, so priority breaks the tie.
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "fb-1", "Concept", "shared-ver");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_named_node(private, "fb-1", "Concept", "private-ver");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(result.entities[0].layer.as_str(), "shared");
+}
+
+// ── ReturnAll tests ────────────────────────────────────────────
+
+#[test]
+fn query_return_all() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.set_conflict_policy(ConflictPolicy::ReturnAll);
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "ra-1", "Concept", "shared-version");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_named_node(private, "ra-1", "Concept", "private-version");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    // Both versions returned (no dedup).
+    assert_eq!(result.entities.len(), 2);
+
+    let layers: Vec<&str> = result.entities.iter().map(|e| e.layer.as_str()).collect();
+    assert!(layers.contains(&"shared"));
+    assert!(layers.contains(&"private"));
+}
+
+#[test]
+fn query_return_all_preserves_no_canonical_id() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.set_conflict_policy(ConflictPolicy::ReturnAll);
+
+    let shared = stack.get_layer("shared").unwrap();
+    shared
+        .execute_query("INSERT (:Tag {label: 'important'})")
+        .unwrap();
+
+    let private = stack.get_layer("private").unwrap();
+    private
+        .execute_query("INSERT (:Tag {label: 'urgent'})")
+        .unwrap();
+
+    let result = stack.query("MATCH (n:Tag) RETURN n.label").unwrap();
+    assert_eq!(result.entities.len(), 2);
+}
+
+// ── Custom policy tests ────────────────────────────────────────
+
+#[test]
+fn query_custom_policy() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+
+    // Custom resolver that always picks the entity from the "private" layer.
+    stack.set_conflict_policy(ConflictPolicy::Custom(Arc::new(|candidates| {
+        candidates
+            .iter()
+            .find(|e| e.layer.as_str() == "private")
+            .cloned()
+            .unwrap_or_else(|| candidates[0].clone())
+    })));
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "cust-1", "Concept", "shared-version");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_named_node(private, "cust-1", "Concept", "private-version");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(result.entities[0].layer.as_str(), "private");
+    assert_eq!(
+        find_entity_name(&result, "cust-1"),
+        Some("private-version".to_string())
+    );
+}
+
+#[test]
+fn query_custom_policy_skips_single_entity_groups() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+
+    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let called_clone = Arc::clone(&called);
+
+    stack.set_conflict_policy(ConflictPolicy::Custom(Arc::new(move |candidates| {
+        called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        candidates[0].clone()
+    })));
+
+    // Only one layer has the entity — no conflict to resolve.
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "solo-1", "Concept", "shared-only");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+// ── Policy switch test ─────────────────────────────────────────
+
+#[test]
+fn query_policy_switch() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "sw-1", "Concept", "shared-version");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_named_node(private, "sw-1", "Concept", "private-version");
+
+    let gql = "MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name";
+
+    // HigherPriorityWins: 1 result.
+    stack.set_conflict_policy(ConflictPolicy::HigherPriorityWins);
+    let result = stack.query(gql).unwrap();
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(result.entities[0].layer.as_str(), "shared");
+
+    // ReturnAll: 2 results.
+    stack.set_conflict_policy(ConflictPolicy::ReturnAll);
+    let result = stack.query(gql).unwrap();
+    assert_eq!(result.entities.len(), 2);
 }

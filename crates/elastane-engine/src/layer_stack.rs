@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use grafeo::Value;
 
 use elastane_core::{
-    ConflictPolicy, ImportResult, Layer, LayeredEntity, LayeredQueryResult, Provenance,
+    ConflictPolicy, ConflictResolver, ImportResult, Layer, LayeredEntity, LayeredQueryResult,
+    Provenance,
 };
 
 use crate::error::{Error, Result};
@@ -102,14 +103,26 @@ impl LayerStack {
         )
     }
 
-    /// Fans out a GQL query to all layers and returns deduplicated results.
+    /// Fans out a GQL query to all layers and returns results merged according
+    /// to the configured [`ConflictPolicy`].
     ///
     /// Layers are queried sequentially in priority order (highest priority
-    /// first). Results are deduplicated by `canonical_id` using the
-    /// `HigherPriorityWins` policy: when the same `canonical_id` appears in
-    /// multiple layers, only the version from the highest-priority layer is
-    /// returned. Rows without a `canonical_id` are always included.
+    /// first). Results are deduplicated by `canonical_id`; the conflict policy
+    /// determines which version is kept when the same `canonical_id` appears
+    /// in multiple layers. Rows without a `canonical_id` are always included
+    /// regardless of policy.
     pub fn query(&self, gql: &str) -> Result<LayeredQueryResult> {
+        match &self.conflict_policy {
+            ConflictPolicy::HigherPriorityWins => self.query_higher_priority_wins(gql),
+            ConflictPolicy::ReturnAll => self.query_return_all(gql),
+            ConflictPolicy::MostRecentWins => self.query_most_recent_wins(gql),
+            ConflictPolicy::Custom(resolver) => self.query_custom(gql, resolver.clone()),
+        }
+    }
+
+    /// `HigherPriorityWins`: first-seen canonical_id wins (layers are in
+    /// priority order).
+    fn query_higher_priority_wins(&self, gql: &str) -> Result<LayeredQueryResult> {
         let layers = self.layers_by_priority();
         let mut seen: HashMap<String, usize> = HashMap::new();
         let mut columns: Option<Vec<String>> = None;
@@ -151,6 +164,155 @@ impl LayerStack {
             columns: columns.unwrap_or_default(),
             entities,
         })
+    }
+
+    /// `ReturnAll`: no deduplication — every entity from every layer is
+    /// included.
+    fn query_return_all(&self, gql: &str) -> Result<LayeredQueryResult> {
+        let layers = self.layers_by_priority();
+        let mut columns: Option<Vec<String>> = None;
+        let mut entities: Vec<LayeredEntity> = Vec::new();
+
+        for layer in layers {
+            let result = layer.execute_query(gql)?;
+
+            if columns.is_none() && !result.columns.is_empty() {
+                columns = Some(result.columns.clone());
+            }
+
+            for row in result.into_rows() {
+                entities.push(LayeredEntity {
+                    layer: layer.id().clone(),
+                    priority: layer.priority(),
+                    row,
+                });
+            }
+        }
+
+        Ok(LayeredQueryResult {
+            columns: columns.unwrap_or_default(),
+            entities,
+        })
+    }
+
+    /// `MostRecentWins`: for each canonical_id, keep the entity with the
+    /// largest `updated_at` value. Entities without `updated_at` use
+    /// `i64::MIN` as a tiebreaker, so any entity with a timestamp wins.
+    /// When timestamps tie, the higher-priority layer wins.
+    fn query_most_recent_wins(&self, gql: &str) -> Result<LayeredQueryResult> {
+        let (columns, groups, no_cid) = self.collect_grouped(gql)?;
+
+        let mut entities: Vec<LayeredEntity> = Vec::new();
+        let cols_ref = columns.as_deref().unwrap_or(&[]);
+
+        for (_cid, candidates) in groups {
+            let best = candidates
+                .into_iter()
+                .max_by(|a, b| {
+                    let ts_a = extract_updated_at(&a.row, cols_ref).unwrap_or(i64::MIN);
+                    let ts_b = extract_updated_at(&b.row, cols_ref).unwrap_or(i64::MIN);
+                    ts_a.cmp(&ts_b).then_with(|| b.priority.cmp(&a.priority))
+                })
+                .expect("group is non-empty");
+            entities.push(best);
+        }
+
+        entities.extend(no_cid);
+
+        Ok(LayeredQueryResult {
+            columns: columns.unwrap_or_default(),
+            entities,
+        })
+    }
+
+    /// `Custom`: for each canonical_id group, call the user resolver to pick
+    /// the winner. Single-entity groups are passed through without calling
+    /// the resolver.
+    fn query_custom(
+        &self,
+        gql: &str,
+        resolver: ConflictResolver,
+    ) -> Result<LayeredQueryResult> {
+        let (columns, groups, no_cid) = self.collect_grouped(gql)?;
+
+        let mut entities: Vec<LayeredEntity> = Vec::new();
+
+        for (_cid, candidates) in groups {
+            if candidates.len() == 1 {
+                entities.extend(candidates);
+            } else {
+                entities.push(resolver(&candidates));
+            }
+        }
+
+        entities.extend(no_cid);
+
+        Ok(LayeredQueryResult {
+            columns: columns.unwrap_or_default(),
+            entities,
+        })
+    }
+
+    /// Fans out a query and groups results by canonical_id. Returns:
+    /// - column names
+    /// - ordered map of canonical_id -> Vec<LayeredEntity>
+    /// - entities without a canonical_id (always included)
+    ///
+    /// Insertion order is preserved via `IndexMap`-style Vec of keys.
+    #[allow(clippy::type_complexity)]
+    fn collect_grouped(
+        &self,
+        gql: &str,
+    ) -> Result<(
+        Option<Vec<String>>,
+        Vec<(String, Vec<LayeredEntity>)>,
+        Vec<LayeredEntity>,
+    )> {
+        let layers = self.layers_by_priority();
+        let mut columns: Option<Vec<String>> = None;
+        let mut group_order: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, Vec<LayeredEntity>> = HashMap::new();
+        let mut no_cid: Vec<LayeredEntity> = Vec::new();
+
+        for layer in layers {
+            let result = layer.execute_query(gql)?;
+
+            if columns.is_none() && !result.columns.is_empty() {
+                columns = Some(result.columns.clone());
+            }
+
+            let cols_ref = columns.as_deref().unwrap_or(&[]);
+
+            for row in result.into_rows() {
+                let entity = LayeredEntity {
+                    layer: layer.id().clone(),
+                    priority: layer.priority(),
+                    row,
+                };
+
+                match extract_canonical_id(&entity.row, cols_ref) {
+                    Some(cid) => {
+                        if !groups.contains_key(&cid) {
+                            group_order.push(cid.clone());
+                        }
+                        groups.entry(cid).or_default().push(entity);
+                    }
+                    None => {
+                        no_cid.push(entity);
+                    }
+                }
+            }
+        }
+
+        let ordered: Vec<(String, Vec<LayeredEntity>)> = group_order
+            .into_iter()
+            .map(|cid| {
+                let entities = groups.remove(&cid).unwrap();
+                (cid, entities)
+            })
+            .collect();
+
+        Ok((columns, ordered, no_cid))
     }
 
     /// Returns references to all layers sorted by priority (ascending value =
@@ -240,6 +402,37 @@ impl LayerStack {
         let result = target.import_subgraph(&subgraph, &provenance)?;
         Ok(result)
     }
+}
+
+/// Attempts to extract an `updated_at` timestamp from a query result row.
+///
+/// Uses the same two-strategy lookup as [`extract_canonical_id`]: first by
+/// column name, then by probing `Value::Map` entries. Returns the value as
+/// `i64` (milliseconds since epoch).
+fn extract_updated_at(row: &[Value], columns: &[String]) -> Option<i64> {
+    // Strategy 1: column name match.
+    for (i, col) in columns.iter().enumerate() {
+        if col == "updated_at" || col.ends_with(".updated_at") {
+            if let Some(Value::Int64(ts)) = row.get(i) {
+                return Some(*ts);
+            }
+        }
+    }
+
+    // Strategy 2: look inside Value::Map entries.
+    for val in row {
+        if let Some(map) = val.as_map() {
+            for (key, value) in map {
+                if key.to_string() == "updated_at" {
+                    if let Value::Int64(ts) = value {
+                        return Some(*ts);
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// Attempts to extract a `canonical_id` from a query result row.

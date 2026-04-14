@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use grafeo::Value;
 
@@ -104,16 +106,67 @@ impl Provenance {
     }
 }
 
+/// A user-provided conflict resolution function.
+pub type ConflictResolver = Arc<dyn Fn(&[LayeredEntity]) -> LayeredEntity + Send + Sync>;
+
 /// Policy for resolving conflicts when the same entity exists in multiple layers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ConflictPolicy {
     /// Return the entity from the highest-priority (lowest value) layer.
-    #[default]
     HigherPriorityWins,
     /// Return the entity with the most recent `updated_at` timestamp.
     MostRecentWins,
     /// Return all versions, each tagged with its source layer.
     ReturnAll,
+    /// Call a user-provided function to resolve conflicts.
+    Custom(ConflictResolver),
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for ConflictPolicy {
+    fn default() -> Self {
+        Self::HigherPriorityWins
+    }
+}
+
+impl Clone for ConflictPolicy {
+    fn clone(&self) -> Self {
+        match self {
+            Self::HigherPriorityWins => Self::HigherPriorityWins,
+            Self::MostRecentWins => Self::MostRecentWins,
+            Self::ReturnAll => Self::ReturnAll,
+            Self::Custom(f) => Self::Custom(Arc::clone(f)),
+        }
+    }
+}
+
+impl fmt::Debug for ConflictPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HigherPriorityWins => write!(f, "HigherPriorityWins"),
+            Self::MostRecentWins => write!(f, "MostRecentWins"),
+            Self::ReturnAll => write!(f, "ReturnAll"),
+            Self::Custom(_) => write!(f, "Custom(<closure>)"),
+        }
+    }
+}
+
+impl PartialEq for ConflictPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::HigherPriorityWins, Self::HigherPriorityWins)
+                | (Self::MostRecentWins, Self::MostRecentWins)
+                | (Self::ReturnAll, Self::ReturnAll)
+        )
+    }
+}
+
+impl Eq for ConflictPolicy {}
+
+impl Hash for ConflictPolicy {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        core::mem::discriminant(self).hash(state);
+    }
 }
 
 /// A single outgoing edge within a [`Subgraph`].
