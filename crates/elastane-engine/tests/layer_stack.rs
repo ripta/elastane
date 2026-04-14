@@ -287,3 +287,195 @@ fn demote_reports_dropped_edges() {
     assert_eq!(result.dropped_edges[0].0, "d-tgt");
     assert_eq!(result.dropped_edges[0].1, "DEPENDS_ON");
 }
+
+// ── Transaction safety tests ────────────────────────────────────
+
+#[test]
+fn double_promote_succeeds() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "dp-1", "Concept");
+
+    let r1 = stack.promote("dp-1", "private", "shared", "alice").unwrap();
+    assert_eq!(r1.canonical_id, "dp-1");
+
+    // Second promotion of the same node should also succeed.
+    let r2 = stack.promote("dp-1", "private", "shared", "alice").unwrap();
+    assert_eq!(r2.canonical_id, "dp-1");
+
+    let shared = stack.get_layer("shared").unwrap();
+    assert!(shared.node_by_canonical_id("dp-1").unwrap().is_some());
+}
+
+#[test]
+fn promote_then_demote_roundtrip_preserves_data() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "private_a", 10)));
+    stack.add_layer(Box::new(layer(&db, "private_b", 20)));
+
+    // Insert in private_a and promote to shared.
+    let pa = stack.get_layer("private_a").unwrap();
+    insert_node(pa, "rt-1", "Concept");
+
+    stack
+        .promote("rt-1", "private_a", "shared", "alice")
+        .unwrap();
+
+    // Demote from shared to private_b.
+    stack
+        .demote("rt-1", "shared", "private_b", "bob")
+        .unwrap();
+
+    // Node exists in all three layers.
+    assert!(
+        stack
+            .get_layer("private_a")
+            .unwrap()
+            .node_by_canonical_id("rt-1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        stack
+            .get_layer("shared")
+            .unwrap()
+            .node_by_canonical_id("rt-1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        stack
+            .get_layer("private_b")
+            .unwrap()
+            .node_by_canonical_id("rt-1")
+            .unwrap()
+            .is_some()
+    );
+
+    // Demoted copy carries demotion provenance from the latest transfer.
+    let pb = stack.get_layer("private_b").unwrap();
+    let sg = pb.export_subgraph("rt-1").unwrap();
+    let props = &sg.properties;
+    assert_eq!(
+        props.get("_provenance_demoted_from"),
+        Some(&Value::String("shared".into()))
+    );
+    assert_eq!(
+        props.get("_provenance_demoted_by"),
+        Some(&Value::String("bob".into()))
+    );
+    // The promoted_from field is inherited from the shared-layer copy's
+    // properties (set during the first promote). import_subgraph merges
+    // exported properties with the new provenance, so both are present.
+    assert_eq!(
+        props.get("_provenance_promoted_from"),
+        Some(&Value::String("private_a".into()))
+    );
+}
+
+#[test]
+fn promote_after_edge_target_retired() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "ret-a", "Concept");
+    insert_node(private, "ret-b", "Concept");
+    private
+        .insert_edge("ret-a", "ret-b", "LINKS_TO", HashMap::new())
+        .unwrap();
+
+    // Soft-delete the edge target.
+    private.remove_node("ret-b").unwrap();
+
+    // Promote the source node. The edge to the retired target should be
+    // excluded at export time, so no dropped edges are reported either.
+    let result = stack
+        .promote("ret-a", "private", "shared", "alice")
+        .unwrap();
+    assert_eq!(result.edges_imported, 0);
+    assert!(result.dropped_edges.is_empty());
+}
+
+#[test]
+fn promote_retired_node_errors() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "gone-1", "Concept");
+    private.remove_node("gone-1").unwrap();
+
+    let err = stack
+        .promote("gone-1", "private", "shared", "alice")
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("node not found"), "got: {msg}");
+}
+
+#[test]
+fn concurrent_promotions_from_different_sources() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    for i in 0..8 {
+        insert_node(private, &format!("cp-{i}"), "Concept");
+    }
+
+    std::thread::scope(|s| {
+        for i in 0..8 {
+            let stack = &stack;
+            s.spawn(move || {
+                stack
+                    .promote(&format!("cp-{i}"), "private", "shared", "alice")
+                    .unwrap();
+            });
+        }
+    });
+
+    let shared = stack.get_layer("shared").unwrap();
+    for i in 0..8 {
+        assert!(
+            shared
+                .node_by_canonical_id(&format!("cp-{i}"))
+                .unwrap()
+                .is_some(),
+            "cp-{i} missing from shared"
+        );
+    }
+}
+
+#[test]
+fn concurrent_promote_same_node() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "race-1", "Concept");
+
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let stack = &stack;
+            s.spawn(move || {
+                stack
+                    .promote("race-1", "private", "shared", "alice")
+                    .unwrap();
+            });
+        }
+    });
+
+    let shared = stack.get_layer("shared").unwrap();
+    assert!(shared.node_by_canonical_id("race-1").unwrap().is_some());
+
+    // Provenance should be valid regardless of which thread won.
+    let sg = shared.export_subgraph("race-1").unwrap();
+    assert_eq!(
+        sg.properties.get("_provenance_origin_layer"),
+        Some(&Value::String("private".into()))
+    );
+}
