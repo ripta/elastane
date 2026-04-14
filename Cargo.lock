@@ -326,6 +326,8 @@ version = "0.1.0"
 dependencies = [
  "elastane-core",
  "elastane-layer",
+ "grafeo",
+ "thiserror",
 ]
 
 [[package]]
