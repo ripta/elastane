@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use grafeo::{GrafeoDB, Value};
 
-use elastane_core::{Layer, LayerId, Priority};
+use elastane_core::{Layer, LayerId, LayeredQueryResult, Priority};
 use elastane_engine::LayerStack;
 use elastane_layer::NamedGraphLayer;
 
@@ -26,12 +26,17 @@ fn build_stack(db: &Arc<GrafeoDB>) -> LayerStack {
 
 /// Inserts a node into a layer via the Layer trait.
 fn insert_node(layer: &dyn Layer, canonical_id: &str, label: &str) {
+    insert_named_node(layer, canonical_id, label, "test-node");
+}
+
+/// Inserts a node with a specific name into a layer.
+fn insert_named_node(layer: &dyn Layer, canonical_id: &str, label: &str, name: &str) {
     let mut props = HashMap::new();
     props.insert(
         "canonical_id".to_owned(),
         Value::String(canonical_id.into()),
     );
-    props.insert("name".to_owned(), Value::String("test-node".into()));
+    props.insert("name".to_owned(), Value::String(name.into()));
     layer.insert_node(label, props).unwrap();
 }
 
@@ -478,4 +483,203 @@ fn concurrent_promote_same_node() {
         sg.properties.get("_provenance_origin_layer"),
         Some(&Value::String("private".into()))
     );
+}
+
+// ── Federated query tests ───────────────────────────────────────
+
+/// Helper: find the name value for an entity with the given canonical_id.
+fn find_entity_name(result: &LayeredQueryResult, canonical_id: &str) -> Option<String> {
+    // Assumes columns are [canonical_id, name].
+    let cid_col = result
+        .columns
+        .iter()
+        .position(|c| c == "n.canonical_id" || c == "canonical_id")?;
+    let name_col = result.columns.iter().position(|c| c == "n.name" || c == "name")?;
+    for entity in &result.entities {
+        if let Value::String(cid) = &entity.row[cid_col] {
+            if cid.as_str() == canonical_id {
+                if let Value::String(name) = &entity.row[name_col] {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn query_returns_results_from_single_layer() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_node(shared, "q-1", "Concept");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(result.entities[0].layer.as_str(), "shared");
+    assert_eq!(result.entities[0].priority, Priority::new(0));
+}
+
+#[test]
+fn query_deduplicates_by_canonical_id() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "dup-1", "Concept", "shared-version");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_named_node(private, "dup-1", "Concept", "private-version");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    // Only one entity should be returned (deduped by canonical_id).
+    assert_eq!(result.entities.len(), 1);
+}
+
+#[test]
+fn query_higher_priority_wins() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "hp-1", "Concept", "shared-version");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_named_node(private, "hp-1", "Concept", "private-version");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    // Shared has priority 0 (higher), private has priority 10 (lower).
+    assert_eq!(result.entities[0].layer.as_str(), "shared");
+    assert_eq!(
+        find_entity_name(&result, "hp-1"),
+        Some("shared-version".to_string())
+    );
+}
+
+#[test]
+fn query_returns_results_from_all_layers() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_node(shared, "all-1", "Concept");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "all-2", "Concept");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 2);
+
+    let layer_ids: Vec<&str> = result.entities.iter().map(|e| e.layer.as_str()).collect();
+    assert!(layer_ids.contains(&"shared"));
+    assert!(layer_ids.contains(&"private"));
+}
+
+#[test]
+fn query_empty_stack_returns_empty() {
+    let stack = LayerStack::new();
+
+    let result = stack
+        .query("MATCH (n) RETURN n.canonical_id")
+        .unwrap();
+
+    assert!(result.entities.is_empty());
+    assert!(result.columns.is_empty());
+}
+
+#[test]
+fn query_three_layers_priority_ordering() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "team", 5)));
+    stack.add_layer(Box::new(layer(&db, "private", 10)));
+
+    // Same canonical_id in all three layers with different names.
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "tri-1", "Concept", "shared-version");
+
+    let team = stack.get_layer("team").unwrap();
+    insert_named_node(team, "tri-1", "Concept", "team-version");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_named_node(private, "tri-1", "Concept", "private-version");
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(result.entities[0].layer.as_str(), "shared");
+    assert_eq!(
+        find_entity_name(&result, "tri-1"),
+        Some("shared-version".to_string())
+    );
+}
+
+#[test]
+fn query_entities_without_canonical_id_always_included() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    // Insert nodes using raw GQL (bypassing insert_node which requires canonical_id).
+    let shared = stack.get_layer("shared").unwrap();
+    shared
+        .execute_query("INSERT (:Tag {label: 'important'})")
+        .unwrap();
+
+    let private = stack.get_layer("private").unwrap();
+    private
+        .execute_query("INSERT (:Tag {label: 'urgent'})")
+        .unwrap();
+
+    let result = stack
+        .query("MATCH (n:Tag) RETURN n.label")
+        .unwrap();
+
+    // Both should appear since there's no canonical_id to dedup on.
+    assert_eq!(result.entities.len(), 2);
+}
+
+#[test]
+fn query_mixed_dedup_and_no_dedup() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    // Nodes with canonical_id in both layers (same id = will dedup).
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "mix-1", "Concept", "shared-mix");
+
+    let private = stack.get_layer("private").unwrap();
+    insert_named_node(private, "mix-1", "Concept", "private-mix");
+
+    // Nodes without canonical_id in both layers (no dedup).
+    shared
+        .execute_query("INSERT (:Tag {label: 'shared-tag'})")
+        .unwrap();
+    private
+        .execute_query("INSERT (:Tag {label: 'private-tag'})")
+        .unwrap();
+
+    // Query all nodes.
+    let result = stack
+        .query("MATCH (n) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    // mix-1 deduped to 1, plus 2 Tag nodes without canonical_id = 3 total.
+    assert_eq!(result.entities.len(), 3);
 }

@@ -153,6 +153,26 @@ pub struct ImportResult {
     pub dropped_edges: Vec<(String, String)>,
 }
 
+/// A single result row from a federated query, annotated with its source layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayeredEntity {
+    /// The layer this row came from.
+    pub layer: LayerId,
+    /// The priority of the source layer.
+    pub priority: Priority,
+    /// The row values (column order matches [`LayeredQueryResult::columns`]).
+    pub row: Vec<Value>,
+}
+
+/// The result of a federated query across multiple layers.
+#[derive(Debug, Clone)]
+pub struct LayeredQueryResult {
+    /// Column names from the RETURN clause (shared across all entities).
+    pub columns: Vec<String>,
+    /// Deduplicated, layer-annotated result entities.
+    pub entities: Vec<LayeredEntity>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

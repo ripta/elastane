@@ -1,7 +1,11 @@
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use elastane_core::{ImportResult, Layer, Provenance};
+use grafeo::Value;
+
+use elastane_core::{
+    ConflictPolicy, ImportResult, Layer, LayeredEntity, LayeredQueryResult, Provenance,
+};
 
 use crate::error::{Error, Result};
 
@@ -12,6 +16,7 @@ use crate::error::{Error, Result};
 /// validating the direction of a transfer.
 pub struct LayerStack {
     layers: HashMap<String, Box<dyn Layer>>,
+    conflict_policy: ConflictPolicy,
 }
 
 /// Direction of a cross-layer transfer.
@@ -31,7 +36,13 @@ impl LayerStack {
     pub fn new() -> Self {
         Self {
             layers: HashMap::new(),
+            conflict_policy: ConflictPolicy::default(),
         }
+    }
+
+    /// Sets the conflict resolution policy for federated queries.
+    pub fn set_conflict_policy(&mut self, policy: ConflictPolicy) {
+        self.conflict_policy = policy;
     }
 
     /// Adds a layer to the stack, keyed by its layer ID.
@@ -89,6 +100,65 @@ impl LayerStack {
             actor,
             TransferDirection::Demote,
         )
+    }
+
+    /// Fans out a GQL query to all layers and returns deduplicated results.
+    ///
+    /// Layers are queried sequentially in priority order (highest priority
+    /// first). Results are deduplicated by `canonical_id` using the
+    /// `HigherPriorityWins` policy: when the same `canonical_id` appears in
+    /// multiple layers, only the version from the highest-priority layer is
+    /// returned. Rows without a `canonical_id` are always included.
+    pub fn query(&self, gql: &str) -> Result<LayeredQueryResult> {
+        let layers = self.layers_by_priority();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut columns: Option<Vec<String>> = None;
+        let mut entities: Vec<LayeredEntity> = Vec::new();
+
+        for layer in layers {
+            let result = layer.execute_query(gql)?;
+
+            if columns.is_none() && !result.columns.is_empty() {
+                columns = Some(result.columns.clone());
+            }
+
+            let cols_ref = columns.as_deref().unwrap_or(&[]);
+
+            for row in result.into_rows() {
+                match extract_canonical_id(&row, cols_ref) {
+                    Some(cid) => {
+                        if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(cid) {
+                            e.insert(entities.len());
+                            entities.push(LayeredEntity {
+                                layer: layer.id().clone(),
+                                priority: layer.priority(),
+                                row,
+                            });
+                        }
+                    }
+                    None => {
+                        entities.push(LayeredEntity {
+                            layer: layer.id().clone(),
+                            priority: layer.priority(),
+                            row,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(LayeredQueryResult {
+            columns: columns.unwrap_or_default(),
+            entities,
+        })
+    }
+
+    /// Returns references to all layers sorted by priority (ascending value =
+    /// highest priority first).
+    fn layers_by_priority(&self) -> Vec<&dyn Layer> {
+        let mut layers: Vec<&dyn Layer> = self.layers.values().map(|b| b.as_ref()).collect();
+        layers.sort_by_key(|l| l.priority());
+        layers
     }
 
     fn transfer(
@@ -170,4 +240,38 @@ impl LayerStack {
         let result = target.import_subgraph(&subgraph, &provenance)?;
         Ok(result)
     }
+}
+
+/// Attempts to extract a `canonical_id` from a query result row.
+///
+/// Tries two strategies:
+/// 1. Looks for a column named `"canonical_id"` or ending in `".canonical_id"`
+///    and reads the string value at that column index.
+/// 2. Looks for a [`Value::Map`] in the row that contains a `"canonical_id"` key.
+///
+/// Returns `None` if no canonical_id is found (the row will not be deduplicated).
+fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
+    // Strategy 1: column name match.
+    for (i, col) in columns.iter().enumerate() {
+        if col == "canonical_id" || col.ends_with(".canonical_id") {
+            if let Some(Value::String(s)) = row.get(i) {
+                return Some(s.to_string());
+            }
+        }
+    }
+
+    // Strategy 2: look inside Value::Map entries.
+    for val in row {
+        if let Some(map) = val.as_map() {
+            for (key, value) in map {
+                if key.to_string() == "canonical_id" {
+                    if let Value::String(s) = value {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
