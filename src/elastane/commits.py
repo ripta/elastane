@@ -86,6 +86,15 @@ def _get_diffstat(repo_path: Path, commit: Commit) -> str:
     return run_git(repo_path, "diff", "--stat", f"{commit.sha}^..{commit.sha}")
 
 
+def sha_exists(repo_path: Path, sha: str) -> bool:
+    """Check whether a SHA exists in the repository."""
+    try:
+        run_git(repo_path, "cat-file", "-t", sha)
+        return True
+    except CommitReaderError:
+        return False
+
+
 def read_commits(
     repo_path: Path, *, revision_range: str | None = None
 ) -> list[Commit]:

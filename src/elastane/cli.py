@@ -46,10 +46,16 @@ def build_parser() -> argparse.ArgumentParser:
     commit_parser = sub.add_parser(
         "ingest-commits", help="Ingest git commit history into grafeo-memory"
     )
-    commit_parser.add_argument(
+    commit_mode = commit_parser.add_mutually_exclusive_group(required=True)
+    commit_mode.add_argument(
         "--bulk",
         action="store_true",
         help="Ingest all commits from the beginning of history",
+    )
+    commit_mode.add_argument(
+        "--catch-up",
+        action="store_true",
+        help="Ingest only commits since the last ingestion",
     )
     commit_parser.add_argument(
         "--repo",
@@ -155,12 +161,13 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
 
 
 def cmd_ingest_commits(args: argparse.Namespace) -> None:
-    from elastane.commit_ingest import CommitIngestResult, ingest_commits
+    from elastane.commit_ingest import (
+        CommitIngestResult,
+        ingest_commits,
+        ingest_commits_catchup,
+    )
     from elastane.commits import Commit
     from elastane.config import load_config
-
-    if not args.bulk:
-        raise IngestionError("A mode flag is required: --bulk")
 
     repo_path = Path(args.repo).resolve()
     if not repo_path.is_dir():
@@ -172,14 +179,24 @@ def cmd_ingest_commits(args: argparse.Namespace) -> None:
     def on_progress(commit: Commit, idx: int, total: int) -> None:
         print(f"[{idx + 1}/{total}] {commit.sha[:7]} {commit.subject}")
 
-    result: CommitIngestResult = ingest_commits(
-        repo_path,
-        config,
-        memory_manager=memory_manager,
-        no_filter=args.no_filter,
-        dry_run=args.dry_run,
-        on_progress=on_progress,
-    )
+    if args.catch_up:
+        result: CommitIngestResult = ingest_commits_catchup(
+            repo_path,
+            config,
+            memory_manager=memory_manager,
+            no_filter=args.no_filter,
+            dry_run=args.dry_run,
+            on_progress=on_progress,
+        )
+    else:
+        result = ingest_commits(
+            repo_path,
+            config,
+            memory_manager=memory_manager,
+            no_filter=args.no_filter,
+            dry_run=args.dry_run,
+            on_progress=on_progress,
+        )
 
     print(f"\nDone: {result.commits_processed} commits ingested, {result.commits_skipped} skipped")
     if result.errors:

@@ -177,7 +177,8 @@ class TestIngestCommitsCommand:
         ):
             with pytest.raises(SystemExit) as exc_info:
                 main()
-            assert exc_info.value.code == 1
+            # argparse exits with code 2 for missing required mutually exclusive args
+            assert exc_info.value.code == 2
 
     def test_ingest_commits_prints_summary(self, tmp_path: Path, capsys: object) -> None:
         from elastane.commit_ingest import CommitIngestResult
