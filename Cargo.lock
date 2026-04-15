@@ -343,6 +343,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastane-query"
+version = "0.1.0"
+dependencies = [
+ "elastane-core",
+ "elastane-layer",
+ "grafeo",
+ "thiserror",
+]
+
+[[package]]
 name = "elastane-timeline"
 version = "0.1.0"
 dependencies = [
