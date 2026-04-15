@@ -1,0 +1,164 @@
+use std::fmt;
+use std::time::SystemTime;
+
+use elastane_core::LayerId;
+
+/// The kind of mutation recorded in a changelog entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeAction {
+    /// A new entity was created.
+    Create,
+    /// An existing entity was updated.
+    Update,
+    /// An entity was deleted (or soft-deleted).
+    Delete,
+    /// An entity was promoted from one layer to another.
+    Promote { from: LayerId, to: LayerId },
+    /// An entity was demoted from one layer to another.
+    Demote { from: LayerId, to: LayerId },
+}
+
+impl fmt::Display for ChangeAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Create => write!(f, "Create"),
+            Self::Update => write!(f, "Update"),
+            Self::Delete => write!(f, "Delete"),
+            Self::Promote { .. } => write!(f, "Promote"),
+            Self::Demote { .. } => write!(f, "Demote"),
+        }
+    }
+}
+
+/// Whether the mutated entity is a node or an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntityKind {
+    Node,
+    Edge,
+}
+
+impl fmt::Display for EntityKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Node => write!(f, "Node"),
+            Self::Edge => write!(f, "Edge"),
+        }
+    }
+}
+
+/// A single entry in the timeline changelog.
+///
+/// Records a mutation with application-level context: who performed it, which
+/// layer it affected, what kind of action it was, and before/after snapshots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangelogEntry {
+    /// Monotonically increasing sequence number.
+    pub id: u64,
+    /// Wall-clock time when the entry was recorded.
+    pub timestamp: SystemTime,
+    /// The actor (user or system) that performed the mutation.
+    pub actor: String,
+    /// The layer where the mutation occurred.
+    pub layer: LayerId,
+    /// The kind of mutation.
+    pub action: ChangeAction,
+    /// Whether the mutated entity is a node or an edge.
+    pub entity_kind: EntityKind,
+    /// The canonical ID (for nodes) or serialized ID (for edges) of the entity.
+    pub entity_id: String,
+    /// Property snapshot before the mutation, if applicable.
+    pub before: Option<serde_json::Value>,
+    /// Property snapshot after the mutation, if applicable.
+    pub after: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_layer_id(name: &str) -> LayerId {
+        LayerId::new(name).unwrap()
+    }
+
+    #[test]
+    fn change_action_display() {
+        assert_eq!(ChangeAction::Create.to_string(), "Create");
+        assert_eq!(ChangeAction::Update.to_string(), "Update");
+        assert_eq!(ChangeAction::Delete.to_string(), "Delete");
+        assert_eq!(
+            ChangeAction::Promote {
+                from: test_layer_id("a"),
+                to: test_layer_id("b"),
+            }
+            .to_string(),
+            "Promote"
+        );
+        assert_eq!(
+            ChangeAction::Demote {
+                from: test_layer_id("b"),
+                to: test_layer_id("a"),
+            }
+            .to_string(),
+            "Demote"
+        );
+    }
+
+    #[test]
+    fn entity_kind_display() {
+        assert_eq!(EntityKind::Node.to_string(), "Node");
+        assert_eq!(EntityKind::Edge.to_string(), "Edge");
+    }
+
+    #[test]
+    fn changelog_entry_fields() {
+        let entry = ChangelogEntry {
+            id: 1,
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            actor: "alice".to_string(),
+            layer: test_layer_id("shared"),
+            action: ChangeAction::Create,
+            entity_kind: EntityKind::Node,
+            entity_id: "node-1".to_string(),
+            before: None,
+            after: Some(serde_json::json!({"name": "Alice"})),
+        };
+
+        assert_eq!(entry.id, 1);
+        assert_eq!(entry.actor, "alice");
+        assert_eq!(entry.layer.as_str(), "shared");
+        assert_eq!(entry.action, ChangeAction::Create);
+        assert_eq!(entry.entity_kind, EntityKind::Node);
+        assert_eq!(entry.entity_id, "node-1");
+        assert!(entry.before.is_none());
+        assert!(entry.after.is_some());
+    }
+
+    #[test]
+    fn promote_action_carries_layer_ids() {
+        let action = ChangeAction::Promote {
+            from: test_layer_id("draft"),
+            to: test_layer_id("shared"),
+        };
+        if let ChangeAction::Promote { from, to } = &action {
+            assert_eq!(from.as_str(), "draft");
+            assert_eq!(to.as_str(), "shared");
+        } else {
+            panic!("expected Promote variant");
+        }
+    }
+
+    #[test]
+    fn demote_action_carries_layer_ids() {
+        let action = ChangeAction::Demote {
+            from: test_layer_id("shared"),
+            to: test_layer_id("draft"),
+        };
+        if let ChangeAction::Demote { from, to } = &action {
+            assert_eq!(from.as_str(), "shared");
+            assert_eq!(to.as_str(), "draft");
+        } else {
+            panic!("expected Demote variant");
+        }
+    }
+}

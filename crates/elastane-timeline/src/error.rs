@@ -14,6 +14,10 @@ pub enum Error {
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
 
+    /// JSON serialization or deserialization error.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+
     /// The epoch-to-timestamp map is empty.
     #[error("no epochs recorded in timestamp map")]
     EmptyTimestampMap,

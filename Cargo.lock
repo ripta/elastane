@@ -360,6 +360,7 @@ dependencies = [
  "elastane-layer",
  "grafeo",
  "grafeo-common",
+ "serde_json",
  "thiserror",
 ]
 
