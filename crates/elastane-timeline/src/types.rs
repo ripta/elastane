@@ -1,7 +1,10 @@
 use std::fmt;
+use std::str::FromStr;
 use std::time::SystemTime;
 
 use elastane_core::LayerId;
+
+use crate::Error;
 
 /// The kind of mutation recorded in a changelog entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +45,18 @@ impl fmt::Display for EntityKind {
         match self {
             Self::Node => write!(f, "Node"),
             Self::Edge => write!(f, "Edge"),
+        }
+    }
+}
+
+impl FromStr for EntityKind {
+    type Err = Error;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "Node" => Ok(Self::Node),
+            "Edge" => Ok(Self::Edge),
+            _ => Err(Error::InvalidEntityKind(s.to_string())),
         }
     }
 }

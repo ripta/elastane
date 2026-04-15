@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use grafeo::{GrafeoDB, Value};
 
@@ -207,6 +207,184 @@ impl Timeline {
             after,
         })
     }
+
+    /// Returns all changelog entries within the given time window (inclusive).
+    pub fn query_range(&self, from: SystemTime, to: SystemTime) -> Result<Vec<ChangelogEntry>> {
+        let from_ms = timestamp_to_ms(from);
+        let to_ms = timestamp_to_ms(to);
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(from_ms));
+        params.insert("p1".to_owned(), Value::Int64(to_ms));
+
+        let query = format!(
+            "MATCH (n:ChangelogEntry WHERE n.timestamp_ms >= $p0 AND n.timestamp_ms <= $p1) \
+             RETURN {} ORDER BY n.entry_id",
+            RETURN_COLUMNS,
+        );
+
+        self.execute_query(&query, params)
+    }
+
+    /// Returns all changelog entries for the given layer since the given time.
+    pub fn query_layer(&self, layer: &LayerId, since: SystemTime) -> Result<Vec<ChangelogEntry>> {
+        let since_ms = timestamp_to_ms(since);
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer.as_str().into()));
+        params.insert("p1".to_owned(), Value::Int64(since_ms));
+
+        let query = format!(
+            "MATCH (n:ChangelogEntry WHERE n.layer = $p0 AND n.timestamp_ms >= $p1) \
+             RETURN {} ORDER BY n.entry_id",
+            RETURN_COLUMNS,
+        );
+
+        self.execute_query(&query, params)
+    }
+
+    /// Returns all changelog entries by the given actor since the given time.
+    pub fn query_actor(&self, actor: &str, since: SystemTime) -> Result<Vec<ChangelogEntry>> {
+        let since_ms = timestamp_to_ms(since);
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(actor.into()));
+        params.insert("p1".to_owned(), Value::Int64(since_ms));
+
+        let query = format!(
+            "MATCH (n:ChangelogEntry WHERE n.actor = $p0 AND n.timestamp_ms >= $p1) \
+             RETURN {} ORDER BY n.entry_id",
+            RETURN_COLUMNS,
+        );
+
+        self.execute_query(&query, params)
+    }
+
+    /// Returns the full mutation history for the given entity.
+    pub fn query_entity(&self, entity_id: &str) -> Result<Vec<ChangelogEntry>> {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(entity_id.into()));
+
+        let query = format!(
+            "MATCH (n:ChangelogEntry WHERE n.entity_id = $p0) \
+             RETURN {} ORDER BY n.entry_id",
+            RETURN_COLUMNS,
+        );
+
+        self.execute_query(&query, params)
+    }
+
+    /// Executes a query against the `_changelog` graph and maps rows to entries.
+    fn execute_query(
+        &self,
+        query: &str,
+        params: HashMap<String, Value>,
+    ) -> Result<Vec<ChangelogEntry>> {
+        let session = self.db.session();
+        session.use_graph(CHANGELOG_GRAPH);
+        let result = session.execute_with_params(query, params)?;
+
+        result
+            .rows()
+            .iter()
+            .map(|row| entry_from_row(row))
+            .collect()
+    }
+}
+
+/// Columns returned by all query methods, in fixed order.
+const RETURN_COLUMNS: &str = "n.entry_id, n.timestamp_ms, n.actor, n.layer, n.action, \
+                              n.entity_kind, n.entity_id, n.before_json, n.after_json, \
+                              n.action_from_layer, n.action_to_layer";
+
+/// Converts a `SystemTime` to milliseconds since the Unix epoch.
+fn timestamp_to_ms(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .expect("system clock before Unix epoch")
+        .as_millis() as i64
+}
+
+/// Reconstructs a `ChangeAction` from stored string values.
+fn parse_change_action(
+    action: &str,
+    from_layer: Option<&str>,
+    to_layer: Option<&str>,
+) -> Result<ChangeAction> {
+    match action {
+        "Create" => Ok(ChangeAction::Create),
+        "Update" => Ok(ChangeAction::Update),
+        "Delete" => Ok(ChangeAction::Delete),
+        "Promote" => {
+            let from = LayerId::new(from_layer.unwrap_or_default())?;
+            let to = LayerId::new(to_layer.unwrap_or_default())?;
+            Ok(ChangeAction::Promote { from, to })
+        }
+        "Demote" => {
+            let from = LayerId::new(from_layer.unwrap_or_default())?;
+            let to = LayerId::new(to_layer.unwrap_or_default())?;
+            Ok(ChangeAction::Demote { from, to })
+        }
+        _ => Err(Error::InvalidAction(action.to_string())),
+    }
+}
+
+/// Extracts a `&str` from a `Value::String`, returning `None` for `Value::Null`.
+fn value_as_str(v: &Value) -> Option<&str> {
+    match v {
+        Value::String(s) => Some(s.as_ref()),
+        _ => None,
+    }
+}
+
+/// Reconstructs a `ChangelogEntry` from a query result row.
+///
+/// Expects columns in the order defined by [`RETURN_COLUMNS`].
+fn entry_from_row(row: &[Value]) -> Result<ChangelogEntry> {
+    let id = match &row[0] {
+        Value::Int64(n) => *n as u64,
+        _ => 0,
+    };
+
+    let timestamp_ms = match &row[1] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let timestamp = UNIX_EPOCH + Duration::from_millis(timestamp_ms as u64);
+
+    let actor = value_as_str(&row[2]).unwrap_or_default().to_string();
+    let layer_str = value_as_str(&row[3]).unwrap_or_default();
+    let layer = LayerId::new(layer_str)?;
+
+    let action_str = value_as_str(&row[4]).unwrap_or_default();
+    let entity_kind_str = value_as_str(&row[5]).unwrap_or_default();
+    let entity_id = value_as_str(&row[6]).unwrap_or_default().to_string();
+
+    let before = match value_as_str(&row[7]) {
+        Some(s) => Some(serde_json::from_str(s)?),
+        None => None,
+    };
+    let after = match value_as_str(&row[8]) {
+        Some(s) => Some(serde_json::from_str(s)?),
+        None => None,
+    };
+
+    let from_layer = value_as_str(&row[9]);
+    let to_layer = value_as_str(&row[10]);
+
+    let action = parse_change_action(action_str, from_layer, to_layer)?;
+    let entity_kind: EntityKind = entity_kind_str.parse()?;
+
+    Ok(ChangelogEntry {
+        id,
+        timestamp,
+        actor,
+        layer,
+        action,
+        entity_kind,
+        entity_id,
+        before,
+        after,
+    })
 }
 
 #[cfg(test)]

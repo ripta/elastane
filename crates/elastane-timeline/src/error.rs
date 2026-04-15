@@ -21,6 +21,14 @@ pub enum Error {
     /// The epoch-to-timestamp map is empty.
     #[error("no epochs recorded in timestamp map")]
     EmptyTimestampMap,
+
+    /// An unrecognized change action string was encountered.
+    #[error("invalid change action: {0}")]
+    InvalidAction(String),
+
+    /// An unrecognized entity kind string was encountered.
+    #[error("invalid entity kind: {0}")]
+    InvalidEntityKind(String),
 }
 
 #[cfg(test)]

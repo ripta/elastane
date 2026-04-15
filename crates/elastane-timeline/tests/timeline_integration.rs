@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use elastane_core::{Layer, LayerId, Priority};
 use elastane_layer::NamedGraphLayer;
@@ -115,4 +116,290 @@ fn multiple_records_are_queryable() {
         _ => 0,
     };
     assert_eq!(count, 5);
+}
+
+// ---------------------------------------------------------------------------
+// Query method tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn query_range_returns_entries_in_time_window() {
+    let db = new_cdc_db();
+    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let layer_id = LayerId::new("scratch").unwrap();
+
+    let before = SystemTime::now();
+
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "qr-node-1",
+        None,
+        Some(serde_json::json!({"name": "one"})),
+    )
+    .unwrap();
+
+    tl.record(
+        "bob",
+        &layer_id,
+        ChangeAction::Update,
+        EntityKind::Node,
+        "qr-node-1",
+        Some(serde_json::json!({"name": "one"})),
+        Some(serde_json::json!({"name": "ONE"})),
+    )
+    .unwrap();
+
+    let after = SystemTime::now() + Duration::from_secs(1);
+
+    let entries = tl.query_range(before, after).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].actor, "alice");
+    assert_eq!(entries[0].action, ChangeAction::Create);
+    assert_eq!(entries[1].actor, "bob");
+    assert_eq!(entries[1].action, ChangeAction::Update);
+    assert_eq!(entries[1].before, Some(serde_json::json!({"name": "one"})));
+    assert_eq!(entries[1].after, Some(serde_json::json!({"name": "ONE"})));
+}
+
+#[test]
+fn query_range_excludes_outside_window() {
+    let db = new_cdc_db();
+    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let layer_id = LayerId::new("scratch").unwrap();
+
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "qr-excl",
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Query a time range far in the past.
+    let ancient = UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let also_ancient = UNIX_EPOCH + Duration::from_secs(1_000_001);
+
+    let entries = tl.query_range(ancient, also_ancient).unwrap();
+    assert!(entries.is_empty());
+}
+
+#[test]
+fn query_layer_filters_by_layer() {
+    let db = new_cdc_db();
+    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let scratch = LayerId::new("scratch").unwrap();
+    let shared = LayerId::new("shared").unwrap();
+
+    let before = SystemTime::now();
+
+    tl.record(
+        "alice",
+        &scratch,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "ql-1",
+        None,
+        None,
+    )
+    .unwrap();
+    tl.record(
+        "alice",
+        &shared,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "ql-2",
+        None,
+        None,
+    )
+    .unwrap();
+    tl.record(
+        "bob",
+        &scratch,
+        ChangeAction::Update,
+        EntityKind::Node,
+        "ql-1",
+        None,
+        None,
+    )
+    .unwrap();
+
+    let entries = tl.query_layer(&scratch, before).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.layer.as_str() == "scratch"));
+}
+
+#[test]
+fn query_actor_filters_by_actor() {
+    let db = new_cdc_db();
+    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let layer_id = LayerId::new("scratch").unwrap();
+
+    let before = SystemTime::now();
+
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "qa-1",
+        None,
+        None,
+    )
+    .unwrap();
+    tl.record(
+        "bob",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "qa-2",
+        None,
+        None,
+    )
+    .unwrap();
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Update,
+        EntityKind::Node,
+        "qa-1",
+        None,
+        None,
+    )
+    .unwrap();
+
+    let entries = tl.query_actor("alice", before).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.actor == "alice"));
+}
+
+#[test]
+fn query_entity_returns_full_history() {
+    let db = new_cdc_db();
+    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let layer_id = LayerId::new("scratch").unwrap();
+
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "qe-target",
+        None,
+        Some(serde_json::json!({"v": 1})),
+    )
+    .unwrap();
+    tl.record(
+        "bob",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "qe-other",
+        None,
+        None,
+    )
+    .unwrap();
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Update,
+        EntityKind::Node,
+        "qe-target",
+        Some(serde_json::json!({"v": 1})),
+        Some(serde_json::json!({"v": 2})),
+    )
+    .unwrap();
+    tl.record(
+        "carol",
+        &layer_id,
+        ChangeAction::Delete,
+        EntityKind::Node,
+        "qe-target",
+        Some(serde_json::json!({"v": 2})),
+        None,
+    )
+    .unwrap();
+
+    let entries = tl.query_entity("qe-target").unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].action, ChangeAction::Create);
+    assert_eq!(entries[1].action, ChangeAction::Update);
+    assert_eq!(entries[2].action, ChangeAction::Delete);
+}
+
+#[test]
+fn query_methods_return_empty_for_no_matches() {
+    let db = new_cdc_db();
+    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let layer_id = LayerId::new("scratch").unwrap();
+
+    let ancient = UNIX_EPOCH + Duration::from_secs(1_000_000);
+
+    assert!(tl.query_range(ancient, ancient).unwrap().is_empty());
+    assert!(tl.query_layer(&layer_id, SystemTime::now()).unwrap().is_empty());
+    assert!(tl.query_actor("nobody", SystemTime::now()).unwrap().is_empty());
+    assert!(tl.query_entity("nonexistent").unwrap().is_empty());
+}
+
+#[test]
+fn query_range_preserves_promote_demote_layers() {
+    let db = new_cdc_db();
+    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let draft = LayerId::new("draft").unwrap();
+    let shared = LayerId::new("shared").unwrap();
+
+    let before = SystemTime::now();
+
+    tl.record(
+        "admin",
+        &shared,
+        ChangeAction::Promote {
+            from: draft.clone(),
+            to: shared.clone(),
+        },
+        EntityKind::Node,
+        "promo-node",
+        None,
+        None,
+    )
+    .unwrap();
+
+    tl.record(
+        "admin",
+        &draft,
+        ChangeAction::Demote {
+            from: shared.clone(),
+            to: draft.clone(),
+        },
+        EntityKind::Node,
+        "demo-node",
+        None,
+        None,
+    )
+    .unwrap();
+
+    let after = SystemTime::now() + Duration::from_secs(1);
+    let entries = tl.query_range(before, after).unwrap();
+    assert_eq!(entries.len(), 2);
+
+    match &entries[0].action {
+        ChangeAction::Promote { from, to } => {
+            assert_eq!(from.as_str(), "draft");
+            assert_eq!(to.as_str(), "shared");
+        }
+        other => panic!("expected Promote, got {other:?}"),
+    }
+
+    match &entries[1].action {
+        ChangeAction::Demote { from, to } => {
+            assert_eq!(from.as_str(), "shared");
+            assert_eq!(to.as_str(), "draft");
+        }
+        other => panic!("expected Demote, got {other:?}"),
+    }
 }
