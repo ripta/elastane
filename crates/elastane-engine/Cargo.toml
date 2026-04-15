@@ -11,3 +11,10 @@ elastane-layer = { path = "../elastane-layer" }
 grafeo.workspace = true
 rayon = "1"
 thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "engine_benchmarks"
+harness = false

@@ -324,6 +324,7 @@ dependencies = [
 name = "elastane-engine"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "elastane-core",
  "elastane-layer",
  "grafeo",
