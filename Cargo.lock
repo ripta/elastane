@@ -357,6 +357,10 @@ name = "elastane-timeline"
 version = "0.1.0"
 dependencies = [
  "elastane-core",
+ "elastane-layer",
+ "grafeo",
+ "grafeo-common",
+ "thiserror",
 ]
 
 [[package]]
