@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use grafeo::{QueryResult, Value};
@@ -8,6 +9,7 @@ use elastane_core::{
     ConflictPolicy, ConflictResolver, ImportResult, Layer, LayeredEntity, LayeredQueryResult,
     Provenance,
 };
+use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
 use crate::error::{Error, Result};
 
@@ -19,9 +21,11 @@ use crate::error::{Error, Result};
 pub struct LayerStack {
     layers: HashMap<String, Box<dyn Layer>>,
     conflict_policy: ConflictPolicy,
+    timeline: Option<Arc<Timeline>>,
 }
 
 /// Direction of a cross-layer transfer.
+#[derive(Clone, Copy)]
 enum TransferDirection {
     Promote,
     Demote,
@@ -39,12 +43,18 @@ impl LayerStack {
         Self {
             layers: HashMap::new(),
             conflict_policy: ConflictPolicy::default(),
+            timeline: None,
         }
     }
 
     /// Sets the conflict resolution policy for federated queries.
     pub fn set_conflict_policy(&mut self, policy: ConflictPolicy) {
         self.conflict_policy = policy;
+    }
+
+    /// Sets the timeline for recording changelog entries during transfers.
+    pub fn set_timeline(&mut self, timeline: Arc<Timeline>) {
+        self.timeline = Some(timeline);
     }
 
     /// Adds a layer to the stack, keyed by its layer ID.
@@ -417,6 +427,38 @@ impl LayerStack {
         }
 
         let result = target.import_subgraph(&subgraph, &provenance)?;
+
+        if let Some(ref timeline) = self.timeline {
+            let before = serde_json::to_value(&subgraph.properties).ok();
+            let after = target
+                .export_subgraph(canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+
+            let action = match direction {
+                TransferDirection::Promote => ChangeAction::Promote {
+                    from: source.id().clone(),
+                    to: target.id().clone(),
+                },
+                TransferDirection::Demote => ChangeAction::Demote {
+                    from: source.id().clone(),
+                    to: target.id().clone(),
+                },
+            };
+
+            if let Err(e) = timeline.record(
+                actor,
+                target.id(),
+                action,
+                EntityKind::Node,
+                canonical_id,
+                before,
+                after,
+            ) {
+                eprintln!("warning: failed to record changelog entry: {e}");
+            }
+        }
+
         Ok(result)
     }
 }

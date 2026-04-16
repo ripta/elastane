@@ -327,8 +327,10 @@ dependencies = [
  "criterion",
  "elastane-core",
  "elastane-layer",
+ "elastane-timeline",
  "grafeo",
  "rayon",
+ "serde_json",
  "thiserror",
 ]
 

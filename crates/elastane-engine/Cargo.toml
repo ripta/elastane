@@ -8,8 +8,10 @@ rust-version.workspace = true
 [dependencies]
 elastane-core = { path = "../elastane-core" }
 elastane-layer = { path = "../elastane-layer" }
+elastane-timeline = { path = "../elastane-timeline" }
 grafeo.workspace = true
 rayon = "1"
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

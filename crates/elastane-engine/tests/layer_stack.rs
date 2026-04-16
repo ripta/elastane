@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use grafeo::{GrafeoDB, Value};
+use grafeo::{Config, GrafeoDB, Value};
 
 use elastane_core::{ConflictPolicy, Layer, LayerId, LayeredQueryResult, Priority};
 use elastane_engine::LayerStack;
 use elastane_layer::NamedGraphLayer;
+use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
 fn new_db() -> Arc<GrafeoDB> {
     Arc::new(GrafeoDB::new_in_memory())
@@ -1021,4 +1022,143 @@ fn query_policy_switch() {
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
     let result = stack.query(gql).unwrap();
     assert_eq!(result.entities.len(), 2);
+}
+
+// ── Timeline integration tests ────────────────────────────────
+
+fn new_cdc_db() -> Arc<GrafeoDB> {
+    Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap())
+}
+
+fn build_stack_with_timeline(db: &Arc<GrafeoDB>) -> (LayerStack, Arc<Timeline>) {
+    let timeline = Arc::new(Timeline::new(Arc::clone(db)).unwrap());
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(db, "shared", 0)));
+    stack.add_layer(Box::new(layer(db, "private", 10)));
+    stack.set_timeline(Arc::clone(&timeline));
+    (stack, timeline)
+}
+
+#[test]
+fn promote_records_changelog_entry() {
+    let db = new_cdc_db();
+    let (stack, timeline) = build_stack_with_timeline(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "tl-p1", "Concept");
+
+    stack
+        .promote("tl-p1", "private", "shared", "alice")
+        .unwrap();
+
+    let entries = timeline.query_entity("tl-p1").unwrap();
+    assert_eq!(entries.len(), 1);
+
+    let entry = &entries[0];
+    assert_eq!(entry.actor, "alice");
+    assert_eq!(entry.entity_id, "tl-p1");
+    assert_eq!(entry.entity_kind, EntityKind::Node);
+    assert_eq!(
+        entry.action,
+        ChangeAction::Promote {
+            from: LayerId::new("private").unwrap(),
+            to: LayerId::new("shared").unwrap(),
+        }
+    );
+    assert!(entry.before.is_some());
+    assert!(entry.after.is_some());
+}
+
+#[test]
+fn demote_records_changelog_entry() {
+    let db = new_cdc_db();
+    let (stack, timeline) = build_stack_with_timeline(&db);
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_node(shared, "tl-d1", "Concept");
+
+    stack
+        .demote("tl-d1", "shared", "private", "bob")
+        .unwrap();
+
+    let entries = timeline.query_entity("tl-d1").unwrap();
+    assert_eq!(entries.len(), 1);
+
+    let entry = &entries[0];
+    assert_eq!(entry.actor, "bob");
+    assert_eq!(entry.entity_id, "tl-d1");
+    assert_eq!(entry.entity_kind, EntityKind::Node);
+    assert_eq!(
+        entry.action,
+        ChangeAction::Demote {
+            from: LayerId::new("shared").unwrap(),
+            to: LayerId::new("private").unwrap(),
+        }
+    );
+}
+
+#[test]
+fn transfer_without_timeline_still_works() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "no-tl-1", "Concept");
+
+    let result = stack
+        .promote("no-tl-1", "private", "shared", "alice")
+        .unwrap();
+    assert_eq!(result.canonical_id, "no-tl-1");
+
+    let shared = stack.get_layer("shared").unwrap();
+    assert!(shared.node_by_canonical_id("no-tl-1").unwrap().is_some());
+}
+
+#[test]
+fn promote_changelog_captures_provenance_in_after() {
+    let db = new_cdc_db();
+    let (stack, timeline) = build_stack_with_timeline(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "tl-prov1", "Concept");
+
+    stack
+        .promote("tl-prov1", "private", "shared", "alice")
+        .unwrap();
+
+    let entries = timeline.query_entity("tl-prov1").unwrap();
+    assert_eq!(entries.len(), 1);
+
+    let after = entries[0].after.as_ref().unwrap();
+    let after_obj = after.as_object().unwrap();
+    // grafeo::Value serializes as tagged enum: {"String": "value"}
+    assert_eq!(
+        after_obj.get("_provenance_promoted_from"),
+        Some(&serde_json::json!({"String": "private"}))
+    );
+    assert_eq!(
+        after_obj.get("_provenance_promoted_by"),
+        Some(&serde_json::json!({"String": "alice"}))
+    );
+}
+
+#[test]
+fn double_promote_records_two_entries() {
+    let db = new_cdc_db();
+    let (stack, timeline) = build_stack_with_timeline(&db);
+
+    let private = stack.get_layer("private").unwrap();
+    insert_node(private, "tl-dp1", "Concept");
+
+    stack
+        .promote("tl-dp1", "private", "shared", "alice")
+        .unwrap();
+    stack
+        .promote("tl-dp1", "private", "shared", "bob")
+        .unwrap();
+
+    let entries = timeline.query_entity("tl-dp1").unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].actor, "alice");
+    assert_eq!(entries[1].actor, "bob");
 }
