@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use grafeo::{Config, GrafeoDB, Value};
 
-use elastane_core::{ConflictPolicy, Layer, LayerId, LayeredQueryResult, Priority};
+use elastane_core::{ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, Priority};
 use elastane_engine::LayerStack;
 use elastane_layer::NamedGraphLayer;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
@@ -45,6 +45,11 @@ fn insert_node_with_properties(layer: &dyn Layer, canonical_id: &str, label: &st
         props.insert((*key).to_owned(), value.clone());
     }
     layer.insert_node(label, props).unwrap();
+}
+
+fn assert_layer_ids(actual: &[LayerId], expected: &[&str]) {
+    let actual: Vec<_> = actual.iter().map(|layer| layer.as_str()).collect();
+    assert_eq!(actual, expected);
 }
 
 // ── Consensus scan tests ───────────────────────────────────────
@@ -149,6 +154,312 @@ fn scan_consensus_candidates_errors_for_missing_shared_layer() {
     let stack = build_stack(&db);
 
     let err = stack.scan_consensus_candidates("cons-4", "missing-shared").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("layer not found in stack"), "got: {msg}");
+}
+
+#[test]
+fn evaluate_consensus_returns_quorum_match_for_three_agreeing_layers() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "team", 5)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+
+    for layer_id in ["team", "alice", "bob"] {
+        let layer = stack.get_layer(layer_id).unwrap();
+        insert_node_with_properties(
+            layer,
+            "cons-q1",
+            "Concept",
+            &[
+                ("name", Value::String("consensus".into())),
+                ("confidence", Value::Int64(9)),
+            ],
+        );
+    }
+
+    let decision = stack
+        .evaluate_consensus("cons-q1", "shared", ConsensusConfig::default())
+        .unwrap();
+
+    assert!(decision.quorum_met);
+    assert_eq!(decision.canonical_id, "cons-q1");
+    assert_eq!(decision.total_layers, 3);
+    assert_eq!(decision.label.as_deref(), Some("Concept"));
+    assert_eq!(
+        decision
+            .properties
+            .as_ref()
+            .unwrap()
+            .get("confidence"),
+        Some(&Value::Int64(9))
+    );
+    assert_layer_ids(&decision.agreeing_layers, &["team", "alice", "bob"]);
+    assert!(decision.dissenting_layers.is_empty());
+}
+
+#[test]
+fn evaluate_consensus_requires_winning_group_to_meet_quorum_k() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "team", 5)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+
+    let team = stack.get_layer("team").unwrap();
+    let alice = stack.get_layer("alice").unwrap();
+    let bob = stack.get_layer("bob").unwrap();
+
+    insert_node_with_properties(
+        team,
+        "cons-q2",
+        "Concept",
+        &[("name", Value::String("winner".into()))],
+    );
+    insert_node_with_properties(
+        alice,
+        "cons-q2",
+        "Concept",
+        &[("name", Value::String("winner".into()))],
+    );
+    insert_node_with_properties(
+        bob,
+        "cons-q2",
+        "Concept",
+        &[("name", Value::String("dissent".into()))],
+    );
+
+    let decision = stack
+        .evaluate_consensus(
+            "cons-q2",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 3,
+                min_layers: 3,
+            },
+        )
+        .unwrap();
+
+    assert!(!decision.quorum_met);
+    assert_eq!(decision.label.as_deref(), Some("Concept"));
+    assert!(decision.properties.is_none());
+    assert_layer_ids(&decision.agreeing_layers, &["team", "alice"]);
+    assert!(decision.dissenting_layers.is_empty());
+}
+
+#[test]
+fn evaluate_consensus_requires_minimum_total_layers() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+
+    for layer_id in ["alice", "bob"] {
+        let layer = stack.get_layer(layer_id).unwrap();
+        insert_node_with_properties(
+            layer,
+            "cons-q3",
+            "Concept",
+            &[("name", Value::String("agreed".into()))],
+        );
+    }
+
+    let decision = stack
+        .evaluate_consensus(
+            "cons-q3",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 2,
+                min_layers: 3,
+            },
+        )
+        .unwrap();
+
+    assert!(!decision.quorum_met);
+    assert_eq!(decision.total_layers, 2);
+    assert_layer_ids(&decision.agreeing_layers, &["alice", "bob"]);
+}
+
+#[test]
+fn evaluate_consensus_reports_dissenting_layers_when_quorum_met() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "team", 5)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+
+    for layer_id in ["team", "alice", "bob"] {
+        let layer = stack.get_layer(layer_id).unwrap();
+        insert_node_with_properties(
+            layer,
+            "cons-q4",
+            "Concept",
+            &[("name", Value::String("majority".into()))],
+        );
+    }
+    let carol = stack.get_layer("carol").unwrap();
+    insert_node_with_properties(
+        carol,
+        "cons-q4",
+        "Concept",
+        &[("name", Value::String("minority".into()))],
+    );
+
+    let decision = stack
+        .evaluate_consensus("cons-q4", "shared", ConsensusConfig::default())
+        .unwrap();
+
+    assert!(decision.quorum_met);
+    assert_layer_ids(&decision.agreeing_layers, &["team", "alice", "bob"]);
+    assert_layer_ids(&decision.dissenting_layers, &["carol"]);
+}
+
+#[test]
+fn evaluate_consensus_treats_label_mismatch_as_disagreement() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+
+    insert_node_with_properties(
+        stack.get_layer("alice").unwrap(),
+        "cons-q5",
+        "Concept",
+        &[("name", Value::String("same".into()))],
+    );
+    insert_node_with_properties(
+        stack.get_layer("bob").unwrap(),
+        "cons-q5",
+        "Topic",
+        &[("name", Value::String("same".into()))],
+    );
+
+    let decision = stack
+        .evaluate_consensus(
+            "cons-q5",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 2,
+                min_layers: 2,
+            },
+        )
+        .unwrap();
+
+    assert!(!decision.quorum_met);
+    assert_eq!(decision.label.as_deref(), Some("Concept"));
+    assert_layer_ids(&decision.agreeing_layers, &["alice"]);
+}
+
+#[test]
+fn evaluate_consensus_ignores_system_properties_when_grouping() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+
+    insert_node_with_properties(
+        stack.get_layer("alice").unwrap(),
+        "cons-q6",
+        "Concept",
+        &[
+            ("name", Value::String("same".into())),
+            ("updated_at", Value::Int64(100)),
+            ("_provenance_origin_layer", Value::String("alice".into())),
+        ],
+    );
+    insert_node_with_properties(
+        stack.get_layer("bob").unwrap(),
+        "cons-q6",
+        "Concept",
+        &[
+            ("name", Value::String("same".into())),
+            ("updated_at", Value::Int64(200)),
+            ("_provenance_origin_layer", Value::String("bob".into())),
+        ],
+    );
+
+    let decision = stack
+        .evaluate_consensus(
+            "cons-q6",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 2,
+                min_layers: 2,
+            },
+        )
+        .unwrap();
+
+    assert!(decision.quorum_met);
+    assert_eq!(
+        decision.properties.as_ref().unwrap().get("name"),
+        Some(&Value::String("same".into()))
+    );
+    assert!(!decision.properties.as_ref().unwrap().contains_key("updated_at"));
+    assert_layer_ids(&decision.agreeing_layers, &["alice", "bob"]);
+}
+
+#[test]
+fn evaluate_consensus_breaks_ties_by_highest_priority_group() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "team_a", 5)));
+    stack.add_layer(Box::new(layer(&db, "team_b", 10)));
+    stack.add_layer(Box::new(layer(&db, "private_a", 20)));
+    stack.add_layer(Box::new(layer(&db, "private_b", 30)));
+
+    for layer_id in ["team_a", "team_b"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cons-q7",
+            "Concept",
+            &[("name", Value::String("alpha".into()))],
+        );
+    }
+    for layer_id in ["private_a", "private_b"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cons-q7",
+            "Concept",
+            &[("name", Value::String("beta".into()))],
+        );
+    }
+
+    let decision = stack
+        .evaluate_consensus(
+            "cons-q7",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 3,
+                min_layers: 3,
+            },
+        )
+        .unwrap();
+
+    assert!(!decision.quorum_met);
+    assert_layer_ids(&decision.agreeing_layers, &["team_a", "team_b"]);
+    assert_eq!(
+        decision.label.as_deref(),
+        Some("Concept")
+    );
+}
+
+#[test]
+fn evaluate_consensus_errors_for_missing_shared_layer() {
+    let db = new_db();
+    let stack = build_stack(&db);
+
+    let err = stack
+        .evaluate_consensus("cons-q8", "missing-shared", ConsensusConfig::default())
+        .unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("layer not found in stack"), "got: {msg}");
 }

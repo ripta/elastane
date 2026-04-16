@@ -236,6 +236,47 @@ pub struct ConsensusCandidate {
     pub properties: HashMap<String, Value>,
 }
 
+/// Configuration for consensus quorum evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsensusConfig {
+    /// Minimum number of agreeing layers required to form consensus.
+    pub quorum_k: usize,
+    /// Minimum number of matching layers required before consensus is evaluated.
+    pub min_layers: usize,
+}
+
+impl Default for ConsensusConfig {
+    fn default() -> Self {
+        Self {
+            quorum_k: 3,
+            min_layers: 3,
+        }
+    }
+}
+
+/// The outcome of evaluating consensus for a single canonical ID.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsensusDecision {
+    /// The canonical ID that was evaluated.
+    pub canonical_id: String,
+    /// The total number of matching user layers that contained the entity.
+    pub total_layers: usize,
+    /// The quorum threshold used for evaluation.
+    pub quorum_k: usize,
+    /// The minimum layer count required before quorum is considered.
+    pub min_layers: usize,
+    /// Whether the winning agreement group satisfied the configured quorum.
+    pub quorum_met: bool,
+    /// The label shared by the winning agreement group, if any candidates existed.
+    pub label: Option<String>,
+    /// The normalized properties for the winning agreement group when quorum is met.
+    pub properties: Option<HashMap<String, Value>>,
+    /// The layers that belong to the winning agreement group.
+    pub agreeing_layers: Vec<LayerId>,
+    /// The layers that disagree with the winning agreement group when quorum is met.
+    pub dissenting_layers: Vec<LayerId>,
+}
+
 /// The result of a federated query across multiple layers.
 #[derive(Debug, Clone)]
 pub struct LayeredQueryResult {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,8 +6,8 @@ use grafeo::{QueryResult, Value};
 use rayon::prelude::*;
 
 use elastane_core::{
-    ConflictPolicy, ConflictResolver, ConsensusCandidate, ImportResult, Layer, LayeredEntity, LayeredQueryResult,
-    Provenance,
+    ConflictPolicy, ConflictResolver, ConsensusCandidate, ConsensusConfig, ConsensusDecision, ImportResult, Layer,
+    LayeredEntity, LayeredQueryResult, Provenance,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -108,6 +108,74 @@ impl LayerStack {
         }
 
         Ok(candidates)
+    }
+
+    /// Evaluates quorum consensus for a single `canonical_id` across all
+    /// non-shared layers.
+    ///
+    /// This method is side-effect free. It returns the strongest agreement
+    /// group, whether quorum was met, and any dissenting layers when the
+    /// configured quorum succeeds.
+    pub fn evaluate_consensus(
+        &self,
+        canonical_id: &str,
+        shared_layer_id: &str,
+        config: ConsensusConfig,
+    ) -> Result<ConsensusDecision> {
+        let candidates = self.scan_consensus_candidates(canonical_id, shared_layer_id)?;
+        let total_layers = candidates.len();
+
+        if candidates.is_empty() {
+            return Ok(ConsensusDecision {
+                canonical_id: canonical_id.to_owned(),
+                total_layers,
+                quorum_k: config.quorum_k,
+                min_layers: config.min_layers,
+                quorum_met: false,
+                label: None,
+                properties: None,
+                agreeing_layers: Vec::new(),
+                dissenting_layers: Vec::new(),
+            });
+        }
+
+        let groups = group_consensus_candidates(&candidates);
+        let winner = groups
+            .into_iter()
+            .max_by(|a, b| {
+                a.candidates
+                    .len()
+                    .cmp(&b.candidates.len())
+                    .then_with(|| b.best_priority.cmp(&a.best_priority))
+                    .then_with(|| b.best_layer_id.cmp(&a.best_layer_id))
+            })
+            .expect("candidate groups are non-empty");
+
+        let quorum_met = total_layers >= config.min_layers && winner.candidates.len() >= config.quorum_k;
+        let agreeing_layers: Vec<_> = winner.candidates.iter().map(|candidate| candidate.layer.clone()).collect();
+
+        let dissenting_layers = if quorum_met {
+            let agreeing: HashSet<_> = agreeing_layers.iter().map(|layer| layer.as_str()).collect();
+            candidates
+                .iter()
+                .filter(|candidate| !agreeing.contains(candidate.layer.as_str()))
+                .map(|candidate| candidate.layer.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(ConsensusDecision {
+            canonical_id: canonical_id.to_owned(),
+            total_layers,
+            quorum_k: config.quorum_k,
+            min_layers: config.min_layers,
+            quorum_met,
+            label: Some(winner.label),
+            properties: quorum_met.then_some(winner.properties),
+            agreeing_layers,
+            dissenting_layers,
+        })
     }
 
     /// Promotes a node from a higher-priority-number (lower-priority) layer to
@@ -485,6 +553,67 @@ impl LayerStack {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ConsensusGroup {
+    label: String,
+    properties: HashMap<String, Value>,
+    normalized: Vec<(String, Value)>,
+    candidates: Vec<ConsensusCandidate>,
+    best_priority: elastane_core::Priority,
+    best_layer_id: String,
+}
+
+fn group_consensus_candidates(candidates: &[ConsensusCandidate]) -> Vec<ConsensusGroup> {
+    let mut groups = Vec::new();
+
+    for candidate in candidates {
+        let normalized = consensus_properties(&candidate.label, &candidate.properties);
+
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group: &&mut ConsensusGroup| group.label == candidate.label && group.normalized == normalized)
+        {
+            if candidate.priority < group.best_priority
+                || (candidate.priority == group.best_priority && candidate.layer.as_str() < group.best_layer_id.as_str())
+            {
+                group.best_priority = candidate.priority;
+                group.best_layer_id = candidate.layer.as_str().to_owned();
+            }
+            group.candidates.push(candidate.clone());
+            continue;
+        }
+
+        groups.push(ConsensusGroup {
+            label: candidate.label.clone(),
+            properties: normalized.iter().cloned().collect(),
+            normalized,
+            best_priority: candidate.priority,
+            best_layer_id: candidate.layer.as_str().to_owned(),
+            candidates: vec![candidate.clone()],
+        });
+    }
+
+    groups
+}
+
+fn consensus_properties(_label: &str, properties: &HashMap<String, Value>) -> Vec<(String, Value)> {
+    let mut filtered = Vec::new();
+
+    for (key, value) in properties {
+        if is_consensus_system_property(key) {
+            continue;
+        }
+        filtered.push((key.clone(), value.clone()));
+    }
+
+    filtered.sort_by(|a, b| a.0.cmp(&b.0));
+    filtered
+}
+
+fn is_consensus_system_property(key: &str) -> bool {
+    matches!(key, "canonical_id" | "retired_at" | "created_at" | "updated_at") || key.starts_with("_provenance_")
+}
+
 /// Attempts to extract an `updated_at` timestamp from a query result row.
 ///
 /// Uses the same two-strategy lookup as [`extract_canonical_id`]: first by
@@ -548,4 +677,57 @@ fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use grafeo::Value;
+
+    use super::consensus_properties;
+
+    #[test]
+    fn consensus_properties_filters_system_fields() {
+        let mut properties = HashMap::new();
+        properties.insert("name".to_owned(), Value::String("Ada".into()));
+        properties.insert("title".to_owned(), Value::String("Countess".into()));
+        properties.insert("updated_at".to_owned(), Value::Int64(42));
+        properties.insert("created_at".to_owned(), Value::Int64(7));
+        properties.insert("retired_at".to_owned(), Value::Int64(9));
+        properties.insert("canonical_id".to_owned(), Value::String("person-1".into()));
+        properties.insert(
+            "_provenance_origin_layer".to_owned(),
+            Value::String("alice".into()),
+        );
+
+        let normalized = consensus_properties("Person", &properties);
+
+        assert_eq!(
+            normalized,
+            vec![
+                ("name".to_owned(), Value::String("Ada".into())),
+                ("title".to_owned(), Value::String("Countess".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn consensus_properties_are_sorted_by_key() {
+        let mut properties = HashMap::new();
+        properties.insert("zeta".to_owned(), Value::Int64(1));
+        properties.insert("alpha".to_owned(), Value::Int64(2));
+        properties.insert("middle".to_owned(), Value::Int64(3));
+
+        let normalized = consensus_properties("Thing", &properties);
+
+        assert_eq!(
+            normalized,
+            vec![
+                ("alpha".to_owned(), Value::Int64(2)),
+                ("middle".to_owned(), Value::Int64(3)),
+                ("zeta".to_owned(), Value::Int64(1)),
+            ]
+        );
+    }
 }
