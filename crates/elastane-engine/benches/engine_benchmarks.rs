@@ -37,11 +37,7 @@ fn build_stack(db: &Arc<GrafeoDB>, layer_count: usize, nodes_per_layer: usize) -
 }
 
 /// Build a stack where every layer has the same canonical_ids (full overlap).
-fn build_overlapping_stack(
-    db: &Arc<GrafeoDB>,
-    layer_count: usize,
-    nodes_per_layer: usize,
-) -> LayerStack {
+fn build_overlapping_stack(db: &Arc<GrafeoDB>, layer_count: usize, nodes_per_layer: usize) -> LayerStack {
     let mut stack = LayerStack::new();
     for i in 0..layer_count {
         let l = layer(db, &format!("layer_{i}"), i as i32);
@@ -133,9 +129,7 @@ fn bench_conflict_policy_comparison(c: &mut Criterion) {
         b.iter(|| black_box(stack.query(QUERY).unwrap()));
     });
 
-    stack.set_conflict_policy(ConflictPolicy::Custom(Arc::new(|candidates| {
-        candidates[0].clone()
-    })));
+    stack.set_conflict_policy(ConflictPolicy::Custom(Arc::new(|candidates| candidates[0].clone())));
     group.bench_function("custom_pick_first", |b| {
         b.iter(|| black_box(stack.query(QUERY).unwrap()));
     });
@@ -148,8 +142,7 @@ fn bench_conflict_policy_comparison(c: &mut Criterion) {
 fn bench_dedup_ratio(c: &mut Criterion) {
     let mut group = c.benchmark_group("dedup_ratio");
 
-    for (label, ratio) in [("0pct_overlap", 0.0), ("50pct_overlap", 0.5), ("100pct_overlap", 1.0)]
-    {
+    for (label, ratio) in [("0pct_overlap", 0.0), ("50pct_overlap", 0.5), ("100pct_overlap", 1.0)] {
         let db = new_db();
         let stack = build_partial_overlap_stack(&db, 5, 50, ratio);
 

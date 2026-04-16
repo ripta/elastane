@@ -19,9 +19,7 @@ pub struct EpochTimestampMap {
 impl EpochTimestampMap {
     /// Creates an empty epoch-to-timestamp map.
     pub fn new() -> Self {
-        Self {
-            map: BTreeMap::new(),
-        }
+        Self { map: BTreeMap::new() }
     }
 
     /// Records an epoch-to-timestamp pair. First-write-wins: if the epoch
@@ -64,11 +62,7 @@ impl EpochTimestampMap {
     ///
     /// The returned epoch range is suitable for passing to Grafeo's
     /// `changes_between(start_epoch, end_epoch)`.
-    pub fn epoch_range_for_time_range(
-        &self,
-        from: SystemTime,
-        to: SystemTime,
-    ) -> crate::Result<Option<(u64, u64)>> {
+    pub fn epoch_range_for_time_range(&self, from: SystemTime, to: SystemTime) -> crate::Result<Option<(u64, u64)>> {
         if self.map.is_empty() {
             return Err(Error::EmptyTimestampMap);
         }
@@ -77,12 +71,7 @@ impl EpochTimestampMap {
         let start = self.map.iter().find(|(_, ts)| **ts >= from).map(|(&k, _)| k);
 
         // Find the last epoch whose timestamp <= to.
-        let end = self
-            .map
-            .iter()
-            .rev()
-            .find(|(_, ts)| **ts <= to)
-            .map(|(&k, _)| k);
+        let end = self.map.iter().rev().find(|(_, ts)| **ts <= to).map(|(&k, _)| k);
 
         match (start, end) {
             (Some(s), Some(e)) if s <= e => Ok(Some((s, e))),
@@ -203,9 +192,7 @@ mod tests {
         map.record(4, time_at(40));
 
         // Query covers epochs 2 and 3 only.
-        let range = map
-            .epoch_range_for_time_range(time_at(20), time_at(30))
-            .unwrap();
+        let range = map.epoch_range_for_time_range(time_at(20), time_at(30)).unwrap();
         assert_eq!(range, Some((2, 3)));
     }
 
@@ -216,9 +203,7 @@ mod tests {
         map.record(6, time_at(60));
 
         // Query entirely before recorded epochs.
-        let range = map
-            .epoch_range_for_time_range(time_at(10), time_at(20))
-            .unwrap();
+        let range = map.epoch_range_for_time_range(time_at(10), time_at(20)).unwrap();
         assert_eq!(range, None);
     }
 
@@ -229,9 +214,7 @@ mod tests {
         map.record(2, time_at(20));
 
         // Query entirely after recorded epochs.
-        let range = map
-            .epoch_range_for_time_range(time_at(50), time_at(60))
-            .unwrap();
+        let range = map.epoch_range_for_time_range(time_at(50), time_at(60)).unwrap();
         assert_eq!(range, None);
     }
 
@@ -242,9 +225,7 @@ mod tests {
         map.record(7, time_at(70));
 
         // Query range covers all epochs with margin.
-        let range = map
-            .epoch_range_for_time_range(time_at(0), time_at(100))
-            .unwrap();
+        let range = map.epoch_range_for_time_range(time_at(0), time_at(100)).unwrap();
         assert_eq!(range, Some((3, 7)));
     }
 

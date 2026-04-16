@@ -24,11 +24,7 @@ pub trait Layer: Send + Sync {
     fn execute_query(&self, gql: &str) -> Result<QueryResult>;
 
     /// Executes a parameterized GQL query scoped to this layer's graph.
-    fn execute_query_with_params(
-        &self,
-        gql: &str,
-        params: HashMap<String, Value>,
-    ) -> Result<QueryResult>;
+    fn execute_query_with_params(&self, gql: &str, params: HashMap<String, Value>) -> Result<QueryResult>;
 
     /// Returns all nodes with the given label.
     ///

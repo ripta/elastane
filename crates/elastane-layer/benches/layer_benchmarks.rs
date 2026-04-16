@@ -60,12 +60,7 @@ fn bench_single_layer_read(c: &mut Criterion) {
     });
 
     group.bench_function("execute_query", |b| {
-        b.iter(|| {
-            black_box(
-                l.execute_query("MATCH (n:Item) WHERE n.idx > 90 RETURN n")
-                    .unwrap(),
-            )
-        });
+        b.iter(|| black_box(l.execute_query("MATCH (n:Item) WHERE n.idx > 90 RETURN n").unwrap()));
     });
 
     group.finish();

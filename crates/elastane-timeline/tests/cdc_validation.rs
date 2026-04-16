@@ -50,21 +50,13 @@ fn node_insert_produces_create_change_event() {
         .iter()
         .filter(|e| kind_is(e, "Create") && e.entity_id.is_node())
         .collect();
-    assert!(
-        !create_events.is_empty(),
-        "expected a Create event for a node"
-    );
+    assert!(!create_events.is_empty(), "expected a Create event for a node");
 
     // Node Create events come in pairs: a bare Create (labels only, no properties)
     // followed by an Update that populates properties. Verify the pattern.
     let events_with_after: Vec<_> = changes
         .iter()
-        .filter(|e| {
-            e.entity_id.is_node()
-                && e.after
-                    .as_ref()
-                    .map_or(false, |p| p.contains_key("canonical_id"))
-        })
+        .filter(|e| e.entity_id.is_node() && e.after.as_ref().map_or(false, |p| p.contains_key("canonical_id")))
         .collect();
     assert!(
         !events_with_after.is_empty(),
@@ -82,10 +74,8 @@ fn node_property_update_produces_update_event() {
     props.insert("name".to_string(), Value::from("Bob"));
     l.insert_node("Person", props).unwrap();
 
-    l.execute_query(
-        "MATCH (n:Person WHERE n.canonical_id = 'node-u') SET n.name = 'Robert'",
-    )
-    .unwrap();
+    l.execute_query("MATCH (n:Person WHERE n.canonical_id = 'node-u') SET n.name = 'Robert'")
+        .unwrap();
 
     let changes = db.changes_between(ALL_START, ALL_END).unwrap();
     let update_events: Vec<_> = changes
@@ -97,13 +87,8 @@ fn node_property_update_produces_update_event() {
         "expected an Update event for node property change"
     );
 
-    let has_both = update_events
-        .iter()
-        .any(|e| e.before.is_some() && e.after.is_some());
-    assert!(
-        has_both,
-        "Update events should have before and after snapshots"
-    );
+    let has_both = update_events.iter().any(|e| e.before.is_some() && e.after.is_some());
+    assert!(has_both, "Update events should have before and after snapshots");
 }
 
 #[test]
@@ -131,9 +116,7 @@ fn soft_delete_produces_update_not_delete() {
         .filter(|e| {
             kind_is(e, "Update")
                 && e.entity_id.is_node()
-                && e.after
-                    .as_ref()
-                    .map_or(false, |p| p.contains_key("retired_at"))
+                && e.after.as_ref().map_or(false, |p| p.contains_key("retired_at"))
         })
         .collect();
     assert!(
@@ -155,20 +138,14 @@ fn edge_insert_produces_create_event() {
     props_b.insert("canonical_id".to_string(), Value::from("edge-b"));
     l.insert_node("Person", props_b).unwrap();
 
-    l.insert_edge("edge-a", "edge-b", "KNOWS", HashMap::new())
-        .unwrap();
+    l.insert_edge("edge-a", "edge-b", "KNOWS", HashMap::new()).unwrap();
 
     let changes = db.changes_between(ALL_START, ALL_END).unwrap();
     let edge_creates: Vec<_> = changes
         .iter()
-        .filter(|e| {
-            kind_is(e, "Create") && !e.entity_id.is_node() && !e.entity_id.is_triple()
-        })
+        .filter(|e| kind_is(e, "Create") && !e.entity_id.is_node() && !e.entity_id.is_triple())
         .collect();
-    assert!(
-        !edge_creates.is_empty(),
-        "expected a Create event for the edge"
-    );
+    assert!(!edge_creates.is_empty(), "expected a Create event for the edge");
 
     let event = &edge_creates[0];
     assert_eq!(
@@ -193,17 +170,11 @@ fn change_events_have_monotonic_epochs() {
     props2.insert("name".to_string(), Value::from("Second"));
     l.insert_node("Concept", props2).unwrap();
 
-    l.execute_query(
-        "MATCH (n:Concept WHERE n.canonical_id = 'mono-1') SET n.name = 'Updated'",
-    )
-    .unwrap();
+    l.execute_query("MATCH (n:Concept WHERE n.canonical_id = 'mono-1') SET n.name = 'Updated'")
+        .unwrap();
 
     let changes = db.changes_between(ALL_START, ALL_END).unwrap();
-    assert!(
-        changes.len() >= 3,
-        "expected at least 3 events, got {}",
-        changes.len()
-    );
+    assert!(changes.len() >= 3, "expected at least 3 events, got {}", changes.len());
 
     for window in changes.windows(2) {
         assert!(
@@ -227,9 +198,7 @@ fn changes_between_scoped_to_epoch_range() {
     let wide = db.changes_between(ALL_START, ALL_END).unwrap();
     assert!(!wide.is_empty());
 
-    let empty = db
-        .changes_between(EpochId(u64::MAX - 1), EpochId(u64::MAX))
-        .unwrap();
+    let empty = db.changes_between(EpochId(u64::MAX - 1), EpochId(u64::MAX)).unwrap();
     assert!(empty.is_empty(), "far-future epoch range should be empty");
 }
 
@@ -266,9 +235,7 @@ fn epoch_map_integrates_with_cdc() {
         .expect("should find epochs in range");
 
     // Use the mapped epoch range with changes_between.
-    let scoped = db
-        .changes_between(EpochId(range.0), EpochId(range.1))
-        .unwrap();
+    let scoped = db.changes_between(EpochId(range.0), EpochId(range.1)).unwrap();
     assert!(
         !scoped.is_empty(),
         "changes_between with mapped epoch range should return events"

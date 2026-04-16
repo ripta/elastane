@@ -28,8 +28,7 @@ pub struct Timeline {
 impl Timeline {
     /// Creates a new timeline, initializing the `_changelog` named graph.
     pub fn new(db: Arc<GrafeoDB>) -> Result<Self> {
-        db.create_graph(CHANGELOG_GRAPH)
-            .map_err(Error::Grafeo)?;
+        db.create_graph(CHANGELOG_GRAPH).map_err(Error::Grafeo)?;
         Ok(Self {
             db,
             next_id: AtomicU64::new(1),
@@ -68,16 +67,13 @@ impl Timeline {
         let mut params = HashMap::new();
         let mut param_idx = 0usize;
 
-        let add_param = |props: &mut Vec<String>,
-                             params: &mut HashMap<String, Value>,
-                             idx: &mut usize,
-                             key: &str,
-                             value: Value| {
-            let param_name = format!("p{idx}");
-            props.push(format!("{key}: ${param_name}"));
-            params.insert(param_name, value);
-            *idx += 1;
-        };
+        let add_param =
+            |props: &mut Vec<String>, params: &mut HashMap<String, Value>, idx: &mut usize, key: &str, value: Value| {
+                let param_name = format!("p{idx}");
+                props.push(format!("{key}: ${param_name}"));
+                params.insert(param_name, value);
+                *idx += 1;
+            };
 
         let mut prop_parts = Vec::new();
 
@@ -275,20 +271,12 @@ impl Timeline {
     }
 
     /// Executes a query against the `_changelog` graph and maps rows to entries.
-    fn execute_query(
-        &self,
-        query: &str,
-        params: HashMap<String, Value>,
-    ) -> Result<Vec<ChangelogEntry>> {
+    fn execute_query(&self, query: &str, params: HashMap<String, Value>) -> Result<Vec<ChangelogEntry>> {
         let session = self.db.session();
         session.use_graph(CHANGELOG_GRAPH);
         let result = session.execute_with_params(query, params)?;
 
-        result
-            .rows()
-            .iter()
-            .map(|row| entry_from_row(row))
-            .collect()
+        result.rows().iter().map(|row| entry_from_row(row)).collect()
     }
 }
 
@@ -305,11 +293,7 @@ fn timestamp_to_ms(t: SystemTime) -> i64 {
 }
 
 /// Reconstructs a `ChangeAction` from stored string values.
-fn parse_change_action(
-    action: &str,
-    from_layer: Option<&str>,
-    to_layer: Option<&str>,
-) -> Result<ChangeAction> {
+fn parse_change_action(action: &str, from_layer: Option<&str>, to_layer: Option<&str>) -> Result<ChangeAction> {
     match action {
         "Create" => Ok(ChangeAction::Create),
         "Update" => Ok(ChangeAction::Update),
@@ -458,10 +442,7 @@ mod tests {
             .execute("MATCH (n:ChangelogEntry) RETURN n.canonical_id")
             .unwrap();
 
-        assert!(
-            !result.is_empty(),
-            "expected at least one ChangelogEntry node"
-        );
+        assert!(!result.is_empty(), "expected at least one ChangelogEntry node");
 
         let ids: Vec<String> = result
             .rows()

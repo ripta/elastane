@@ -78,21 +78,14 @@ impl Layer for NamedGraphLayer {
         self.execute_query(&query)
     }
 
-    fn node_by_canonical_id(
-        &self,
-        canonical_id: &str,
-    ) -> elastane_core::Result<Option<QueryResult>> {
+    fn node_by_canonical_id(&self, canonical_id: &str) -> elastane_core::Result<Option<QueryResult>> {
         let mut params = HashMap::new();
         params.insert("cid".to_owned(), Value::String(canonical_id.into()));
         let result = self.execute_query_with_params(
             "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL RETURN n",
             params,
         )?;
-        if result.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(result))
-        }
+        if result.is_empty() { Ok(None) } else { Ok(Some(result)) }
     }
 
     fn list_canonical_ids(&self) -> elastane_core::Result<Vec<String>> {
@@ -118,11 +111,7 @@ impl Layer for NamedGraphLayer {
         }
     }
 
-    fn insert_node(
-        &self,
-        label: &str,
-        properties: HashMap<String, Value>,
-    ) -> elastane_core::Result<String> {
+    fn insert_node(&self, label: &str, properties: HashMap<String, Value>) -> elastane_core::Result<String> {
         let canonical_id = match properties.get("canonical_id") {
             Some(Value::String(s)) => s.to_string(),
             _ => {
@@ -156,10 +145,7 @@ impl Layer for NamedGraphLayer {
         properties: HashMap<String, Value>,
     ) -> elastane_core::Result<()> {
         let mut params = HashMap::new();
-        params.insert(
-            "from_cid".to_owned(),
-            Value::String(from_canonical_id.into()),
-        );
+        params.insert("from_cid".to_owned(), Value::String(from_canonical_id.into()));
         params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
 
         let query = if properties.is_empty() {
@@ -204,10 +190,7 @@ impl Layer for NamedGraphLayer {
 
         let session = self.db.session();
         session.use_graph(self.id.graph_name());
-        session.execute_with_params(
-            "MATCH (n {canonical_id: $cid}) SET n.retired_at = $retired",
-            params,
-        )?;
+        session.execute_with_params("MATCH (n {canonical_id: $cid}) SET n.retired_at = $retired", params)?;
         Ok(true)
     }
 
@@ -222,9 +205,10 @@ impl Layer for NamedGraphLayer {
             params.clone(),
         )?;
 
-        let row = node_result.rows().first().ok_or_else(|| {
-            elastane_core::Error::InvalidCanonicalId(format!("node not found: {canonical_id}"))
-        })?;
+        let row = node_result
+            .rows()
+            .first()
+            .ok_or_else(|| elastane_core::Error::InvalidCanonicalId(format!("node not found: {canonical_id}")))?;
 
         let label = match &row[0] {
             Value::List(labels) => match labels.first() {
@@ -283,11 +267,7 @@ impl Layer for NamedGraphLayer {
         })
     }
 
-    fn import_subgraph(
-        &self,
-        subgraph: &Subgraph,
-        provenance: &Provenance,
-    ) -> elastane_core::Result<ImportResult> {
+    fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> elastane_core::Result<ImportResult> {
         // Build merged properties: subgraph props + canonical_id + provenance.
         let mut props = subgraph.properties.clone();
         props.insert(
@@ -304,10 +284,7 @@ impl Layer for NamedGraphLayer {
             "_provenance_created_by".to_owned(),
             Value::String(provenance.created_by.clone().into()),
         );
-        props.insert(
-            "_provenance_created_at".to_owned(),
-            Value::Int64(provenance.created_at),
-        );
+        props.insert("_provenance_created_at".to_owned(), Value::Int64(provenance.created_at));
         if let Some(ref layer_id) = provenance.promoted_from {
             props.insert(
                 "_provenance_promoted_from".to_owned(),
@@ -315,10 +292,7 @@ impl Layer for NamedGraphLayer {
             );
         }
         if let Some(ref by) = provenance.promoted_by {
-            props.insert(
-                "_provenance_promoted_by".to_owned(),
-                Value::String(by.clone().into()),
-            );
+            props.insert("_provenance_promoted_by".to_owned(), Value::String(by.clone().into()));
         }
         if let Some(ref layer_id) = provenance.demoted_from {
             props.insert(
@@ -327,10 +301,7 @@ impl Layer for NamedGraphLayer {
             );
         }
         if let Some(ref by) = provenance.demoted_by {
-            props.insert(
-                "_provenance_demoted_by".to_owned(),
-                Value::String(by.clone().into()),
-            );
+            props.insert("_provenance_demoted_by".to_owned(), Value::String(by.clone().into()));
         }
         if let Some(at) = provenance.transferred_at {
             props.insert("_provenance_transferred_at".to_owned(), Value::Int64(at));
@@ -343,10 +314,7 @@ impl Layer for NamedGraphLayer {
         let mut dropped_edges = Vec::new();
 
         for edge in &subgraph.edges {
-            if self
-                .node_by_canonical_id(&edge.target_canonical_id)?
-                .is_some()
-            {
+            if self.node_by_canonical_id(&edge.target_canonical_id)?.is_some() {
                 self.insert_edge(
                     &subgraph.canonical_id,
                     &edge.target_canonical_id,
@@ -355,10 +323,7 @@ impl Layer for NamedGraphLayer {
                 )?;
                 edges_imported += 1;
             } else {
-                dropped_edges.push((
-                    edge.target_canonical_id.clone(),
-                    edge.edge_type.clone(),
-                ));
+                dropped_edges.push((edge.target_canonical_id.clone(), edge.edge_type.clone()));
             }
         }
 

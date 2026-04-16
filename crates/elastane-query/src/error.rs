@@ -38,18 +38,12 @@ mod tests {
 
     #[test]
     fn empty_edge_type_display() {
-        assert_eq!(
-            Error::EmptyEdgeType.to_string(),
-            "edge type must not be empty"
-        );
+        assert_eq!(Error::EmptyEdgeType.to_string(), "edge type must not be empty");
     }
 
     #[test]
     fn missing_return_display() {
-        assert_eq!(
-            Error::MissingReturn.to_string(),
-            "match query requires a RETURN clause"
-        );
+        assert_eq!(Error::MissingReturn.to_string(), "match query requires a RETURN clause");
     }
 
     #[test]

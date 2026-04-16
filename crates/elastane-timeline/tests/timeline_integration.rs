@@ -48,9 +48,7 @@ fn record_after_node_insert() {
     // Verify the changelog entry is persisted.
     let session = db.session();
     session.use_graph("_changelog");
-    let result = session
-        .execute("MATCH (n:ChangelogEntry) RETURN count(n)")
-        .unwrap();
+    let result = session.execute("MATCH (n:ChangelogEntry) RETURN count(n)").unwrap();
 
     let count = match result.rows().first().and_then(|row| row.first()) {
         Some(Value::Int64(n)) => *n,
@@ -107,9 +105,7 @@ fn multiple_records_are_queryable() {
     // Query all changelog entries.
     let session = db.session();
     session.use_graph("_changelog");
-    let result = session
-        .execute("MATCH (n:ChangelogEntry) RETURN count(n)")
-        .unwrap();
+    let result = session.execute("MATCH (n:ChangelogEntry) RETURN count(n)").unwrap();
 
     let count = match result.rows().first().and_then(|row| row.first()) {
         Some(Value::Int64(n)) => *n,

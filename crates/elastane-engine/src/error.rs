@@ -20,8 +20,5 @@ pub enum Error {
 
     /// The node to be transferred was not found in the source layer.
     #[error("node not found in source layer: canonical_id={canonical_id}, layer={layer_id}")]
-    NodeNotFound {
-        canonical_id: String,
-        layer_id: String,
-    },
+    NodeNotFound { canonical_id: String, layer_id: String },
 }

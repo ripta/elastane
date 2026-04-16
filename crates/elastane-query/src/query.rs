@@ -549,11 +549,7 @@ impl Query {
             .iter()
             .map(|(prop, param)| format!("{prop} = ${param}"))
             .collect();
-        Ok(format!(
-            "MATCH {} SET {}",
-            ms.node.to_gql(),
-            sets.join(", ")
-        ))
+        Ok(format!("MATCH {} SET {}", ms.node.to_gql(), sets.join(", ")))
     }
 }
 
@@ -565,14 +561,8 @@ mod tests {
 
     #[test]
     fn match_nodes_by_label() {
-        let q = Query::match_nodes("Concept")
-            .returning(&["n"])
-            .build()
-            .unwrap();
-        assert_eq!(
-            q.gql,
-            "MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n"
-        );
+        let q = Query::match_nodes("Concept").returning(&["n"]).build().unwrap();
+        assert_eq!(q.gql, "MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n");
         assert!(q.params.is_empty());
     }
 
@@ -611,22 +601,13 @@ mod tests {
 
     #[test]
     fn match_nodes_count() {
-        let q = Query::match_nodes("Item")
-            .returning(&["count(n)"])
-            .build()
-            .unwrap();
-        assert_eq!(
-            q.gql,
-            "MATCH (n:Item) WHERE n.retired_at IS NULL RETURN count(n)"
-        );
+        let q = Query::match_nodes("Item").returning(&["count(n)"]).build().unwrap();
+        assert_eq!(q.gql, "MATCH (n:Item) WHERE n.retired_at IS NULL RETURN count(n)");
     }
 
     #[test]
     fn match_by_canonical_id_basic() {
-        let q = Query::match_by_canonical_id("c-001")
-            .returning(&["n"])
-            .build()
-            .unwrap();
+        let q = Query::match_by_canonical_id("c-001").returning(&["n"]).build().unwrap();
         assert_eq!(
             q.gql,
             "MATCH (n {canonical_id: $p0}) WHERE n.retired_at IS NULL RETURN n"
@@ -652,10 +633,7 @@ mod tests {
             .returning(&["a.name", "b.name"])
             .build()
             .unwrap();
-        assert_eq!(
-            q.gql,
-            "MATCH (a:Person)-[:KNOWS]->(b) RETURN a.name, b.name"
-        );
+        assert_eq!(q.gql, "MATCH (a:Person)-[:KNOWS]->(b) RETURN a.name, b.name");
     }
 
     #[test]
@@ -693,9 +671,7 @@ mod tests {
 
     #[test]
     fn insert_edge_basic() {
-        let q = Query::insert_edge("src-id", "tgt-id", "REFERENCES")
-            .build()
-            .unwrap();
+        let q = Query::insert_edge("src-id", "tgt-id", "REFERENCES").build().unwrap();
         assert_eq!(
             q.gql,
             "MATCH (a {canonical_id: $p0}), (b {canonical_id: $p1}) \
@@ -725,10 +701,7 @@ mod tests {
             .set("retired_at", Value::Int64(1_700_000_000_000))
             .build()
             .unwrap();
-        assert_eq!(
-            q.gql,
-            "MATCH (n {canonical_id: $p0}) SET n.retired_at = $p1"
-        );
+        assert_eq!(q.gql, "MATCH (n {canonical_id: $p0}) SET n.retired_at = $p1");
         assert_eq!(q.params.get("p0"), Some(&Value::String("c-001".into())));
         assert_eq!(q.params.get("p1"), Some(&Value::Int64(1_700_000_000_000)));
     }

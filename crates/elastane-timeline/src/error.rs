@@ -50,9 +50,7 @@ mod tests {
 
     #[test]
     fn core_error_converts() {
-        let core_err = elastane_core::Error::LayerNotFound {
-            id: "test".to_string(),
-        };
+        let core_err = elastane_core::Error::LayerNotFound { id: "test".to_string() };
         let err: Error = core_err.into();
         assert!(matches!(err, Error::Core(_)));
     }

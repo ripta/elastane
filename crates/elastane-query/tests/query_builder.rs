@@ -33,9 +33,7 @@ fn match_nodes_returns_results() {
         .build()
         .unwrap();
 
-    let result = layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    let result = layer.execute_query_with_params(&q.gql, q.params).unwrap();
     assert_eq!(result.rows().len(), 2);
 }
 
@@ -50,9 +48,7 @@ fn match_by_canonical_id_returns_one() {
         .build()
         .unwrap();
 
-    let result = layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    let result = layer.execute_query_with_params(&q.gql, q.params).unwrap();
     assert_eq!(result.rows().len(), 1);
     assert_eq!(result.rows()[0][0], Value::String("Alpha".into()));
 }
@@ -69,9 +65,7 @@ fn match_nodes_excludes_retired() {
         .build()
         .unwrap();
 
-    let result = layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    let result = layer.execute_query_with_params(&q.gql, q.params).unwrap();
     assert_eq!(result.rows().len(), 1);
     assert_eq!(result.rows()[0][0], Value::String("c-2".into()));
 }
@@ -89,9 +83,7 @@ fn match_nodes_include_retired_returns_all() {
         .build()
         .unwrap();
 
-    let result = layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    let result = layer.execute_query_with_params(&q.gql, q.params).unwrap();
     assert_eq!(result.rows().len(), 2);
 }
 
@@ -102,14 +94,9 @@ fn count_query() {
     insert_concept(&layer, "c-2", "Beta");
     insert_concept(&layer, "c-3", "Gamma");
 
-    let q = Query::match_nodes("Concept")
-        .returning(&["count(n)"])
-        .build()
-        .unwrap();
+    let q = Query::match_nodes("Concept").returning(&["count(n)"]).build().unwrap();
 
-    let result = layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    let result = layer.execute_query_with_params(&q.gql, q.params).unwrap();
     assert_eq!(result.rows()[0][0], Value::Int64(3));
 }
 
@@ -129,9 +116,7 @@ fn insert_node_via_builder() {
     .build()
     .unwrap();
 
-    layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    layer.execute_query_with_params(&q.gql, q.params).unwrap();
 
     let found = layer.node_by_canonical_id("c-1").unwrap();
     assert!(found.is_some());
@@ -143,13 +128,9 @@ fn insert_edge_via_builder() {
     insert_concept(&layer, "c-1", "Alpha");
     insert_concept(&layer, "c-2", "Beta");
 
-    let q = Query::insert_edge("c-1", "c-2", "RELATED_TO")
-        .build()
-        .unwrap();
+    let q = Query::insert_edge("c-1", "c-2", "RELATED_TO").build().unwrap();
 
-    layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    layer.execute_query_with_params(&q.gql, q.params).unwrap();
 
     // Verify edge exists by querying the path.
     let verify = Query::match_path_by_canonical_id("a", "c-1")
@@ -160,9 +141,7 @@ fn insert_edge_via_builder() {
         .build()
         .unwrap();
 
-    let result = layer
-        .execute_query_with_params(&verify.gql, verify.params)
-        .unwrap();
+    let result = layer.execute_query_with_params(&verify.gql, verify.params).unwrap();
     assert_eq!(result.rows().len(), 1);
     assert_eq!(result.rows()[0][0], Value::String("c-2".into()));
 }
@@ -178,9 +157,7 @@ fn insert_edge_with_props_via_builder() {
         .build()
         .unwrap();
 
-    layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    layer.execute_query_with_params(&q.gql, q.params).unwrap();
 
     // Verify edge and its property.
     let verify = layer
@@ -205,9 +182,7 @@ fn match_set_updates_property() {
         .build()
         .unwrap();
 
-    layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    layer.execute_query_with_params(&q.gql, q.params).unwrap();
 
     // Node should be "retired" — node_by_canonical_id excludes retired.
     let found = layer.node_by_canonical_id("c-1").unwrap();
@@ -243,8 +218,6 @@ fn where_is_not_null_filter() {
         .build()
         .unwrap();
 
-    let result = layer
-        .execute_query_with_params(&q.gql, q.params)
-        .unwrap();
+    let result = layer.execute_query_with_params(&q.gql, q.params).unwrap();
     assert_eq!(result.rows().len(), 2);
 }

@@ -196,10 +196,7 @@ fn insert_node_persists_with_correct_label_and_properties() {
     let l = layer(&db, "insert_node", 0);
 
     let mut props = HashMap::new();
-    props.insert(
-        "canonical_id".to_owned(),
-        grafeo::Value::String("n-001".into()),
-    );
+    props.insert("canonical_id".to_owned(), grafeo::Value::String("n-001".into()));
     props.insert("title".to_owned(), grafeo::Value::String("Rust".into()));
 
     let cid = l.insert_node("Concept", props).unwrap();
@@ -232,10 +229,7 @@ fn insert_node_is_isolated_between_layers() {
     let b = layer(&db, "iso_b", 0);
 
     let mut props = HashMap::new();
-    props.insert(
-        "canonical_id".to_owned(),
-        grafeo::Value::String("x-1".into()),
-    );
+    props.insert("canonical_id".to_owned(), grafeo::Value::String("x-1".into()));
 
     a.insert_node("Item", props).unwrap();
 
@@ -252,11 +246,9 @@ fn insert_edge_connects_two_nodes() {
 
     l.insert("INSERT (:Person {canonical_id: 'p-1', name: 'Alice'})")
         .unwrap();
-    l.insert("INSERT (:Person {canonical_id: 'p-2', name: 'Bob'})")
-        .unwrap();
+    l.insert("INSERT (:Person {canonical_id: 'p-2', name: 'Bob'})").unwrap();
 
-    l.insert_edge("p-1", "p-2", "KNOWS", HashMap::new())
-        .unwrap();
+    l.insert_edge("p-1", "p-2", "KNOWS", HashMap::new()).unwrap();
 
     let result = l
         .execute_query("MATCH (a)-[:KNOWS]->(b) RETURN a.name, b.name")
@@ -277,9 +269,7 @@ fn insert_edge_with_properties() {
 
     l.insert_edge("a", "b", "LINKS_TO", props).unwrap();
 
-    let result = l
-        .execute_query("MATCH ()-[r:LINKS_TO]->() RETURN r.weight")
-        .unwrap();
+    let result = l.execute_query("MATCH ()-[r:LINKS_TO]->() RETURN r.weight").unwrap();
     assert_eq!(result.row_count(), 1);
 }
 
@@ -431,11 +421,7 @@ fn import_subgraph_inserts_node_with_provenance() {
         edges: vec![],
     };
 
-    let mut prov = Provenance::new(
-        LayerId::new("source_layer").unwrap(),
-        "alice",
-        1_000_000,
-    );
+    let mut prov = Provenance::new(LayerId::new("source_layer").unwrap(), "alice", 1_000_000);
     prov.promoted_from = Some(LayerId::new("source_layer").unwrap());
     prov.promoted_by = Some("alice".to_string());
     prov.transferred_at = Some(2_000_000);
@@ -473,7 +459,8 @@ fn import_subgraph_copies_edges_to_existing_targets() {
     let l = layer(&db, "import_edges", 0);
 
     // Pre-existing target node.
-    l.insert("INSERT (:Node {canonical_id: 'target-1', name: 'Target'})").unwrap();
+    l.insert("INSERT (:Node {canonical_id: 'target-1', name: 'Target'})")
+        .unwrap();
 
     let sg = Subgraph {
         canonical_id: "src-1".to_string(),
@@ -539,12 +526,15 @@ fn export_then_import_roundtrip() {
     let dst = layer(&db, "rt_dest", 1);
 
     // Set up source layer.
-    src.insert("INSERT (:Concept {canonical_id: 'c-1', title: 'Knowledge'})").unwrap();
-    src.insert("INSERT (:Concept {canonical_id: 'c-2', title: 'Graphs'})").unwrap();
+    src.insert("INSERT (:Concept {canonical_id: 'c-1', title: 'Knowledge'})")
+        .unwrap();
+    src.insert("INSERT (:Concept {canonical_id: 'c-2', title: 'Graphs'})")
+        .unwrap();
     src.insert_edge("c-1", "c-2", "RELATED_TO", HashMap::new()).unwrap();
 
     // Pre-create target node in dest so edge can be imported.
-    dst.insert("INSERT (:Concept {canonical_id: 'c-2', title: 'Graphs'})").unwrap();
+    dst.insert("INSERT (:Concept {canonical_id: 'c-2', title: 'Graphs'})")
+        .unwrap();
 
     // Export from source.
     let sg = src.export_subgraph("c-1").unwrap();

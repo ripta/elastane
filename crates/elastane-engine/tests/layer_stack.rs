@@ -33,25 +33,14 @@ fn insert_node(layer: &dyn Layer, canonical_id: &str, label: &str) {
 /// Inserts a node with a specific name into a layer.
 fn insert_named_node(layer: &dyn Layer, canonical_id: &str, label: &str, name: &str) {
     let mut props = HashMap::new();
-    props.insert(
-        "canonical_id".to_owned(),
-        Value::String(canonical_id.into()),
-    );
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
     props.insert("name".to_owned(), Value::String(name.into()));
     layer.insert_node(label, props).unwrap();
 }
 
-fn insert_node_with_properties(
-    layer: &dyn Layer,
-    canonical_id: &str,
-    label: &str,
-    properties: &[(&str, Value)],
-) {
+fn insert_node_with_properties(layer: &dyn Layer, canonical_id: &str, label: &str, properties: &[(&str, Value)]) {
     let mut props = HashMap::new();
-    props.insert(
-        "canonical_id".to_owned(),
-        Value::String(canonical_id.into()),
-    );
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
     for (key, value) in properties {
         props.insert((*key).to_owned(), value.clone());
     }
@@ -104,10 +93,7 @@ fn scan_consensus_candidates_returns_matches_from_user_layers_only() {
         candidates[0].properties.get("name"),
         Some(&Value::String("team-version".into()))
     );
-    assert_eq!(
-        candidates[0].properties.get("confidence"),
-        Some(&Value::Int64(7))
-    );
+    assert_eq!(candidates[0].properties.get("confidence"), Some(&Value::Int64(7)));
     assert!(!candidates[0].properties.contains_key("canonical_id"));
 
     assert_eq!(candidates[1].layer.as_str(), "private");
@@ -162,9 +148,7 @@ fn scan_consensus_candidates_errors_for_missing_shared_layer() {
     let db = new_db();
     let stack = build_stack(&db);
 
-    let err = stack
-        .scan_consensus_candidates("cons-4", "missing-shared")
-        .unwrap_err();
+    let err = stack.scan_consensus_candidates("cons-4", "missing-shared").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("layer not found in stack"), "got: {msg}");
 }
@@ -179,9 +163,7 @@ fn promote_copies_node_to_target() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-1", "Concept");
 
-    let result = stack
-        .promote("node-1", "private", "shared", "alice")
-        .unwrap();
+    let result = stack.promote("node-1", "private", "shared", "alice").unwrap();
     assert_eq!(result.canonical_id, "node-1");
 
     // Node exists in target.
@@ -200,9 +182,7 @@ fn promote_sets_provenance_fields() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-2", "Concept");
 
-    stack
-        .promote("node-2", "private", "shared", "alice")
-        .unwrap();
+    stack.promote("node-2", "private", "shared", "alice").unwrap();
 
     let shared = stack.get_layer("shared").unwrap();
     let subgraph = shared.export_subgraph("node-2").unwrap();
@@ -239,9 +219,7 @@ fn promote_wrong_direction_errors() {
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "node-3", "Concept");
 
-    let err = stack
-        .promote("node-3", "shared", "private", "alice")
-        .unwrap_err();
+    let err = stack.promote("node-3", "shared", "private", "alice").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("invalid transfer direction"), "got: {msg}");
 }
@@ -251,9 +229,7 @@ fn promote_nonexistent_source_layer_errors() {
     let db = new_db();
     let stack = build_stack(&db);
 
-    let err = stack
-        .promote("node-4", "nonexistent", "shared", "alice")
-        .unwrap_err();
+    let err = stack.promote("node-4", "nonexistent", "shared", "alice").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("layer not found in stack"), "got: {msg}");
 }
@@ -266,9 +242,7 @@ fn promote_nonexistent_target_layer_errors() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-5", "Concept");
 
-    let err = stack
-        .promote("node-5", "private", "nonexistent", "alice")
-        .unwrap_err();
+    let err = stack.promote("node-5", "private", "nonexistent", "alice").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("layer not found in stack"), "got: {msg}");
 }
@@ -278,9 +252,7 @@ fn promote_nonexistent_node_errors() {
     let db = new_db();
     let stack = build_stack(&db);
 
-    let err = stack
-        .promote("no-such-node", "private", "shared", "alice")
-        .unwrap_err();
+    let err = stack.promote("no-such-node", "private", "shared", "alice").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("node not found"), "got: {msg}");
 }
@@ -298,9 +270,7 @@ fn promote_reports_dropped_edges() {
         .unwrap();
 
     // Target node does not exist in "shared", so edge should be dropped.
-    let result = stack
-        .promote("src-node", "private", "shared", "alice")
-        .unwrap();
+    let result = stack.promote("src-node", "private", "shared", "alice").unwrap();
     assert_eq!(result.edges_imported, 0);
     assert_eq!(result.dropped_edges.len(), 1);
     assert_eq!(result.dropped_edges[0].0, "tgt-node");
@@ -315,9 +285,7 @@ fn promote_imports_edges_to_existing_targets() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "a", "Concept");
     insert_node(private, "b", "Concept");
-    private
-        .insert_edge("a", "b", "LINKS_TO", HashMap::new())
-        .unwrap();
+    private.insert_edge("a", "b", "LINKS_TO", HashMap::new()).unwrap();
 
     // Pre-create target "b" in shared so edge can be imported.
     let shared = stack.get_layer("shared").unwrap();
@@ -371,10 +339,7 @@ fn demote_sets_provenance_fields() {
         props.get("_provenance_demoted_from"),
         Some(&Value::String("shared".into()))
     );
-    assert_eq!(
-        props.get("_provenance_demoted_by"),
-        Some(&Value::String("bob".into()))
-    );
+    assert_eq!(props.get("_provenance_demoted_by"), Some(&Value::String("bob".into())));
     assert!(props.contains_key("_provenance_transferred_at"));
     // Promotion fields should not be present.
     assert!(!props.contains_key("_provenance_promoted_from"));
@@ -389,9 +354,7 @@ fn demote_wrong_direction_errors() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-d3", "Concept");
 
-    let err = stack
-        .demote("node-d3", "private", "shared", "bob")
-        .unwrap_err();
+    let err = stack.demote("node-d3", "private", "shared", "bob").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("invalid transfer direction"), "got: {msg}");
 }
@@ -449,32 +412,36 @@ fn promote_then_demote_roundtrip_preserves_data() {
     let pa = stack.get_layer("private_a").unwrap();
     insert_node(pa, "rt-1", "Concept");
 
-    stack
-        .promote("rt-1", "private_a", "shared", "alice")
-        .unwrap();
+    stack.promote("rt-1", "private_a", "shared", "alice").unwrap();
 
     // Demote from shared to private_b.
     stack.demote("rt-1", "shared", "private_b", "bob").unwrap();
 
     // Node exists in all three layers.
-    assert!(stack
-        .get_layer("private_a")
-        .unwrap()
-        .node_by_canonical_id("rt-1")
-        .unwrap()
-        .is_some());
-    assert!(stack
-        .get_layer("shared")
-        .unwrap()
-        .node_by_canonical_id("rt-1")
-        .unwrap()
-        .is_some());
-    assert!(stack
-        .get_layer("private_b")
-        .unwrap()
-        .node_by_canonical_id("rt-1")
-        .unwrap()
-        .is_some());
+    assert!(
+        stack
+            .get_layer("private_a")
+            .unwrap()
+            .node_by_canonical_id("rt-1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        stack
+            .get_layer("shared")
+            .unwrap()
+            .node_by_canonical_id("rt-1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        stack
+            .get_layer("private_b")
+            .unwrap()
+            .node_by_canonical_id("rt-1")
+            .unwrap()
+            .is_some()
+    );
 
     // Demoted copy carries demotion provenance from the latest transfer.
     let pb = stack.get_layer("private_b").unwrap();
@@ -484,10 +451,7 @@ fn promote_then_demote_roundtrip_preserves_data() {
         props.get("_provenance_demoted_from"),
         Some(&Value::String("shared".into()))
     );
-    assert_eq!(
-        props.get("_provenance_demoted_by"),
-        Some(&Value::String("bob".into()))
-    );
+    assert_eq!(props.get("_provenance_demoted_by"), Some(&Value::String("bob".into())));
     // The promoted_from field is inherited from the shared-layer copy's
     // properties (set during the first promote). import_subgraph merges
     // exported properties with the new provenance, so both are present.
@@ -514,9 +478,7 @@ fn promote_after_edge_target_retired() {
 
     // Promote the source node. The edge to the retired target should be
     // excluded at export time, so no dropped edges are reported either.
-    let result = stack
-        .promote("ret-a", "private", "shared", "alice")
-        .unwrap();
+    let result = stack.promote("ret-a", "private", "shared", "alice").unwrap();
     assert_eq!(result.edges_imported, 0);
     assert!(result.dropped_edges.is_empty());
 }
@@ -530,9 +492,7 @@ fn promote_retired_node_errors() {
     insert_node(private, "gone-1", "Concept");
     private.remove_node("gone-1").unwrap();
 
-    let err = stack
-        .promote("gone-1", "private", "shared", "alice")
-        .unwrap_err();
+    let err = stack.promote("gone-1", "private", "shared", "alice").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("node not found"), "got: {msg}");
 }
@@ -551,9 +511,7 @@ fn concurrent_promotions_from_different_sources() {
         for i in 0..8 {
             let stack = &stack;
             s.spawn(move || {
-                stack
-                    .promote(&format!("cp-{i}"), "private", "shared", "alice")
-                    .unwrap();
+                stack.promote(&format!("cp-{i}"), "private", "shared", "alice").unwrap();
             });
         }
     });
@@ -561,10 +519,7 @@ fn concurrent_promotions_from_different_sources() {
     let shared = stack.get_layer("shared").unwrap();
     for i in 0..8 {
         assert!(
-            shared
-                .node_by_canonical_id(&format!("cp-{i}"))
-                .unwrap()
-                .is_some(),
+            shared.node_by_canonical_id(&format!("cp-{i}")).unwrap().is_some(),
             "cp-{i} missing from shared"
         );
     }
@@ -582,9 +537,7 @@ fn concurrent_promote_same_node() {
         for _ in 0..4 {
             let stack = &stack;
             s.spawn(move || {
-                stack
-                    .promote("race-1", "private", "shared", "alice")
-                    .unwrap();
+                stack.promote("race-1", "private", "shared", "alice").unwrap();
             });
         }
     });
@@ -609,10 +562,7 @@ fn find_entity_name(result: &LayeredQueryResult, canonical_id: &str) -> Option<S
         .columns
         .iter()
         .position(|c| c == "n.canonical_id" || c == "canonical_id")?;
-    let name_col = result
-        .columns
-        .iter()
-        .position(|c| c == "n.name" || c == "name")?;
+    let name_col = result.columns.iter().position(|c| c == "n.name" || c == "name")?;
     for entity in &result.entities {
         if let Value::String(cid) = &entity.row[cid_col] {
             if cid.as_str() == canonical_id {
@@ -679,10 +629,7 @@ fn query_higher_priority_wins() {
     assert_eq!(result.entities.len(), 1);
     // Shared has priority 0 (higher), private has priority 10 (lower).
     assert_eq!(result.entities[0].layer.as_str(), "shared");
-    assert_eq!(
-        find_entity_name(&result, "hp-1"),
-        Some("shared-version".to_string())
-    );
+    assert_eq!(find_entity_name(&result, "hp-1"), Some("shared-version".to_string()));
 }
 
 #[test]
@@ -741,10 +688,7 @@ fn query_three_layers_priority_ordering() {
 
     assert_eq!(result.entities.len(), 1);
     assert_eq!(result.entities[0].layer.as_str(), "shared");
-    assert_eq!(
-        find_entity_name(&result, "tri-1"),
-        Some("shared-version".to_string())
-    );
+    assert_eq!(find_entity_name(&result, "tri-1"), Some("shared-version".to_string()));
 }
 
 #[test]
@@ -754,14 +698,10 @@ fn query_entities_without_canonical_id_always_included() {
 
     // Insert nodes using raw GQL (bypassing insert_node which requires canonical_id).
     let shared = stack.get_layer("shared").unwrap();
-    shared
-        .execute_query("INSERT (:Tag {label: 'important'})")
-        .unwrap();
+    shared.execute_query("INSERT (:Tag {label: 'important'})").unwrap();
 
     let private = stack.get_layer("private").unwrap();
-    private
-        .execute_query("INSERT (:Tag {label: 'urgent'})")
-        .unwrap();
+    private.execute_query("INSERT (:Tag {label: 'urgent'})").unwrap();
 
     let result = stack.query("MATCH (n:Tag) RETURN n.label").unwrap();
 
@@ -782,12 +722,8 @@ fn query_mixed_dedup_and_no_dedup() {
     insert_named_node(private, "mix-1", "Concept", "private-mix");
 
     // Nodes without canonical_id in both layers (no dedup).
-    shared
-        .execute_query("INSERT (:Tag {label: 'shared-tag'})")
-        .unwrap();
-    private
-        .execute_query("INSERT (:Tag {label: 'private-tag'})")
-        .unwrap();
+    shared.execute_query("INSERT (:Tag {label: 'shared-tag'})").unwrap();
+    private.execute_query("INSERT (:Tag {label: 'private-tag'})").unwrap();
 
     // Query all nodes.
     let result = stack
@@ -801,18 +737,9 @@ fn query_mixed_dedup_and_no_dedup() {
 // ── MostRecentWins tests ───────────────────────────────────────
 
 /// Inserts a node with a name and an `updated_at` timestamp.
-fn insert_timestamped_node(
-    layer: &dyn Layer,
-    canonical_id: &str,
-    label: &str,
-    name: &str,
-    updated_at: i64,
-) {
+fn insert_timestamped_node(layer: &dyn Layer, canonical_id: &str, label: &str, name: &str, updated_at: i64) {
     let mut props = HashMap::new();
-    props.insert(
-        "canonical_id".to_owned(),
-        Value::String(canonical_id.into()),
-    );
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
     props.insert("name".to_owned(), Value::String(name.into()));
     props.insert("updated_at".to_owned(), Value::Int64(updated_at));
     layer.insert_node(label, props).unwrap();
@@ -840,10 +767,7 @@ fn query_most_recent_wins() {
     assert_eq!(result.entities.len(), 1);
     // Private layer has newer updated_at, so it should win despite lower priority.
     assert_eq!(result.entities[0].layer.as_str(), "private");
-    assert_eq!(
-        find_entity_name(&result, "mrw-1"),
-        Some("private-new".to_string())
-    );
+    assert_eq!(find_entity_name(&result, "mrw-1"), Some("private-new".to_string()));
 }
 
 #[test]
@@ -929,14 +853,10 @@ fn query_return_all_preserves_no_canonical_id() {
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
 
     let shared = stack.get_layer("shared").unwrap();
-    shared
-        .execute_query("INSERT (:Tag {label: 'important'})")
-        .unwrap();
+    shared.execute_query("INSERT (:Tag {label: 'important'})").unwrap();
 
     let private = stack.get_layer("private").unwrap();
-    private
-        .execute_query("INSERT (:Tag {label: 'urgent'})")
-        .unwrap();
+    private.execute_query("INSERT (:Tag {label: 'urgent'})").unwrap();
 
     let result = stack.query("MATCH (n:Tag) RETURN n.label").unwrap();
     assert_eq!(result.entities.len(), 2);
@@ -972,10 +892,7 @@ fn query_custom_policy() {
 
     assert_eq!(result.entities.len(), 1);
     assert_eq!(result.entities[0].layer.as_str(), "private");
-    assert_eq!(
-        find_entity_name(&result, "cust-1"),
-        Some("private-version".to_string())
-    );
+    assert_eq!(find_entity_name(&result, "cust-1"), Some("private-version".to_string()));
 }
 
 #[test]
@@ -1050,10 +967,7 @@ fn query_parallel_dedup_across_many_layers() {
     // HigherPriorityWins: only one entity (from layer-0, priority 0).
     assert_eq!(result.entities.len(), 1);
     assert_eq!(result.entities[0].layer.as_str(), "layer-0");
-    assert_eq!(
-        find_entity_name(&result, "shared-id"),
-        Some("version-0".to_string())
-    );
+    assert_eq!(find_entity_name(&result, "shared-id"), Some("version-0".to_string()));
 }
 
 #[test]
@@ -1090,13 +1004,7 @@ fn query_parallel_most_recent_wins_many_layers() {
 
         let l = stack.get_layer(&name).unwrap();
         // Layer with the highest index has the newest timestamp.
-        insert_timestamped_node(
-            l,
-            "ts-id",
-            "Concept",
-            &format!("version-{i}"),
-            (i * 1000) as i64,
-        );
+        insert_timestamped_node(l, "ts-id", "Concept", &format!("version-{i}"), (i * 1000) as i64);
     }
 
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -1108,10 +1016,7 @@ fn query_parallel_most_recent_wins_many_layers() {
     assert_eq!(result.entities.len(), 1);
     // layer-9 has the newest timestamp (9000).
     assert_eq!(result.entities[0].layer.as_str(), "layer-9");
-    assert_eq!(
-        find_entity_name(&result, "ts-id"),
-        Some("version-9".to_string())
-    );
+    assert_eq!(find_entity_name(&result, "ts-id"), Some("version-9".to_string()));
 }
 
 // ── Policy switch test ─────────────────────────────────────────
@@ -1166,9 +1071,7 @@ fn promote_records_changelog_entry() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-p1", "Concept");
 
-    stack
-        .promote("tl-p1", "private", "shared", "alice")
-        .unwrap();
+    stack.promote("tl-p1", "private", "shared", "alice").unwrap();
 
     let entries = timeline.query_entity("tl-p1").unwrap();
     assert_eq!(entries.len(), 1);
@@ -1222,9 +1125,7 @@ fn transfer_without_timeline_still_works() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "no-tl-1", "Concept");
 
-    let result = stack
-        .promote("no-tl-1", "private", "shared", "alice")
-        .unwrap();
+    let result = stack.promote("no-tl-1", "private", "shared", "alice").unwrap();
     assert_eq!(result.canonical_id, "no-tl-1");
 
     let shared = stack.get_layer("shared").unwrap();
@@ -1239,9 +1140,7 @@ fn promote_changelog_captures_provenance_in_after() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-prov1", "Concept");
 
-    stack
-        .promote("tl-prov1", "private", "shared", "alice")
-        .unwrap();
+    stack.promote("tl-prov1", "private", "shared", "alice").unwrap();
 
     let entries = timeline.query_entity("tl-prov1").unwrap();
     assert_eq!(entries.len(), 1);
@@ -1267,9 +1166,7 @@ fn double_promote_records_two_entries() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-dp1", "Concept");
 
-    stack
-        .promote("tl-dp1", "private", "shared", "alice")
-        .unwrap();
+    stack.promote("tl-dp1", "private", "shared", "alice").unwrap();
     stack.promote("tl-dp1", "private", "shared", "bob").unwrap();
 
     let entries = timeline.query_entity("tl-dp1").unwrap();

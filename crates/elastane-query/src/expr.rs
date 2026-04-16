@@ -79,10 +79,7 @@ mod tests {
     #[test]
     fn and_combination() {
         let expr = Expr::IsNotNull("n.canonical_id".into()).and(Expr::IsNull("n.retired_at".into()));
-        assert_eq!(
-            expr.to_gql(),
-            "n.canonical_id IS NOT NULL AND n.retired_at IS NULL"
-        );
+        assert_eq!(expr.to_gql(), "n.canonical_id IS NOT NULL AND n.retired_at IS NULL");
     }
 
     #[test]

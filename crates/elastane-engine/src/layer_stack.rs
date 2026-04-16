@@ -6,8 +6,8 @@ use grafeo::{QueryResult, Value};
 use rayon::prelude::*;
 
 use elastane_core::{
-    ConflictPolicy, ConflictResolver, ConsensusCandidate, ImportResult, Layer, LayeredEntity,
-    LayeredQueryResult, Provenance,
+    ConflictPolicy, ConflictResolver, ConsensusCandidate, ImportResult, Layer, LayeredEntity, LayeredQueryResult,
+    Provenance,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -394,18 +394,12 @@ impl LayerStack {
         actor: &str,
         direction: TransferDirection,
     ) -> Result<ImportResult> {
-        let source = self
-            .layers
-            .get(source_layer_id)
-            .ok_or_else(|| Error::LayerNotFound {
-                id: source_layer_id.to_owned(),
-            })?;
-        let target = self
-            .layers
-            .get(target_layer_id)
-            .ok_or_else(|| Error::LayerNotFound {
-                id: target_layer_id.to_owned(),
-            })?;
+        let source = self.layers.get(source_layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: source_layer_id.to_owned(),
+        })?;
+        let target = self.layers.get(target_layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: target_layer_id.to_owned(),
+        })?;
 
         let src_pri = source.priority().value();
         let tgt_pri = target.priority().value();
@@ -414,18 +408,14 @@ impl LayerStack {
             TransferDirection::Promote => {
                 if src_pri <= tgt_pri {
                     return Err(Error::InvalidTransferDirection {
-                        reason: format!(
-                            "promote requires source priority ({src_pri}) > target priority ({tgt_pri})"
-                        ),
+                        reason: format!("promote requires source priority ({src_pri}) > target priority ({tgt_pri})"),
                     });
                 }
             }
             TransferDirection::Demote => {
                 if src_pri >= tgt_pri {
                     return Err(Error::InvalidTransferDirection {
-                        reason: format!(
-                            "demote requires source priority ({src_pri}) < target priority ({tgt_pri})"
-                        ),
+                        reason: format!("demote requires source priority ({src_pri}) < target priority ({tgt_pri})"),
                     });
                 }
             }
