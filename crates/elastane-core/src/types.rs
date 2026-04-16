@@ -283,6 +283,49 @@ pub struct ConsensusDecision {
     pub dissenting_layers: Vec<LayerId>,
 }
 
+/// A group of layers that agree on the same label and normalized properties
+/// for a single `canonical_id`.
+///
+/// Produced by [`ConflictReport`] to expose all agreement groups, not just the
+/// deterministic winner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgreementGroup {
+    /// The node label shared by all members of this group.
+    pub label: String,
+    /// The normalized properties shared by all members (system fields excluded).
+    pub properties: HashMap<String, Value>,
+    /// The layers in this group, ordered by priority (highest first).
+    pub layers: Vec<LayerId>,
+    /// Number of layers in this group.
+    pub layer_count: usize,
+    /// Whether this group is the deterministic winner.
+    pub is_winner: bool,
+}
+
+/// A structured conflict report for a single `canonical_id` across all
+/// non-shared layers.
+///
+/// Unlike [`ConsensusDecision`], which only exposes the winning group and
+/// dissenting layer IDs, a `ConflictReport` breaks down every agreement group
+/// with its label, normalized properties, and member layers. This enables
+/// callers to answer "what does each faction believe?"
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConflictReport {
+    /// The canonical ID that was evaluated.
+    pub canonical_id: String,
+    /// Total user layers that contained the entity.
+    pub total_layers: usize,
+    /// The quorum configuration used.
+    pub config: ConsensusConfig,
+    /// Whether the winning group met quorum.
+    pub quorum_met: bool,
+    /// All agreement groups, sorted by the deterministic tiebreaker.
+    /// `groups[0]` is always the winner (if any groups exist).
+    pub groups: Vec<AgreementGroup>,
+    /// The flat consensus decision for backward compatibility.
+    pub decision: ConsensusDecision,
+}
+
 /// The result of a federated query across multiple layers.
 #[derive(Debug, Clone)]
 pub struct LayeredQueryResult {

@@ -660,6 +660,291 @@ fn promote_by_consensus_errors_for_missing_shared_layer() {
     assert!(msg.contains("layer not found in stack"), "got: {msg}");
 }
 
+// ── Conflict reporting tests ────────────────────────────────────
+
+#[test]
+fn report_conflicts_shows_all_groups_when_quorum_met() {
+    let db = new_db();
+    let mut stack = build_consensus_stack(&db);
+    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+
+    for layer_id in ["team", "alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cr-1",
+            "Concept",
+            &[("name", Value::String("majority".into()))],
+        );
+    }
+    insert_node_with_properties(
+        stack.get_layer("carol").unwrap(),
+        "cr-1",
+        "Concept",
+        &[("name", Value::String("minority".into()))],
+    );
+
+    let report = stack
+        .report_conflicts("cr-1", "shared", ConsensusConfig::default())
+        .unwrap();
+
+    assert!(report.quorum_met);
+    assert_eq!(report.total_layers, 4);
+    assert_eq!(report.groups.len(), 2);
+
+    // First group is the winner.
+    let winner = &report.groups[0];
+    assert!(winner.is_winner);
+    assert_eq!(winner.layer_count, 3);
+    assert_eq!(winner.properties.get("name"), Some(&Value::String("majority".into())));
+    assert_layer_ids(&winner.layers, &["team", "alice", "bob"]);
+
+    // Second group is the dissenter.
+    let dissenter = &report.groups[1];
+    assert!(!dissenter.is_winner);
+    assert_eq!(dissenter.layer_count, 1);
+    assert_eq!(
+        dissenter.properties.get("name"),
+        Some(&Value::String("minority".into()))
+    );
+    assert_layer_ids(&dissenter.layers, &["carol"]);
+}
+
+#[test]
+fn report_conflicts_shows_competing_groups_when_quorum_not_met() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "team_a", 5)));
+    stack.add_layer(Box::new(layer(&db, "team_b", 10)));
+    stack.add_layer(Box::new(layer(&db, "private_a", 20)));
+    stack.add_layer(Box::new(layer(&db, "private_b", 30)));
+
+    for layer_id in ["team_a", "team_b"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cr-2",
+            "Concept",
+            &[("name", Value::String("alpha".into()))],
+        );
+    }
+    for layer_id in ["private_a", "private_b"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cr-2",
+            "Concept",
+            &[("name", Value::String("beta".into()))],
+        );
+    }
+
+    let report = stack
+        .report_conflicts(
+            "cr-2",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 3,
+                min_layers: 3,
+            },
+        )
+        .unwrap();
+
+    assert!(!report.quorum_met);
+    assert_eq!(report.total_layers, 4);
+    assert_eq!(report.groups.len(), 2);
+
+    // Winner is the higher-priority group (team_a has priority 5).
+    let winner = &report.groups[0];
+    assert!(winner.is_winner);
+    assert_eq!(winner.properties.get("name"), Some(&Value::String("alpha".into())));
+    assert_layer_ids(&winner.layers, &["team_a", "team_b"]);
+
+    let other = &report.groups[1];
+    assert!(!other.is_winner);
+    assert_eq!(other.properties.get("name"), Some(&Value::String("beta".into())));
+    assert_layer_ids(&other.layers, &["private_a", "private_b"]);
+}
+
+#[test]
+fn report_conflicts_single_group_unanimous() {
+    let db = new_db();
+    let stack = build_consensus_stack(&db);
+
+    for layer_id in ["team", "alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cr-3",
+            "Concept",
+            &[("name", Value::String("agreed".into()))],
+        );
+    }
+
+    let report = stack
+        .report_conflicts("cr-3", "shared", ConsensusConfig::default())
+        .unwrap();
+
+    assert!(report.quorum_met);
+    assert_eq!(report.groups.len(), 1);
+
+    let group = &report.groups[0];
+    assert!(group.is_winner);
+    assert_eq!(group.layer_count, 3);
+    assert_layer_ids(&group.layers, &["team", "alice", "bob"]);
+}
+
+#[test]
+fn report_conflicts_no_candidates() {
+    let db = new_db();
+    let stack = build_consensus_stack(&db);
+
+    let report = stack
+        .report_conflicts("cr-4", "shared", ConsensusConfig::default())
+        .unwrap();
+
+    assert!(!report.quorum_met);
+    assert_eq!(report.total_layers, 0);
+    assert!(report.groups.is_empty());
+}
+
+#[test]
+fn report_conflicts_three_way_split() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+
+    insert_node_with_properties(
+        stack.get_layer("alice").unwrap(),
+        "cr-5",
+        "Concept",
+        &[("name", Value::String("version-a".into()))],
+    );
+    insert_node_with_properties(
+        stack.get_layer("bob").unwrap(),
+        "cr-5",
+        "Concept",
+        &[("name", Value::String("version-b".into()))],
+    );
+    insert_node_with_properties(
+        stack.get_layer("carol").unwrap(),
+        "cr-5",
+        "Concept",
+        &[("name", Value::String("version-c".into()))],
+    );
+
+    let report = stack
+        .report_conflicts(
+            "cr-5",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 2,
+                min_layers: 2,
+            },
+        )
+        .unwrap();
+
+    assert!(!report.quorum_met);
+    assert_eq!(report.groups.len(), 3);
+
+    // Winner is the group with highest priority (alice, priority 10).
+    assert!(report.groups[0].is_winner);
+    assert_layer_ids(&report.groups[0].layers, &["alice"]);
+    assert!(!report.groups[1].is_winner);
+    assert!(!report.groups[2].is_winner);
+}
+
+#[test]
+fn report_conflicts_group_properties_exclude_system_fields() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+
+    insert_node_with_properties(
+        stack.get_layer("alice").unwrap(),
+        "cr-6",
+        "Concept",
+        &[
+            ("name", Value::String("same".into())),
+            ("updated_at", Value::Int64(100)),
+            ("_provenance_origin_layer", Value::String("alice".into())),
+        ],
+    );
+    insert_node_with_properties(
+        stack.get_layer("bob").unwrap(),
+        "cr-6",
+        "Concept",
+        &[
+            ("name", Value::String("same".into())),
+            ("updated_at", Value::Int64(200)),
+            ("_provenance_origin_layer", Value::String("bob".into())),
+        ],
+    );
+
+    let report = stack
+        .report_conflicts(
+            "cr-6",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 2,
+                min_layers: 2,
+            },
+        )
+        .unwrap();
+
+    assert!(report.quorum_met);
+    assert_eq!(report.groups.len(), 1);
+
+    let group = &report.groups[0];
+    assert_eq!(group.properties.get("name"), Some(&Value::String("same".into())));
+    assert!(!group.properties.contains_key("updated_at"));
+    assert!(!group.properties.contains_key("_provenance_origin_layer"));
+}
+
+#[test]
+fn report_conflicts_decision_matches_evaluate_consensus() {
+    let db = new_db();
+    let mut stack = build_consensus_stack(&db);
+    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+
+    for layer_id in ["team", "alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cr-7",
+            "Concept",
+            &[("name", Value::String("majority".into()))],
+        );
+    }
+    insert_node_with_properties(
+        stack.get_layer("carol").unwrap(),
+        "cr-7",
+        "Concept",
+        &[("name", Value::String("minority".into()))],
+    );
+
+    let decision = stack
+        .evaluate_consensus("cr-7", "shared", ConsensusConfig::default())
+        .unwrap();
+    let report = stack
+        .report_conflicts("cr-7", "shared", ConsensusConfig::default())
+        .unwrap();
+
+    assert_eq!(report.decision, decision);
+}
+
+#[test]
+fn report_conflicts_errors_for_missing_shared_layer() {
+    let db = new_db();
+    let stack = build_consensus_stack(&db);
+
+    let err = stack
+        .report_conflicts("cr-8", "missing-shared", ConsensusConfig::default())
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("layer not found in stack"), "got: {msg}");
+}
+
 // ── Promote tests ────────────────────────────────────────────────
 
 #[test]

@@ -6,8 +6,8 @@ use grafeo::{QueryResult, Value};
 use rayon::prelude::*;
 
 use elastane_core::{
-    ConflictPolicy, ConflictResolver, ConsensusCandidate, ConsensusConfig, ConsensusDecision, ImportResult, Layer,
-    LayeredEntity, LayeredQueryResult, Provenance,
+    AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
+    ConsensusDecision, ImportResult, Layer, LayeredEntity, LayeredQueryResult, Provenance,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -123,62 +123,59 @@ impl LayerStack {
         config: ConsensusConfig,
     ) -> Result<ConsensusDecision> {
         let candidates = self.scan_consensus_candidates(canonical_id, shared_layer_id)?;
+        Ok(build_decision(canonical_id, &candidates, config))
+    }
+
+    /// Produces a structured conflict report for a single `canonical_id`,
+    /// exposing every agreement group with its label, normalized properties,
+    /// and member layers.
+    ///
+    /// This method is side-effect free. The embedded
+    /// [`ConsensusDecision`] is identical to the one returned by
+    /// [`evaluate_consensus`](Self::evaluate_consensus) for the same inputs.
+    pub fn report_conflicts(
+        &self,
+        canonical_id: &str,
+        shared_layer_id: &str,
+        config: ConsensusConfig,
+    ) -> Result<ConflictReport> {
+        let candidates = self.scan_consensus_candidates(canonical_id, shared_layer_id)?;
         let total_layers = candidates.len();
+        let decision = build_decision(canonical_id, &candidates, config);
 
         if candidates.is_empty() {
-            return Ok(ConsensusDecision {
+            return Ok(ConflictReport {
                 canonical_id: canonical_id.to_owned(),
                 total_layers,
-                quorum_k: config.quorum_k,
-                min_layers: config.min_layers,
+                config,
                 quorum_met: false,
-                label: None,
-                properties: None,
-                agreeing_layers: Vec::new(),
-                dissenting_layers: Vec::new(),
+                groups: Vec::new(),
+                decision,
             });
         }
 
-        let groups = group_consensus_candidates(&candidates);
-        let winner = groups
-            .into_iter()
-            .max_by(|a, b| {
-                a.candidates
-                    .len()
-                    .cmp(&b.candidates.len())
-                    .then_with(|| b.best_priority.cmp(&a.best_priority))
-                    .then_with(|| b.best_layer_id.cmp(&a.best_layer_id))
-            })
-            .expect("candidate groups are non-empty");
+        let mut groups = group_consensus_candidates(&candidates);
+        sort_consensus_groups(&mut groups);
 
-        let quorum_met = total_layers >= config.min_layers && winner.candidates.len() >= config.quorum_k;
-        let agreeing_layers: Vec<_> = winner
-            .candidates
-            .iter()
-            .map(|candidate| candidate.layer.clone())
+        let agreement_groups: Vec<AgreementGroup> = groups
+            .into_iter()
+            .enumerate()
+            .map(|(i, group)| AgreementGroup {
+                label: group.label,
+                properties: group.properties,
+                layers: group.candidates.iter().map(|c| c.layer.clone()).collect(),
+                layer_count: group.candidates.len(),
+                is_winner: i == 0,
+            })
             .collect();
 
-        let dissenting_layers = if quorum_met {
-            let agreeing: HashSet<_> = agreeing_layers.iter().map(|layer| layer.as_str()).collect();
-            candidates
-                .iter()
-                .filter(|candidate| !agreeing.contains(candidate.layer.as_str()))
-                .map(|candidate| candidate.layer.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        Ok(ConsensusDecision {
+        Ok(ConflictReport {
             canonical_id: canonical_id.to_owned(),
             total_layers,
-            quorum_k: config.quorum_k,
-            min_layers: config.min_layers,
-            quorum_met,
-            label: Some(winner.label),
-            properties: quorum_met.then_some(winner.properties),
-            agreeing_layers,
-            dissenting_layers,
+            config,
+            quorum_met: decision.quorum_met,
+            groups: agreement_groups,
+            decision,
         })
     }
 
@@ -651,6 +648,80 @@ struct ConsensusGroup {
     candidates: Vec<ConsensusCandidate>,
     best_priority: elastane_core::Priority,
     best_layer_id: String,
+}
+
+/// Builds a [`ConsensusDecision`] from scanned candidates and a config.
+///
+/// Used by both `evaluate_consensus` and `report_conflicts` to guarantee
+/// identical decision logic.
+fn build_decision(
+    canonical_id: &str,
+    candidates: &[ConsensusCandidate],
+    config: ConsensusConfig,
+) -> ConsensusDecision {
+    let total_layers = candidates.len();
+
+    if candidates.is_empty() {
+        return ConsensusDecision {
+            canonical_id: canonical_id.to_owned(),
+            total_layers,
+            quorum_k: config.quorum_k,
+            min_layers: config.min_layers,
+            quorum_met: false,
+            label: None,
+            properties: None,
+            agreeing_layers: Vec::new(),
+            dissenting_layers: Vec::new(),
+        };
+    }
+
+    let mut groups = group_consensus_candidates(candidates);
+    sort_consensus_groups(&mut groups);
+    let winner = groups.into_iter().next().expect("candidate groups are non-empty");
+
+    let quorum_met = total_layers >= config.min_layers && winner.candidates.len() >= config.quorum_k;
+    let agreeing_layers: Vec<_> = winner
+        .candidates
+        .iter()
+        .map(|candidate| candidate.layer.clone())
+        .collect();
+
+    let dissenting_layers = if quorum_met {
+        let agreeing: HashSet<_> = agreeing_layers.iter().map(|layer| layer.as_str()).collect();
+        candidates
+            .iter()
+            .filter(|candidate| !agreeing.contains(candidate.layer.as_str()))
+            .map(|candidate| candidate.layer.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    ConsensusDecision {
+        canonical_id: canonical_id.to_owned(),
+        total_layers,
+        quorum_k: config.quorum_k,
+        min_layers: config.min_layers,
+        quorum_met,
+        label: Some(winner.label),
+        properties: quorum_met.then_some(winner.properties),
+        agreeing_layers,
+        dissenting_layers,
+    }
+}
+
+/// Sorts consensus groups in deterministic winner order: largest group first,
+/// then highest priority (lowest numeric value), then lexicographically
+/// smallest layer ID.
+fn sort_consensus_groups(groups: &mut [ConsensusGroup]) {
+    groups.sort_by(|a, b| {
+        a.candidates
+            .len()
+            .cmp(&b.candidates.len())
+            .reverse()
+            .then_with(|| a.best_priority.cmp(&b.best_priority))
+            .then_with(|| a.best_layer_id.cmp(&b.best_layer_id))
+    });
 }
 
 fn group_consensus_candidates(candidates: &[ConsensusCandidate]) -> Vec<ConsensusGroup> {
