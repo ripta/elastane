@@ -217,6 +217,25 @@ pub struct LayeredEntity {
     pub row: Vec<Value>,
 }
 
+/// A single layer-local candidate for consensus evaluation.
+///
+/// Produced by scanning user layers for one `canonical_id`. The properties
+/// match the exported node properties for that layer and therefore exclude the
+/// top-level `canonical_id` field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConsensusCandidate {
+    /// The layer the candidate was found in.
+    pub layer: LayerId,
+    /// The priority of the source layer.
+    pub priority: Priority,
+    /// The canonical ID shared by all candidates in the scan.
+    pub canonical_id: String,
+    /// The node label in the source layer.
+    pub label: String,
+    /// Node properties exported from the source layer.
+    pub properties: HashMap<String, Value>,
+}
+
 /// The result of a federated query across multiple layers.
 #[derive(Debug, Clone)]
 pub struct LayeredQueryResult {
@@ -234,12 +253,10 @@ mod tests {
     fn layer_id_rejects_empty() {
         let result = LayerId::new("");
         assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("must not be empty")
-        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("must not be empty"));
     }
 
     #[test]

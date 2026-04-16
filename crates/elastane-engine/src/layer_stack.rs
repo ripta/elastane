@@ -6,8 +6,8 @@ use grafeo::{QueryResult, Value};
 use rayon::prelude::*;
 
 use elastane_core::{
-    ConflictPolicy, ConflictResolver, ImportResult, Layer, LayeredEntity, LayeredQueryResult,
-    Provenance,
+    ConflictPolicy, ConflictResolver, ConsensusCandidate, ImportResult, Layer, LayeredEntity,
+    LayeredQueryResult, Provenance,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -68,6 +68,46 @@ impl LayerStack {
     /// Returns a reference to the layer with the given ID, if present.
     pub fn get_layer(&self, id: &str) -> Option<&dyn Layer> {
         self.layers.get(id).map(|b| b.as_ref())
+    }
+
+    /// Scans all non-shared layers for a single `canonical_id`.
+    ///
+    /// The layer identified by `shared_layer_id` is excluded even if it
+    /// contains the same node. Returned candidates are ordered by layer
+    /// priority (lower value first). Retired and missing nodes are skipped.
+    pub fn scan_consensus_candidates(
+        &self,
+        canonical_id: &str,
+        shared_layer_id: &str,
+    ) -> Result<Vec<ConsensusCandidate>> {
+        if !self.layers.contains_key(shared_layer_id) {
+            return Err(Error::LayerNotFound {
+                id: shared_layer_id.to_owned(),
+            });
+        }
+
+        let mut candidates = Vec::new();
+
+        for layer in self.layers_by_priority() {
+            if layer.id().as_str() == shared_layer_id {
+                continue;
+            }
+
+            let Some(_) = layer.node_by_canonical_id(canonical_id)? else {
+                continue;
+            };
+            let subgraph = layer.export_subgraph(canonical_id)?;
+
+            candidates.push(ConsensusCandidate {
+                layer: layer.id().clone(),
+                priority: layer.priority(),
+                canonical_id: subgraph.canonical_id,
+                label: subgraph.label,
+                properties: subgraph.properties,
+            });
+        }
+
+        Ok(candidates)
     }
 
     /// Promotes a node from a higher-priority-number (lower-priority) layer to
@@ -257,11 +297,7 @@ impl LayerStack {
     /// `Custom`: for each canonical_id group, call the user resolver to pick
     /// the winner. Single-entity groups are passed through without calling
     /// the resolver.
-    fn query_custom(
-        &self,
-        gql: &str,
-        resolver: ConflictResolver,
-    ) -> Result<LayeredQueryResult> {
+    fn query_custom(&self, gql: &str, resolver: ConflictResolver) -> Result<LayeredQueryResult> {
         let (columns, groups, no_cid) = self.collect_grouped(gql)?;
 
         let mut entities: Vec<LayeredEntity> = Vec::new();
@@ -358,16 +394,18 @@ impl LayerStack {
         actor: &str,
         direction: TransferDirection,
     ) -> Result<ImportResult> {
-        let source = self.layers.get(source_layer_id).ok_or_else(|| {
-            Error::LayerNotFound {
+        let source = self
+            .layers
+            .get(source_layer_id)
+            .ok_or_else(|| Error::LayerNotFound {
                 id: source_layer_id.to_owned(),
-            }
-        })?;
-        let target = self.layers.get(target_layer_id).ok_or_else(|| {
-            Error::LayerNotFound {
+            })?;
+        let target = self
+            .layers
+            .get(target_layer_id)
+            .ok_or_else(|| Error::LayerNotFound {
                 id: target_layer_id.to_owned(),
-            }
-        })?;
+            })?;
 
         let src_pri = source.priority().value();
         let tgt_pri = target.priority().value();
@@ -393,14 +431,12 @@ impl LayerStack {
             }
         }
 
-        let subgraph = source.export_subgraph(canonical_id).map_err(|e| {
-            match e {
-                elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
-                    canonical_id: canonical_id.to_owned(),
-                    layer_id: source_layer_id.to_owned(),
-                },
-                other => Error::Core(other),
-            }
+        let subgraph = source.export_subgraph(canonical_id).map_err(|e| match e {
+            elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: source_layer_id.to_owned(),
+            },
+            other => Error::Core(other),
         })?;
 
         let now_millis = SystemTime::now()
@@ -408,11 +444,7 @@ impl LayerStack {
             .expect("system clock before UNIX epoch")
             .as_millis() as i64;
 
-        let mut provenance = Provenance::new(
-            source.id().clone(),
-            actor,
-            now_millis,
-        );
+        let mut provenance = Provenance::new(source.id().clone(), actor, now_millis);
         provenance.transferred_at = Some(now_millis);
 
         match direction {
