@@ -306,6 +306,24 @@ impl Layer for NamedGraphLayer {
         if let Some(at) = provenance.transferred_at {
             props.insert("_provenance_transferred_at".to_owned(), Value::Int64(at));
         }
+        if !provenance.agreeing_layers.is_empty() {
+            let val = provenance
+                .agreeing_layers
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            props.insert("_provenance_agreeing_layers".to_owned(), Value::String(val.into()));
+        }
+        if !provenance.dissenting_layers.is_empty() {
+            let val = provenance
+                .dissenting_layers
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            props.insert("_provenance_dissenting_layers".to_owned(), Value::String(val.into()));
+        }
 
         self.insert_node(&subgraph.label, props)?;
 

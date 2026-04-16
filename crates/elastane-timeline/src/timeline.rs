@@ -122,7 +122,9 @@ impl Timeline {
 
         // For Promote/Demote, store the source and target layer IDs.
         match &action {
-            ChangeAction::Promote { from, to } | ChangeAction::Demote { from, to } => {
+            ChangeAction::Promote { from, to }
+            | ChangeAction::Demote { from, to }
+            | ChangeAction::ConsensusPromote { from, to } => {
                 add_param(
                     &mut prop_parts,
                     &mut params,
@@ -307,6 +309,11 @@ fn parse_change_action(action: &str, from_layer: Option<&str>, to_layer: Option<
             let from = LayerId::new(from_layer.unwrap_or_default())?;
             let to = LayerId::new(to_layer.unwrap_or_default())?;
             Ok(ChangeAction::Demote { from, to })
+        }
+        "ConsensusPromote" => {
+            let from = LayerId::new(from_layer.unwrap_or_default())?;
+            let to = LayerId::new(to_layer.unwrap_or_default())?;
+            Ok(ChangeAction::ConsensusPromote { from, to })
         }
         _ => Err(Error::InvalidAction(action.to_string())),
     }
@@ -584,6 +591,78 @@ mod tests {
         assert_eq!(row[0], Value::String("Demote".into()));
         assert_eq!(row[1], Value::String("shared".into()));
         assert_eq!(row[2], Value::String("draft".into()));
+    }
+
+    #[test]
+    fn record_consensus_promote_includes_layer_ids() {
+        let db = new_cdc_db();
+        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+
+        let entry = tl
+            .record(
+                "system",
+                &test_layer_id("shared"),
+                ChangeAction::ConsensusPromote {
+                    from: test_layer_id("alice"),
+                    to: test_layer_id("shared"),
+                },
+                EntityKind::Node,
+                "node-cp",
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            entry.action,
+            ChangeAction::ConsensusPromote { ref from, ref to }
+            if from.as_str() == "alice" && to.as_str() == "shared"
+        ));
+
+        // Verify stored properties.
+        let session = db.session();
+        session.use_graph(CHANGELOG_GRAPH);
+        let result = session
+            .execute(
+                "MATCH (n:ChangelogEntry {canonical_id: 'changelog-1'}) \
+                 RETURN n.action, n.action_from_layer, n.action_to_layer",
+            )
+            .unwrap();
+
+        let row = result.rows().first().expect("should find the entry");
+        assert_eq!(row[0], Value::String("ConsensusPromote".into()));
+        assert_eq!(row[1], Value::String("alice".into()));
+        assert_eq!(row[2], Value::String("shared".into()));
+    }
+
+    #[test]
+    fn record_consensus_promote_roundtrips_through_query() {
+        let db = new_cdc_db();
+        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+
+        tl.record(
+            "system",
+            &test_layer_id("shared"),
+            ChangeAction::ConsensusPromote {
+                from: test_layer_id("team"),
+                to: test_layer_id("shared"),
+            },
+            EntityKind::Node,
+            "node-rt",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let entries = tl.query_entity("node-rt").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].action,
+            ChangeAction::ConsensusPromote {
+                from: test_layer_id("team"),
+                to: test_layer_id("shared"),
+            }
+        );
     }
 
     #[test]

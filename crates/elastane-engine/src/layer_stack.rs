@@ -152,7 +152,11 @@ impl LayerStack {
             .expect("candidate groups are non-empty");
 
         let quorum_met = total_layers >= config.min_layers && winner.candidates.len() >= config.quorum_k;
-        let agreeing_layers: Vec<_> = winner.candidates.iter().map(|candidate| candidate.layer.clone()).collect();
+        let agreeing_layers: Vec<_> = winner
+            .candidates
+            .iter()
+            .map(|candidate| candidate.layer.clone())
+            .collect();
 
         let dissenting_layers = if quorum_met {
             let agreeing: HashSet<_> = agreeing_layers.iter().map(|layer| layer.as_str()).collect();
@@ -220,6 +224,92 @@ impl LayerStack {
             actor,
             TransferDirection::Demote,
         )
+    }
+
+    /// Evaluates consensus for a `canonical_id` and, if quorum is met,
+    /// promotes the winning version from the highest-priority agreeing layer
+    /// to the shared layer.
+    ///
+    /// Returns `Ok(None)` when quorum is not met (no promotion performed).
+    /// Returns `Ok(Some((decision, result)))` on successful promotion.
+    ///
+    /// The promoted node's provenance includes `_provenance_agreeing_layers`
+    /// and `_provenance_dissenting_layers` for auditability.
+    pub fn promote_by_consensus(
+        &self,
+        canonical_id: &str,
+        shared_layer_id: &str,
+        config: ConsensusConfig,
+        actor: &str,
+    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        let decision = self.evaluate_consensus(canonical_id, shared_layer_id, config)?;
+        if !decision.quorum_met {
+            return Ok(None);
+        }
+
+        let source_layer_id = decision
+            .agreeing_layers
+            .first()
+            .expect("quorum_met requires at least one agreeing layer");
+
+        let source = self
+            .layers
+            .get(source_layer_id.as_str())
+            .ok_or_else(|| Error::LayerNotFound {
+                id: source_layer_id.as_str().to_owned(),
+            })?;
+        let target = self.layers.get(shared_layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: shared_layer_id.to_owned(),
+        })?;
+
+        let subgraph = source.export_subgraph(canonical_id).map_err(|e| match e {
+            elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: source_layer_id.as_str().to_owned(),
+            },
+            other => Error::Core(other),
+        })?;
+
+        let now_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+
+        let mut provenance = Provenance::new(source.id().clone(), actor, now_millis);
+        provenance.promoted_from = Some(source.id().clone());
+        provenance.promoted_by = Some(actor.to_owned());
+        provenance.transferred_at = Some(now_millis);
+        provenance.agreeing_layers = decision.agreeing_layers.clone();
+        provenance.dissenting_layers = decision.dissenting_layers.clone();
+
+        let result = target.import_subgraph(&subgraph, &provenance)?;
+
+        if let Some(ref timeline) = self.timeline {
+            let before = serde_json::to_value(&subgraph.properties).ok();
+            let after = target
+                .export_subgraph(canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+
+            let action = ChangeAction::ConsensusPromote {
+                from: source.id().clone(),
+                to: target.id().clone(),
+            };
+
+            if let Err(e) = timeline.record(
+                actor,
+                target.id(),
+                action,
+                EntityKind::Node,
+                canonical_id,
+                before,
+                after,
+            ) {
+                eprintln!("warning: failed to record changelog entry: {e}");
+            }
+        }
+
+        Ok(Some((decision, result)))
     }
 
     /// Fans out a GQL query to all layers and returns results merged according
@@ -574,7 +664,8 @@ fn group_consensus_candidates(candidates: &[ConsensusCandidate]) -> Vec<Consensu
             .find(|group: &&mut ConsensusGroup| group.label == candidate.label && group.normalized == normalized)
         {
             if candidate.priority < group.best_priority
-                || (candidate.priority == group.best_priority && candidate.layer.as_str() < group.best_layer_id.as_str())
+                || (candidate.priority == group.best_priority
+                    && candidate.layer.as_str() < group.best_layer_id.as_str())
             {
                 group.best_priority = candidate.priority;
                 group.best_layer_id = candidate.layer.as_str().to_owned();
@@ -696,10 +787,7 @@ mod tests {
         properties.insert("created_at".to_owned(), Value::Int64(7));
         properties.insert("retired_at".to_owned(), Value::Int64(9));
         properties.insert("canonical_id".to_owned(), Value::String("person-1".into()));
-        properties.insert(
-            "_provenance_origin_layer".to_owned(),
-            Value::String("alice".into()),
-        );
+        properties.insert("_provenance_origin_layer".to_owned(), Value::String("alice".into()));
 
         let normalized = consensus_properties("Person", &properties);
 

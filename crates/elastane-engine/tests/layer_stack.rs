@@ -189,11 +189,7 @@ fn evaluate_consensus_returns_quorum_match_for_three_agreeing_layers() {
     assert_eq!(decision.total_layers, 3);
     assert_eq!(decision.label.as_deref(), Some("Concept"));
     assert_eq!(
-        decision
-            .properties
-            .as_ref()
-            .unwrap()
-            .get("confidence"),
+        decision.properties.as_ref().unwrap().get("confidence"),
         Some(&Value::Int64(9))
     );
     assert_layer_ids(&decision.agreeing_layers, &["team", "alice", "bob"]);
@@ -213,24 +209,9 @@ fn evaluate_consensus_requires_winning_group_to_meet_quorum_k() {
     let alice = stack.get_layer("alice").unwrap();
     let bob = stack.get_layer("bob").unwrap();
 
-    insert_node_with_properties(
-        team,
-        "cons-q2",
-        "Concept",
-        &[("name", Value::String("winner".into()))],
-    );
-    insert_node_with_properties(
-        alice,
-        "cons-q2",
-        "Concept",
-        &[("name", Value::String("winner".into()))],
-    );
-    insert_node_with_properties(
-        bob,
-        "cons-q2",
-        "Concept",
-        &[("name", Value::String("dissent".into()))],
-    );
+    insert_node_with_properties(team, "cons-q2", "Concept", &[("name", Value::String("winner".into()))]);
+    insert_node_with_properties(alice, "cons-q2", "Concept", &[("name", Value::String("winner".into()))]);
+    insert_node_with_properties(bob, "cons-q2", "Concept", &[("name", Value::String("dissent".into()))]);
 
     let decision = stack
         .evaluate_consensus(
@@ -260,12 +241,7 @@ fn evaluate_consensus_requires_minimum_total_layers() {
 
     for layer_id in ["alice", "bob"] {
         let layer = stack.get_layer(layer_id).unwrap();
-        insert_node_with_properties(
-            layer,
-            "cons-q3",
-            "Concept",
-            &[("name", Value::String("agreed".into()))],
-        );
+        insert_node_with_properties(layer, "cons-q3", "Concept", &[("name", Value::String("agreed".into()))]);
     }
 
     let decision = stack
@@ -446,10 +422,7 @@ fn evaluate_consensus_breaks_ties_by_highest_priority_group() {
 
     assert!(!decision.quorum_met);
     assert_layer_ids(&decision.agreeing_layers, &["team_a", "team_b"]);
-    assert_eq!(
-        decision.label.as_deref(),
-        Some("Concept")
-    );
+    assert_eq!(decision.label.as_deref(), Some("Concept"));
 }
 
 #[test]
@@ -459,6 +432,229 @@ fn evaluate_consensus_errors_for_missing_shared_layer() {
 
     let err = stack
         .evaluate_consensus("cons-q8", "missing-shared", ConsensusConfig::default())
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("layer not found in stack"), "got: {msg}");
+}
+
+// ── Consensus promotion tests ────────────────────────────────────
+
+/// Builds a stack with shared (0) and three user layers for consensus tests.
+fn build_consensus_stack(db: &Arc<GrafeoDB>) -> LayerStack {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(db, "shared", 0)));
+    stack.add_layer(Box::new(layer(db, "team", 5)));
+    stack.add_layer(Box::new(layer(db, "alice", 10)));
+    stack.add_layer(Box::new(layer(db, "bob", 20)));
+    stack
+}
+
+#[test]
+fn promote_by_consensus_succeeds_when_quorum_met() {
+    let db = new_db();
+    let stack = build_consensus_stack(&db);
+
+    for layer_id in ["team", "alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cp-1",
+            "Concept",
+            &[
+                ("name", Value::String("agreed".into())),
+                ("confidence", Value::Int64(9)),
+            ],
+        );
+    }
+
+    let result = stack
+        .promote_by_consensus("cp-1", "shared", ConsensusConfig::default(), "system")
+        .unwrap();
+
+    let (decision, import) = result.expect("quorum should be met");
+    assert!(decision.quorum_met);
+    assert_eq!(import.canonical_id, "cp-1");
+
+    // Node exists in shared layer.
+    let shared = stack.get_layer("shared").unwrap();
+    let sg = shared.export_subgraph("cp-1").unwrap();
+    assert_eq!(sg.label, "Concept");
+
+    // Provenance fields are correct.
+    assert_eq!(
+        sg.properties.get("_provenance_promoted_from"),
+        Some(&Value::String("team".into()))
+    );
+    assert_eq!(
+        sg.properties.get("_provenance_promoted_by"),
+        Some(&Value::String("system".into()))
+    );
+    assert_eq!(
+        sg.properties.get("_provenance_agreeing_layers"),
+        Some(&Value::String("team,alice,bob".into()))
+    );
+    assert!(
+        sg.properties.get("_provenance_dissenting_layers").is_none(),
+        "no dissenters expected"
+    );
+}
+
+#[test]
+fn promote_by_consensus_returns_none_when_quorum_not_met() {
+    let db = new_db();
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+
+    insert_named_node(stack.get_layer("alice").unwrap(), "cp-2", "Concept", "v1");
+
+    let result = stack
+        .promote_by_consensus(
+            "cp-2",
+            "shared",
+            ConsensusConfig {
+                quorum_k: 2,
+                min_layers: 2,
+            },
+            "system",
+        )
+        .unwrap();
+
+    assert!(result.is_none());
+
+    // Node should NOT exist in shared layer.
+    let shared = stack.get_layer("shared").unwrap();
+    assert!(shared.node_by_canonical_id("cp-2").unwrap().is_none());
+}
+
+#[test]
+fn promote_by_consensus_records_dissenting_layers() {
+    let db = new_db();
+    let mut stack = build_consensus_stack(&db);
+    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+
+    for layer_id in ["team", "alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "cp-3",
+            "Concept",
+            &[("name", Value::String("majority".into()))],
+        );
+    }
+    insert_node_with_properties(
+        stack.get_layer("carol").unwrap(),
+        "cp-3",
+        "Concept",
+        &[("name", Value::String("minority".into()))],
+    );
+
+    let (decision, _) = stack
+        .promote_by_consensus("cp-3", "shared", ConsensusConfig::default(), "system")
+        .unwrap()
+        .expect("quorum should be met");
+
+    assert_layer_ids(&decision.dissenting_layers, &["carol"]);
+    assert_layer_ids(&decision.agreeing_layers, &["team", "alice", "bob"]);
+
+    // Verify provenance on the shared node.
+    let shared = stack.get_layer("shared").unwrap();
+    let sg = shared.export_subgraph("cp-3").unwrap();
+    assert_eq!(
+        sg.properties.get("_provenance_agreeing_layers"),
+        Some(&Value::String("team,alice,bob".into()))
+    );
+    assert_eq!(
+        sg.properties.get("_provenance_dissenting_layers"),
+        Some(&Value::String("carol".into()))
+    );
+}
+
+#[test]
+fn promote_by_consensus_source_nodes_remain() {
+    let db = new_db();
+    let stack = build_consensus_stack(&db);
+
+    for layer_id in ["team", "alice", "bob"] {
+        insert_named_node(stack.get_layer(layer_id).unwrap(), "cp-4", "Concept", "same");
+    }
+
+    stack
+        .promote_by_consensus("cp-4", "shared", ConsensusConfig::default(), "system")
+        .unwrap()
+        .expect("quorum should be met");
+
+    // All source nodes still exist (copy semantics).
+    for layer_id in ["team", "alice", "bob"] {
+        let layer = stack.get_layer(layer_id).unwrap();
+        assert!(
+            layer.node_by_canonical_id("cp-4").unwrap().is_some(),
+            "node should still exist in {layer_id}"
+        );
+    }
+}
+
+#[test]
+fn promote_by_consensus_records_timeline_entry() {
+    let db = new_cdc_db();
+    let timeline = Arc::new(Timeline::new(Arc::clone(&db)).unwrap());
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(&db, "shared", 0)));
+    stack.add_layer(Box::new(layer(&db, "team", 5)));
+    stack.add_layer(Box::new(layer(&db, "alice", 10)));
+    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.set_timeline(Arc::clone(&timeline));
+
+    for layer_id in ["team", "alice", "bob"] {
+        insert_named_node(stack.get_layer(layer_id).unwrap(), "cp-5", "Concept", "agreed");
+    }
+
+    stack
+        .promote_by_consensus("cp-5", "shared", ConsensusConfig::default(), "system")
+        .unwrap()
+        .expect("quorum should be met");
+
+    let entries = timeline.query_entity("cp-5").unwrap();
+    assert_eq!(entries.len(), 1);
+
+    let entry = &entries[0];
+    assert_eq!(entry.actor, "system");
+    assert_eq!(entry.entity_id, "cp-5");
+    assert_eq!(entry.entity_kind, EntityKind::Node);
+    assert_eq!(
+        entry.action,
+        ChangeAction::ConsensusPromote {
+            from: LayerId::new("team").unwrap(),
+            to: LayerId::new("shared").unwrap(),
+        }
+    );
+    assert!(entry.before.is_some());
+    assert!(entry.after.is_some());
+}
+
+#[test]
+fn promote_by_consensus_without_timeline() {
+    let db = new_db();
+    let stack = build_consensus_stack(&db);
+
+    for layer_id in ["team", "alice", "bob"] {
+        insert_named_node(stack.get_layer(layer_id).unwrap(), "cp-6", "Concept", "agreed");
+    }
+
+    let (_, import) = stack
+        .promote_by_consensus("cp-6", "shared", ConsensusConfig::default(), "system")
+        .unwrap()
+        .expect("quorum should be met");
+
+    assert_eq!(import.canonical_id, "cp-6");
+}
+
+#[test]
+fn promote_by_consensus_errors_for_missing_shared_layer() {
+    let db = new_db();
+    let stack = build_consensus_stack(&db);
+
+    let err = stack
+        .promote_by_consensus("cp-7", "missing-shared", ConsensusConfig::default(), "system")
         .unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("layer not found in stack"), "got: {msg}");

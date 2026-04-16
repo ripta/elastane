@@ -19,6 +19,8 @@ pub enum ChangeAction {
     Promote { from: LayerId, to: LayerId },
     /// An entity was demoted from one layer to another.
     Demote { from: LayerId, to: LayerId },
+    /// An entity was promoted by automated consensus.
+    ConsensusPromote { from: LayerId, to: LayerId },
 }
 
 impl fmt::Display for ChangeAction {
@@ -29,6 +31,7 @@ impl fmt::Display for ChangeAction {
             Self::Delete => write!(f, "Delete"),
             Self::Promote { .. } => write!(f, "Promote"),
             Self::Demote { .. } => write!(f, "Demote"),
+            Self::ConsensusPromote { .. } => write!(f, "ConsensusPromote"),
         }
     }
 }
@@ -117,6 +120,14 @@ mod tests {
             .to_string(),
             "Demote"
         );
+        assert_eq!(
+            ChangeAction::ConsensusPromote {
+                from: test_layer_id("alice"),
+                to: test_layer_id("shared"),
+            }
+            .to_string(),
+            "ConsensusPromote"
+        );
     }
 
     #[test]
@@ -160,6 +171,20 @@ mod tests {
             assert_eq!(to.as_str(), "shared");
         } else {
             panic!("expected Promote variant");
+        }
+    }
+
+    #[test]
+    fn consensus_promote_action_carries_layer_ids() {
+        let action = ChangeAction::ConsensusPromote {
+            from: test_layer_id("alice"),
+            to: test_layer_id("shared"),
+        };
+        if let ChangeAction::ConsensusPromote { from, to } = &action {
+            assert_eq!(from.as_str(), "alice");
+            assert_eq!(to.as_str(), "shared");
+        } else {
+            panic!("expected ConsensusPromote variant");
         }
     }
 

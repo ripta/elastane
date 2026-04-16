@@ -88,6 +88,10 @@ pub struct Provenance {
     pub demoted_by: Option<String>,
     /// When the transfer (promotion or demotion) occurred.
     pub transferred_at: Option<i64>,
+    /// Layers that agreed during consensus-driven promotion.
+    pub agreeing_layers: Vec<LayerId>,
+    /// Layers that dissented during consensus-driven promotion.
+    pub dissenting_layers: Vec<LayerId>,
 }
 
 impl Provenance {
@@ -102,6 +106,8 @@ impl Provenance {
             demoted_from: None,
             demoted_by: None,
             transferred_at: None,
+            agreeing_layers: Vec::new(),
+            dissenting_layers: Vec::new(),
         }
     }
 }
@@ -343,5 +349,7 @@ mod tests {
         assert!(prov.demoted_from.is_none());
         assert!(prov.demoted_by.is_none());
         assert!(prov.transferred_at.is_none());
+        assert!(prov.agreeing_layers.is_empty());
+        assert!(prov.dissenting_layers.is_empty());
     }
 }
