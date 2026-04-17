@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use grafeo::{GrafeoDB, Value};
+use grafeo::{Config, GrafeoDB, Value};
 
 use elastane_core::LayerId;
 
@@ -26,16 +27,48 @@ pub struct Timeline {
 }
 
 impl Timeline {
+    /// Opens (or creates) a timeline database at the given path.
+    ///
+    /// The path should point to a dedicated timeline file (e.g.,
+    /// `{base_dir}/_timeline.db`), separate from any layer database.
+    pub fn open(db_path: &Path) -> Result<Self> {
+        let db = Arc::new(GrafeoDB::open(db_path)?);
+        Ok(Self {
+            db,
+            next_id: AtomicU64::new(1),
+            epoch_map: Mutex::new(EpochTimestampMap::new()),
+        })
+    }
+
+    /// Creates a timeline backed by an in-memory database (for tests).
+    ///
+    /// The database is created with CDC enabled so that epoch tracking
+    /// works correctly in test scenarios.
+    pub fn in_memory() -> Result<Self> {
+        let db = Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc())?);
+        Ok(Self {
+            db,
+            next_id: AtomicU64::new(1),
+            epoch_map: Mutex::new(EpochTimestampMap::new()),
+        })
+    }
+
     /// Creates a new timeline backed by a dedicated database.
     ///
     /// The database should be a dedicated timeline instance (e.g., `_timeline.db`),
     /// not shared with any layer database.
+    #[deprecated(note = "use Timeline::open() or Timeline::in_memory()")]
     pub fn new(db: Arc<GrafeoDB>) -> Result<Self> {
         Ok(Self {
             db,
             next_id: AtomicU64::new(1),
             epoch_map: Mutex::new(EpochTimestampMap::new()),
         })
+    }
+
+    /// Returns a reference to the timeline's database.
+    pub fn db(&self) -> &GrafeoDB {
+        &self.db
     }
 
     /// Returns a reference to the epoch-to-timestamp map.
@@ -381,11 +414,6 @@ fn entry_from_row(row: &[Value]) -> Result<ChangelogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use grafeo::Config;
-
-    fn new_cdc_db() -> Arc<GrafeoDB> {
-        Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap())
-    }
 
     fn test_layer_id(name: &str) -> LayerId {
         LayerId::new(name).unwrap()
@@ -393,8 +421,7 @@ mod tests {
 
     #[test]
     fn record_assigns_monotonic_ids() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(db).unwrap();
+        let tl = Timeline::in_memory().unwrap();
         let layer = test_layer_id("scratch");
 
         let e1 = tl
@@ -427,8 +454,7 @@ mod tests {
 
     #[test]
     fn record_stores_entry_in_database() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+        let tl = Timeline::in_memory().unwrap();
         let layer = test_layer_id("scratch");
 
         tl.record(
@@ -443,7 +469,7 @@ mod tests {
         .unwrap();
 
         // Query the timeline database directly.
-        let session = db.session();
+        let session = tl.db().session();
 
         let result = session
             .execute("MATCH (n:ChangelogEntry) RETURN n.canonical_id")
@@ -464,8 +490,7 @@ mod tests {
 
     #[test]
     fn record_preserves_all_fields() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+        let tl = Timeline::in_memory().unwrap();
         let layer = test_layer_id("shared");
 
         let entry = tl
@@ -490,7 +515,7 @@ mod tests {
         assert_eq!(entry.after, Some(serde_json::json!({"weight": 2})));
 
         // Verify persisted properties in the graph.
-        let session = db.session();
+        let session = tl.db().session();
 
         let result = session
             .execute(
@@ -512,8 +537,7 @@ mod tests {
 
     #[test]
     fn record_promote_includes_layer_ids() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+        let tl = Timeline::in_memory().unwrap();
 
         let entry = tl
             .record(
@@ -537,7 +561,7 @@ mod tests {
         ));
 
         // Verify stored properties.
-        let session = db.session();
+        let session = tl.db().session();
 
         let result = session
             .execute(
@@ -554,8 +578,7 @@ mod tests {
 
     #[test]
     fn record_demote_includes_layer_ids() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+        let tl = Timeline::in_memory().unwrap();
 
         let entry = tl
             .record(
@@ -578,7 +601,7 @@ mod tests {
             if from.as_str() == "shared" && to.as_str() == "draft"
         ));
 
-        let session = db.session();
+        let session = tl.db().session();
 
         let result = session
             .execute(
@@ -595,8 +618,7 @@ mod tests {
 
     #[test]
     fn record_consensus_promote_includes_layer_ids() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+        let tl = Timeline::in_memory().unwrap();
 
         let entry = tl
             .record(
@@ -620,7 +642,7 @@ mod tests {
         ));
 
         // Verify stored properties.
-        let session = db.session();
+        let session = tl.db().session();
 
         let result = session
             .execute(
@@ -637,8 +659,7 @@ mod tests {
 
     #[test]
     fn record_consensus_promote_roundtrips_through_query() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+        let tl = Timeline::in_memory().unwrap();
 
         tl.record(
             "system",
@@ -667,8 +688,7 @@ mod tests {
 
     #[test]
     fn record_without_snapshots() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+        let tl = Timeline::in_memory().unwrap();
         let layer = test_layer_id("scratch");
 
         let entry = tl
@@ -687,7 +707,7 @@ mod tests {
         assert!(entry.after.is_none());
 
         // Verify that before_json and after_json are not set in the graph.
-        let session = db.session();
+        let session = tl.db().session();
 
         let result = session
             .execute(
@@ -707,8 +727,7 @@ mod tests {
 
     #[test]
     fn record_updates_epoch_map() {
-        let db = new_cdc_db();
-        let tl = Timeline::new(Arc::clone(&db)).unwrap();
+        let tl = Timeline::in_memory().unwrap();
         let layer = test_layer_id("scratch");
 
         // Epoch map starts empty.
