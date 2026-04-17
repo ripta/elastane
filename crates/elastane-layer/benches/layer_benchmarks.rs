@@ -4,18 +4,14 @@ use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use grafeo::GrafeoDB;
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_layer::NamedGraphLayer;
+use elastane_layer::SeparateDbLayer;
 
-fn new_db() -> Arc<GrafeoDB> {
-    Arc::new(GrafeoDB::new_in_memory())
-}
-
-fn layer(db: &Arc<GrafeoDB>, name: &str, priority: i32) -> NamedGraphLayer {
+fn layer(name: &str, priority: i32) -> SeparateDbLayer {
     let id = LayerId::new(name).unwrap();
-    NamedGraphLayer::new(Arc::clone(db), id, Priority::new(priority)).unwrap()
+    SeparateDbLayer::new_in_memory(id, Priority::new(priority))
 }
 
-fn seed_layer(layer: &NamedGraphLayer, count: usize) {
+fn seed_layer(layer: &SeparateDbLayer, count: usize) {
     for i in 0..count {
         layer
             .insert(&format!(
@@ -28,7 +24,7 @@ fn seed_layer(layer: &NamedGraphLayer, count: usize) {
 // ── Session creation throughput ─────────────────────────────────
 
 fn bench_session_creation(c: &mut Criterion) {
-    let db = new_db();
+    let db = Arc::new(GrafeoDB::new_in_memory());
 
     c.bench_function("session_creation", |b| {
         b.iter(|| {
@@ -41,8 +37,7 @@ fn bench_session_creation(c: &mut Criterion) {
 // ── Single-layer read query throughput ──────────────────────────
 
 fn bench_single_layer_read(c: &mut Criterion) {
-    let db = new_db();
-    let l = layer(&db, "read_bench", 0);
+    let l = layer("read_bench", 0);
     seed_layer(&l, 100);
 
     let mut group = c.benchmark_group("single_layer_read");
@@ -69,10 +64,9 @@ fn bench_single_layer_read(c: &mut Criterion) {
 // ── Multi-layer concurrent read throughput ──────────────────────
 
 fn bench_multi_layer_concurrent_read(c: &mut Criterion) {
-    let db = new_db();
-    let layers: Vec<Arc<NamedGraphLayer>> = (0..4)
+    let layers: Vec<Arc<SeparateDbLayer>> = (0..4)
         .map(|i| {
-            let l = layer(&db, &format!("concurrent_{i}"), i);
+            let l = layer(&format!("concurrent_{i}"), i);
             seed_layer(&l, 100);
             Arc::new(l)
         })

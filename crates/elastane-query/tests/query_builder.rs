@@ -1,16 +1,14 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use grafeo::{GrafeoDB, Value};
+use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_layer::NamedGraphLayer;
+use elastane_layer::SeparateDbLayer;
 use elastane_query::{Expr, Query};
 
-fn new_layer(name: &str) -> NamedGraphLayer {
-    let db = Arc::new(GrafeoDB::new_in_memory());
+fn new_layer(name: &str) -> SeparateDbLayer {
     let id = LayerId::new(name).unwrap();
-    NamedGraphLayer::new(db, id, Priority::new(0)).unwrap()
+    SeparateDbLayer::new_in_memory(id, Priority::new(0))
 }
 
 fn insert_concept(layer: &dyn Layer, cid: &str, name: &str) {

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grafeo::{GrafeoDB, QueryResult, Value};
+use grafeo::{Config, GrafeoDB, QueryResult, Value};
 
 use elastane_core::{ImportResult, Layer, LayerId, Priority, Provenance, Subgraph, SubgraphEdge};
 
@@ -39,6 +39,17 @@ impl SeparateDbLayer {
     pub fn new_in_memory(id: LayerId, priority: Priority) -> Self {
         let db = Arc::new(GrafeoDB::new_in_memory());
         Self { db, id, priority }
+    }
+
+    /// Creates a layer backed by an in-memory database with CDC enabled (for tests).
+    pub fn new_in_memory_with_cdc(id: LayerId, priority: Priority) -> crate::Result<Self> {
+        let db = Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).map_err(|e| {
+            Error::DatabaseOpenFailed {
+                path: "<in-memory>".to_string(),
+                reason: e.to_string(),
+            }
+        })?);
+        Ok(Self { db, id, priority })
     }
 
     /// Returns a reference to this layer's database.

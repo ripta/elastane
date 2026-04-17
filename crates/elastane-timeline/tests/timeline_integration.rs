@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_layer::NamedGraphLayer;
+use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 use grafeo::{Config, GrafeoDB, Value};
 
@@ -11,16 +11,15 @@ fn new_cdc_db() -> Arc<GrafeoDB> {
     Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap())
 }
 
-fn layer(db: &Arc<GrafeoDB>, name: &str, priority: i32) -> NamedGraphLayer {
+fn cdc_layer(name: &str, priority: i32) -> SeparateDbLayer {
     let id = LayerId::new(name).unwrap();
-    NamedGraphLayer::new(Arc::clone(db), id, Priority::new(priority)).unwrap()
+    SeparateDbLayer::new_in_memory_with_cdc(id, Priority::new(priority)).unwrap()
 }
 
 #[test]
 fn record_after_node_insert() {
-    let layer_db = new_cdc_db();
     let timeline_db = new_cdc_db();
-    let l = layer(&layer_db, "scratch", 0);
+    let l = cdc_layer("scratch", 0);
     let tl = Timeline::new(Arc::clone(&timeline_db)).unwrap();
 
     // Insert a node via the layer.

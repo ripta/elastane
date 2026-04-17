@@ -5,23 +5,24 @@ use grafeo::{Config, GrafeoDB, Value};
 
 use elastane_core::{ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, Priority};
 use elastane_engine::LayerStack;
-use elastane_layer::NamedGraphLayer;
+use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
-fn new_db() -> Arc<GrafeoDB> {
-    Arc::new(GrafeoDB::new_in_memory())
+fn layer(name: &str, priority: i32) -> SeparateDbLayer {
+    let id = LayerId::new(name).unwrap();
+    SeparateDbLayer::new_in_memory(id, Priority::new(priority))
 }
 
-fn layer(db: &Arc<GrafeoDB>, name: &str, priority: i32) -> NamedGraphLayer {
+fn cdc_layer(name: &str, priority: i32) -> SeparateDbLayer {
     let id = LayerId::new(name).unwrap();
-    NamedGraphLayer::new(Arc::clone(db), id, Priority::new(priority)).unwrap()
+    SeparateDbLayer::new_in_memory_with_cdc(id, Priority::new(priority)).unwrap()
 }
 
 /// Builds a stack with "shared" (priority=0) and "private" (priority=10).
-fn build_stack(db: &Arc<GrafeoDB>) -> LayerStack {
+fn build_stack() -> LayerStack {
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(db, "shared", 0)));
-    stack.add_layer(Box::new(layer(db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
     stack
 }
 
@@ -56,11 +57,10 @@ fn assert_layer_ids(actual: &[LayerId], expected: &[&str]) {
 
 #[test]
 fn scan_consensus_candidates_returns_matches_from_user_layers_only() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team", 5)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team", 5)));
+    stack.add_layer(Box::new(layer("private", 10)));
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "cons-1", "Concept", "shared-version");
@@ -111,12 +111,11 @@ fn scan_consensus_candidates_returns_matches_from_user_layers_only() {
 
 #[test]
 fn scan_consensus_candidates_skips_absent_and_retired_nodes() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team", 5)));
-    stack.add_layer(Box::new(layer(&db, "private_a", 10)));
-    stack.add_layer(Box::new(layer(&db, "private_b", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team", 5)));
+    stack.add_layer(Box::new(layer("private_a", 10)));
+    stack.add_layer(Box::new(layer("private_b", 20)));
 
     let team = stack.get_layer("team").unwrap();
     insert_named_node(team, "cons-2", "Concept", "team-version");
@@ -137,8 +136,7 @@ fn scan_consensus_candidates_skips_absent_and_retired_nodes() {
 
 #[test]
 fn scan_consensus_candidates_returns_empty_when_no_user_layers_match() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "cons-3", "Concept", "shared-only");
@@ -150,8 +148,7 @@ fn scan_consensus_candidates_returns_empty_when_no_user_layers_match() {
 
 #[test]
 fn scan_consensus_candidates_errors_for_missing_shared_layer() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let err = stack.scan_consensus_candidates("cons-4", "missing-shared").unwrap_err();
     let msg = err.to_string();
@@ -160,12 +157,11 @@ fn scan_consensus_candidates_errors_for_missing_shared_layer() {
 
 #[test]
 fn evaluate_consensus_returns_quorum_match_for_three_agreeing_layers() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team", 5)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team", 5)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
 
     for layer_id in ["team", "alice", "bob"] {
         let layer = stack.get_layer(layer_id).unwrap();
@@ -198,12 +194,11 @@ fn evaluate_consensus_returns_quorum_match_for_three_agreeing_layers() {
 
 #[test]
 fn evaluate_consensus_requires_winning_group_to_meet_quorum_k() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team", 5)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team", 5)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
 
     let team = stack.get_layer("team").unwrap();
     let alice = stack.get_layer("alice").unwrap();
@@ -233,11 +228,10 @@ fn evaluate_consensus_requires_winning_group_to_meet_quorum_k() {
 
 #[test]
 fn evaluate_consensus_requires_minimum_total_layers() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
 
     for layer_id in ["alice", "bob"] {
         let layer = stack.get_layer(layer_id).unwrap();
@@ -262,13 +256,12 @@ fn evaluate_consensus_requires_minimum_total_layers() {
 
 #[test]
 fn evaluate_consensus_reports_dissenting_layers_when_quorum_met() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team", 5)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
-    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team", 5)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
+    stack.add_layer(Box::new(layer("carol", 30)));
 
     for layer_id in ["team", "alice", "bob"] {
         let layer = stack.get_layer(layer_id).unwrap();
@@ -298,11 +291,10 @@ fn evaluate_consensus_reports_dissenting_layers_when_quorum_met() {
 
 #[test]
 fn evaluate_consensus_treats_label_mismatch_as_disagreement() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
 
     insert_node_with_properties(
         stack.get_layer("alice").unwrap(),
@@ -335,11 +327,10 @@ fn evaluate_consensus_treats_label_mismatch_as_disagreement() {
 
 #[test]
 fn evaluate_consensus_ignores_system_properties_when_grouping() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
 
     insert_node_with_properties(
         stack.get_layer("alice").unwrap(),
@@ -384,13 +375,12 @@ fn evaluate_consensus_ignores_system_properties_when_grouping() {
 
 #[test]
 fn evaluate_consensus_breaks_ties_by_highest_priority_group() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team_a", 5)));
-    stack.add_layer(Box::new(layer(&db, "team_b", 10)));
-    stack.add_layer(Box::new(layer(&db, "private_a", 20)));
-    stack.add_layer(Box::new(layer(&db, "private_b", 30)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team_a", 5)));
+    stack.add_layer(Box::new(layer("team_b", 10)));
+    stack.add_layer(Box::new(layer("private_a", 20)));
+    stack.add_layer(Box::new(layer("private_b", 30)));
 
     for layer_id in ["team_a", "team_b"] {
         insert_node_with_properties(
@@ -427,8 +417,7 @@ fn evaluate_consensus_breaks_ties_by_highest_priority_group() {
 
 #[test]
 fn evaluate_consensus_errors_for_missing_shared_layer() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let err = stack
         .evaluate_consensus("cons-q8", "missing-shared", ConsensusConfig::default())
@@ -440,19 +429,18 @@ fn evaluate_consensus_errors_for_missing_shared_layer() {
 // ── Consensus promotion tests ────────────────────────────────────
 
 /// Builds a stack with shared (0) and three user layers for consensus tests.
-fn build_consensus_stack(db: &Arc<GrafeoDB>) -> LayerStack {
+fn build_consensus_stack() -> LayerStack {
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(db, "shared", 0)));
-    stack.add_layer(Box::new(layer(db, "team", 5)));
-    stack.add_layer(Box::new(layer(db, "alice", 10)));
-    stack.add_layer(Box::new(layer(db, "bob", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team", 5)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
     stack
 }
 
 #[test]
 fn promote_by_consensus_succeeds_when_quorum_met() {
-    let db = new_db();
-    let stack = build_consensus_stack(&db);
+    let stack = build_consensus_stack();
 
     for layer_id in ["team", "alice", "bob"] {
         insert_node_with_properties(
@@ -500,11 +488,10 @@ fn promote_by_consensus_succeeds_when_quorum_met() {
 
 #[test]
 fn promote_by_consensus_returns_none_when_quorum_not_met() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
 
     insert_named_node(stack.get_layer("alice").unwrap(), "cp-2", "Concept", "v1");
 
@@ -529,9 +516,8 @@ fn promote_by_consensus_returns_none_when_quorum_not_met() {
 
 #[test]
 fn promote_by_consensus_records_dissenting_layers() {
-    let db = new_db();
-    let mut stack = build_consensus_stack(&db);
-    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+    let mut stack = build_consensus_stack();
+    stack.add_layer(Box::new(layer("carol", 30)));
 
     for layer_id in ["team", "alice", "bob"] {
         insert_node_with_properties(
@@ -571,8 +557,7 @@ fn promote_by_consensus_records_dissenting_layers() {
 
 #[test]
 fn promote_by_consensus_source_nodes_remain() {
-    let db = new_db();
-    let stack = build_consensus_stack(&db);
+    let stack = build_consensus_stack();
 
     for layer_id in ["team", "alice", "bob"] {
         insert_named_node(stack.get_layer(layer_id).unwrap(), "cp-4", "Concept", "same");
@@ -595,14 +580,13 @@ fn promote_by_consensus_source_nodes_remain() {
 
 #[test]
 fn promote_by_consensus_records_timeline_entry() {
-    let db = new_cdc_db();
     let timeline_db = new_cdc_db();
     let timeline = Arc::new(Timeline::new(timeline_db).unwrap());
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team", 5)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(cdc_layer("shared", 0)));
+    stack.add_layer(Box::new(cdc_layer("team", 5)));
+    stack.add_layer(Box::new(cdc_layer("alice", 10)));
+    stack.add_layer(Box::new(cdc_layer("bob", 20)));
     stack.set_timeline(Arc::clone(&timeline));
 
     for layer_id in ["team", "alice", "bob"] {
@@ -634,8 +618,7 @@ fn promote_by_consensus_records_timeline_entry() {
 
 #[test]
 fn promote_by_consensus_without_timeline() {
-    let db = new_db();
-    let stack = build_consensus_stack(&db);
+    let stack = build_consensus_stack();
 
     for layer_id in ["team", "alice", "bob"] {
         insert_named_node(stack.get_layer(layer_id).unwrap(), "cp-6", "Concept", "agreed");
@@ -651,8 +634,7 @@ fn promote_by_consensus_without_timeline() {
 
 #[test]
 fn promote_by_consensus_errors_for_missing_shared_layer() {
-    let db = new_db();
-    let stack = build_consensus_stack(&db);
+    let stack = build_consensus_stack();
 
     let err = stack
         .promote_by_consensus("cp-7", "missing-shared", ConsensusConfig::default(), "system")
@@ -665,9 +647,8 @@ fn promote_by_consensus_errors_for_missing_shared_layer() {
 
 #[test]
 fn report_conflicts_shows_all_groups_when_quorum_met() {
-    let db = new_db();
-    let mut stack = build_consensus_stack(&db);
-    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+    let mut stack = build_consensus_stack();
+    stack.add_layer(Box::new(layer("carol", 30)));
 
     for layer_id in ["team", "alice", "bob"] {
         insert_node_with_properties(
@@ -712,13 +693,12 @@ fn report_conflicts_shows_all_groups_when_quorum_met() {
 
 #[test]
 fn report_conflicts_shows_competing_groups_when_quorum_not_met() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team_a", 5)));
-    stack.add_layer(Box::new(layer(&db, "team_b", 10)));
-    stack.add_layer(Box::new(layer(&db, "private_a", 20)));
-    stack.add_layer(Box::new(layer(&db, "private_b", 30)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team_a", 5)));
+    stack.add_layer(Box::new(layer("team_b", 10)));
+    stack.add_layer(Box::new(layer("private_a", 20)));
+    stack.add_layer(Box::new(layer("private_b", 30)));
 
     for layer_id in ["team_a", "team_b"] {
         insert_node_with_properties(
@@ -766,8 +746,7 @@ fn report_conflicts_shows_competing_groups_when_quorum_not_met() {
 
 #[test]
 fn report_conflicts_single_group_unanimous() {
-    let db = new_db();
-    let stack = build_consensus_stack(&db);
+    let stack = build_consensus_stack();
 
     for layer_id in ["team", "alice", "bob"] {
         insert_node_with_properties(
@@ -793,8 +772,7 @@ fn report_conflicts_single_group_unanimous() {
 
 #[test]
 fn report_conflicts_no_candidates() {
-    let db = new_db();
-    let stack = build_consensus_stack(&db);
+    let stack = build_consensus_stack();
 
     let report = stack
         .report_conflicts("cr-4", "shared", ConsensusConfig::default())
@@ -807,12 +785,11 @@ fn report_conflicts_no_candidates() {
 
 #[test]
 fn report_conflicts_three_way_split() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
-    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
+    stack.add_layer(Box::new(layer("carol", 30)));
 
     insert_node_with_properties(
         stack.get_layer("alice").unwrap(),
@@ -856,11 +833,10 @@ fn report_conflicts_three_way_split() {
 
 #[test]
 fn report_conflicts_group_properties_exclude_system_fields() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "alice", 10)));
-    stack.add_layer(Box::new(layer(&db, "bob", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
 
     insert_node_with_properties(
         stack.get_layer("alice").unwrap(),
@@ -905,9 +881,8 @@ fn report_conflicts_group_properties_exclude_system_fields() {
 
 #[test]
 fn report_conflicts_decision_matches_evaluate_consensus() {
-    let db = new_db();
-    let mut stack = build_consensus_stack(&db);
-    stack.add_layer(Box::new(layer(&db, "carol", 30)));
+    let mut stack = build_consensus_stack();
+    stack.add_layer(Box::new(layer("carol", 30)));
 
     for layer_id in ["team", "alice", "bob"] {
         insert_node_with_properties(
@@ -936,8 +911,7 @@ fn report_conflicts_decision_matches_evaluate_consensus() {
 
 #[test]
 fn report_conflicts_errors_for_missing_shared_layer() {
-    let db = new_db();
-    let stack = build_consensus_stack(&db);
+    let stack = build_consensus_stack();
 
     let err = stack
         .report_conflicts("cr-8", "missing-shared", ConsensusConfig::default())
@@ -950,8 +924,7 @@ fn report_conflicts_errors_for_missing_shared_layer() {
 
 #[test]
 fn promote_copies_node_to_target() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-1", "Concept");
@@ -969,8 +942,7 @@ fn promote_copies_node_to_target() {
 
 #[test]
 fn promote_sets_provenance_fields() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-2", "Concept");
@@ -1006,8 +978,7 @@ fn promote_sets_provenance_fields() {
 
 #[test]
 fn promote_wrong_direction_errors() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "node-3", "Concept");
@@ -1019,8 +990,7 @@ fn promote_wrong_direction_errors() {
 
 #[test]
 fn promote_nonexistent_source_layer_errors() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let err = stack.promote("node-4", "nonexistent", "shared", "alice").unwrap_err();
     let msg = err.to_string();
@@ -1029,8 +999,7 @@ fn promote_nonexistent_source_layer_errors() {
 
 #[test]
 fn promote_nonexistent_target_layer_errors() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-5", "Concept");
@@ -1042,8 +1011,7 @@ fn promote_nonexistent_target_layer_errors() {
 
 #[test]
 fn promote_nonexistent_node_errors() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let err = stack.promote("no-such-node", "private", "shared", "alice").unwrap_err();
     let msg = err.to_string();
@@ -1052,8 +1020,7 @@ fn promote_nonexistent_node_errors() {
 
 #[test]
 fn promote_reports_dropped_edges() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "src-node", "Concept");
@@ -1072,8 +1039,7 @@ fn promote_reports_dropped_edges() {
 
 #[test]
 fn promote_imports_edges_to_existing_targets() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "a", "Concept");
@@ -1093,8 +1059,7 @@ fn promote_imports_edges_to_existing_targets() {
 
 #[test]
 fn demote_copies_node_to_target() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "node-d1", "Concept");
@@ -1112,8 +1077,7 @@ fn demote_copies_node_to_target() {
 
 #[test]
 fn demote_sets_provenance_fields() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "node-d2", "Concept");
@@ -1141,8 +1105,7 @@ fn demote_sets_provenance_fields() {
 
 #[test]
 fn demote_wrong_direction_errors() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-d3", "Concept");
@@ -1154,8 +1117,7 @@ fn demote_wrong_direction_errors() {
 
 #[test]
 fn demote_reports_dropped_edges() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "d-src", "Concept");
@@ -1176,8 +1138,7 @@ fn demote_reports_dropped_edges() {
 
 #[test]
 fn double_promote_succeeds() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "dp-1", "Concept");
@@ -1195,11 +1156,10 @@ fn double_promote_succeeds() {
 
 #[test]
 fn promote_then_demote_roundtrip_preserves_data() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private_a", 10)));
-    stack.add_layer(Box::new(layer(&db, "private_b", 20)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private_a", 10)));
+    stack.add_layer(Box::new(layer("private_b", 20)));
 
     // Insert in private_a and promote to shared.
     let pa = stack.get_layer("private_a").unwrap();
@@ -1256,8 +1216,7 @@ fn promote_then_demote_roundtrip_preserves_data() {
 
 #[test]
 fn promote_after_edge_target_retired() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "ret-a", "Concept");
@@ -1278,8 +1237,7 @@ fn promote_after_edge_target_retired() {
 
 #[test]
 fn promote_retired_node_errors() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "gone-1", "Concept");
@@ -1292,8 +1250,7 @@ fn promote_retired_node_errors() {
 
 #[test]
 fn concurrent_promotions_from_different_sources() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     for i in 0..8 {
@@ -1320,8 +1277,7 @@ fn concurrent_promotions_from_different_sources() {
 
 #[test]
 fn concurrent_promote_same_node() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "race-1", "Concept");
@@ -1370,8 +1326,7 @@ fn find_entity_name(result: &LayeredQueryResult, canonical_id: &str) -> Option<S
 
 #[test]
 fn query_returns_results_from_single_layer() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "q-1", "Concept");
@@ -1387,8 +1342,7 @@ fn query_returns_results_from_single_layer() {
 
 #[test]
 fn query_deduplicates_by_canonical_id() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "dup-1", "Concept", "shared-version");
@@ -1406,8 +1360,7 @@ fn query_deduplicates_by_canonical_id() {
 
 #[test]
 fn query_higher_priority_wins() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "hp-1", "Concept", "shared-version");
@@ -1427,8 +1380,7 @@ fn query_higher_priority_wins() {
 
 #[test]
 fn query_returns_results_from_all_layers() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "all-1", "Concept");
@@ -1459,11 +1411,10 @@ fn query_empty_stack_returns_empty() {
 
 #[test]
 fn query_three_layers_priority_ordering() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "team", 5)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team", 5)));
+    stack.add_layer(Box::new(layer("private", 10)));
 
     // Same canonical_id in all three layers with different names.
     let shared = stack.get_layer("shared").unwrap();
@@ -1486,8 +1437,7 @@ fn query_three_layers_priority_ordering() {
 
 #[test]
 fn query_entities_without_canonical_id_always_included() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     // Insert nodes using raw GQL (bypassing insert_node which requires canonical_id).
     let shared = stack.get_layer("shared").unwrap();
@@ -1504,8 +1454,7 @@ fn query_entities_without_canonical_id_always_included() {
 
 #[test]
 fn query_mixed_dedup_and_no_dedup() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     // Nodes with canonical_id in both layers (same id = will dedup).
     let shared = stack.get_layer("shared").unwrap();
@@ -1540,10 +1489,9 @@ fn insert_timestamped_node(layer: &dyn Layer, canonical_id: &str, label: &str, n
 
 #[test]
 fn query_most_recent_wins() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
 
     // Shared has older timestamp; private has newer.
@@ -1565,10 +1513,9 @@ fn query_most_recent_wins() {
 
 #[test]
 fn query_most_recent_wins_higher_priority_breaks_tie() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
 
     // Same timestamp in both layers — higher priority (shared) should win.
@@ -1588,10 +1535,9 @@ fn query_most_recent_wins_higher_priority_breaks_tie() {
 
 #[test]
 fn query_most_recent_wins_falls_back_without_timestamps() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
 
     // Neither has updated_at — both get i64::MIN, so priority breaks the tie.
@@ -1613,10 +1559,9 @@ fn query_most_recent_wins_falls_back_without_timestamps() {
 
 #[test]
 fn query_return_all() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
 
     let shared = stack.get_layer("shared").unwrap();
@@ -1639,10 +1584,9 @@ fn query_return_all() {
 
 #[test]
 fn query_return_all_preserves_no_canonical_id() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
 
     let shared = stack.get_layer("shared").unwrap();
@@ -1659,10 +1603,9 @@ fn query_return_all_preserves_no_canonical_id() {
 
 #[test]
 fn query_custom_policy() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
 
     // Custom resolver that always picks the entity from the "private" layer.
     stack.set_conflict_policy(ConflictPolicy::Custom(Arc::new(|candidates| {
@@ -1690,10 +1633,9 @@ fn query_custom_policy() {
 
 #[test]
 fn query_custom_policy_skips_single_entity_groups() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
 
     let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let called_clone = Arc::clone(&called);
@@ -1719,13 +1661,12 @@ fn query_custom_policy_skips_single_entity_groups() {
 
 #[test]
 fn query_parallel_many_layers() {
-    let db = new_db();
     let mut stack = LayerStack::new();
 
     // 10 layers, each with a unique node.
     for i in 0..10 {
         let name = format!("layer-{i}");
-        stack.add_layer(Box::new(layer(&db, &name, i)));
+        stack.add_layer(Box::new(layer(&name, i)));
 
         let l = stack.get_layer(&name).unwrap();
         insert_named_node(l, &format!("par-{i}"), "Concept", &format!("node-{i}"));
@@ -1741,13 +1682,12 @@ fn query_parallel_many_layers() {
 
 #[test]
 fn query_parallel_dedup_across_many_layers() {
-    let db = new_db();
     let mut stack = LayerStack::new();
 
     // 10 layers, all containing the same canonical_id.
     for i in 0..10 {
         let name = format!("layer-{i}");
-        stack.add_layer(Box::new(layer(&db, &name, i)));
+        stack.add_layer(Box::new(layer(&name, i)));
 
         let l = stack.get_layer(&name).unwrap();
         insert_named_node(l, "shared-id", "Concept", &format!("version-{i}"));
@@ -1765,12 +1705,11 @@ fn query_parallel_dedup_across_many_layers() {
 
 #[test]
 fn query_parallel_return_all_many_layers() {
-    let db = new_db();
     let mut stack = LayerStack::new();
 
     for i in 0..10 {
         let name = format!("layer-{i}");
-        stack.add_layer(Box::new(layer(&db, &name, i)));
+        stack.add_layer(Box::new(layer(&name, i)));
 
         let l = stack.get_layer(&name).unwrap();
         insert_named_node(l, "same-id", "Concept", &format!("version-{i}"));
@@ -1788,12 +1727,11 @@ fn query_parallel_return_all_many_layers() {
 
 #[test]
 fn query_parallel_most_recent_wins_many_layers() {
-    let db = new_db();
     let mut stack = LayerStack::new();
 
     for i in 0..10 {
         let name = format!("layer-{i}");
-        stack.add_layer(Box::new(layer(&db, &name, i)));
+        stack.add_layer(Box::new(layer(&name, i)));
 
         let l = stack.get_layer(&name).unwrap();
         // Layer with the highest index has the newest timestamp.
@@ -1816,10 +1754,9 @@ fn query_parallel_most_recent_wins_many_layers() {
 
 #[test]
 fn query_policy_switch() {
-    let db = new_db();
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(&db, "shared", 0)));
-    stack.add_layer(Box::new(layer(&db, "private", 10)));
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "sw-1", "Concept", "shared-version");
@@ -1847,20 +1784,19 @@ fn new_cdc_db() -> Arc<GrafeoDB> {
     Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap())
 }
 
-fn build_stack_with_timeline(db: &Arc<GrafeoDB>) -> (LayerStack, Arc<Timeline>) {
+fn build_stack_with_timeline() -> (LayerStack, Arc<Timeline>) {
     let timeline_db = new_cdc_db();
     let timeline = Arc::new(Timeline::new(timeline_db).unwrap());
     let mut stack = LayerStack::new();
-    stack.add_layer(Box::new(layer(db, "shared", 0)));
-    stack.add_layer(Box::new(layer(db, "private", 10)));
+    stack.add_layer(Box::new(cdc_layer("shared", 0)));
+    stack.add_layer(Box::new(cdc_layer("private", 10)));
     stack.set_timeline(Arc::clone(&timeline));
     (stack, timeline)
 }
 
 #[test]
 fn promote_records_changelog_entry() {
-    let db = new_cdc_db();
-    let (stack, timeline) = build_stack_with_timeline(&db);
+    let (stack, timeline) = build_stack_with_timeline();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-p1", "Concept");
@@ -1887,8 +1823,7 @@ fn promote_records_changelog_entry() {
 
 #[test]
 fn demote_records_changelog_entry() {
-    let db = new_cdc_db();
-    let (stack, timeline) = build_stack_with_timeline(&db);
+    let (stack, timeline) = build_stack_with_timeline();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "tl-d1", "Concept");
@@ -1913,8 +1848,7 @@ fn demote_records_changelog_entry() {
 
 #[test]
 fn transfer_without_timeline_still_works() {
-    let db = new_db();
-    let stack = build_stack(&db);
+    let stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "no-tl-1", "Concept");
@@ -1928,8 +1862,7 @@ fn transfer_without_timeline_still_works() {
 
 #[test]
 fn promote_changelog_captures_provenance_in_after() {
-    let db = new_cdc_db();
-    let (stack, timeline) = build_stack_with_timeline(&db);
+    let (stack, timeline) = build_stack_with_timeline();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-prov1", "Concept");
@@ -1954,8 +1887,7 @@ fn promote_changelog_captures_provenance_in_after() {
 
 #[test]
 fn double_promote_records_two_entries() {
-    let db = new_cdc_db();
-    let (stack, timeline) = build_stack_with_timeline(&db);
+    let (stack, timeline) = build_stack_with_timeline();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-dp1", "Concept");
