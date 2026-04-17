@@ -1,15 +1,10 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use elastane_core::{Layer, LayerId, Priority};
 use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
-use grafeo::{Config, GrafeoDB, Value};
-
-fn new_cdc_db() -> Arc<GrafeoDB> {
-    Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap())
-}
+use grafeo::Value;
 
 fn cdc_layer(name: &str, priority: i32) -> SeparateDbLayer {
     let id = LayerId::new(name).unwrap();
@@ -18,9 +13,8 @@ fn cdc_layer(name: &str, priority: i32) -> SeparateDbLayer {
 
 #[test]
 fn record_after_node_insert() {
-    let timeline_db = new_cdc_db();
     let l = cdc_layer("scratch", 0);
-    let tl = Timeline::new(Arc::clone(&timeline_db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
 
     // Insert a node via the layer.
     let mut props = HashMap::new();
@@ -46,7 +40,7 @@ fn record_after_node_insert() {
     assert_eq!(entry.entity_id, "int-node");
 
     // Verify the changelog entry is persisted in the timeline database.
-    let session = timeline_db.session();
+    let session = tl.db().session();
     let result = session.execute("MATCH (n:ChangelogEntry) RETURN count(n)").unwrap();
 
     let count = match result.rows().first().and_then(|row| row.first()) {
@@ -58,8 +52,7 @@ fn record_after_node_insert() {
 
 #[test]
 fn record_populates_epoch_map() {
-    let db = new_cdc_db();
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
     let layer_id = LayerId::new("scratch").unwrap();
 
     assert!(tl.epoch_map().lock().unwrap().is_empty());
@@ -82,9 +75,8 @@ fn record_populates_epoch_map() {
 
 #[test]
 fn multiple_records_are_queryable() {
-    let timeline_db = new_cdc_db();
     let layer_id = LayerId::new("scratch").unwrap();
-    let tl = Timeline::new(Arc::clone(&timeline_db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
 
     // Record several entries.
     for i in 0..5 {
@@ -102,7 +94,7 @@ fn multiple_records_are_queryable() {
     }
 
     // Query all changelog entries in the timeline database.
-    let session = timeline_db.session();
+    let session = tl.db().session();
     let result = session.execute("MATCH (n:ChangelogEntry) RETURN count(n)").unwrap();
 
     let count = match result.rows().first().and_then(|row| row.first()) {
@@ -118,8 +110,7 @@ fn multiple_records_are_queryable() {
 
 #[test]
 fn query_range_returns_entries_in_time_window() {
-    let db = new_cdc_db();
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
     let layer_id = LayerId::new("scratch").unwrap();
 
     let before = SystemTime::now();
@@ -160,8 +151,7 @@ fn query_range_returns_entries_in_time_window() {
 
 #[test]
 fn query_range_excludes_outside_window() {
-    let db = new_cdc_db();
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
     let layer_id = LayerId::new("scratch").unwrap();
 
     tl.record(
@@ -185,8 +175,7 @@ fn query_range_excludes_outside_window() {
 
 #[test]
 fn query_layer_filters_by_layer() {
-    let db = new_cdc_db();
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
     let scratch = LayerId::new("scratch").unwrap();
     let shared = LayerId::new("shared").unwrap();
 
@@ -230,8 +219,7 @@ fn query_layer_filters_by_layer() {
 
 #[test]
 fn query_actor_filters_by_actor() {
-    let db = new_cdc_db();
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
     let layer_id = LayerId::new("scratch").unwrap();
 
     let before = SystemTime::now();
@@ -274,8 +262,7 @@ fn query_actor_filters_by_actor() {
 
 #[test]
 fn query_entity_returns_full_history() {
-    let db = new_cdc_db();
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
     let layer_id = LayerId::new("scratch").unwrap();
 
     tl.record(
@@ -328,8 +315,7 @@ fn query_entity_returns_full_history() {
 
 #[test]
 fn query_methods_return_empty_for_no_matches() {
-    let db = new_cdc_db();
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
     let layer_id = LayerId::new("scratch").unwrap();
 
     let ancient = UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -342,8 +328,7 @@ fn query_methods_return_empty_for_no_matches() {
 
 #[test]
 fn query_range_preserves_promote_demote_layers() {
-    let db = new_cdc_db();
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let tl = Timeline::in_memory().unwrap();
     let draft = LayerId::new("draft").unwrap();
     let shared = LayerId::new("shared").unwrap();
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use grafeo::{Config, GrafeoDB, Value};
+use grafeo::Value;
 
 use elastane_core::{ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, Priority};
 use elastane_engine::LayerStack;
@@ -580,8 +580,7 @@ fn promote_by_consensus_source_nodes_remain() {
 
 #[test]
 fn promote_by_consensus_records_timeline_entry() {
-    let timeline_db = new_cdc_db();
-    let timeline = Arc::new(Timeline::new(timeline_db).unwrap());
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
     let mut stack = LayerStack::new();
     stack.add_layer(Box::new(cdc_layer("shared", 0)));
     stack.add_layer(Box::new(cdc_layer("team", 5)));
@@ -1780,13 +1779,8 @@ fn query_policy_switch() {
 
 // ── Timeline integration tests ────────────────────────────────
 
-fn new_cdc_db() -> Arc<GrafeoDB> {
-    Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap())
-}
-
 fn build_stack_with_timeline() -> (LayerStack, Arc<Timeline>) {
-    let timeline_db = new_cdc_db();
-    let timeline = Arc::new(Timeline::new(timeline_db).unwrap());
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
     let mut stack = LayerStack::new();
     stack.add_layer(Box::new(cdc_layer("shared", 0)));
     stack.add_layer(Box::new(cdc_layer("private", 10)));

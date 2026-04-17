@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use elastane_core::{Layer, LayerId, Priority};
@@ -7,10 +6,6 @@ use elastane_layer::SeparateDbLayer;
 use elastane_timeline::EpochTimestampMap;
 use grafeo::{Config, GrafeoDB, Value};
 use grafeo_common::types::EpochId;
-
-fn new_cdc_db() -> Arc<GrafeoDB> {
-    Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap())
-}
 
 fn cdc_layer(name: &str, priority: i32) -> SeparateDbLayer {
     let id = LayerId::new(name).unwrap();
@@ -28,7 +23,7 @@ const ALL_END: EpochId = EpochId(u64::MAX);
 
 #[test]
 fn cdc_db_returns_current_epoch() {
-    let db = new_cdc_db();
+    let db = GrafeoDB::with_config(Config::in_memory().with_cdc()).unwrap();
     let epoch = db.current_epoch();
     assert!(epoch.0 < 1_000_000);
 }
