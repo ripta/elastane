@@ -13,4 +13,8 @@ pub enum Error {
     /// Failed to create the backing named graph.
     #[error("failed to create named graph `{name}`")]
     GraphCreationFailed { name: String },
+
+    /// Failed to open a per-layer database.
+    #[error("failed to open database at `{path}`: {reason}")]
+    DatabaseOpenFailed { path: String, reason: String },
 }
