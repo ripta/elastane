@@ -17,6 +17,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+grafeo.workspace = true
+libc = "0.2"
 tempfile = "3"
 
 [[bench]]
