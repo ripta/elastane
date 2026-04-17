@@ -596,7 +596,8 @@ fn promote_by_consensus_source_nodes_remain() {
 #[test]
 fn promote_by_consensus_records_timeline_entry() {
     let db = new_cdc_db();
-    let timeline = Arc::new(Timeline::new(Arc::clone(&db)).unwrap());
+    let timeline_db = new_cdc_db();
+    let timeline = Arc::new(Timeline::new(timeline_db).unwrap());
     let mut stack = LayerStack::new();
     stack.add_layer(Box::new(layer(&db, "shared", 0)));
     stack.add_layer(Box::new(layer(&db, "team", 5)));
@@ -1847,7 +1848,8 @@ fn new_cdc_db() -> Arc<GrafeoDB> {
 }
 
 fn build_stack_with_timeline(db: &Arc<GrafeoDB>) -> (LayerStack, Arc<Timeline>) {
-    let timeline = Arc::new(Timeline::new(Arc::clone(db)).unwrap());
+    let timeline_db = new_cdc_db();
+    let timeline = Arc::new(Timeline::new(timeline_db).unwrap());
     let mut stack = LayerStack::new();
     stack.add_layer(Box::new(layer(db, "shared", 0)));
     stack.add_layer(Box::new(layer(db, "private", 10)));

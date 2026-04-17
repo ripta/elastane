@@ -11,14 +11,14 @@ use crate::epoch_map::EpochTimestampMap;
 use crate::types::{ChangeAction, ChangelogEntry, EntityKind};
 use crate::{Error, Result};
 
-/// The name of the dedicated named graph where changelog entries are stored.
-const CHANGELOG_GRAPH: &str = "_changelog";
-
 /// Manages the timeline of changelog entries.
 ///
-/// Records application-level mutation events as nodes in a `_changelog` named
-/// graph within the shared [`GrafeoDB`] instance. Each entry receives a
+/// Records application-level mutation events as nodes in a dedicated
+/// [`GrafeoDB`] instance (the timeline database). Each entry receives a
 /// monotonically increasing ID and a wall-clock timestamp.
+///
+/// The timeline database is separate from layer databases and stores entries
+/// in its default graph — no named graphs are used.
 pub struct Timeline {
     db: Arc<GrafeoDB>,
     next_id: AtomicU64,
@@ -26,9 +26,11 @@ pub struct Timeline {
 }
 
 impl Timeline {
-    /// Creates a new timeline, initializing the `_changelog` named graph.
+    /// Creates a new timeline backed by a dedicated database.
+    ///
+    /// The database should be a dedicated timeline instance (e.g., `_timeline.db`),
+    /// not shared with any layer database.
     pub fn new(db: Arc<GrafeoDB>) -> Result<Self> {
-        db.create_graph(CHANGELOG_GRAPH).map_err(Error::Grafeo)?;
         Ok(Self {
             db,
             next_id: AtomicU64::new(1),
@@ -41,7 +43,7 @@ impl Timeline {
         &self.epoch_map
     }
 
-    /// Records a changelog entry in the `_changelog` named graph.
+    /// Records a changelog entry in the timeline database.
     ///
     /// Assigns a monotonic ID and the current wall-clock timestamp, writes the
     /// entry as a node, and updates the epoch-to-timestamp map.
@@ -184,7 +186,6 @@ impl Timeline {
         let query = format!("INSERT (:ChangelogEntry {{{props_str}}})");
 
         let session = self.db.session();
-        session.use_graph(CHANGELOG_GRAPH);
         session.execute_with_params(&query, params)?;
 
         // Update the epoch-to-timestamp map.
@@ -272,10 +273,9 @@ impl Timeline {
         self.execute_query(&query, params)
     }
 
-    /// Executes a query against the `_changelog` graph and maps rows to entries.
+    /// Executes a query against the timeline database and maps rows to entries.
     fn execute_query(&self, query: &str, params: HashMap<String, Value>) -> Result<Vec<ChangelogEntry>> {
         let session = self.db.session();
-        session.use_graph(CHANGELOG_GRAPH);
         let result = session.execute_with_params(query, params)?;
 
         result.rows().iter().map(|row| entry_from_row(row)).collect()
@@ -426,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn record_stores_entry_in_changelog_graph() {
+    fn record_stores_entry_in_database() {
         let db = new_cdc_db();
         let tl = Timeline::new(Arc::clone(&db)).unwrap();
         let layer = test_layer_id("scratch");
@@ -442,9 +442,9 @@ mod tests {
         )
         .unwrap();
 
-        // Query the _changelog graph directly.
+        // Query the timeline database directly.
         let session = db.session();
-        session.use_graph(CHANGELOG_GRAPH);
+
         let result = session
             .execute("MATCH (n:ChangelogEntry) RETURN n.canonical_id")
             .unwrap();
@@ -491,7 +491,7 @@ mod tests {
 
         // Verify persisted properties in the graph.
         let session = db.session();
-        session.use_graph(CHANGELOG_GRAPH);
+
         let result = session
             .execute(
                 "MATCH (n:ChangelogEntry {canonical_id: 'changelog-1'}) \
@@ -538,7 +538,7 @@ mod tests {
 
         // Verify stored properties.
         let session = db.session();
-        session.use_graph(CHANGELOG_GRAPH);
+
         let result = session
             .execute(
                 "MATCH (n:ChangelogEntry {canonical_id: 'changelog-1'}) \
@@ -579,7 +579,7 @@ mod tests {
         ));
 
         let session = db.session();
-        session.use_graph(CHANGELOG_GRAPH);
+
         let result = session
             .execute(
                 "MATCH (n:ChangelogEntry {canonical_id: 'changelog-1'}) \
@@ -621,7 +621,7 @@ mod tests {
 
         // Verify stored properties.
         let session = db.session();
-        session.use_graph(CHANGELOG_GRAPH);
+
         let result = session
             .execute(
                 "MATCH (n:ChangelogEntry {canonical_id: 'changelog-1'}) \
@@ -688,7 +688,7 @@ mod tests {
 
         // Verify that before_json and after_json are not set in the graph.
         let session = db.session();
-        session.use_graph(CHANGELOG_GRAPH);
+
         let result = session
             .execute(
                 "MATCH (n:ChangelogEntry {canonical_id: 'changelog-1'}) \

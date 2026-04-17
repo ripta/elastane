@@ -18,9 +18,10 @@ fn layer(db: &Arc<GrafeoDB>, name: &str, priority: i32) -> NamedGraphLayer {
 
 #[test]
 fn record_after_node_insert() {
-    let db = new_cdc_db();
-    let l = layer(&db, "scratch", 0);
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let layer_db = new_cdc_db();
+    let timeline_db = new_cdc_db();
+    let l = layer(&layer_db, "scratch", 0);
+    let tl = Timeline::new(Arc::clone(&timeline_db)).unwrap();
 
     // Insert a node via the layer.
     let mut props = HashMap::new();
@@ -45,9 +46,8 @@ fn record_after_node_insert() {
     assert_eq!(entry.actor, "test-user");
     assert_eq!(entry.entity_id, "int-node");
 
-    // Verify the changelog entry is persisted.
-    let session = db.session();
-    session.use_graph("_changelog");
+    // Verify the changelog entry is persisted in the timeline database.
+    let session = timeline_db.session();
     let result = session.execute("MATCH (n:ChangelogEntry) RETURN count(n)").unwrap();
 
     let count = match result.rows().first().and_then(|row| row.first()) {
@@ -83,16 +83,16 @@ fn record_populates_epoch_map() {
 
 #[test]
 fn multiple_records_are_queryable() {
-    let db = new_cdc_db();
-    let l = layer(&db, "scratch", 0);
-    let tl = Timeline::new(Arc::clone(&db)).unwrap();
+    let timeline_db = new_cdc_db();
+    let layer_id = LayerId::new("scratch").unwrap();
+    let tl = Timeline::new(Arc::clone(&timeline_db)).unwrap();
 
     // Record several entries.
     for i in 0..5 {
         let cid = format!("node-{i}");
         tl.record(
             "batch-user",
-            l.id(),
+            &layer_id,
             ChangeAction::Create,
             EntityKind::Node,
             &cid,
@@ -102,9 +102,8 @@ fn multiple_records_are_queryable() {
         .unwrap();
     }
 
-    // Query all changelog entries.
-    let session = db.session();
-    session.use_graph("_changelog");
+    // Query all changelog entries in the timeline database.
+    let session = timeline_db.session();
     let result = session.execute("MATCH (n:ChangelogEntry) RETURN count(n)").unwrap();
 
     let count = match result.rows().first().and_then(|row| row.first()) {
