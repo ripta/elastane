@@ -9,6 +9,7 @@ rust-version.workspace = true
 elastane-core = { path = "../elastane-core" }
 elastane-layer = { path = "../elastane-layer" }
 elastane-timeline = { path = "../elastane-timeline" }
+fs2 = "0.4"
 grafeo.workspace = true
 rayon = "1"
 serde_json.workspace = true
@@ -16,6 +17,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+tempfile = "3"
 
 [[bench]]
 name = "engine_benchmarks"
