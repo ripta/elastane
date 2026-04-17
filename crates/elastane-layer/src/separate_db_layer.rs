@@ -11,8 +11,8 @@ use crate::Error;
 
 /// A [`Layer`] backed by its own dedicated [`GrafeoDB`] instance.
 ///
-/// Unlike [`NamedGraphLayer`](crate::NamedGraphLayer), which shares a single
-/// database and isolates data via named graphs, `SeparateDbLayer` owns an
+/// Unlike the deprecated [`NamedGraphLayer`](crate::NamedGraphLayer), which
+/// shares a single database and isolates data via named graphs, `SeparateDbLayer` owns an
 /// independent database. All operations target the default graph — no
 /// `session.use_graph()` is needed.
 ///

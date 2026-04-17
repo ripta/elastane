@@ -14,12 +14,17 @@ use crate::Error;
 /// its own named graph, identified by [`LayerId::graph_name`]. Every method
 /// creates a fresh session, scopes it to the named graph, and drops it on
 /// return.
+#[deprecated(
+    since = "0.1.0",
+    note = "Use `SeparateDbLayer` instead. `NamedGraphLayer` will be removed in a future release."
+)]
 pub struct NamedGraphLayer {
     db: Arc<GrafeoDB>,
     id: LayerId,
     priority: Priority,
 }
 
+#[allow(deprecated)]
 impl NamedGraphLayer {
     /// Creates a new layer backed by a named graph.
     ///
@@ -48,6 +53,7 @@ impl NamedGraphLayer {
     }
 }
 
+#[allow(deprecated)]
 impl Layer for NamedGraphLayer {
     fn id(&self) -> &LayerId {
         &self.id
