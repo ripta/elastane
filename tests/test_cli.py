@@ -142,7 +142,7 @@ class TestIngestCommitsCommand:
         config.embedding = EmbeddingConfig(provider="openai", model="text-embedding-3-small")
         config.database = DatabaseConfig(base_dir=tmp_path)
         config.user_id = "test-user"
-        config.db_path = tmp_path / "test-project.db"
+        config.db_path = tmp_path / "test-project"
         return config
 
     def test_ingest_commits_dispatches_correctly(self, tmp_path: Path) -> None:
@@ -327,7 +327,7 @@ class TestIngestDocsCommand:
         config.embedding = EmbeddingConfig(provider="openai", model="text-embedding-3-small")
         config.database = DatabaseConfig(base_dir=tmp_path)
         config.user_id = "test-user"
-        config.db_path = tmp_path / "test-project.db"
+        config.db_path = tmp_path / "test-project"
         return config
 
     def test_ingest_docs_dispatches_correctly(self, tmp_path: Path) -> None:

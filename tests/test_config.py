@@ -290,6 +290,7 @@ def _create_meta_db(db_path: Path, embedding_model: str | None = None) -> None:
 def _make_config(tmp_path: Path, embedding_model: str = "text-embedding-3-small") -> ElastaneConfig:
     from elastane.config import DatabaseConfig, EmbeddingConfig, LlmConfig
 
+    # base_dir is the parent; db_path = base_dir / slug = tmp_path / "test"
     return ElastaneConfig(
         project_slug="test",
         llm=LlmConfig(model="openai:gpt-4o-mini"),
@@ -300,47 +301,70 @@ def _make_config(tmp_path: Path, embedding_model: str = "text-embedding-3-small"
 
 
 class TestCheckEmbeddingModelLock:
-    def test_no_db_file(self, tmp_path):
+    def test_no_db_dir(self, tmp_path):
+        config = _make_config(tmp_path)
+        # db_path directory (tmp_path / "test") does not exist
+        check_embedding_model_lock(config)
+
+    def test_empty_db_dir(self, tmp_path):
+        project_dir = tmp_path / "test"
+        project_dir.mkdir()
         config = _make_config(tmp_path)
         check_embedding_model_lock(config)
 
     def test_db_no_meta_table(self, tmp_path):
-        db_path = tmp_path / "test.db"
+        project_dir = tmp_path / "test"
+        project_dir.mkdir()
+        db_path = project_dir / "scratch.db"
         sqlite3.connect(str(db_path)).close()
         config = _make_config(tmp_path)
         check_embedding_model_lock(config)
 
     def test_db_meta_table_no_embedding_key(self, tmp_path):
-        db_path = tmp_path / "test.db"
-        _create_meta_db(db_path)
+        project_dir = tmp_path / "test"
+        project_dir.mkdir()
+        _create_meta_db(project_dir / "scratch.db")
         config = _make_config(tmp_path)
         check_embedding_model_lock(config)
 
     def test_matching_model(self, tmp_path):
-        db_path = tmp_path / "test.db"
-        _create_meta_db(db_path, "text-embedding-3-small")
+        project_dir = tmp_path / "test"
+        project_dir.mkdir()
+        _create_meta_db(project_dir / "scratch.db", "text-embedding-3-small")
         config = _make_config(tmp_path)
         check_embedding_model_lock(config)
 
     def test_mismatched_model(self, tmp_path):
-        db_path = tmp_path / "test.db"
-        _create_meta_db(db_path, "text-embedding-3-small")
+        project_dir = tmp_path / "test"
+        project_dir.mkdir()
+        _create_meta_db(project_dir / "scratch.db", "text-embedding-3-small")
         config = _make_config(tmp_path, embedding_model="nomic-embed-text")
         with pytest.raises(EmbeddingModelLockedError) as exc_info:
             check_embedding_model_lock(config)
         assert exc_info.value.locked_model == "text-embedding-3-small"
         assert exc_info.value.requested_model == "nomic-embed-text"
 
+    def test_multiple_dbs_first_mismatch(self, tmp_path):
+        project_dir = tmp_path / "test"
+        project_dir.mkdir()
+        _create_meta_db(project_dir / "alpha.db", "text-embedding-3-small")
+        _create_meta_db(project_dir / "beta.db", "nomic-embed-text")
+        config = _make_config(tmp_path)
+        # alpha.db matches, but beta.db does not
+        with pytest.raises(EmbeddingModelLockedError) as exc_info:
+            check_embedding_model_lock(config)
+        assert "beta.db" in exc_info.value.db_path
 
-# --- ElastaneConfig.db_path ---
+
+# --- ElastaneConfig.db_path / db_path_for ---
 
 
 class TestDbPath:
     @pytest.mark.parametrize(
         "base_dir,slug,expected_suffix",
         [
-            pytest.param("/data/dbs", "elastane", "/data/dbs/elastane.db", id="standard"),
-            pytest.param("/tmp/dbs", "myproject", "/tmp/dbs/myproject.db", id="custom"),
+            pytest.param("/data/dbs", "elastane", "/data/dbs/elastane", id="standard"),
+            pytest.param("/tmp/dbs", "myproject", "/tmp/dbs/myproject", id="custom"),
         ],
     )
     def test_db_path(self, base_dir, slug, expected_suffix):
@@ -354,3 +378,25 @@ class TestDbPath:
             user_id="default",
         )
         assert str(config.db_path) == expected_suffix
+
+
+class TestDbPathFor:
+    @pytest.mark.parametrize(
+        "base_dir,slug,layer,expected",
+        [
+            pytest.param("/data/dbs", "proj", "scratch", "/data/dbs/proj/scratch.db", id="scratch"),
+            pytest.param("/tmp/dbs", "proj", "verified", "/tmp/dbs/proj/verified.db", id="verified"),
+            pytest.param("/data/dbs", "proj", "_timeline", "/data/dbs/proj/_timeline.db", id="timeline"),
+        ],
+    )
+    def test_db_path_for(self, base_dir, slug, layer, expected):
+        from elastane.config import DatabaseConfig, EmbeddingConfig, LlmConfig
+
+        config = ElastaneConfig(
+            project_slug=slug,
+            llm=LlmConfig(model="openai:gpt-4o-mini"),
+            embedding=EmbeddingConfig(provider="openai", model="text-embedding-3-small"),
+            database=DatabaseConfig(base_dir=Path(base_dir)),
+            user_id="default",
+        )
+        assert str(config.db_path_for(layer)) == expected

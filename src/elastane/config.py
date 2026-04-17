@@ -97,7 +97,12 @@ class ElastaneConfig(BaseModel):
 
     @property
     def db_path(self) -> Path:
-        return self.database.base_dir / f"{self.project_slug}.db"
+        """Return the project database directory (one DB per layer lives inside)."""
+        return self.database.base_dir / self.project_slug
+
+    def db_path_for(self, layer_name: str) -> Path:
+        """Return the database file path for a specific layer."""
+        return self.db_path / f"{layer_name}.db"
 
 
 # --- Merge logic ---
@@ -197,41 +202,44 @@ def load_config(
 
 
 def check_embedding_model_lock(config: ElastaneConfig) -> None:
-    """Raise EmbeddingModelLockedError if the DB has vectors with a different embedding model.
+    """Raise EmbeddingModelLockedError if any layer DB has vectors with a different embedding model.
 
-    Does nothing if the DB does not exist or has no recorded embedding model.
+    Scans all ``*.db`` files in the project database directory.
+    Does nothing if the directory does not exist or contains no databases with a
+    recorded embedding model.
     """
-    db_path = config.db_path
-    if not db_path.exists():
+    db_dir = config.db_path
+    if not db_dir.exists():
         return
 
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    except sqlite3.OperationalError:
-        return
+    for db_file in sorted(db_dir.glob("*.db")):
+        try:
+            conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        except sqlite3.OperationalError:
+            continue
 
-    try:
-        cursor = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            (EMBEDDING_META_TABLE,),
-        )
-        if cursor.fetchone() is None:
-            return
-
-        cursor = conn.execute(
-            f"SELECT value FROM {EMBEDDING_META_TABLE} WHERE key=?",
-            (EMBEDDING_MODEL_KEY,),
-        )
-        row = cursor.fetchone()
-        if row is None:
-            return
-
-        locked_model = row[0]
-        if locked_model != config.embedding.model:
-            raise EmbeddingModelLockedError(
-                db_path=str(db_path),
-                locked_model=locked_model,
-                requested_model=config.embedding.model,
+        try:
+            cursor = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (EMBEDDING_META_TABLE,),
             )
-    finally:
-        conn.close()
+            if cursor.fetchone() is None:
+                continue
+
+            cursor = conn.execute(
+                f"SELECT value FROM {EMBEDDING_META_TABLE} WHERE key=?",
+                (EMBEDDING_MODEL_KEY,),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                continue
+
+            locked_model = row[0]
+            if locked_model != config.embedding.model:
+                raise EmbeddingModelLockedError(
+                    db_path=str(db_file),
+                    locked_model=locked_model,
+                    requested_model=config.embedding.model,
+                )
+        finally:
+            conn.close()

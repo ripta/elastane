@@ -64,14 +64,14 @@ class TestBuildMcpServerEntry:
         entry = build_mcp_server_entry(config)
         assert entry.env == {
             "GRAFEO_MEMORY_MODEL": "openai:gpt-4o-mini",
-            "GRAFEO_MEMORY_DB": str(Path("/data/dbs/proj.db")),
+            "GRAFEO_MEMORY_DB": str(Path("/data/dbs/proj")),
             "GRAFEO_MEMORY_USER": "bob",
         }
 
     def test_db_path_uses_slug(self) -> None:
         config = _make_config(slug="my-app", base_dir=Path("/srv/elastane"))
         entry = build_mcp_server_entry(config)
-        assert entry.env["GRAFEO_MEMORY_DB"] == str(Path("/srv/elastane/my-app.db"))
+        assert entry.env["GRAFEO_MEMORY_DB"] == str(Path("/srv/elastane/my-app"))
 
 
 class TestBuildMcpFragment:
