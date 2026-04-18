@@ -12,6 +12,6 @@ pub use error::{Error, Result};
 pub use layer::Layer;
 pub use types::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ImportResult, LayerId, LayeredEntity, LayeredQueryResult, Priority, Provenance, SearchHit,
-    Subgraph, SubgraphEdge,
+    ConsensusDecision, ImportResult, LayerId, LayeredEntity, LayeredQueryResult, Priority, Provenance, RankedHit,
+    RankingPolicy, SearchHit, SearchRequest, Subgraph, SubgraphEdge, TextQuery, VectorQuery,
 };

@@ -214,6 +214,138 @@ pub struct SearchHit {
     pub properties: HashMap<String, Value>,
 }
 
+/// Parameters for a vector similarity search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorQuery {
+    /// The property containing the vector index.
+    pub property: String,
+    /// The query vector to search for similar vectors.
+    pub query_vector: Vec<f32>,
+    /// Optional HNSW ef parameter for search quality.
+    pub ef: Option<usize>,
+    /// Optional property filters to narrow the search.
+    pub filters: Option<HashMap<String, Value>>,
+}
+
+/// Parameters for a text (BM25) search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextQuery {
+    /// The property containing the text index.
+    pub property: String,
+    /// The query text to search for.
+    pub query_text: String,
+}
+
+/// Policy for fusing search results across layers and search types.
+///
+/// Determines how per-layer result lists are combined into a single ranked
+/// result set during stage-2 (cross-layer) fusion.
+pub enum RankingPolicy {
+    /// Reciprocal Rank Fusion across layers. Each layer's result list is a
+    /// source. Entities appearing in multiple layers get boosted.
+    /// Deduplicates by `canonical_id`, keeping the highest-fused-score version.
+    Rrf { k: usize },
+
+    /// Weighted fusion across layers. Each layer's scores are normalized to
+    /// \[0, 1\], then weighted by layer priority. The highest-priority layer
+    /// gets `base_weight`; remaining weight is distributed proportionally.
+    PriorityWeighted { base_weight: f64 },
+
+    /// Pure relevance ranking. Scores normalized per-layer, sorted together.
+    /// Layer priority is ignored. Deduplicates by `canonical_id`, keeping the
+    /// highest-scoring version.
+    RelevanceOnly,
+
+    /// Backward compatibility fallback using conflict policy dedup semantics.
+    ConflictPolicy(ConflictPolicy),
+}
+
+impl Default for RankingPolicy {
+    fn default() -> Self {
+        Self::Rrf { k: 60 }
+    }
+}
+
+impl Clone for RankingPolicy {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Rrf { k } => Self::Rrf { k: *k },
+            Self::PriorityWeighted { base_weight } => Self::PriorityWeighted {
+                base_weight: *base_weight,
+            },
+            Self::RelevanceOnly => Self::RelevanceOnly,
+            Self::ConflictPolicy(p) => Self::ConflictPolicy(p.clone()),
+        }
+    }
+}
+
+impl fmt::Debug for RankingPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rrf { k } => f.debug_struct("Rrf").field("k", k).finish(),
+            Self::PriorityWeighted { base_weight } => f
+                .debug_struct("PriorityWeighted")
+                .field("base_weight", base_weight)
+                .finish(),
+            Self::RelevanceOnly => write!(f, "RelevanceOnly"),
+            Self::ConflictPolicy(p) => f.debug_tuple("ConflictPolicy").field(p).finish(),
+        }
+    }
+}
+
+impl PartialEq for RankingPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Rrf { k: a }, Self::Rrf { k: b }) => a == b,
+            (Self::PriorityWeighted { base_weight: a }, Self::PriorityWeighted { base_weight: b }) => a == b,
+            (Self::RelevanceOnly, Self::RelevanceOnly) => true,
+            (Self::ConflictPolicy(a), Self::ConflictPolicy(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// A composable search request specifying what to search and how to rank.
+///
+/// At least one of `vector` or `text` must be set. When both are set, the
+/// search is hybrid: each layer runs both searches internally and fuses them
+/// before cross-layer ranking.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchRequest {
+    /// Label to search (e.g., "Memory", "Fact").
+    pub label: String,
+    /// Optional vector similarity query.
+    pub vector: Option<VectorQuery>,
+    /// Optional text (BM25) query.
+    pub text: Option<TextQuery>,
+    /// Maximum results to return.
+    pub k: usize,
+    /// How to fuse results across layers.
+    pub ranking: RankingPolicy,
+}
+
+/// A single search result with cross-layer fused score and source layer info.
+///
+/// Unlike [`SearchHit`], the `score` is always the fused score (not a raw
+/// per-index score), so it is comparable across all hits in the result set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedHit {
+    /// The canonical ID of the matched node, if present.
+    pub canonical_id: Option<String>,
+    /// The Grafeo node ID of the matched node.
+    pub node_id: grafeo::NodeId,
+    /// The fused relevance score, comparable across all hits.
+    pub score: f64,
+    /// The node's label.
+    pub label: String,
+    /// The node's properties.
+    pub properties: HashMap<String, Value>,
+    /// The layer this hit came from.
+    pub source_layer: LayerId,
+    /// The priority of the source layer.
+    pub source_priority: Priority,
+}
+
 /// Result of importing a [`Subgraph`] into a layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportResult {
@@ -394,6 +526,85 @@ mod tests {
     #[test]
     fn conflict_policy_default() {
         assert_eq!(ConflictPolicy::default(), ConflictPolicy::HigherPriorityWins);
+    }
+
+    #[test]
+    fn ranking_policy_default_is_rrf() {
+        assert_eq!(RankingPolicy::default(), RankingPolicy::Rrf { k: 60 });
+    }
+
+    #[test]
+    fn search_request_hybrid() {
+        let req = SearchRequest {
+            label: "Memory".to_string(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_string(),
+                query_vector: vec![0.1, 0.2, 0.3],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "content".to_string(),
+                query_text: "hello world".to_string(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::default(),
+        };
+        assert!(req.vector.is_some());
+        assert!(req.text.is_some());
+        assert_eq!(req.k, 10);
+    }
+
+    #[test]
+    fn search_request_vector_only() {
+        let req = SearchRequest {
+            label: "Fact".to_string(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_string(),
+                query_vector: vec![1.0, 2.0],
+                ef: Some(128),
+                filters: None,
+            }),
+            text: None,
+            k: 5,
+            ranking: RankingPolicy::RelevanceOnly,
+        };
+        assert!(req.vector.is_some());
+        assert!(req.text.is_none());
+    }
+
+    #[test]
+    fn search_request_text_only() {
+        let req = SearchRequest {
+            label: "Fact".to_string(),
+            vector: None,
+            text: Some(TextQuery {
+                property: "content".to_string(),
+                query_text: "search term".to_string(),
+            }),
+            k: 20,
+            ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+        };
+        assert!(req.text.is_some());
+        assert!(req.vector.is_none());
+    }
+
+    #[test]
+    fn ranked_hit_includes_source_info() {
+        let layer = LayerId::new("private").unwrap();
+        let priority = Priority::new(10);
+        let hit = RankedHit {
+            canonical_id: Some("entity-1".to_string()),
+            node_id: grafeo::NodeId(42),
+            score: 0.85,
+            label: "Memory".to_string(),
+            properties: HashMap::new(),
+            source_layer: layer.clone(),
+            source_priority: priority,
+        };
+        assert_eq!(hit.source_layer, layer);
+        assert_eq!(hit.source_priority, priority);
+        assert_eq!(hit.score, 0.85);
     }
 
     #[test]
