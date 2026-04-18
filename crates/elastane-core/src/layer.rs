@@ -123,4 +123,23 @@ pub trait Layer: Send + Sync {
         query_vector: &[f32],
         k: usize,
     ) -> Result<Vec<SearchHit>>;
+
+    /// Creates or updates an HNSW vector index on a node property.
+    ///
+    /// Idempotent — safe to call when the index already exists.
+    ///
+    /// - `dimensions`: expected vector size (inferred from data if `None`)
+    /// - `metric`: `"cosine"` (default), `"euclidean"`, `"dot_product"`, or `"manhattan"`
+    fn create_vector_index(
+        &self,
+        label: &str,
+        property: &str,
+        dimensions: Option<usize>,
+        metric: Option<&str>,
+    ) -> Result<()>;
+
+    /// Creates a BM25 text index on a node property for full-text search.
+    ///
+    /// Idempotent — safe to call when the index already exists.
+    fn create_text_index(&self, label: &str, property: &str) -> Result<()>;
 }

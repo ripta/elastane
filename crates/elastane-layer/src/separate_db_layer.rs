@@ -364,6 +364,22 @@ impl Layer for SeparateDbLayer {
         Ok(self.resolve_hits(raw, k))
     }
 
+    fn create_vector_index(
+        &self,
+        label: &str,
+        property: &str,
+        dimensions: Option<usize>,
+        metric: Option<&str>,
+    ) -> elastane_core::Result<()> {
+        self.db.create_vector_index(label, property, dimensions, metric, None, None)?;
+        Ok(())
+    }
+
+    fn create_text_index(&self, label: &str, property: &str) -> elastane_core::Result<()> {
+        self.db.create_text_index(label, property)?;
+        Ok(())
+    }
+
     fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> elastane_core::Result<ImportResult> {
         let mut props = subgraph.properties.clone();
         props.insert(

@@ -517,7 +517,7 @@ fn vector_search_returns_nearest_neighbors() {
     insert_with_vector(&l, "Doc", "d-2", &[0.0, 1.0, 0.0]);
     insert_with_vector(&l, "Doc", "d-3", &[0.9, 0.1, 0.0]);
 
-    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
 
     let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 2, None, None).unwrap();
 
@@ -535,7 +535,7 @@ fn vector_search_excludes_soft_deleted_nodes() {
     insert_with_vector(&l, "Doc", "d-a", &[1.0, 0.0, 0.0]);
     insert_with_vector(&l, "Doc", "d-b", &[0.9, 0.1, 0.0]);
 
-    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
 
     l.remove_node("d-a").unwrap();
 
@@ -553,7 +553,7 @@ fn vector_search_returns_at_most_k_results() {
         insert_with_vector(&l, "Doc", &format!("v-{i}"), &[(i + 1) as f32, 0.0, 0.0]);
     }
 
-    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
 
     let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 2, None, None).unwrap();
     assert!(hits.len() <= 2);
@@ -570,7 +570,7 @@ fn text_search_returns_bm25_results() {
     l.insert("INSERT (:Article {canonical_id: 'a-2', body: 'a lazy cat sleeps on the mat'})").unwrap();
     l.insert("INSERT (:Article {canonical_id: 'a-3', body: 'the fox and the hound'})").unwrap();
 
-    l.db().create_text_index("Article", "body").unwrap();
+    l.create_text_index("Article", "body").unwrap();
 
     let hits = l.text_search("Article", "body", "lazy fox", 10).unwrap();
 
@@ -590,7 +590,7 @@ fn text_search_excludes_soft_deleted_nodes() {
     l.insert("INSERT (:Article {canonical_id: 'a-keep', body: 'other unique searchable content'})")
         .unwrap();
 
-    l.db().create_text_index("Article", "body").unwrap();
+    l.create_text_index("Article", "body").unwrap();
 
     l.remove_node("a-del").unwrap();
 
@@ -625,8 +625,8 @@ fn hybrid_search_combines_text_and_vector() {
     insert_with_text_and_vector(&l, "Doc", "h-2", "deep learning neural networks", &[0.9, 0.1, 0.0]);
     insert_with_text_and_vector(&l, "Doc", "h-3", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
 
-    l.db().create_text_index("Doc", "body").unwrap();
-    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+    l.create_text_index("Doc", "body").unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
 
     let hits = l.hybrid_search(
         "Doc",
@@ -653,8 +653,8 @@ fn hybrid_search_excludes_soft_deleted_nodes() {
     insert_with_text_and_vector(&l, "Doc", "hd-1", "target content", &[1.0, 0.0, 0.0]);
     insert_with_text_and_vector(&l, "Doc", "hd-2", "other target content", &[0.9, 0.1, 0.0]);
 
-    l.db().create_text_index("Doc", "body").unwrap();
-    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+    l.create_text_index("Doc", "body").unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
 
     l.remove_node("hd-1").unwrap();
 
@@ -662,4 +662,50 @@ fn hybrid_search_excludes_soft_deleted_nodes() {
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
     assert!(!cids.contains(&"hd-1"), "soft-deleted node should be excluded");
+}
+
+// ── index lifecycle ───────────────────────────────────────────
+
+#[test]
+fn create_vector_index_succeeds() {
+    let l = layer("idx_vec", 0);
+
+    insert_with_vector(&l, "Doc", "iv-1", &[1.0, 0.0, 0.0]);
+
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+
+    let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 1, None, None).unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn create_vector_index_is_idempotent() {
+    let l = layer("idx_vec_idem", 0);
+
+    insert_with_vector(&l, "Doc", "iv-2", &[1.0, 0.0, 0.0]);
+
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+}
+
+#[test]
+fn create_text_index_succeeds() {
+    let l = layer("idx_text", 0);
+
+    l.insert("INSERT (:Article {canonical_id: 'it-1', body: 'hello world'})").unwrap();
+
+    l.create_text_index("Article", "body").unwrap();
+
+    let hits = l.text_search("Article", "body", "hello", 1).unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn create_text_index_is_idempotent() {
+    let l = layer("idx_text_idem", 0);
+
+    l.insert("INSERT (:Article {canonical_id: 'it-2', body: 'hello world'})").unwrap();
+
+    l.create_text_index("Article", "body").unwrap();
+    l.create_text_index("Article", "body").unwrap();
 }
