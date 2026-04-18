@@ -11,10 +11,8 @@ use crate::Error;
 
 /// A [`Layer`] backed by its own dedicated [`GrafeoDB`] instance.
 ///
-/// Unlike the deprecated [`NamedGraphLayer`](crate::NamedGraphLayer), which
-/// shares a single database and isolates data via named graphs, `SeparateDbLayer` owns an
-/// independent database. All operations target the default graph — no
-/// `session.use_graph()` is needed.
+/// Each layer owns an independent database. All operations target the default
+/// graph — no `session.use_graph()` is needed.
 ///
 /// This design allows Grafeo's search and index APIs (which operate on the root
 /// `LpgStore`) to naturally scope to a single layer.

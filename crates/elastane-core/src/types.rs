@@ -28,11 +28,6 @@ impl LayerId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-
-    /// Returns the Grafeo named-graph name for this layer.
-    pub fn graph_name(&self) -> &str {
-        &self.0
-    }
 }
 
 impl fmt::Display for LayerId {
@@ -350,7 +345,6 @@ mod tests {
     fn layer_id_accepts_valid() {
         let id = LayerId::new("alice").unwrap();
         assert_eq!(id.as_str(), "alice");
-        assert_eq!(id.graph_name(), "alice");
         assert_eq!(id.to_string(), "alice");
     }
 
