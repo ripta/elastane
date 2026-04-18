@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ImportResult, Layer, LayeredEntity, LayeredQueryResult, Provenance,
+    ConsensusDecision, ImportResult, Layer, LayeredEntity, LayeredQueryResult, Provenance, SearchHit,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -324,6 +324,104 @@ impl LayerStack {
             ConflictPolicy::MostRecentWins => self.query_most_recent_wins(gql),
             ConflictPolicy::Custom(resolver) => self.query_custom(gql, resolver.clone()),
         }
+    }
+
+    /// Searches for the k nearest neighbors of a query vector across all layers.
+    ///
+    /// Fans out `vector_search` to every layer in parallel, deduplicates by
+    /// `canonical_id` using the configured [`ConflictPolicy`], and returns
+    /// results sorted by score descending.
+    pub fn vector_search(
+        &self,
+        label: &str,
+        property: &str,
+        query: &[f32],
+        k: usize,
+        ef: Option<usize>,
+        filters: Option<&HashMap<String, Value>>,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_dedup(|layer| layer.vector_search(label, property, query, k, ef, filters))
+    }
+
+    /// Searches a text index using BM25 scoring across all layers.
+    ///
+    /// Fans out `text_search` to every layer in parallel, deduplicates by
+    /// `canonical_id` using the configured [`ConflictPolicy`], and returns
+    /// results sorted by score descending.
+    pub fn text_search(
+        &self,
+        label: &str,
+        property: &str,
+        query: &str,
+        k: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_dedup(|layer| layer.text_search(label, property, query, k))
+    }
+
+    /// Performs hybrid search combining text (BM25) and vector similarity across
+    /// all layers.
+    ///
+    /// Fans out `hybrid_search` to every layer in parallel, deduplicates by
+    /// `canonical_id` using the configured [`ConflictPolicy`], and returns
+    /// results sorted by score descending.
+    pub fn hybrid_search(
+        &self,
+        label: &str,
+        text_property: &str,
+        vector_property: &str,
+        query_text: &str,
+        query_vector: &[f32],
+        k: usize,
+    ) -> Result<Vec<SearchHit>> {
+        self.search_dedup(|layer| {
+            layer.hybrid_search(label, text_property, vector_property, query_text, query_vector, k)
+        })
+    }
+
+    /// Fans out a search to all layers in parallel, then deduplicates hits by
+    /// `canonical_id` according to the configured [`ConflictPolicy`].
+    ///
+    /// Final results are sorted by score descending (highest relevance first).
+    fn search_dedup<F>(&self, search_fn: F) -> Result<Vec<SearchHit>>
+    where
+        F: Fn(&dyn Layer) -> elastane_core::Result<Vec<SearchHit>> + Sync,
+    {
+        let fan_out = self.search_fan_out(&search_fn)?;
+
+        let mut hits = match &self.conflict_policy {
+            ConflictPolicy::HigherPriorityWins | ConflictPolicy::Custom(_) => {
+                search_higher_priority_wins(fan_out)
+            }
+            ConflictPolicy::ReturnAll => search_return_all(fan_out),
+            ConflictPolicy::MostRecentWins => search_most_recent_wins(fan_out),
+        };
+
+        hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        Ok(hits)
+    }
+
+    /// Fans out a search closure to all layers in parallel via rayon and returns
+    /// per-layer results in priority order (highest priority first).
+    fn search_fan_out<F>(&self, search_fn: &F) -> Result<Vec<(i32, Vec<SearchHit>)>>
+    where
+        F: Fn(&dyn Layer) -> elastane_core::Result<Vec<SearchHit>> + Sync,
+    {
+        let layers = self.layers_by_priority();
+
+        let results: Vec<Result<_>> = layers
+            .par_iter()
+            .map(|layer| {
+                let hits = search_fn(*layer)?;
+                Ok((layer.priority().value(), hits))
+            })
+            .collect();
+
+        let mut collected = Vec::with_capacity(results.len());
+        for r in results {
+            collected.push(r?);
+        }
+        collected.sort_by_key(|(priority, _)| *priority);
+        Ok(collected)
     }
 
     /// Fans out a query to all layers in parallel via rayon and returns
@@ -837,13 +935,99 @@ fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
     None
 }
 
+/// `HigherPriorityWins` for search hits: first-seen `canonical_id` wins
+/// (layers are in priority order). Hits without `canonical_id` are always
+/// included.
+fn search_higher_priority_wins(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Vec<SearchHit> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut hits = Vec::new();
+
+    for (_priority, layer_hits) in fan_out {
+        for hit in layer_hits {
+            match &hit.canonical_id {
+                Some(cid) => {
+                    if seen.insert(cid.clone()) {
+                        hits.push(hit);
+                    }
+                }
+                None => {
+                    hits.push(hit);
+                }
+            }
+        }
+    }
+
+    hits
+}
+
+/// `ReturnAll` for search hits: no deduplication.
+fn search_return_all(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    for (_priority, layer_hits) in fan_out {
+        hits.extend(layer_hits);
+    }
+    hits
+}
+
+/// `MostRecentWins` for search hits: for each `canonical_id`, keep the hit
+/// with the largest `updated_at` property value. Ties broken by layer
+/// priority (lower priority value wins).
+fn search_most_recent_wins(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Vec<SearchHit> {
+    let mut groups: HashMap<String, (i32, SearchHit)> = HashMap::new();
+    let mut no_cid = Vec::new();
+
+    for (priority, layer_hits) in fan_out {
+        for hit in layer_hits {
+            match &hit.canonical_id {
+                Some(cid) => {
+                    let ts = extract_updated_at_from_properties(&hit.properties);
+                    match groups.entry(cid.clone()) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert((priority, hit));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            let (existing_priority, existing_hit) = e.get();
+                            let existing_ts = extract_updated_at_from_properties(&existing_hit.properties);
+                            let cmp = ts
+                                .unwrap_or(i64::MIN)
+                                .cmp(&existing_ts.unwrap_or(i64::MIN))
+                                .then_with(|| existing_priority.cmp(&priority));
+                            if cmp == std::cmp::Ordering::Greater {
+                                e.insert((priority, hit));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    no_cid.push(hit);
+                }
+            }
+        }
+    }
+
+    let mut hits: Vec<SearchHit> = groups.into_values().map(|(_, hit)| hit).collect();
+    hits.extend(no_cid);
+    hits
+}
+
+/// Extracts `updated_at` as `i64` from a `SearchHit`'s properties map.
+fn extract_updated_at_from_properties(properties: &HashMap<String, Value>) -> Option<i64> {
+    match properties.get("updated_at") {
+        Some(Value::Int64(ts)) => Some(*ts),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
     use grafeo::Value;
 
-    use super::consensus_properties;
+    use super::{
+        consensus_properties, search_higher_priority_wins, search_most_recent_wins, search_return_all,
+    };
+    use elastane_core::SearchHit;
 
     #[test]
     fn consensus_properties_filters_system_fields() {
@@ -884,5 +1068,157 @@ mod tests {
                 ("zeta".to_owned(), Value::Int64(1)),
             ]
         );
+    }
+
+    fn hit(canonical_id: Option<&str>, score: f64, props: &[(&str, Value)]) -> SearchHit {
+        let mut properties = HashMap::new();
+        for (k, v) in props {
+            properties.insert((*k).to_owned(), v.clone());
+        }
+        SearchHit {
+            canonical_id: canonical_id.map(|s| s.to_owned()),
+            node_id: grafeo::NodeId::from(0u64),
+            score,
+            label: "Test".to_owned(),
+            properties,
+        }
+    }
+
+    #[test]
+    fn search_higher_priority_wins_deduplicates_by_canonical_id() {
+        let fan_out = vec![
+            (0, vec![hit(Some("a"), 0.9, &[("name", Value::String("shared".into()))])]),
+            (10, vec![hit(Some("a"), 0.95, &[("name", Value::String("private".into()))])]),
+        ];
+
+        let result = search_higher_priority_wins(fan_out);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].properties.get("name"),
+            Some(&Value::String("shared".into()))
+        );
+    }
+
+    #[test]
+    fn search_higher_priority_wins_includes_hits_without_canonical_id() {
+        let fan_out = vec![
+            (0, vec![hit(Some("a"), 0.9, &[]), hit(None, 0.8, &[])]),
+            (10, vec![hit(Some("a"), 0.95, &[]), hit(None, 0.7, &[])]),
+        ];
+
+        let result = search_higher_priority_wins(fan_out);
+
+        // 1 deduped canonical_id + 2 without canonical_id
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn search_return_all_includes_all_hits() {
+        let fan_out = vec![
+            (0, vec![hit(Some("a"), 0.9, &[])]),
+            (10, vec![hit(Some("a"), 0.7, &[])]),
+        ];
+
+        let result = search_return_all(fan_out);
+
+        assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn search_most_recent_wins_picks_newer_timestamp() {
+        let fan_out = vec![
+            (
+                0,
+                vec![hit(
+                    Some("a"),
+                    0.9,
+                    &[
+                        ("name", Value::String("old".into())),
+                        ("updated_at", Value::Int64(1000)),
+                    ],
+                )],
+            ),
+            (
+                10,
+                vec![hit(
+                    Some("a"),
+                    0.7,
+                    &[
+                        ("name", Value::String("new".into())),
+                        ("updated_at", Value::Int64(2000)),
+                    ],
+                )],
+            ),
+        ];
+
+        let result = search_most_recent_wins(fan_out);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].properties.get("name"),
+            Some(&Value::String("new".into()))
+        );
+    }
+
+    #[test]
+    fn search_most_recent_wins_breaks_tie_by_priority() {
+        let fan_out = vec![
+            (
+                0,
+                vec![hit(
+                    Some("a"),
+                    0.9,
+                    &[
+                        ("name", Value::String("high-pri".into())),
+                        ("updated_at", Value::Int64(1000)),
+                    ],
+                )],
+            ),
+            (
+                10,
+                vec![hit(
+                    Some("a"),
+                    0.7,
+                    &[
+                        ("name", Value::String("low-pri".into())),
+                        ("updated_at", Value::Int64(1000)),
+                    ],
+                )],
+            ),
+        ];
+
+        let result = search_most_recent_wins(fan_out);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0].properties.get("name"),
+            Some(&Value::String("high-pri".into()))
+        );
+    }
+
+    #[test]
+    fn search_most_recent_wins_includes_hits_without_canonical_id() {
+        let fan_out = vec![
+            (0, vec![hit(None, 0.9, &[]), hit(Some("a"), 0.8, &[("updated_at", Value::Int64(1000))])]),
+            (10, vec![hit(None, 0.7, &[]), hit(Some("a"), 0.6, &[("updated_at", Value::Int64(500))])]),
+        ];
+
+        let result = search_most_recent_wins(fan_out);
+
+        // 1 deduped canonical_id + 2 without canonical_id
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn search_dedup_unique_canonical_ids_all_kept() {
+        let fan_out = vec![
+            (0, vec![hit(Some("a"), 0.9, &[]), hit(Some("b"), 0.8, &[])]),
+            (10, vec![hit(Some("c"), 0.7, &[]), hit(Some("d"), 0.6, &[])]),
+        ];
+
+        let result = search_higher_priority_wins(fan_out);
+
+        assert_eq!(result.len(), 4);
     }
 }
