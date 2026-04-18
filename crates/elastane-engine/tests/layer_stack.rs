@@ -2896,3 +2896,252 @@ fn search_respects_k_limit() {
 
     assert!(hits.len() <= 2, "should respect k limit");
 }
+
+// ── LayerStack::search() with RankingPolicy::ConflictPolicy tests ────
+
+#[test]
+fn search_conflict_policy_higher_priority_wins_dedup() {
+    let stack = build_search_stack();
+
+    // Same canonical_id in shared (priority 0) and personal (priority 10).
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "cp-dup",
+        "conflict policy dedup test",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "cp-dup",
+        "conflict policy dedup test",
+        &[0.95, 0.05, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "conflict policy dedup".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+        })
+        .unwrap();
+
+    let dup_hits: Vec<_> = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("cp-dup"))
+        .collect();
+    assert_eq!(dup_hits.len(), 1, "HigherPriorityWins should deduplicate to one hit");
+    assert_eq!(
+        dup_hits[0].source_layer.as_str(),
+        "shared",
+        "should keep hit from highest-priority layer"
+    );
+}
+
+#[test]
+fn search_conflict_policy_return_all() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "cp-all",
+        "return all versions test",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "cp-all",
+        "return all versions test",
+        &[0.95, 0.05, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "return all versions".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::ReturnAll),
+        })
+        .unwrap();
+
+    let all_hits = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("cp-all"))
+        .count();
+    assert_eq!(all_hits, 2, "ReturnAll should keep both versions");
+}
+
+#[test]
+fn search_conflict_policy_most_recent_wins() {
+    let stack = build_search_stack();
+
+    // Shared: older timestamp.
+    insert_search_hybrid_timestamped(
+        stack.get_layer("shared").unwrap(),
+        "cp-recent",
+        "most recent wins test",
+        &[1.0, 0.0, 0.0],
+        1000,
+    );
+    // Personal: newer timestamp.
+    insert_search_hybrid_timestamped(
+        stack.get_layer("personal").unwrap(),
+        "cp-recent",
+        "most recent wins test",
+        &[0.95, 0.05, 0.0],
+        2000,
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "most recent wins".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::MostRecentWins),
+        })
+        .unwrap();
+
+    let recent_hits: Vec<_> = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("cp-recent"))
+        .collect();
+    assert_eq!(recent_hits.len(), 1, "MostRecentWins should deduplicate to one hit");
+    assert_eq!(
+        recent_hits[0].source_layer.as_str(),
+        "personal",
+        "should keep hit from layer with newer timestamp"
+    );
+}
+
+#[test]
+fn search_conflict_policy_no_cid_never_deduped() {
+    let stack = build_search_stack();
+
+    // Insert nodes without canonical_id in two layers.
+    stack
+        .get_layer("shared")
+        .unwrap()
+        .execute_query(
+            "INSERT (:Doc {body: 'orphan alpha for conflict policy', embedding: [1.0, 0.0, 0.0]})",
+        )
+        .unwrap();
+    stack
+        .get_layer("personal")
+        .unwrap()
+        .execute_query(
+            "INSERT (:Doc {body: 'orphan beta for conflict policy', embedding: [0.9, 0.1, 0.0]})",
+        )
+        .unwrap();
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "orphan".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+        })
+        .unwrap();
+
+    let without_cid = hits.iter().filter(|h| h.canonical_id.is_none()).count();
+    assert!(
+        without_cid >= 2,
+        "hits without canonical_id should never be deduplicated"
+    );
+}
+
+#[test]
+fn search_conflict_policy_results_sorted_by_score() {
+    let stack = build_search_stack();
+
+    // Insert distinct docs with varying relevance across layers.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "cp-s1",
+        "sorting test alpha document",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "cp-s2",
+        "sorting test beta document",
+        &[0.7, 0.3, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "cp-s3",
+        "sorting test gamma document",
+        &[0.4, 0.6, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "sorting test".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+        })
+        .unwrap();
+
+    assert!(hits.len() >= 2, "should return multiple results");
+    for w in hits.windows(2) {
+        assert!(
+            w[0].score >= w[1].score,
+            "results should be sorted by descending score"
+        );
+    }
+}

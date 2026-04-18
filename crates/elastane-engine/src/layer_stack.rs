@@ -1199,22 +1199,50 @@ fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod
     ranked
 }
 
-/// Falls back to the existing conflict-policy dedup semantics, then wraps results as [`RankedHit`].
+/// Falls back to the existing conflict-policy dedup semantics then wraps results as [`RankedHit`].
 ///
 /// NodeIds can collide across separate-database layers, so hits are remapped
 /// to globally-unique synthetic IDs before dedup. A reverse map resolves
 /// each surviving hit back to its original (node_id, layer) pair.
-fn fuse_with_conflict_policy(layer_results: Vec<LayerSearchResult>, cp: &ConflictPolicy, k: usize) -> Vec<RankedHit> {
-    // Convert to the format expected by the existing dedup helpers.
-    let fan_out: Vec<(i32, Vec<SearchHit>)> = layer_results
-        .iter()
-        .map(|lr| (lr.priority.value(), lr.hits.clone()))
-        .collect();
-
+fn fuse_with_conflict_policy(
+    layer_results: Vec<LayerSearchResult>,
+    cp: &ConflictPolicy,
+    k: usize,
+) -> Vec<RankedHit> {
     // Build a map from priority to (LayerId, Priority) for resolution.
     let layer_meta: HashMap<i32, (&LayerId, Priority)> = layer_results
         .iter()
         .map(|lr| (lr.priority.value(), (&lr.layer_id, lr.priority)))
+        .collect();
+
+    // Remap node_ids to globally-unique synthetic IDs so the dedup helpers
+    // can distinguish hits from different layers that share the same raw
+    // node_id (common with separate databases).
+    let mut next_id: u64 = 1;
+    let mut reverse_map: HashMap<NodeId, (NodeId, i32)> = HashMap::new();
+
+    let fan_out: Vec<(i32, Vec<SearchHit>)> = layer_results
+        .iter()
+        .map(|lr| {
+            let pv = lr.priority.value();
+            let remapped = lr
+                .hits
+                .iter()
+                .map(|hit| {
+                    let synthetic = NodeId::new(next_id);
+                    next_id += 1;
+                    reverse_map.insert(synthetic, (hit.node_id, pv));
+                    SearchHit {
+                        canonical_id: hit.canonical_id.clone(),
+                        node_id: synthetic,
+                        score: hit.score,
+                        label: hit.label.clone(),
+                        properties: hit.properties.clone(),
+                    }
+                })
+                .collect();
+            (pv, remapped)
+        })
         .collect();
 
     let mut hits = match cp {
@@ -1224,25 +1252,15 @@ fn fuse_with_conflict_policy(layer_results: Vec<LayerSearchResult>, cp: &Conflic
     };
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Resolve each SearchHit to a RankedHit. We need to find which layer
-    // each hit came from. For ConflictPolicy we look up by node properties
-    // against the original layer results.
+    // Resolve each surviving hit back to its original node_id and source layer.
     let mut ranked: Vec<RankedHit> = Vec::with_capacity(hits.len());
     for hit in hits {
-        // Find the source layer for this hit by matching node_id.
-        let (layer_id, priority) = layer_results
-            .iter()
-            .find(|lr| lr.hits.iter().any(|h| h.node_id == hit.node_id))
-            .map(|lr| (&lr.layer_id, lr.priority))
-            .or_else(|| {
-                // Fallback: use the first layer's metadata.
-                layer_meta.values().next().map(|(id, p)| (*id, *p))
-            })
-            .expect("hit must originate from a layer");
+        let (original_node_id, source_pv) = reverse_map[&hit.node_id];
+        let (layer_id, priority) = layer_meta[&source_pv];
 
         ranked.push(RankedHit {
             canonical_id: hit.canonical_id,
-            node_id: hit.node_id,
+            node_id: original_node_id,
             score: hit.score,
             label: hit.label,
             properties: hit.properties,
