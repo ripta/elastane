@@ -277,6 +277,40 @@ impl Layer for SeparateDbLayer {
         })
     }
 
+    fn vector_search(
+        &self,
+        _label: &str,
+        _property: &str,
+        _query: &[f32],
+        _k: usize,
+        _ef: Option<usize>,
+        _filters: Option<&HashMap<String, Value>>,
+    ) -> elastane_core::Result<Vec<elastane_core::SearchHit>> {
+        todo!("search implementation in milestone 11.2")
+    }
+
+    fn text_search(
+        &self,
+        _label: &str,
+        _property: &str,
+        _query: &str,
+        _k: usize,
+    ) -> elastane_core::Result<Vec<elastane_core::SearchHit>> {
+        todo!("search implementation in milestone 11.2")
+    }
+
+    fn hybrid_search(
+        &self,
+        _label: &str,
+        _text_property: &str,
+        _vector_property: &str,
+        _query_text: &str,
+        _query_vector: &[f32],
+        _k: usize,
+    ) -> elastane_core::Result<Vec<elastane_core::SearchHit>> {
+        todo!("search implementation in milestone 11.2")
+    }
+
     fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> elastane_core::Result<ImportResult> {
         let mut props = subgraph.properties.clone();
         props.insert(

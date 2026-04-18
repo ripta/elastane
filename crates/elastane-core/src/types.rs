@@ -195,6 +195,25 @@ pub struct Subgraph {
     pub edges: Vec<SubgraphEdge>,
 }
 
+/// A single search result from vector, text, or hybrid search.
+///
+/// Score semantics differ by search type: distance for vector search,
+/// BM25 score for text search, fused score for hybrid search. Scores
+/// are not normalized across search types.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    /// The canonical ID of the matched node, if present.
+    pub canonical_id: Option<String>,
+    /// The Grafeo node ID of the matched node.
+    pub node_id: grafeo::NodeId,
+    /// The relevance/similarity score.
+    pub score: f64,
+    /// The node's label.
+    pub label: String,
+    /// The node's properties.
+    pub properties: HashMap<String, Value>,
+}
+
 /// Result of importing a [`Subgraph`] into a layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportResult {

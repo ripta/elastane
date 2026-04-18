@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use grafeo::{QueryResult, Value};
 
-use crate::{ImportResult, LayerId, Priority, Provenance, Result, Subgraph};
+use crate::{ImportResult, LayerId, Priority, Provenance, Result, SearchHit, Subgraph};
 
 /// A knowledge layer backed by a Grafeo named graph.
 ///
@@ -83,4 +83,44 @@ pub trait Layer: Send + Sync {
     /// exist in this layer (matched by `canonical_id`) are imported. Edges
     /// to missing targets are dropped and reported in the [`ImportResult`].
     fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> Result<ImportResult>;
+
+    /// Searches for the k nearest neighbors of a query vector.
+    ///
+    /// Uses the HNSW index created by [`Self::create_vector_index`].
+    /// Excludes soft-deleted nodes.
+    fn vector_search(
+        &self,
+        label: &str,
+        property: &str,
+        query: &[f32],
+        k: usize,
+        ef: Option<usize>,
+        filters: Option<&HashMap<String, Value>>,
+    ) -> Result<Vec<SearchHit>>;
+
+    /// Searches a text index using BM25 scoring.
+    ///
+    /// Returns up to `k` results sorted by descending relevance score.
+    /// Excludes soft-deleted nodes.
+    fn text_search(
+        &self,
+        label: &str,
+        property: &str,
+        query: &str,
+        k: usize,
+    ) -> Result<Vec<SearchHit>>;
+
+    /// Performs hybrid search combining text (BM25) and vector similarity.
+    ///
+    /// Runs both text and vector search, then fuses results using
+    /// Reciprocal Rank Fusion. Excludes soft-deleted nodes.
+    fn hybrid_search(
+        &self,
+        label: &str,
+        text_property: &str,
+        vector_property: &str,
+        query_text: &str,
+        query_vector: &[f32],
+        k: usize,
+    ) -> Result<Vec<SearchHit>>;
 }
