@@ -3,9 +3,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grafeo::{Config, GrafeoDB, QueryResult, Value};
+use grafeo::{Config, GrafeoDB, NodeId, QueryResult, Value};
+use grafeo_common::types::PropertyKey;
 
-use elastane_core::{ImportResult, Layer, LayerId, Priority, Provenance, Subgraph, SubgraphEdge};
+use elastane_core::{ImportResult, Layer, LayerId, Priority, Provenance, SearchHit, Subgraph, SubgraphEdge};
 
 use crate::Error;
 
@@ -54,6 +55,47 @@ impl SeparateDbLayer {
     /// Returns a reference to this layer's database.
     pub fn db(&self) -> &GrafeoDB {
         &self.db
+    }
+
+    /// Resolves raw search hits into [`SearchHit`] values, filtering out
+    /// soft-deleted nodes and truncating to `k` results.
+    fn resolve_hits(&self, raw: impl IntoIterator<Item = (NodeId, f64)>, k: usize) -> Vec<SearchHit> {
+        let retired_key = PropertyKey::new("retired_at");
+        let canonical_key = PropertyKey::new("canonical_id");
+        let store = self.db.store();
+
+        let mut hits = Vec::with_capacity(k);
+        for (node_id, score) in raw {
+            if hits.len() >= k {
+                break;
+            }
+            let Some(node) = store.get_node(node_id) else {
+                continue;
+            };
+            if node.properties.get(&retired_key).is_some() {
+                continue;
+            }
+
+            let canonical_id = match node.properties.get(&canonical_key) {
+                Some(Value::String(s)) => Some(s.to_string()),
+                _ => None,
+            };
+            let label = node.labels.first().map_or(String::new(), |l| l.to_string());
+            let properties = node
+                .properties
+                .iter()
+                .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
+                .collect();
+
+            hits.push(SearchHit {
+                canonical_id,
+                node_id,
+                score,
+                label,
+                properties,
+            });
+        }
+        hits
     }
 
     /// Inserts data into this layer by executing a GQL mutation.
@@ -279,36 +321,47 @@ impl Layer for SeparateDbLayer {
 
     fn vector_search(
         &self,
-        _label: &str,
-        _property: &str,
-        _query: &[f32],
-        _k: usize,
-        _ef: Option<usize>,
-        _filters: Option<&HashMap<String, Value>>,
-    ) -> elastane_core::Result<Vec<elastane_core::SearchHit>> {
-        todo!("search implementation in milestone 11.2")
+        label: &str,
+        property: &str,
+        query: &[f32],
+        k: usize,
+        ef: Option<usize>,
+        filters: Option<&HashMap<String, Value>>,
+    ) -> elastane_core::Result<Vec<SearchHit>> {
+        let raw = self.db.vector_search(label, property, query, k * 2, ef, filters)?;
+        Ok(self.resolve_hits(raw.into_iter().map(|(id, dist)| (id, f64::from(dist))), k))
     }
 
     fn text_search(
         &self,
-        _label: &str,
-        _property: &str,
-        _query: &str,
-        _k: usize,
-    ) -> elastane_core::Result<Vec<elastane_core::SearchHit>> {
-        todo!("search implementation in milestone 11.2")
+        label: &str,
+        property: &str,
+        query: &str,
+        k: usize,
+    ) -> elastane_core::Result<Vec<SearchHit>> {
+        let raw = self.db.text_search(label, property, query, k * 2)?;
+        Ok(self.resolve_hits(raw, k))
     }
 
     fn hybrid_search(
         &self,
-        _label: &str,
-        _text_property: &str,
-        _vector_property: &str,
-        _query_text: &str,
-        _query_vector: &[f32],
-        _k: usize,
-    ) -> elastane_core::Result<Vec<elastane_core::SearchHit>> {
-        todo!("search implementation in milestone 11.2")
+        label: &str,
+        text_property: &str,
+        vector_property: &str,
+        query_text: &str,
+        query_vector: &[f32],
+        k: usize,
+    ) -> elastane_core::Result<Vec<SearchHit>> {
+        let raw = self.db.hybrid_search(
+            label,
+            text_property,
+            vector_property,
+            query_text,
+            Some(query_vector),
+            k * 2,
+            None,
+        )?;
+        Ok(self.resolve_hits(raw, k))
     }
 
     fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> elastane_core::Result<ImportResult> {

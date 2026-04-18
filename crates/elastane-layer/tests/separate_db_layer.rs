@@ -498,3 +498,168 @@ fn export_then_import_roundtrip() {
     assert!(src.node_by_canonical_id("c-1").unwrap().is_some());
     assert_eq!(src.node_count().unwrap(), 2);
 }
+
+// ── vector_search ──────────────────────────────────────────────
+
+/// Inserts a node with a vector embedding property (GQL lists are not `Value::Vector`).
+fn insert_with_vector(l: &SeparateDbLayer, label: &str, canonical_id: &str, embedding: &[f32]) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+    props.insert("embedding".to_owned(), grafeo::Value::from(embedding));
+    l.insert_node(label, props).unwrap();
+}
+
+#[test]
+fn vector_search_returns_nearest_neighbors() {
+    let l = layer("vec_search", 0);
+
+    insert_with_vector(&l, "Doc", "d-1", &[1.0, 0.0, 0.0]);
+    insert_with_vector(&l, "Doc", "d-2", &[0.0, 1.0, 0.0]);
+    insert_with_vector(&l, "Doc", "d-3", &[0.9, 0.1, 0.0]);
+
+    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+
+    let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 2, None, None).unwrap();
+
+    assert_eq!(hits.len(), 2);
+    // Closest to [1,0,0] should be d-1, then d-3.
+    assert_eq!(hits[0].canonical_id.as_deref(), Some("d-1"));
+    assert_eq!(hits[1].canonical_id.as_deref(), Some("d-3"));
+    assert!(hits[0].score <= hits[1].score, "results should be sorted by distance ascending");
+}
+
+#[test]
+fn vector_search_excludes_soft_deleted_nodes() {
+    let l = layer("vec_retired", 0);
+
+    insert_with_vector(&l, "Doc", "d-a", &[1.0, 0.0, 0.0]);
+    insert_with_vector(&l, "Doc", "d-b", &[0.9, 0.1, 0.0]);
+
+    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+
+    l.remove_node("d-a").unwrap();
+
+    let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 10, None, None).unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].canonical_id.as_deref(), Some("d-b"));
+}
+
+#[test]
+fn vector_search_returns_at_most_k_results() {
+    let l = layer("vec_k_limit", 0);
+
+    for i in 0..5 {
+        insert_with_vector(&l, "Doc", &format!("v-{i}"), &[(i + 1) as f32, 0.0, 0.0]);
+    }
+
+    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+
+    let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 2, None, None).unwrap();
+    assert!(hits.len() <= 2);
+}
+
+// ── text_search ────────────────────────────────────────────────
+
+#[test]
+fn text_search_returns_bm25_results() {
+    let l = layer("text_search", 0);
+
+    l.insert("INSERT (:Article {canonical_id: 'a-1', body: 'the quick brown fox jumps over the lazy dog'})")
+        .unwrap();
+    l.insert("INSERT (:Article {canonical_id: 'a-2', body: 'a lazy cat sleeps on the mat'})").unwrap();
+    l.insert("INSERT (:Article {canonical_id: 'a-3', body: 'the fox and the hound'})").unwrap();
+
+    l.db().create_text_index("Article", "body").unwrap();
+
+    let hits = l.text_search("Article", "body", "lazy fox", 10).unwrap();
+
+    assert!(!hits.is_empty());
+    // All returned hits should have valid canonical IDs.
+    for hit in &hits {
+        assert!(hit.canonical_id.is_some());
+    }
+}
+
+#[test]
+fn text_search_excludes_soft_deleted_nodes() {
+    let l = layer("text_retired", 0);
+
+    l.insert("INSERT (:Article {canonical_id: 'a-del', body: 'unique searchable content here'})")
+        .unwrap();
+    l.insert("INSERT (:Article {canonical_id: 'a-keep', body: 'other unique searchable content'})")
+        .unwrap();
+
+    l.db().create_text_index("Article", "body").unwrap();
+
+    l.remove_node("a-del").unwrap();
+
+    let hits = l.text_search("Article", "body", "unique searchable", 10).unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(!cids.contains(&"a-del"), "soft-deleted node should be excluded");
+}
+
+// ── hybrid_search ──────────────────────────────────────────────
+
+/// Inserts a node with both text and vector properties.
+fn insert_with_text_and_vector(
+    l: &SeparateDbLayer,
+    label: &str,
+    canonical_id: &str,
+    body: &str,
+    embedding: &[f32],
+) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+    props.insert("body".to_owned(), grafeo::Value::String(body.into()));
+    props.insert("embedding".to_owned(), grafeo::Value::from(embedding));
+    l.insert_node(label, props).unwrap();
+}
+
+#[test]
+fn hybrid_search_combines_text_and_vector() {
+    let l = layer("hybrid", 0);
+
+    insert_with_text_and_vector(&l, "Doc", "h-1", "machine learning algorithms", &[1.0, 0.0, 0.0]);
+    insert_with_text_and_vector(&l, "Doc", "h-2", "deep learning neural networks", &[0.9, 0.1, 0.0]);
+    insert_with_text_and_vector(&l, "Doc", "h-3", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
+
+    l.db().create_text_index("Doc", "body").unwrap();
+    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+
+    let hits = l.hybrid_search(
+        "Doc",
+        "body",
+        "embedding",
+        "learning",
+        &[1.0, 0.0, 0.0],
+        3,
+    ).unwrap();
+
+    assert!(!hits.is_empty());
+    // h-1 and h-2 should rank higher than h-3 (relevant both textually and by vector).
+    let top_cids: Vec<_> = hits.iter().take(2).filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(
+        top_cids.contains(&"h-1") || top_cids.contains(&"h-2"),
+        "relevant documents should appear in top results"
+    );
+}
+
+#[test]
+fn hybrid_search_excludes_soft_deleted_nodes() {
+    let l = layer("hybrid_retired", 0);
+
+    insert_with_text_and_vector(&l, "Doc", "hd-1", "target content", &[1.0, 0.0, 0.0]);
+    insert_with_text_and_vector(&l, "Doc", "hd-2", "other target content", &[0.9, 0.1, 0.0]);
+
+    l.db().create_text_index("Doc", "body").unwrap();
+    l.db().create_vector_index("Doc", "embedding", Some(3), Some("cosine"), None, None).unwrap();
+
+    l.remove_node("hd-1").unwrap();
+
+    let hits = l.hybrid_search("Doc", "body", "embedding", "target", &[1.0, 0.0, 0.0], 10).unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(!cids.contains(&"hd-1"), "soft-deleted node should be excluded");
+}

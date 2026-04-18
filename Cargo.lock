@@ -344,6 +344,7 @@ dependencies = [
  "criterion",
  "elastane-core",
  "grafeo",
+ "grafeo-common",
  "thiserror",
 ]
 
