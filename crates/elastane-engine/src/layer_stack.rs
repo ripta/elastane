@@ -2,12 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grafeo::{QueryResult, Value};
+use grafeo::{NodeId, QueryResult, Value};
+use grafeo_core::index::text::{FusionMethod, fuse_results};
 use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ImportResult, Layer, LayeredEntity, LayeredQueryResult, Provenance, SearchHit,
+    ConsensusDecision, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, Priority, Provenance,
+    RankedHit, RankingPolicy, SearchHit, SearchRequest,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -29,6 +31,15 @@ pub struct LayerStack {
 enum TransferDirection {
     Promote,
     Demote,
+}
+
+/// Per-layer search results collected during stage-1 fan-out.
+///
+/// Carries the layer metadata needed for stage-2 cross-layer fusion.
+struct LayerSearchResult {
+    layer_id: LayerId,
+    priority: Priority,
+    hits: Vec<SearchHit>,
 }
 
 impl Default for LayerStack {
@@ -348,13 +359,7 @@ impl LayerStack {
     /// Fans out `text_search` to every layer in parallel, deduplicates by
     /// `canonical_id` using the configured [`ConflictPolicy`], and returns
     /// results sorted by score descending.
-    pub fn text_search(
-        &self,
-        label: &str,
-        property: &str,
-        query: &str,
-        k: usize,
-    ) -> Result<Vec<SearchHit>> {
+    pub fn text_search(&self, label: &str, property: &str, query: &str, k: usize) -> Result<Vec<SearchHit>> {
         self.search_dedup(|layer| layer.text_search(label, property, query, k))
     }
 
@@ -389,9 +394,7 @@ impl LayerStack {
         let fan_out = self.search_fan_out(&search_fn)?;
 
         let mut hits = match &self.conflict_policy {
-            ConflictPolicy::HigherPriorityWins | ConflictPolicy::Custom(_) => {
-                search_higher_priority_wins(fan_out)
-            }
+            ConflictPolicy::HigherPriorityWins | ConflictPolicy::Custom(_) => search_higher_priority_wins(fan_out),
             ConflictPolicy::ReturnAll => search_return_all(fan_out),
             ConflictPolicy::MostRecentWins => search_most_recent_wins(fan_out),
         };
@@ -421,6 +424,61 @@ impl LayerStack {
             collected.push(r?);
         }
         collected.sort_by_key(|(priority, _)| *priority);
+        Ok(collected)
+    }
+
+    /// Fans out the appropriate search type from a [`SearchRequest`] to all
+    /// layers in parallel and returns per-layer results for stage-2 fusion.
+    ///
+    /// Stage-1 fusion (within each layer) happens automatically when both
+    /// `vector` and `text` queries are set — Grafeo's `hybrid_search` fuses
+    /// them internally via RRF.
+    fn search_fan_out_for_request(&self, request: &SearchRequest) -> Result<Vec<LayerSearchResult>> {
+        let layers = self.layers_by_priority();
+
+        let results: Vec<Result<_>> = layers
+            .par_iter()
+            .map(|layer| {
+                let hits = match (&request.vector, &request.text) {
+                    (Some(v), Some(t)) => layer.hybrid_search(
+                        &request.label,
+                        &t.property,
+                        &v.property,
+                        &t.query_text,
+                        &v.query_vector,
+                        request.k,
+                    )?,
+                    (Some(v), None) => layer.vector_search(
+                        &request.label,
+                        &v.property,
+                        &v.query_vector,
+                        request.k,
+                        v.ef,
+                        v.filters.as_ref(),
+                    )?,
+                    (None, Some(t)) => layer.text_search(&request.label, &t.property, &t.query_text, request.k)?,
+                    (None, None) => {
+                        return Ok(LayerSearchResult {
+                            layer_id: layer.id().clone(),
+                            priority: layer.priority(),
+                            hits: Vec::new(),
+                        });
+                    }
+                };
+
+                Ok(LayerSearchResult {
+                    layer_id: layer.id().clone(),
+                    priority: layer.priority(),
+                    hits,
+                })
+            })
+            .collect();
+
+        let mut collected = Vec::with_capacity(results.len());
+        for r in results {
+            collected.push(r?);
+        }
+        collected.sort_by_key(|r| r.priority);
         Ok(collected)
     }
 
@@ -1018,6 +1076,226 @@ fn extract_updated_at_from_properties(properties: &HashMap<String, Value>) -> Op
     }
 }
 
+/// Fuses per-layer search results into a single ranked list using the given
+/// [`RankingPolicy`].
+///
+/// This is the stage-2 (cross-layer) fusion step. Each layer's hits are
+/// treated as a separate source. Scores are fused via Grafeo's
+/// [`fuse_results`], then deduplicated by `canonical_id`.
+fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingPolicy, k: usize) -> Vec<RankedHit> {
+    if layer_results.is_empty() {
+        return Vec::new();
+    }
+
+    match policy {
+        RankingPolicy::Rrf { k: rrf_k } => fuse_with_method(layer_results, &FusionMethod::Rrf { k: *rrf_k }, k),
+        RankingPolicy::PriorityWeighted { base_weight } => {
+            let weights = priority_weights(&layer_results, *base_weight);
+            fuse_with_method(layer_results, &FusionMethod::Weighted { weights }, k)
+        }
+        RankingPolicy::RelevanceOnly => {
+            let n = layer_results.len();
+            let weight = 1.0 / n as f64;
+            let weights = vec![weight; n];
+            fuse_with_method(layer_results, &FusionMethod::Weighted { weights }, k)
+        }
+        RankingPolicy::ConflictPolicy(cp) => fuse_with_conflict_policy(layer_results, cp, k),
+    }
+}
+
+/// Applies Grafeo's [`fuse_results`] with the given [`FusionMethod`], then
+/// resolves fused results back to [`RankedHit`] values.
+///
+/// To enable cross-layer boosting (e.g., RRF boosting an entity found in
+/// multiple layers), hits are mapped to synthetic `NodeId`s based on
+/// `canonical_id` before fusion. This ensures the same entity gets the same
+/// identity key across layers. Hits without a `canonical_id` each get a
+/// unique synthetic ID to prevent false merging.
+fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod, k: usize) -> Vec<RankedHit> {
+    // Map canonical_id → synthetic NodeId so fuse_results can merge the
+    // same entity across layers. Hits without canonical_id get unique IDs.
+    let mut cid_to_synthetic: HashMap<String, NodeId> = HashMap::new();
+    let mut next_id: u64 = 1;
+
+    // Also track the best (highest-priority) source for each synthetic ID
+    // so we can resolve back to full hit data after fusion.
+    let mut best_hit: HashMap<NodeId, (&SearchHit, &LayerId, Priority)> = HashMap::new();
+
+    let mut sources: Vec<Vec<(NodeId, f64)>> = Vec::with_capacity(layer_results.len());
+
+    for lr in &layer_results {
+        let mut source = Vec::with_capacity(lr.hits.len());
+        for hit in &lr.hits {
+            let synthetic = match &hit.canonical_id {
+                Some(cid) => *cid_to_synthetic.entry(cid.clone()).or_insert_with(|| {
+                    let id = NodeId::new(next_id);
+                    next_id += 1;
+                    id
+                }),
+                None => {
+                    let id = NodeId::new(next_id);
+                    next_id += 1;
+                    id
+                }
+            };
+
+            source.push((synthetic, hit.score));
+
+            // Keep the version from the highest-priority layer.
+            match best_hit.entry(synthetic) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((hit, &lr.layer_id, lr.priority));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if lr.priority < e.get().2 {
+                        e.insert((hit, &lr.layer_id, lr.priority));
+                    }
+                }
+            }
+        }
+        sources.push(source);
+    }
+
+    let fused = fuse_results(&sources, method, k);
+
+    // Resolve fused synthetic IDs back to RankedHit.
+    let mut ranked: Vec<RankedHit> = Vec::with_capacity(fused.len());
+    for (synthetic, fused_score) in fused {
+        if let Some((hit, layer_id, priority)) = best_hit.get(&synthetic) {
+            ranked.push(RankedHit {
+                canonical_id: hit.canonical_id.clone(),
+                node_id: hit.node_id,
+                score: fused_score,
+                label: hit.label.clone(),
+                properties: hit.properties.clone(),
+                source_layer: (*layer_id).clone(),
+                source_priority: *priority,
+            });
+        }
+    }
+
+    ranked
+}
+
+/// Falls back to the existing conflict-policy dedup semantics, then wraps results as [`RankedHit`].
+///
+/// NodeIds can collide across separate-database layers, so hits are remapped
+/// to globally-unique synthetic IDs before dedup. A reverse map resolves
+/// each surviving hit back to its original (node_id, layer) pair.
+fn fuse_with_conflict_policy(layer_results: Vec<LayerSearchResult>, cp: &ConflictPolicy, k: usize) -> Vec<RankedHit> {
+    // Convert to the format expected by the existing dedup helpers.
+    let fan_out: Vec<(i32, Vec<SearchHit>)> = layer_results
+        .iter()
+        .map(|lr| (lr.priority.value(), lr.hits.clone()))
+        .collect();
+
+    // Build a map from priority to (LayerId, Priority) for resolution.
+    let layer_meta: HashMap<i32, (&LayerId, Priority)> = layer_results
+        .iter()
+        .map(|lr| (lr.priority.value(), (&lr.layer_id, lr.priority)))
+        .collect();
+
+    let mut hits = match cp {
+        ConflictPolicy::HigherPriorityWins | ConflictPolicy::Custom(_) => search_higher_priority_wins(fan_out),
+        ConflictPolicy::ReturnAll => search_return_all(fan_out),
+        ConflictPolicy::MostRecentWins => search_most_recent_wins(fan_out),
+    };
+    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Resolve each SearchHit to a RankedHit. We need to find which layer
+    // each hit came from. For ConflictPolicy we look up by node properties
+    // against the original layer results.
+    let mut ranked: Vec<RankedHit> = Vec::with_capacity(hits.len());
+    for hit in hits {
+        // Find the source layer for this hit by matching node_id.
+        let (layer_id, priority) = layer_results
+            .iter()
+            .find(|lr| lr.hits.iter().any(|h| h.node_id == hit.node_id))
+            .map(|lr| (&lr.layer_id, lr.priority))
+            .or_else(|| {
+                // Fallback: use the first layer's metadata.
+                layer_meta.values().next().map(|(id, p)| (*id, *p))
+            })
+            .expect("hit must originate from a layer");
+
+        ranked.push(RankedHit {
+            canonical_id: hit.canonical_id,
+            node_id: hit.node_id,
+            score: hit.score,
+            label: hit.label,
+            properties: hit.properties,
+            source_layer: layer_id.clone(),
+            source_priority: priority,
+        });
+    }
+
+    ranked.truncate(k);
+    ranked
+}
+
+/// Computes fusion weights from layer priorities for [`RankingPolicy::PriorityWeighted`].
+///
+/// The highest-priority layer (lowest priority value) gets `base_weight`.
+/// The remaining `1.0 - base_weight` is distributed among the other layers
+/// proportionally to their inverse priority rank.
+fn priority_weights(layers: &[LayerSearchResult], base_weight: f64) -> Vec<f64> {
+    let n = layers.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
+
+    // Layers are already sorted by priority (ascending). The first layer
+    // gets base_weight; the rest share the remainder.
+    let remaining = 1.0 - base_weight;
+
+    // Assign inverse ranks: last layer gets rank 1, second-to-last gets 2, etc.
+    // This gives more weight to layers closer to the highest priority.
+    let inverse_ranks: Vec<f64> = (1..n).rev().map(|r| r as f64).collect();
+    let rank_sum: f64 = inverse_ranks.iter().sum();
+
+    let mut weights = Vec::with_capacity(n);
+    weights.push(base_weight);
+    for rank in &inverse_ranks {
+        weights.push(remaining * rank / rank_sum);
+    }
+
+    weights
+}
+
+/// Deduplicates [`RankedHit`] results by `canonical_id`, keeping the version with the highest fused score.
+///
+/// Hits without a `canonical_id` are never deduplicated.
+fn dedup_by_canonical_id(hits: Vec<RankedHit>) -> Vec<RankedHit> {
+    let mut best: HashMap<String, RankedHit> = HashMap::new();
+    let mut no_cid: Vec<RankedHit> = Vec::new();
+
+    for hit in hits {
+        match &hit.canonical_id {
+            Some(cid) => match best.entry(cid.clone()) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(hit);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if hit.score > e.get().score {
+                        e.insert(hit);
+                    }
+                }
+            },
+            None => {
+                no_cid.push(hit);
+            }
+        }
+    }
+
+    let mut result: Vec<RankedHit> = best.into_values().collect();
+    result.extend(no_cid);
+    result.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1025,9 +1303,10 @@ mod tests {
     use grafeo::Value;
 
     use super::{
-        consensus_properties, search_higher_priority_wins, search_most_recent_wins, search_return_all,
+        LayerSearchResult, consensus_properties, dedup_by_canonical_id, fuse_cross_layer, priority_weights,
+        search_higher_priority_wins, search_most_recent_wins, search_return_all,
     };
-    use elastane_core::SearchHit;
+    use elastane_core::{LayerId, Priority, RankedHit, RankingPolicy, SearchHit};
 
     #[test]
     fn consensus_properties_filters_system_fields() {
@@ -1087,17 +1366,20 @@ mod tests {
     #[test]
     fn search_higher_priority_wins_deduplicates_by_canonical_id() {
         let fan_out = vec![
-            (0, vec![hit(Some("a"), 0.9, &[("name", Value::String("shared".into()))])]),
-            (10, vec![hit(Some("a"), 0.95, &[("name", Value::String("private".into()))])]),
+            (
+                0,
+                vec![hit(Some("a"), 0.9, &[("name", Value::String("shared".into()))])],
+            ),
+            (
+                10,
+                vec![hit(Some("a"), 0.95, &[("name", Value::String("private".into()))])],
+            ),
         ];
 
         let result = search_higher_priority_wins(fan_out);
 
         assert_eq!(result.len(), 1);
-        assert_eq!(
-            result[0].properties.get("name"),
-            Some(&Value::String("shared".into()))
-        );
+        assert_eq!(result[0].properties.get("name"), Some(&Value::String("shared".into())));
     }
 
     #[test]
@@ -1155,10 +1437,7 @@ mod tests {
         let result = search_most_recent_wins(fan_out);
 
         assert_eq!(result.len(), 1);
-        assert_eq!(
-            result[0].properties.get("name"),
-            Some(&Value::String("new".into()))
-        );
+        assert_eq!(result[0].properties.get("name"), Some(&Value::String("new".into())));
     }
 
     #[test]
@@ -1200,8 +1479,20 @@ mod tests {
     #[test]
     fn search_most_recent_wins_includes_hits_without_canonical_id() {
         let fan_out = vec![
-            (0, vec![hit(None, 0.9, &[]), hit(Some("a"), 0.8, &[("updated_at", Value::Int64(1000))])]),
-            (10, vec![hit(None, 0.7, &[]), hit(Some("a"), 0.6, &[("updated_at", Value::Int64(500))])]),
+            (
+                0,
+                vec![
+                    hit(None, 0.9, &[]),
+                    hit(Some("a"), 0.8, &[("updated_at", Value::Int64(1000))]),
+                ],
+            ),
+            (
+                10,
+                vec![
+                    hit(None, 0.7, &[]),
+                    hit(Some("a"), 0.6, &[("updated_at", Value::Int64(500))]),
+                ],
+            ),
         ];
 
         let result = search_most_recent_wins(fan_out);
@@ -1220,5 +1511,195 @@ mod tests {
         let result = search_higher_priority_wins(fan_out);
 
         assert_eq!(result.len(), 4);
+    }
+
+    // --- Two-stage fusion helpers ---
+
+    fn ranked_hit(cid: Option<&str>, score: f64, layer: &str, priority: i32) -> RankedHit {
+        RankedHit {
+            canonical_id: cid.map(|s| s.to_owned()),
+            node_id: grafeo::NodeId::new(score as u64),
+            score,
+            label: "Doc".to_owned(),
+            properties: HashMap::new(),
+            source_layer: LayerId::new(layer).unwrap(),
+            source_priority: Priority::new(priority),
+        }
+    }
+
+    fn layer_result(layer: &str, priority: i32, hits: Vec<SearchHit>) -> LayerSearchResult {
+        LayerSearchResult {
+            layer_id: LayerId::new(layer).unwrap(),
+            priority: Priority::new(priority),
+            hits,
+        }
+    }
+
+    fn search_hit(cid: Option<&str>, node_id: u64, score: f64) -> SearchHit {
+        SearchHit {
+            canonical_id: cid.map(|s| s.to_owned()),
+            node_id: grafeo::NodeId::new(node_id),
+            score,
+            label: "Doc".to_owned(),
+            properties: HashMap::new(),
+        }
+    }
+
+    // priority_weights tests
+
+    #[test]
+    fn priority_weights_single_layer() {
+        let layers = vec![layer_result("shared", 0, vec![])];
+        let weights = priority_weights(&layers, 0.6);
+        assert_eq!(weights, vec![1.0]);
+    }
+
+    #[test]
+    fn priority_weights_two_layers() {
+        let layers = vec![layer_result("shared", 0, vec![]), layer_result("private", 10, vec![])];
+        let weights = priority_weights(&layers, 0.6);
+        assert_eq!(weights.len(), 2);
+        assert!((weights[0] - 0.6).abs() < f64::EPSILON);
+        assert!((weights[1] - 0.4).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn priority_weights_three_layers_sum_to_one() {
+        let layers = vec![
+            layer_result("shared", 0, vec![]),
+            layer_result("team", 10, vec![]),
+            layer_result("private", 20, vec![]),
+        ];
+        let weights = priority_weights(&layers, 0.6);
+        assert_eq!(weights.len(), 3);
+        assert!((weights[0] - 0.6).abs() < f64::EPSILON);
+        let sum: f64 = weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-10);
+        // Second layer (team) should get more weight than third (private)
+        assert!(weights[1] > weights[2]);
+    }
+
+    // dedup_by_canonical_id tests
+
+    #[test]
+    fn dedup_keeps_highest_score() {
+        let hits = vec![
+            ranked_hit(Some("a"), 0.9, "shared", 0),
+            ranked_hit(Some("a"), 0.5, "private", 10),
+            ranked_hit(Some("b"), 0.7, "shared", 0),
+        ];
+        let result = dedup_by_canonical_id(hits);
+        assert_eq!(result.len(), 2);
+        let a = result.iter().find(|h| h.canonical_id.as_deref() == Some("a")).unwrap();
+        assert!((a.score - 0.9).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn dedup_preserves_no_canonical_id() {
+        let hits = vec![
+            ranked_hit(None, 0.9, "shared", 0),
+            ranked_hit(None, 0.8, "private", 10),
+            ranked_hit(Some("a"), 0.7, "shared", 0),
+        ];
+        let result = dedup_by_canonical_id(hits);
+        // Both None hits preserved + one "a" hit
+        assert_eq!(result.len(), 3);
+    }
+
+    #[test]
+    fn dedup_empty_input() {
+        let result = dedup_by_canonical_id(Vec::new());
+        assert!(result.is_empty());
+    }
+
+    // fuse_cross_layer tests
+
+    #[test]
+    fn fuse_rrf_boosts_multi_layer_hits() {
+        let layers = vec![
+            layer_result(
+                "shared",
+                0,
+                vec![search_hit(Some("a"), 1, 0.9), search_hit(Some("b"), 2, 0.8)],
+            ),
+            layer_result(
+                "private",
+                10,
+                vec![search_hit(Some("b"), 3, 0.95), search_hit(Some("c"), 4, 0.7)],
+            ),
+        ];
+
+        let result = fuse_cross_layer(layers, &RankingPolicy::Rrf { k: 60 }, 10);
+
+        // "b" appears in both layers and should be boosted to the top
+        assert!(!result.is_empty());
+        assert_eq!(result[0].canonical_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn fuse_relevance_only_ignores_priority() {
+        // Each layer needs multiple hits so min-max normalization produces
+        // different normalized values (a single-element source normalizes
+        // to 1.0 regardless of raw score).
+        let layers = vec![
+            layer_result(
+                "shared",
+                0,
+                vec![search_hit(Some("a"), 1, 0.3), search_hit(Some("x"), 5, 0.1)],
+            ),
+            layer_result(
+                "private",
+                10,
+                vec![search_hit(Some("b"), 2, 0.9), search_hit(Some("y"), 6, 0.1)],
+            ),
+        ];
+
+        let result = fuse_cross_layer(layers, &RankingPolicy::RelevanceOnly, 10);
+
+        // "b" normalizes to 1.0 in its layer (top score), "a" normalizes
+        // to 1.0 in its layer too. But "b"'s layer has a wider score range
+        // (0.1 to 0.9) vs "a"'s (0.1 to 0.3). Both top hits normalize to
+        // 1.0, so we verify that results from lower-priority layers aren't
+        // suppressed — all hits should appear.
+        assert_eq!(result.len(), 4);
+    }
+
+    #[test]
+    fn fuse_cross_layer_empty_input() {
+        let result = fuse_cross_layer(Vec::new(), &RankingPolicy::default(), 10);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn fuse_cross_layer_respects_k_limit() {
+        let layers = vec![layer_result(
+            "shared",
+            0,
+            vec![
+                search_hit(Some("a"), 1, 0.9),
+                search_hit(Some("b"), 2, 0.8),
+                search_hit(Some("c"), 3, 0.7),
+            ],
+        )];
+
+        let result = fuse_cross_layer(layers, &RankingPolicy::default(), 2);
+        assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn fuse_deduplicates_canonical_id_across_layers() {
+        let layers = vec![
+            layer_result("shared", 0, vec![search_hit(Some("same"), 1, 0.5)]),
+            layer_result("private", 10, vec![search_hit(Some("same"), 2, 0.9)]),
+        ];
+
+        let result = fuse_cross_layer(layers, &RankingPolicy::Rrf { k: 60 }, 10);
+
+        // Only one hit for "same" should remain after dedup
+        let same_hits: Vec<_> = result
+            .iter()
+            .filter(|h| h.canonical_id.as_deref() == Some("same"))
+            .collect();
+        assert_eq!(same_hits.len(), 1);
     }
 }

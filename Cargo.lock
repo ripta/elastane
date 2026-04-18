@@ -330,6 +330,7 @@ dependencies = [
  "elastane-timeline",
  "fs2",
  "grafeo",
+ "grafeo-core",
  "libc",
  "rayon",
  "serde_json",
