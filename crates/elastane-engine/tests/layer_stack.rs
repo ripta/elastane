@@ -3,7 +3,10 @@ use std::sync::Arc;
 
 use grafeo::Value;
 
-use elastane_core::{ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, Priority};
+use elastane_core::{
+    ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, Priority, RankingPolicy,
+    SearchRequest, TextQuery, VectorQuery,
+};
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
@@ -2249,4 +2252,402 @@ fn federated_search_after_promotion() {
         hit.properties.get("_provenance_promoted_from"),
         Some(&Value::String("personal".into())),
     );
+}
+
+// ── LayerStack::search() with RankingPolicy tests ───────────
+
+#[test]
+fn search_rrf_boosts_cross_layer_hits() {
+    let stack = build_search_stack();
+
+    // "boost-1" appears in shared and team — should get RRF cross-layer boost.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "boost-1",
+        "machine learning overview",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "boost-1",
+        "machine learning overview",
+        &[1.0, 0.0, 0.0],
+    );
+
+    // "single-1" only in personal with a comparable raw score.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "single-1",
+        "machine learning tutorial",
+        &[0.95, 0.05, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "machine learning".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "should return results");
+
+    // boost-1 appears in 2 layers so RRF should rank it above single-1.
+    let boost_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("boost-1"));
+    let single_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("single-1"));
+    assert!(
+        boost_pos.unwrap() < single_pos.unwrap(),
+        "cross-layer hit should rank higher than single-layer hit"
+    );
+}
+
+#[test]
+fn search_rrf_deduplicates_by_canonical_id() {
+    let stack = build_search_stack();
+
+    // Same canonical_id in all 3 layers.
+    for name in &["shared", "team", "personal"] {
+        insert_search_hybrid(
+            stack.get_layer(name).unwrap(),
+            "dup-1",
+            "duplicate document content",
+            &[1.0, 0.0, 0.0],
+        );
+    }
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "duplicate document".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+        })
+        .unwrap();
+
+    let dup_count = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("dup-1"))
+        .count();
+    assert_eq!(dup_count, 1, "canonical_id should be deduplicated to one hit");
+}
+
+#[test]
+fn search_rrf_vector_only() {
+    let stack = build_search_stack();
+
+    insert_search_vector(stack.get_layer("shared").unwrap(), "v-1", &[1.0, 0.0, 0.0]);
+    insert_search_vector(stack.get_layer("team").unwrap(), "v-2", &[0.9, 0.1, 0.0]);
+
+    for name in &["shared", "team", "personal"] {
+        stack
+            .get_layer(name)
+            .unwrap()
+            .create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+            .unwrap();
+    }
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: None,
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+        })
+        .unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(cids.contains(&"v-1"));
+    assert!(cids.contains(&"v-2"));
+    // Scores should be descending.
+    for w in hits.windows(2) {
+        assert!(w[0].score >= w[1].score);
+    }
+}
+
+#[test]
+fn search_rrf_text_only() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "t-1",
+        "the quick brown fox jumps",
+        &[0.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "t-2",
+        "a quick rabbit hops around",
+        &[0.0, 0.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: None,
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "quick".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+        })
+        .unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(cids.contains(&"t-1"));
+    assert!(cids.contains(&"t-2"));
+}
+
+#[test]
+fn search_rrf_hybrid() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "h-1",
+        "neural network training methods",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "h-2",
+        "network architecture design",
+        &[0.8, 0.2, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "network".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+        })
+        .unwrap();
+
+    assert!(hits.len() >= 2, "hybrid search should find both docs");
+    // source_layer should be populated.
+    for h in &hits {
+        assert!(!h.source_layer.as_str().is_empty());
+    }
+}
+
+#[test]
+fn search_relevance_only_ignores_layer_priority() {
+    let stack = build_search_stack();
+
+    // Shared layer (high priority): a strong hit and a weak hit so min-max
+    // normalization has a range.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "ro-shared-strong",
+        "machine learning algorithms",
+        &[0.9, 0.1, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "ro-shared-weak",
+        "cooking recipes for beginners",
+        &[0.0, 0.0, 1.0],
+    );
+
+    // Personal layer (low priority): a very strong hit and a baseline.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "ro-personal-best",
+        "advanced machine learning deep learning",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "ro-personal-weak",
+        "random unrelated topic here",
+        &[0.0, 1.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "machine learning".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::RelevanceOnly,
+        })
+        .unwrap();
+
+    assert!(hits.len() >= 3);
+
+    // ro-personal-best (low-priority layer) should rank at or above
+    // ro-shared-strong (high-priority layer) because RelevanceOnly ignores
+    // layer priority and sorts purely by normalized score.
+    let personal_best_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("ro-personal-best"));
+    let shared_strong_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("ro-shared-strong"));
+    assert!(
+        personal_best_pos.unwrap() <= shared_strong_pos.unwrap(),
+        "RelevanceOnly should rank by score, not layer priority"
+    );
+}
+
+#[test]
+fn search_relevance_only_deduplicates_by_canonical_id() {
+    let stack = build_search_stack();
+
+    // Same canonical_id in shared (low score) and personal (high score).
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "ro-dup",
+        "cooking recipes overview",
+        &[0.1, 0.0, 0.9],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "ro-dup",
+        "machine learning algorithms",
+        &[1.0, 0.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "machine learning".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::RelevanceOnly,
+        })
+        .unwrap();
+
+    let dup_count = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("ro-dup"))
+        .count();
+    assert_eq!(dup_count, 1, "should deduplicate by canonical_id");
+}
+
+#[test]
+fn search_empty_request_returns_empty() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "e-1",
+        "some document",
+        &[1.0, 0.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: None,
+            text: None,
+            k: 10,
+            ranking: RankingPolicy::default(),
+        })
+        .unwrap();
+
+    assert!(hits.is_empty(), "no search type set should return empty results");
+}
+
+#[test]
+fn search_respects_k_limit() {
+    let stack = build_search_stack();
+
+    // Insert several docs across layers.
+    for i in 0..5 {
+        insert_search_hybrid(
+            stack.get_layer("shared").unwrap(),
+            &format!("k-{}", i),
+            &format!("document number {}", i),
+            &[1.0 - (i as f32 * 0.1), i as f32 * 0.1, 0.0],
+        );
+    }
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "document".to_owned(),
+            }),
+            k: 2,
+            ranking: RankingPolicy::default(),
+        })
+        .unwrap();
+
+    assert!(hits.len() <= 2, "should respect k limit");
 }

@@ -383,6 +383,28 @@ impl LayerStack {
         })
     }
 
+    /// Searches across all layers using a composable [`SearchRequest`] and
+    /// returns a unified ranked result set.
+    ///
+    /// This is the primary search entry point for cross-layer ranking. It
+    /// runs a two-stage fusion process:
+    ///
+    /// 1. **Per-layer fusion (stage 1):** Each layer executes the requested
+    ///    search type(s). When both `vector` and `text` queries are set, each
+    ///    layer runs hybrid search internally (RRF with k=60). This produces
+    ///    one ranked list per layer with internally consistent scores.
+    ///
+    /// 2. **Cross-layer fusion (stage 2):** The per-layer result lists are
+    ///    fused using the [`RankingPolicy`] specified in the request. Scores
+    ///    are normalized per-layer and deduplicated by `canonical_id`.
+    ///
+    /// The returned [`RankedHit`] values carry fused scores that are
+    /// comparable across all hits in the result set.
+    pub fn search(&self, request: &SearchRequest) -> Result<Vec<RankedHit>> {
+        let layer_results = self.search_fan_out_for_request(request)?;
+        Ok(fuse_cross_layer(layer_results, &request.ranking, request.k))
+    }
+
     /// Fans out a search to all layers in parallel, then deduplicates hits by
     /// `canonical_id` according to the configured [`ConflictPolicy`].
     ///
