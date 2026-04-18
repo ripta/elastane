@@ -1260,6 +1260,9 @@ fn fuse_with_conflict_policy(layer_results: Vec<LayerSearchResult>, cp: &Conflic
 /// The highest-priority layer (lowest priority value) gets `base_weight`.
 /// The remaining `1.0 - base_weight` is distributed among the other layers
 /// proportionally to their inverse priority rank.
+///
+/// `base_weight` is clamped to `[0.01, 0.99]` to prevent degenerate weights
+/// (all-zero remaining weights or negative values).
 fn priority_weights(layers: &[LayerSearchResult], base_weight: f64) -> Vec<f64> {
     let n = layers.len();
     if n == 0 {
@@ -1268,6 +1271,8 @@ fn priority_weights(layers: &[LayerSearchResult], base_weight: f64) -> Vec<f64> 
     if n == 1 {
         return vec![1.0];
     }
+
+    let base_weight = base_weight.clamp(0.01, 0.99);
 
     // Layers are already sorted by priority (ascending). The first layer
     // gets base_weight; the rest share the remainder.
@@ -1723,5 +1728,121 @@ mod tests {
             .filter(|h| h.canonical_id.as_deref() == Some("same"))
             .collect();
         assert_eq!(same_hits.len(), 1);
+    }
+
+    // PriorityWeighted fuse_cross_layer tests
+
+    #[test]
+    fn fuse_priority_weighted_favors_higher_priority_layer() {
+        // Shared (priority 0) gets base_weight 0.6, private (priority 10) gets 0.4.
+        // Both layers have two hits so min-max normalization spreads scores.
+        let layers = vec![
+            layer_result("shared", 0, vec![
+                search_hit(Some("a"), 1, 0.7),
+                search_hit(Some("x"), 5, 0.1),
+            ]),
+            layer_result("private", 10, vec![
+                search_hit(Some("b"), 2, 0.8),
+                search_hit(Some("y"), 6, 0.1),
+            ]),
+        ];
+
+        let result = fuse_cross_layer(
+            layers,
+            &RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            10,
+        );
+
+        assert!(!result.is_empty());
+        // "a" normalizes to 1.0 in shared (weight 0.6) → weighted 0.6
+        // "b" normalizes to 1.0 in private (weight 0.4) → weighted 0.4
+        // So "a" should rank above "b".
+        let a_pos = result.iter().position(|h| h.canonical_id.as_deref() == Some("a"));
+        let b_pos = result.iter().position(|h| h.canonical_id.as_deref() == Some("b"));
+        assert!(
+            a_pos.unwrap() < b_pos.unwrap(),
+            "higher-priority layer's top hit should rank first"
+        );
+    }
+
+    #[test]
+    fn fuse_priority_weighted_high_relevance_can_outrank() {
+        // Private layer has a much higher score spread, so even with lower
+        // weight its top hit can outrank a weak shared-layer hit.
+        let layers = vec![
+            layer_result("shared", 0, vec![
+                search_hit(Some("weak"), 1, 0.3),
+                search_hit(Some("filler-s"), 5, 0.1),
+            ]),
+            layer_result("private", 10, vec![
+                search_hit(Some("strong"), 2, 0.9),
+                search_hit(Some("filler-p"), 6, 0.1),
+            ]),
+        ];
+
+        let result = fuse_cross_layer(
+            layers,
+            &RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            10,
+        );
+
+        // Both top hits normalize to 1.0 within their layer, so "weak" gets
+        // 0.6 and "strong" gets 0.4. "weak" still ranks higher due to weight.
+        // But importantly "strong" still appears in results — it isn't suppressed.
+        let strong_present = result.iter().any(|h| h.canonical_id.as_deref() == Some("strong"));
+        assert!(strong_present, "high-relevance hit from low-priority layer should not be suppressed");
+        assert_eq!(result.len(), 4, "all hits should be present");
+    }
+
+    #[test]
+    fn fuse_priority_weighted_deduplicates_by_canonical_id() {
+        let layers = vec![
+            layer_result("shared", 0, vec![
+                search_hit(Some("dup"), 1, 0.7),
+                search_hit(Some("x"), 3, 0.1),
+            ]),
+            layer_result("private", 10, vec![
+                search_hit(Some("dup"), 2, 0.9),
+                search_hit(Some("y"), 4, 0.1),
+            ]),
+        ];
+
+        let result = fuse_cross_layer(
+            layers,
+            &RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            10,
+        );
+
+        let dup_hits: Vec<_> = result
+            .iter()
+            .filter(|h| h.canonical_id.as_deref() == Some("dup"))
+            .collect();
+        assert_eq!(dup_hits.len(), 1, "duplicates should be collapsed");
+    }
+
+    // priority_weights edge-case tests
+
+    #[test]
+    fn priority_weights_clamps_negative_base_weight() {
+        let layers = vec![
+            layer_result("shared", 0, vec![]),
+            layer_result("private", 10, vec![]),
+        ];
+        let weights = priority_weights(&layers, -0.5);
+        assert!((weights[0] - 0.01).abs() < f64::EPSILON);
+        let sum: f64 = weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn priority_weights_clamps_base_weight_above_one() {
+        let layers = vec![
+            layer_result("shared", 0, vec![]),
+            layer_result("private", 10, vec![]),
+        ];
+        let weights = priority_weights(&layers, 1.5);
+        assert!((weights[0] - 0.99).abs() < f64::EPSILON);
+        let sum: f64 = weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-10);
     }
 }

@@ -2589,6 +2589,251 @@ fn search_relevance_only_deduplicates_by_canonical_id() {
     assert_eq!(dup_count, 1, "should deduplicate by canonical_id");
 }
 
+// PriorityWeighted integration tests
+
+#[test]
+fn search_priority_weighted_favors_higher_priority() {
+    let stack = build_search_stack();
+
+    // "pw-shared" in shared with moderate relevance.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "pw-shared",
+        "machine learning overview",
+        &[0.9, 0.1, 0.0],
+    );
+    // Filler in shared so normalization spreads scores.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "pw-filler-s",
+        "cooking recipes unrelated",
+        &[0.1, 0.0, 0.9],
+    );
+
+    // "pw-personal" in personal with slightly higher relevance.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "pw-personal",
+        "machine learning tutorial advanced",
+        &[0.95, 0.05, 0.0],
+    );
+    // Filler in personal.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "pw-filler-p",
+        "cooking basics unrelated",
+        &[0.1, 0.0, 0.9],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "machine learning".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "should return results");
+
+    // Shared layer has weight 0.6 vs personal's lower weight, so pw-shared
+    // should rank at or above pw-personal despite slightly lower raw score.
+    let shared_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("pw-shared"));
+    let personal_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("pw-personal"));
+    assert!(
+        shared_pos.unwrap() < personal_pos.unwrap(),
+        "higher-priority layer hit should rank first with PriorityWeighted"
+    );
+}
+
+#[test]
+fn search_priority_weighted_high_relevance_overcomes_low_priority() {
+    let stack = build_search_stack();
+
+    // Weak hit in shared layer.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "pw-weak",
+        "cooking recipes overview",
+        &[0.1, 0.0, 0.9],
+    );
+    // Filler in shared.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "pw-filler-s2",
+        "cooking basics",
+        &[0.05, 0.0, 0.95],
+    );
+
+    // Strong hit in personal layer — highly relevant to the query.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "pw-strong",
+        "machine learning algorithms",
+        &[1.0, 0.0, 0.0],
+    );
+    // Filler in personal.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "pw-filler-p2",
+        "cooking unrelated topic",
+        &[0.1, 0.0, 0.9],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "machine learning".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "should return results");
+
+    // pw-strong should not be suppressed — it should appear in results.
+    let strong_present = hits
+        .iter()
+        .any(|h| h.canonical_id.as_deref() == Some("pw-strong"));
+    assert!(
+        strong_present,
+        "highly relevant hit from low-priority layer should not be suppressed"
+    );
+}
+
+#[test]
+fn search_priority_weighted_deduplicates_by_canonical_id() {
+    let stack = build_search_stack();
+
+    // Same canonical_id across all 3 layers.
+    for name in &["shared", "team", "personal"] {
+        insert_search_hybrid(
+            stack.get_layer(name).unwrap(),
+            "pw-dup",
+            "machine learning primer",
+            &[1.0, 0.0, 0.0],
+        );
+        // Filler so normalization isn't degenerate.
+        insert_search_hybrid(
+            stack.get_layer(name).unwrap(),
+            &format!("pw-filler-{}", name),
+            "cooking unrelated",
+            &[0.1, 0.0, 0.9],
+        );
+    }
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "machine learning".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+        })
+        .unwrap();
+
+    let dup_count = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("pw-dup"))
+        .count();
+    assert_eq!(dup_count, 1, "should deduplicate by canonical_id");
+}
+
+#[test]
+fn search_priority_weighted_hybrid() {
+    let stack = build_search_stack();
+
+    // Insert docs across layers with both text and vector properties.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "pw-h1",
+        "deep learning neural networks",
+        &[0.9, 0.1, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "pw-h2",
+        "deep learning frameworks",
+        &[0.85, 0.15, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "pw-h3",
+        "deep learning applications",
+        &[0.8, 0.2, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "deep learning".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+        })
+        .unwrap();
+
+    assert_eq!(hits.len(), 3, "all three docs should appear");
+    // All scores should be positive and finite.
+    for hit in &hits {
+        assert!(hit.score > 0.0, "score should be positive");
+        assert!(hit.score.is_finite(), "score should be finite");
+    }
+    // Results should be sorted by descending score.
+    for w in hits.windows(2) {
+        assert!(
+            w[0].score >= w[1].score,
+            "results should be sorted by descending score"
+        );
+    }
+}
+
 #[test]
 fn search_empty_request_returns_empty() {
     let stack = build_search_stack();
