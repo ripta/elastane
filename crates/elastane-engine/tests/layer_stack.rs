@@ -1894,3 +1894,359 @@ fn double_promote_records_two_entries() {
     assert_eq!(entries[0].actor, "alice");
     assert_eq!(entries[1].actor, "bob");
 }
+
+// ── Federated search tests ───────────────────────────────────
+
+/// Inserts a node with a vector embedding property into a layer.
+fn insert_search_vector(layer: &dyn Layer, canonical_id: &str, embedding: &[f32]) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+    props.insert("embedding".to_owned(), Value::from(embedding));
+    layer.insert_node("Doc", props).unwrap();
+}
+
+/// Inserts a node with both text and vector properties into a layer.
+fn insert_search_hybrid(
+    layer: &dyn Layer,
+    canonical_id: &str,
+    body: &str,
+    embedding: &[f32],
+) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+    props.insert("body".to_owned(), Value::String(body.into()));
+    props.insert("embedding".to_owned(), Value::from(embedding));
+    layer.insert_node("Doc", props).unwrap();
+}
+
+/// Inserts a node with text, vector, and updated_at properties.
+fn insert_search_hybrid_timestamped(
+    layer: &dyn Layer,
+    canonical_id: &str,
+    body: &str,
+    embedding: &[f32],
+    updated_at: i64,
+) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+    props.insert("body".to_owned(), Value::String(body.into()));
+    props.insert("embedding".to_owned(), Value::from(embedding));
+    props.insert("updated_at".to_owned(), Value::Int64(updated_at));
+    layer.insert_node("Doc", props).unwrap();
+}
+
+/// Creates search indexes on a layer for the `Doc` label.
+fn create_search_indexes(layer: &dyn Layer) {
+    layer.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    layer.create_text_index("Doc", "body").unwrap();
+}
+
+/// Builds a 3-layer stack for federated search tests (indexes created separately after data).
+fn build_search_stack() -> LayerStack {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("team", 5)));
+    stack.add_layer(Box::new(layer("personal", 10)));
+    stack
+}
+
+/// Creates search indexes on all layers in the search stack.
+/// Must be called AFTER inserting data (Grafeo builds indexes over existing data).
+fn create_search_indexes_all(stack: &LayerStack) {
+    for name in &["shared", "team", "personal"] {
+        create_search_indexes(stack.get_layer(name).unwrap());
+    }
+}
+
+#[test]
+fn federated_vector_search_dedup_higher_priority_wins() {
+    let stack = build_search_stack();
+
+    // doc-1 in shared (priority 0) and personal (priority 10).
+    insert_search_vector(stack.get_layer("shared").unwrap(), "doc-1", &[1.0, 0.0, 0.0]);
+    insert_search_vector(stack.get_layer("personal").unwrap(), "doc-1", &[0.5, 0.5, 0.0]);
+
+    // doc-2 only in team.
+    insert_search_vector(stack.get_layer("team").unwrap(), "doc-2", &[0.9, 0.1, 0.0]);
+
+    // Indexes must be created after data insertion.
+    for name in &["shared", "team", "personal"] {
+        stack.get_layer(name).unwrap()
+            .create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    }
+
+    let hits = stack.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 10, None, None).unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(cids.contains(&"doc-1"), "doc-1 should appear");
+    assert!(cids.contains(&"doc-2"), "doc-2 should appear");
+    // doc-1 should appear exactly once (deduped).
+    assert_eq!(cids.iter().filter(|c| **c == "doc-1").count(), 1);
+    // Results should be sorted by score descending.
+    for w in hits.windows(2) {
+        assert!(w[0].score >= w[1].score, "results should be sorted by score descending");
+    }
+}
+
+#[test]
+fn federated_text_search_dedup_higher_priority_wins() {
+    let stack = build_search_stack();
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_search_hybrid(shared, "txt-1", "the quick brown fox jumps", &[0.0, 0.0, 0.0]);
+
+    let team = stack.get_layer("team").unwrap();
+    insert_search_hybrid(team, "txt-1", "a quick red fox leaps", &[0.0, 0.0, 0.0]);
+    insert_search_hybrid(team, "txt-2", "the quick rabbit hops", &[0.0, 0.0, 0.0]);
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack.text_search("Doc", "body", "quick fox", 10).unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    // txt-1 should appear only once (higher priority = shared wins).
+    assert_eq!(cids.iter().filter(|c| **c == "txt-1").count(), 1);
+}
+
+#[test]
+fn federated_hybrid_search_dedup_higher_priority_wins() {
+    let stack = build_search_stack();
+
+    // Same canonical_id across shared and personal.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "hy-1",
+        "machine learning algorithms",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "hy-1",
+        "deep learning techniques",
+        &[0.8, 0.2, 0.0],
+    );
+
+    // Unique doc in team.
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "hy-2",
+        "neural network training",
+        &[0.9, 0.1, 0.0],
+    );
+
+    // Unique doc in personal.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "hy-3",
+        "cooking recipes for beginners",
+        &[0.0, 0.0, 1.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .hybrid_search("Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 10)
+        .unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    // hy-1 should be deduped to a single hit.
+    assert_eq!(cids.iter().filter(|c| **c == "hy-1").count(), 1);
+    // hy-2 and hy-3 should be present.
+    assert!(cids.contains(&"hy-2"));
+    assert!(cids.contains(&"hy-3"));
+    // Score ordering.
+    for w in hits.windows(2) {
+        assert!(w[0].score >= w[1].score, "results should be sorted by score descending");
+    }
+}
+
+#[test]
+fn federated_hybrid_search_most_recent_wins() {
+    let mut stack = build_search_stack();
+    stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
+
+    // Same canonical_id in shared (older) and personal (newer).
+    insert_search_hybrid_timestamped(
+        stack.get_layer("shared").unwrap(),
+        "mr-1",
+        "old version of the document",
+        &[1.0, 0.0, 0.0],
+        1000,
+    );
+    insert_search_hybrid_timestamped(
+        stack.get_layer("personal").unwrap(),
+        "mr-1",
+        "new version of the document",
+        &[0.9, 0.1, 0.0],
+        2000,
+    );
+
+    // Unique doc in team for baseline.
+    insert_search_hybrid_timestamped(
+        stack.get_layer("team").unwrap(),
+        "mr-2",
+        "another relevant document",
+        &[0.8, 0.2, 0.0],
+        1500,
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .hybrid_search("Doc", "body", "embedding", "document", &[1.0, 0.0, 0.0], 10)
+        .unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    // mr-1 should appear once — the newer version (personal, updated_at=2000).
+    assert_eq!(cids.iter().filter(|c| **c == "mr-1").count(), 1);
+
+    let mr1 = hits.iter().find(|h| h.canonical_id.as_deref() == Some("mr-1")).unwrap();
+    let body = mr1.properties.get("body").unwrap();
+    assert_eq!(body, &Value::String("new version of the document".into()));
+}
+
+#[test]
+fn federated_hybrid_search_return_all() {
+    let mut stack = build_search_stack();
+    stack.set_conflict_policy(ConflictPolicy::ReturnAll);
+
+    // Same canonical_id in two layers.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "ra-1",
+        "shared version of content",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "ra-1",
+        "personal version of content",
+        &[0.9, 0.1, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .hybrid_search("Doc", "body", "embedding", "version content", &[1.0, 0.0, 0.0], 10)
+        .unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    // ReturnAll: both copies should be present.
+    assert_eq!(
+        cids.iter().filter(|c| **c == "ra-1").count(),
+        2,
+        "ReturnAll should keep both copies"
+    );
+    // Score ordering still applies.
+    for w in hits.windows(2) {
+        assert!(w[0].score >= w[1].score, "results should be sorted by score descending");
+    }
+}
+
+#[test]
+fn federated_search_includes_hits_without_canonical_id() {
+    let stack = build_search_stack();
+
+    // Nodes without canonical_id inserted via raw GQL.
+    stack.get_layer("shared").unwrap()
+        .execute_query("INSERT (:Doc {body: 'orphan document alpha', embedding: [1.0, 0.0, 0.0]})")
+        .unwrap();
+
+    stack.get_layer("team").unwrap()
+        .execute_query("INSERT (:Doc {body: 'orphan document beta', embedding: [0.9, 0.1, 0.0]})")
+        .unwrap();
+
+    // Also insert a normal node with canonical_id.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "nc-1",
+        "normal document gamma",
+        &[0.8, 0.2, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .hybrid_search("Doc", "body", "embedding", "document", &[1.0, 0.0, 0.0], 10)
+        .unwrap();
+
+    let without_cid = hits.iter().filter(|h| h.canonical_id.is_none()).count();
+    assert!(without_cid >= 2, "hits without canonical_id should always be included");
+}
+
+#[test]
+fn federated_search_excludes_soft_deleted_nodes() {
+    let stack = build_search_stack();
+
+    // Insert in shared and then soft-delete.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "sd-1",
+        "deleted content here",
+        &[1.0, 0.0, 0.0],
+    );
+    stack.get_layer("shared").unwrap().remove_node("sd-1").unwrap();
+
+    // Same canonical_id alive in team.
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "sd-1",
+        "alive content here",
+        &[0.9, 0.1, 0.0],
+    );
+
+    // Another doc alive in personal.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "sd-2",
+        "other alive content",
+        &[0.8, 0.2, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .hybrid_search("Doc", "body", "embedding", "content", &[1.0, 0.0, 0.0], 10)
+        .unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(cids.contains(&"sd-1"), "non-deleted sd-1 from team should appear");
+    assert!(cids.contains(&"sd-2"), "sd-2 should appear");
+    // sd-1 should appear exactly once (the team version; shared's is retired).
+    assert_eq!(cids.iter().filter(|c| **c == "sd-1").count(), 1);
+}
+
+#[test]
+fn federated_search_after_promotion() {
+    let stack = build_search_stack();
+
+    // Insert in personal, then promote to shared.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "promo-1",
+        "promoted document content",
+        &[1.0, 0.0, 0.0],
+    );
+
+    stack.promote("promo-1", "personal", "shared", "alice").unwrap();
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .hybrid_search("Doc", "body", "embedding", "promoted document", &[1.0, 0.0, 0.0], 10)
+        .unwrap();
+
+    let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+    // The promoted copy in shared should be found; the original in personal is retired.
+    assert_eq!(
+        cids.iter().filter(|c| **c == "promo-1").count(),
+        1,
+        "promoted doc should appear exactly once"
+    );
+    // Verify it was found in shared (properties should include provenance).
+    let hit = hits.iter().find(|h| h.canonical_id.as_deref() == Some("promo-1")).unwrap();
+    assert_eq!(
+        hit.properties.get("_provenance_promoted_from"),
+        Some(&Value::String("personal".into())),
+    );
+}
