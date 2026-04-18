@@ -95,9 +95,7 @@ def sha_exists(repo_path: Path, sha: str) -> bool:
         return False
 
 
-def read_commits(
-    repo_path: Path, *, revision_range: str | None = None
-) -> list[Commit]:
+def read_commits(repo_path: Path, *, revision_range: str | None = None) -> list[Commit]:
     """Read commits from a git repository, oldest first.
 
     Args:
@@ -128,7 +126,12 @@ def read_commits(
             continue
 
         sha, author, date, parents_str, subject, body = (
-            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5]
+            fields[0],
+            fields[1],
+            fields[2],
+            fields[3],
+            fields[4],
+            fields[5],
         )
         parents = parents_str.split() if parents_str.strip() else []
 

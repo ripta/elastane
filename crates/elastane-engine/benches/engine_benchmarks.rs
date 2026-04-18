@@ -43,11 +43,7 @@ fn build_overlapping_stack(layer_count: usize, nodes_per_layer: usize) -> LayerS
 }
 
 /// Build a stack with a given overlap ratio (0.0 = unique, 1.0 = fully overlapping).
-fn build_partial_overlap_stack(
-    layer_count: usize,
-    nodes_per_layer: usize,
-    overlap_ratio: f64,
-) -> LayerStack {
+fn build_partial_overlap_stack(layer_count: usize, nodes_per_layer: usize, overlap_ratio: f64) -> LayerStack {
     let shared_count = (nodes_per_layer as f64 * overlap_ratio) as usize;
     let unique_count = nodes_per_layer - shared_count;
 
@@ -251,9 +247,7 @@ fn count_open_fds() -> usize {
 
 #[cfg(target_os = "linux")]
 fn count_open_fds() -> usize {
-    std::fs::read_dir("/proc/self/fd")
-        .map(|d| d.count())
-        .unwrap_or(0)
+    std::fs::read_dir("/proc/self/fd").map(|d| d.count()).unwrap_or(0)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

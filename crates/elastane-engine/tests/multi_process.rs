@@ -26,8 +26,7 @@ fn grafeo_child_open_db() {
         return;
     };
 
-    let db = grafeo::GrafeoDB::open(std::path::Path::new(&db_path))
-        .expect("child: failed to open database");
+    let db = grafeo::GrafeoDB::open(std::path::Path::new(&db_path)).expect("child: failed to open database");
 
     let session = db.session();
     session
@@ -128,8 +127,5 @@ fn database_manager_lock_prevents_second_process() {
         "expected child to fail acquiring lock held by parent, \
          but it succeeded. stderr={stderr}"
     );
-    assert!(
-        stderr.contains("lock"),
-        "error message should mention lock: {stderr}"
-    );
+    assert!(stderr.contains("lock"), "error message should mention lock: {stderr}");
 }

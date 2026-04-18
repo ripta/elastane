@@ -385,8 +385,12 @@ class TestDbPathFor:
         "base_dir,slug,layer,expected",
         [
             pytest.param("/data/dbs", "proj", "scratch", "/data/dbs/proj/scratch.db", id="scratch"),
-            pytest.param("/tmp/dbs", "proj", "verified", "/tmp/dbs/proj/verified.db", id="verified"),
-            pytest.param("/data/dbs", "proj", "_timeline", "/data/dbs/proj/_timeline.db", id="timeline"),
+            pytest.param(
+                "/tmp/dbs", "proj", "verified", "/tmp/dbs/proj/verified.db", id="verified"
+            ),
+            pytest.param(
+                "/data/dbs", "proj", "_timeline", "/data/dbs/proj/_timeline.db", id="timeline"
+            ),
         ],
     )
     def test_db_path_for(self, base_dir, slug, layer, expected):

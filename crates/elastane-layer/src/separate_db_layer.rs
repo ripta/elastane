@@ -41,12 +41,13 @@ impl SeparateDbLayer {
 
     /// Creates a layer backed by an in-memory database with CDC enabled (for tests).
     pub fn new_in_memory_with_cdc(id: LayerId, priority: Priority) -> crate::Result<Self> {
-        let db = Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc()).map_err(|e| {
-            Error::DatabaseOpenFailed {
-                path: "<in-memory>".to_string(),
-                reason: e.to_string(),
-            }
-        })?);
+        let db =
+            Arc::new(
+                GrafeoDB::with_config(Config::in_memory().with_cdc()).map_err(|e| Error::DatabaseOpenFailed {
+                    path: "<in-memory>".to_string(),
+                    reason: e.to_string(),
+                })?,
+            );
         Ok(Self { db, id, priority })
     }
 
@@ -79,7 +80,11 @@ impl Layer for SeparateDbLayer {
         Ok(session.execute(gql)?)
     }
 
-    fn execute_query_with_params(&self, gql: &str, params: HashMap<String, Value>) -> elastane_core::Result<QueryResult> {
+    fn execute_query_with_params(
+        &self,
+        gql: &str,
+        params: HashMap<String, Value>,
+    ) -> elastane_core::Result<QueryResult> {
         let session = self.db.session();
         Ok(session.execute_with_params(gql, params)?)
     }
@@ -274,19 +279,34 @@ impl Layer for SeparateDbLayer {
 
     fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> elastane_core::Result<ImportResult> {
         let mut props = subgraph.properties.clone();
-        props.insert("canonical_id".to_owned(), Value::String(subgraph.canonical_id.clone().into()));
+        props.insert(
+            "canonical_id".to_owned(),
+            Value::String(subgraph.canonical_id.clone().into()),
+        );
 
-        props.insert("_provenance_origin_layer".to_owned(), Value::String(provenance.origin_layer.as_str().into()));
-        props.insert("_provenance_created_by".to_owned(), Value::String(provenance.created_by.clone().into()));
+        props.insert(
+            "_provenance_origin_layer".to_owned(),
+            Value::String(provenance.origin_layer.as_str().into()),
+        );
+        props.insert(
+            "_provenance_created_by".to_owned(),
+            Value::String(provenance.created_by.clone().into()),
+        );
         props.insert("_provenance_created_at".to_owned(), Value::Int64(provenance.created_at));
         if let Some(ref layer_id) = provenance.promoted_from {
-            props.insert("_provenance_promoted_from".to_owned(), Value::String(layer_id.as_str().into()));
+            props.insert(
+                "_provenance_promoted_from".to_owned(),
+                Value::String(layer_id.as_str().into()),
+            );
         }
         if let Some(ref by) = provenance.promoted_by {
             props.insert("_provenance_promoted_by".to_owned(), Value::String(by.clone().into()));
         }
         if let Some(ref layer_id) = provenance.demoted_from {
-            props.insert("_provenance_demoted_from".to_owned(), Value::String(layer_id.as_str().into()));
+            props.insert(
+                "_provenance_demoted_from".to_owned(),
+                Value::String(layer_id.as_str().into()),
+            );
         }
         if let Some(ref by) = provenance.demoted_by {
             props.insert("_provenance_demoted_by".to_owned(), Value::String(by.clone().into()));

@@ -70,31 +70,35 @@ class TestReadCommits:
     def _build_log_output(self, records: list[dict[str, str]]) -> str:
         parts = []
         for r in records:
-            fields = _FIELD_SEP.join([
-                r.get("sha", "aaa"),
-                r.get("author", "A"),
-                r.get("date", "2026-01-01T00:00:00+00:00"),
-                r.get("parents", ""),
-                r.get("subject", "msg"),
-                r.get("body", ""),
-            ])
+            fields = _FIELD_SEP.join(
+                [
+                    r.get("sha", "aaa"),
+                    r.get("author", "A"),
+                    r.get("date", "2026-01-01T00:00:00+00:00"),
+                    r.get("parents", ""),
+                    r.get("subject", "msg"),
+                    r.get("body", ""),
+                ]
+            )
             parts.append(fields)
         return _RECORD_SEP.join(parts) + _RECORD_SEP
 
     @patch("elastane.commits.run_git")
     def test_parses_commits(self, mock_git: MagicMock, tmp_path: Path) -> None:
-        log_output = self._build_log_output([
-            {
-                "sha": "abc123",
-                "author": "Jane Doe",
-                "date": "2026-03-15T14:30:00+00:00",
-                "parents": "def456",
-                "subject": "Add feature",
-                "body": "Detailed description",
-            },
-        ])
+        log_output = self._build_log_output(
+            [
+                {
+                    "sha": "abc123",
+                    "author": "Jane Doe",
+                    "date": "2026-03-15T14:30:00+00:00",
+                    "parents": "def456",
+                    "subject": "Add feature",
+                    "body": "Detailed description",
+                },
+            ]
+        )
         mock_git.side_effect = [
-            log_output,              # git log
+            log_output,  # git log
             " src/foo.py | 5 +++\n",  # git diff --stat
         ]
 
@@ -124,9 +128,11 @@ class TestReadCommits:
 
     @patch("elastane.commits.run_git")
     def test_root_commit_uses_empty_tree(self, mock_git: MagicMock, tmp_path: Path) -> None:
-        log_output = self._build_log_output([
-            {"sha": "root1", "parents": "", "subject": "Initial commit"},
-        ])
+        log_output = self._build_log_output(
+            [
+                {"sha": "root1", "parents": "", "subject": "Initial commit"},
+            ]
+        )
         mock_git.side_effect = [log_output, " README.md | 1 +\n"]
 
         commits = read_commits(tmp_path)
@@ -138,10 +144,12 @@ class TestReadCommits:
 
     @patch("elastane.commits.run_git")
     def test_multiple_commits(self, mock_git: MagicMock, tmp_path: Path) -> None:
-        log_output = self._build_log_output([
-            {"sha": "aaa", "parents": "", "subject": "First"},
-            {"sha": "bbb", "parents": "aaa", "subject": "Second"},
-        ])
+        log_output = self._build_log_output(
+            [
+                {"sha": "aaa", "parents": "", "subject": "First"},
+                {"sha": "bbb", "parents": "aaa", "subject": "Second"},
+            ]
+        )
         mock_git.side_effect = [
             log_output,
             " file1 | 1 +\n",

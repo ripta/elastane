@@ -187,7 +187,10 @@ fn changes_between_scoped_to_epoch_range() {
     let wide = l.db().changes_between(ALL_START, ALL_END).unwrap();
     assert!(!wide.is_empty());
 
-    let empty = l.db().changes_between(EpochId(u64::MAX - 1), EpochId(u64::MAX)).unwrap();
+    let empty = l
+        .db()
+        .changes_between(EpochId(u64::MAX - 1), EpochId(u64::MAX))
+        .unwrap();
     assert!(empty.is_empty(), "far-future epoch range should be empty");
 }
 

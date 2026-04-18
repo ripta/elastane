@@ -654,11 +654,7 @@ struct ConsensusGroup {
 ///
 /// Used by both `evaluate_consensus` and `report_conflicts` to guarantee
 /// identical decision logic.
-fn build_decision(
-    canonical_id: &str,
-    candidates: &[ConsensusCandidate],
-    config: ConsensusConfig,
-) -> ConsensusDecision {
+fn build_decision(canonical_id: &str, candidates: &[ConsensusCandidate], config: ConsensusConfig) -> ConsensusDecision {
     let total_layers = candidates.len();
 
     if candidates.is_empty() {

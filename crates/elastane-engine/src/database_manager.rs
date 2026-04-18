@@ -49,10 +49,12 @@ impl DatabaseManager {
             reason: e.to_string(),
         })?;
 
-        lock_file.try_lock_exclusive().map_err(|e| Error::LockAcquisitionFailed {
-            path: lock_path.display().to_string(),
-            reason: e.to_string(),
-        })?;
+        lock_file
+            .try_lock_exclusive()
+            .map_err(|e| Error::LockAcquisitionFailed {
+                path: lock_path.display().to_string(),
+                reason: e.to_string(),
+            })?;
 
         Ok(Self {
             base_dir: base_dir.to_path_buf(),
