@@ -2478,38 +2478,60 @@ fn search_rrf_hybrid() {
 fn search_relevance_only_ignores_layer_priority() {
     let stack = build_search_stack();
 
-    // Shared layer (high priority): a strong hit and a weak hit so min-max
-    // normalization has a range.
+    // Shared layer (high priority): one relevant hit.
     insert_search_hybrid(
         stack.get_layer("shared").unwrap(),
-        "ro-shared-strong",
-        "machine learning algorithms",
-        &[0.9, 0.1, 0.0],
-    );
-    insert_search_hybrid(
-        stack.get_layer("shared").unwrap(),
-        "ro-shared-weak",
-        "cooking recipes for beginners",
-        &[0.0, 0.0, 1.0],
+        "ro-shared",
+        "machine learning overview",
+        &[0.7, 0.3, 0.0],
     );
 
-    // Personal layer (low priority): a very strong hit and a baseline.
+    // Personal layer (low priority): one relevant hit.
     insert_search_hybrid(
         stack.get_layer("personal").unwrap(),
-        "ro-personal-best",
-        "advanced machine learning deep learning",
-        &[1.0, 0.0, 0.0],
-    );
-    insert_search_hybrid(
-        stack.get_layer("personal").unwrap(),
-        "ro-personal-weak",
-        "random unrelated topic here",
-        &[0.0, 1.0, 0.0],
+        "ro-personal",
+        "machine learning overview",
+        &[0.7, 0.3, 0.0],
     );
 
     create_search_indexes_all(&stack);
 
-    let hits = stack
+    // With PriorityWeighted, the shared layer gets a higher weight, so
+    // its hit should rank above the personal hit.
+    let pw_hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "machine learning".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::PriorityWeighted { base_weight: 0.8 },
+        })
+        .unwrap();
+
+    let pw_shared = pw_hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("ro-shared"))
+        .unwrap();
+    let pw_personal = pw_hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("ro-personal"))
+        .unwrap();
+    assert!(
+        pw_shared.score > pw_personal.score,
+        "PriorityWeighted should favor the higher-priority layer"
+    );
+
+    // With RelevanceOnly, equal-quality hits should get equal scores
+    // regardless of layer priority.
+    let ro_hits = stack
         .search(&SearchRequest {
             label: "Doc".to_owned(),
             vector: Some(VectorQuery {
@@ -2527,20 +2549,17 @@ fn search_relevance_only_ignores_layer_priority() {
         })
         .unwrap();
 
-    assert!(hits.len() >= 3);
-
-    // ro-personal-best (low-priority layer) should rank at or above
-    // ro-shared-strong (high-priority layer) because RelevanceOnly ignores
-    // layer priority and sorts purely by normalized score.
-    let personal_best_pos = hits
+    let ro_shared = ro_hits
         .iter()
-        .position(|h| h.canonical_id.as_deref() == Some("ro-personal-best"));
-    let shared_strong_pos = hits
+        .find(|h| h.canonical_id.as_deref() == Some("ro-shared"))
+        .unwrap();
+    let ro_personal = ro_hits
         .iter()
-        .position(|h| h.canonical_id.as_deref() == Some("ro-shared-strong"));
+        .find(|h| h.canonical_id.as_deref() == Some("ro-personal"))
+        .unwrap();
     assert!(
-        personal_best_pos.unwrap() <= shared_strong_pos.unwrap(),
-        "RelevanceOnly should rank by score, not layer priority"
+        (ro_shared.score - ro_personal.score).abs() < 1e-6,
+        "RelevanceOnly should give equal scores to equal-quality hits regardless of layer priority"
     );
 }
 
