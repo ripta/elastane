@@ -3164,3 +3164,589 @@ fn search_conflict_policy_results_sorted_by_score() {
         );
     }
 }
+
+// ── Integration tests — 3-layer, all ranking policies ─────
+
+/// Populates all 3 layers of the search stack with a shared dataset for
+/// integration tests. Returns the stack with indexes already created.
+fn build_integration_search_stack() -> LayerStack {
+    let stack = build_search_stack();
+
+    // Cross-layer entity: same canonical_id in all 3 layers, varying relevance.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "int-cross",
+        "integration cross layer document",
+        &[0.9, 0.1, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "int-cross",
+        "integration cross layer document",
+        &[0.85, 0.15, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "int-cross",
+        "integration cross layer document",
+        &[0.8, 0.2, 0.0],
+    );
+
+    // Layer-exclusive entities: unique docs in each layer.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "int-shared-only",
+        "integration shared exclusive topic",
+        &[0.7, 0.3, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "int-team-only",
+        "integration team exclusive topic",
+        &[0.6, 0.4, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "int-personal-only",
+        "integration personal exclusive topic",
+        &[0.5, 0.5, 0.0],
+    );
+
+    // Filler docs for normalization spread.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "int-filler-s",
+        "unrelated cooking recipe filler",
+        &[0.05, 0.05, 0.9],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "int-filler-t",
+        "unrelated gardening guide filler",
+        &[0.05, 0.05, 0.9],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "int-filler-p",
+        "unrelated music theory filler",
+        &[0.05, 0.05, 0.9],
+    );
+
+    create_search_indexes_all(&stack);
+    stack
+}
+
+/// Helper to build a hybrid SearchRequest for integration tests.
+fn integration_request(ranking: RankingPolicy) -> SearchRequest {
+    SearchRequest {
+        label: "Doc".to_owned(),
+        vector: Some(VectorQuery {
+            property: "embedding".to_owned(),
+            query_vector: vec![1.0, 0.0, 0.0],
+            ef: None,
+            filters: None,
+        }),
+        text: Some(TextQuery {
+            property: "body".to_owned(),
+            query_text: "integration".to_owned(),
+        }),
+        k: 20,
+        ranking,
+    }
+}
+
+#[test]
+fn integration_all_policies_same_data() {
+    let stack = build_integration_search_stack();
+
+    let policies: Vec<(&str, RankingPolicy)> = vec![
+        ("Rrf", RankingPolicy::Rrf { k: 60 }),
+        ("PriorityWeighted", RankingPolicy::PriorityWeighted { base_weight: 0.6 }),
+        ("RelevanceOnly", RankingPolicy::RelevanceOnly),
+        ("ConflictPolicy(HPW)", RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins)),
+    ];
+
+    for (name, policy) in &policies {
+        let hits = stack.search(&integration_request(policy.clone())).unwrap();
+
+        // Results are non-empty.
+        assert!(!hits.is_empty(), "{}: should return results", name);
+
+        // All scores are non-negative and finite.
+        for hit in &hits {
+            assert!(hit.score >= 0.0, "{}: score should be non-negative, got {}", name, hit.score);
+            assert!(hit.score.is_finite(), "{}: score should be finite", name);
+        }
+
+        // Results are sorted by descending score.
+        for w in hits.windows(2) {
+            assert!(
+                w[0].score >= w[1].score,
+                "{}: results should be sorted by descending score ({} >= {})",
+                name, w[0].score, w[1].score,
+            );
+        }
+
+        // source_layer is one of the known layers.
+        let valid_layers = ["shared", "team", "personal"];
+        for hit in &hits {
+            assert!(
+                valid_layers.contains(&hit.source_layer.as_str()),
+                "{}: source_layer '{}' should be one of {:?}",
+                name, hit.source_layer, valid_layers,
+            );
+        }
+
+        // source_priority matches the layer's priority.
+        for hit in &hits {
+            let expected_priority = match hit.source_layer.as_str() {
+                "shared" => 0,
+                "team" => 5,
+                "personal" => 10,
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                hit.source_priority,
+                Priority::new(expected_priority),
+                "{}: source_priority mismatch for layer '{}'",
+                name, hit.source_layer,
+            );
+        }
+
+        // Cross-layer entity is deduplicated to exactly 1 hit (all dedup policies).
+        let cross_count = hits
+            .iter()
+            .filter(|h| h.canonical_id.as_deref() == Some("int-cross"))
+            .count();
+        assert_eq!(
+            cross_count, 1,
+            "{}: cross-layer entity should be deduplicated to 1 hit, got {}",
+            name, cross_count,
+        );
+    }
+}
+
+#[test]
+fn integration_score_comparability_across_policies() {
+    let stack = build_integration_search_stack();
+
+    let policies: Vec<RankingPolicy> = vec![
+        RankingPolicy::Rrf { k: 60 },
+        RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+        RankingPolicy::RelevanceOnly,
+        RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+    ];
+
+    for policy in &policies {
+        let hits = stack.search(&integration_request(policy.clone())).unwrap();
+
+        // No NaN or infinite scores.
+        for hit in &hits {
+            assert!(!hit.score.is_nan(), "score should not be NaN: {:?}", policy);
+            assert!(!hit.score.is_infinite(), "score should not be infinite: {:?}", policy);
+        }
+
+        // Monotonically non-increasing (sorted descending).
+        for w in hits.windows(2) {
+            assert!(
+                w[0].score >= w[1].score,
+                "scores should be monotonically non-increasing: {:?}",
+                policy,
+            );
+        }
+
+        // All scores non-negative.
+        for hit in &hits {
+            assert!(hit.score >= 0.0, "score should be non-negative: {:?}", policy);
+        }
+    }
+}
+
+#[test]
+fn integration_rrf_cross_layer_boost() {
+    let stack = build_search_stack();
+
+    // "boost-target" in all 3 layers — should get RRF cross-layer boost.
+    for name in &["shared", "team", "personal"] {
+        insert_search_hybrid(
+            stack.get_layer(name).unwrap(),
+            "boost-target",
+            "boosted cross layer document",
+            &[0.7, 0.3, 0.0],
+        );
+    }
+
+    // "single-layer" only in shared — no cross-layer boost.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "single-layer",
+        "boosted single layer only document",
+        &[0.9, 0.1, 0.0],
+    );
+
+    // Filler for normalization.
+    for name in &["shared", "team", "personal"] {
+        insert_search_hybrid(
+            stack.get_layer(name).unwrap(),
+            &format!("boost-filler-{}", name),
+            "unrelated filler content",
+            &[0.05, 0.05, 0.9],
+        );
+    }
+
+    create_search_indexes_all(&stack);
+
+    // With RRF, the cross-layer entity should be boosted above the single-layer one
+    // because it appears in all 3 layers.
+    let rrf_hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "boosted".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+        })
+        .unwrap();
+
+    let rrf_boost_pos = rrf_hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("boost-target"))
+        .expect("boost-target should appear in RRF results");
+    let rrf_single_pos = rrf_hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("single-layer"))
+        .expect("single-layer should appear in RRF results");
+    assert!(
+        rrf_boost_pos < rrf_single_pos,
+        "RRF should boost the cross-layer entity above the single-layer one"
+    );
+
+    // Cross-layer entity should be deduplicated to exactly 1 hit.
+    let boost_count = rrf_hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("boost-target"))
+        .count();
+    assert_eq!(boost_count, 1, "cross-layer entity should be deduplicated");
+
+    // Verify score comparability: the boosted entity's fused score should be
+    // strictly greater than the single-layer entity's score.
+    let rrf_boost_score = rrf_hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("boost-target"))
+        .unwrap()
+        .score;
+    let rrf_single_score = rrf_hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("single-layer"))
+        .unwrap()
+        .score;
+    assert!(
+        rrf_boost_score > rrf_single_score,
+        "cross-layer entity should have higher fused score than single-layer entity"
+    );
+}
+
+#[test]
+fn integration_priority_weighted_vs_relevance_only_ordering() {
+    let stack = build_search_stack();
+
+    // Equal-quality hits in shared (high priority) and personal (low priority).
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "pw-eq-shared",
+        "priority comparison document",
+        &[0.8, 0.2, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "pw-eq-personal",
+        "priority comparison document",
+        &[0.8, 0.2, 0.0],
+    );
+
+    // Filler for normalization spread.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "pw-eq-filler-s",
+        "unrelated filler content",
+        &[0.05, 0.05, 0.9],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "pw-eq-filler-p",
+        "unrelated filler content",
+        &[0.05, 0.05, 0.9],
+    );
+
+    create_search_indexes_all(&stack);
+
+    // PriorityWeighted: shared-layer hit should rank above personal.
+    let pw_hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "priority comparison".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::PriorityWeighted { base_weight: 0.8 },
+        })
+        .unwrap();
+
+    let pw_shared = pw_hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("pw-eq-shared"))
+        .expect("shared hit should appear");
+    let pw_personal = pw_hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("pw-eq-personal"))
+        .expect("personal hit should appear");
+    assert!(
+        pw_shared.score > pw_personal.score,
+        "PriorityWeighted should favor higher-priority layer for equal-quality hits"
+    );
+
+    // RelevanceOnly: equal-quality hits should get equal scores.
+    let ro_hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "priority comparison".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::RelevanceOnly,
+        })
+        .unwrap();
+
+    let ro_shared = ro_hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("pw-eq-shared"))
+        .expect("shared hit should appear");
+    let ro_personal = ro_hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("pw-eq-personal"))
+        .expect("personal hit should appear");
+    assert!(
+        (ro_shared.score - ro_personal.score).abs() < 1e-6,
+        "RelevanceOnly should give equal scores to equal-quality hits regardless of priority"
+    );
+}
+
+#[test]
+fn integration_soft_delete_filtered_before_fusion() {
+    let stack = build_search_stack();
+
+    // Insert in shared and soft-delete.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "int-sd",
+        "soft deleted integration document",
+        &[1.0, 0.0, 0.0],
+    );
+    stack.get_layer("shared").unwrap().remove_node("int-sd").unwrap();
+
+    // Same canonical_id alive in personal.
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "int-sd",
+        "alive integration document",
+        &[0.9, 0.1, 0.0],
+    );
+
+    // Filler for normalization.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "int-sd-filler-s",
+        "filler content shared",
+        &[0.5, 0.5, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "int-sd-filler-p",
+        "filler content personal",
+        &[0.5, 0.5, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let policies: Vec<RankingPolicy> = vec![
+        RankingPolicy::Rrf { k: 60 },
+        RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+        RankingPolicy::RelevanceOnly,
+        RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+    ];
+
+    for policy in &policies {
+        let hits = stack
+            .search(&SearchRequest {
+                label: "Doc".to_owned(),
+                vector: Some(VectorQuery {
+                    property: "embedding".to_owned(),
+                    query_vector: vec![1.0, 0.0, 0.0],
+                    ef: None,
+                    filters: None,
+                }),
+                text: Some(TextQuery {
+                    property: "body".to_owned(),
+                    query_text: "integration document".to_owned(),
+                }),
+                k: 10,
+                ranking: policy.clone(),
+            })
+            .unwrap();
+
+        let sd_hits: Vec<_> = hits
+            .iter()
+            .filter(|h| h.canonical_id.as_deref() == Some("int-sd"))
+            .collect();
+
+        assert_eq!(
+            sd_hits.len(),
+            1,
+            "{:?}: soft-deleted entity should appear exactly once (from personal)",
+            policy,
+        );
+        assert_eq!(
+            sd_hits[0].source_layer.as_str(),
+            "personal",
+            "{:?}: surviving hit should come from personal, not soft-deleted shared",
+            policy,
+        );
+    }
+}
+
+#[test]
+fn integration_no_canonical_id_never_deduped() {
+    let stack = build_search_stack();
+
+    // Nodes without canonical_id in two layers.
+    stack
+        .get_layer("shared")
+        .unwrap()
+        .execute_query(
+            "INSERT (:Doc {body: 'integration orphan alpha document', embedding: [1.0, 0.0, 0.0]})",
+        )
+        .unwrap();
+    stack
+        .get_layer("personal")
+        .unwrap()
+        .execute_query(
+            "INSERT (:Doc {body: 'integration orphan beta document', embedding: [0.9, 0.1, 0.0]})",
+        )
+        .unwrap();
+
+    // Also add a normal doc for normalization.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "int-orphan-filler",
+        "filler with canonical id",
+        &[0.5, 0.5, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let policies: Vec<(&str, RankingPolicy)> = vec![
+        ("Rrf", RankingPolicy::Rrf { k: 60 }),
+        ("PriorityWeighted", RankingPolicy::PriorityWeighted { base_weight: 0.6 }),
+        ("RelevanceOnly", RankingPolicy::RelevanceOnly),
+        ("ConflictPolicy(HPW)", RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins)),
+    ];
+
+    for (name, policy) in &policies {
+        let hits = stack
+            .search(&SearchRequest {
+                label: "Doc".to_owned(),
+                vector: Some(VectorQuery {
+                    property: "embedding".to_owned(),
+                    query_vector: vec![1.0, 0.0, 0.0],
+                    ef: None,
+                    filters: None,
+                }),
+                text: Some(TextQuery {
+                    property: "body".to_owned(),
+                    query_text: "integration orphan".to_owned(),
+                }),
+                k: 10,
+                ranking: policy.clone(),
+            })
+            .unwrap();
+
+        let without_cid = hits.iter().filter(|h| h.canonical_id.is_none()).count();
+        assert!(
+            without_cid >= 2,
+            "{}: hits without canonical_id should never be deduplicated, got {}",
+            name, without_cid,
+        );
+    }
+}
+
+#[test]
+fn integration_source_layer_and_priority_populated() {
+    let stack = build_integration_search_stack();
+
+    let policies: Vec<RankingPolicy> = vec![
+        RankingPolicy::Rrf { k: 60 },
+        RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+        RankingPolicy::RelevanceOnly,
+        RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+    ];
+
+    let priority_map: HashMap<&str, i32> = [("shared", 0), ("team", 5), ("personal", 10)]
+        .iter()
+        .cloned()
+        .collect();
+
+    for policy in &policies {
+        let hits = stack.search(&integration_request(policy.clone())).unwrap();
+
+        assert!(!hits.is_empty(), "{:?}: should return results", policy);
+
+        for hit in &hits {
+            // source_layer should be a known layer.
+            let layer_name = hit.source_layer.as_str();
+            assert!(
+                priority_map.contains_key(layer_name),
+                "{:?}: unknown source_layer '{}'",
+                policy, layer_name,
+            );
+
+            // source_priority should match the layer's configured priority.
+            let expected = Priority::new(priority_map[layer_name]);
+            assert_eq!(
+                hit.source_priority, expected,
+                "{:?}: source_priority mismatch for layer '{}'",
+                policy, layer_name,
+            );
+        }
+
+        // At least 2 different source layers should appear (we have data in all 3).
+        let unique_layers: std::collections::HashSet<&str> =
+            hits.iter().map(|h| h.source_layer.as_str()).collect();
+        assert!(
+            unique_layers.len() >= 2,
+            "{:?}: results should come from at least 2 layers, got {:?}",
+            policy, unique_layers,
+        );
+    }
+}
