@@ -2048,7 +2048,7 @@ fn federated_hybrid_search_dedup_higher_priority_wins() {
     create_search_indexes_all(&stack);
 
     let hits = stack
-        .hybrid_search("Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 10)
+        .hybrid_search("Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 10, None)
         .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -2096,7 +2096,7 @@ fn federated_hybrid_search_most_recent_wins() {
     create_search_indexes_all(&stack);
 
     let hits = stack
-        .hybrid_search("Doc", "body", "embedding", "document", &[1.0, 0.0, 0.0], 10)
+        .hybrid_search("Doc", "body", "embedding", "document", &[1.0, 0.0, 0.0], 10, None)
         .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -2130,7 +2130,7 @@ fn federated_hybrid_search_return_all() {
     create_search_indexes_all(&stack);
 
     let hits = stack
-        .hybrid_search("Doc", "body", "embedding", "version content", &[1.0, 0.0, 0.0], 10)
+        .hybrid_search("Doc", "body", "embedding", "version content", &[1.0, 0.0, 0.0], 10, None)
         .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -2170,7 +2170,7 @@ fn federated_search_includes_hits_without_canonical_id() {
     create_search_indexes_all(&stack);
 
     let hits = stack
-        .hybrid_search("Doc", "body", "embedding", "document", &[1.0, 0.0, 0.0], 10)
+        .hybrid_search("Doc", "body", "embedding", "document", &[1.0, 0.0, 0.0], 10, None)
         .unwrap();
 
     let without_cid = hits.iter().filter(|h| h.canonical_id.is_none()).count();
@@ -2209,7 +2209,7 @@ fn federated_search_excludes_soft_deleted_nodes() {
     create_search_indexes_all(&stack);
 
     let hits = stack
-        .hybrid_search("Doc", "body", "embedding", "content", &[1.0, 0.0, 0.0], 10)
+        .hybrid_search("Doc", "body", "embedding", "content", &[1.0, 0.0, 0.0], 10, None)
         .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -2236,7 +2236,7 @@ fn federated_search_after_promotion() {
     create_search_indexes_all(&stack);
 
     let hits = stack
-        .hybrid_search("Doc", "body", "embedding", "promoted document", &[1.0, 0.0, 0.0], 10)
+        .hybrid_search("Doc", "body", "embedding", "promoted document", &[1.0, 0.0, 0.0], 10, None)
         .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -2299,6 +2299,7 @@ fn search_rrf_boosts_cross_layer_hits() {
             }),
             k: 10,
             ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2344,6 +2345,7 @@ fn search_rrf_deduplicates_by_canonical_id() {
             }),
             k: 10,
             ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2381,6 +2383,7 @@ fn search_rrf_vector_only() {
             text: None,
             k: 10,
             ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2422,6 +2425,7 @@ fn search_rrf_text_only() {
             }),
             k: 10,
             ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2464,6 +2468,7 @@ fn search_rrf_hybrid() {
             }),
             k: 10,
             ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2513,6 +2518,7 @@ fn search_relevance_only_ignores_layer_priority() {
             }),
             k: 10,
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.8 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2546,6 +2552,7 @@ fn search_relevance_only_ignores_layer_priority() {
             }),
             k: 10,
             ranking: RankingPolicy::RelevanceOnly,
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2598,6 +2605,7 @@ fn search_relevance_only_deduplicates_by_canonical_id() {
             }),
             k: 10,
             ranking: RankingPolicy::RelevanceOnly,
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2661,6 +2669,7 @@ fn search_priority_weighted_favors_higher_priority() {
             }),
             k: 10,
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2731,6 +2740,7 @@ fn search_priority_weighted_high_relevance_overcomes_low_priority() {
             }),
             k: 10,
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2784,6 +2794,7 @@ fn search_priority_weighted_deduplicates_by_canonical_id() {
             }),
             k: 10,
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2835,6 +2846,7 @@ fn search_priority_weighted_hybrid() {
             }),
             k: 10,
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2873,6 +2885,7 @@ fn search_empty_request_returns_empty() {
             text: None,
             k: 10,
             ranking: RankingPolicy::default(),
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2910,6 +2923,7 @@ fn search_respects_k_limit() {
             }),
             k: 2,
             ranking: RankingPolicy::default(),
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -2953,6 +2967,7 @@ fn search_conflict_policy_higher_priority_wins_dedup() {
             }),
             k: 10,
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -3002,6 +3017,7 @@ fn search_conflict_policy_return_all() {
             }),
             k: 10,
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::ReturnAll),
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -3050,6 +3066,7 @@ fn search_conflict_policy_most_recent_wins() {
             }),
             k: 10,
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::MostRecentWins),
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -3102,6 +3119,7 @@ fn search_conflict_policy_no_cid_never_deduped() {
             }),
             k: 10,
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -3153,6 +3171,7 @@ fn search_conflict_policy_results_sorted_by_score() {
             }),
             k: 10,
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -3252,6 +3271,7 @@ fn integration_request(ranking: RankingPolicy) -> SearchRequest {
         }),
         k: 20,
         ranking,
+        per_layer_fusion: None,
     }
 }
 
@@ -3413,6 +3433,7 @@ fn integration_rrf_cross_layer_boost() {
             }),
             k: 10,
             ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -3504,6 +3525,7 @@ fn integration_priority_weighted_vs_relevance_only_ordering() {
             }),
             k: 10,
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.8 },
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -3536,6 +3558,7 @@ fn integration_priority_weighted_vs_relevance_only_ordering() {
             }),
             k: 10,
             ranking: RankingPolicy::RelevanceOnly,
+            per_layer_fusion: None,
         })
         .unwrap();
 
@@ -3613,6 +3636,7 @@ fn integration_soft_delete_filtered_before_fusion() {
                 }),
                 k: 10,
                 ranking: policy.clone(),
+                per_layer_fusion: None,
             })
             .unwrap();
 
@@ -3689,6 +3713,7 @@ fn integration_no_canonical_id_never_deduped() {
                 }),
                 k: 10,
                 ranking: policy.clone(),
+                per_layer_fusion: None,
             })
             .unwrap();
 

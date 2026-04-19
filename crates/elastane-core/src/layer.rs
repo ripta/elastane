@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use grafeo::{QueryResult, Value};
 
-use crate::{ImportResult, LayerId, Priority, Provenance, Result, SearchHit, Subgraph};
+use crate::{ImportResult, LayerId, PerLayerFusion, Priority, Provenance, Result, SearchHit, Subgraph};
 
 /// A knowledge layer backed by a Grafeo named graph.
 ///
@@ -122,6 +122,7 @@ pub trait Layer: Send + Sync {
         query_text: &str,
         query_vector: &[f32],
         k: usize,
+        fusion: Option<&PerLayerFusion>,
     ) -> Result<Vec<SearchHit>>;
 
     /// Creates or updates an HNSW vector index on a node property.

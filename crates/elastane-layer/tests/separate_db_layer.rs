@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use elastane_core::{Layer, LayerId, Priority, Provenance, Subgraph, SubgraphEdge};
+use elastane_core::{Layer, LayerId, PerLayerFusion, Priority, Provenance, Subgraph, SubgraphEdge};
 use elastane_layer::SeparateDbLayer;
 
 fn layer(name: &str, priority: i32) -> SeparateDbLayer {
@@ -635,6 +635,7 @@ fn hybrid_search_combines_text_and_vector() {
         "learning",
         &[1.0, 0.0, 0.0],
         3,
+        None,
     ).unwrap();
 
     assert!(!hits.is_empty());
@@ -658,10 +659,77 @@ fn hybrid_search_excludes_soft_deleted_nodes() {
 
     l.remove_node("hd-1").unwrap();
 
-    let hits = l.hybrid_search("Doc", "body", "embedding", "target", &[1.0, 0.0, 0.0], 10).unwrap();
+    let hits = l.hybrid_search("Doc", "body", "embedding", "target", &[1.0, 0.0, 0.0], 10, None).unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
     assert!(!cids.contains(&"hd-1"), "soft-deleted node should be excluded");
+}
+
+#[test]
+fn hybrid_search_with_custom_rrf() {
+    let l = layer("hybrid_rrf", 0);
+
+    insert_with_text_and_vector(&l, "Doc", "hr-1", "machine learning algorithms", &[1.0, 0.0, 0.0]);
+    insert_with_text_and_vector(&l, "Doc", "hr-2", "deep learning neural networks", &[0.9, 0.1, 0.0]);
+    insert_with_text_and_vector(&l, "Doc", "hr-3", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
+
+    l.create_text_index("Doc", "body").unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+
+    let fusion = PerLayerFusion::Rrf { k: 30 };
+    let hits = l.hybrid_search(
+        "Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 3, Some(&fusion),
+    ).unwrap();
+
+    assert!(!hits.is_empty());
+    let top_cids: Vec<_> = hits.iter().take(2).filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(
+        top_cids.contains(&"hr-1") || top_cids.contains(&"hr-2"),
+        "relevant documents should appear in top results with custom RRF"
+    );
+}
+
+#[test]
+fn hybrid_search_with_weighted_fusion() {
+    let l = layer("hybrid_weighted", 0);
+
+    insert_with_text_and_vector(&l, "Doc", "hw-1", "machine learning algorithms", &[1.0, 0.0, 0.0]);
+    insert_with_text_and_vector(&l, "Doc", "hw-2", "deep learning neural networks", &[0.9, 0.1, 0.0]);
+    insert_with_text_and_vector(&l, "Doc", "hw-3", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
+
+    l.create_text_index("Doc", "body").unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+
+    let fusion = PerLayerFusion::Weighted { text_weight: 0.8, vector_weight: 0.2 };
+    let hits = l.hybrid_search(
+        "Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 3, Some(&fusion),
+    ).unwrap();
+
+    assert!(!hits.is_empty());
+    let top_cids: Vec<_> = hits.iter().take(2).filter_map(|h| h.canonical_id.as_deref()).collect();
+    assert!(
+        top_cids.contains(&"hw-1") || top_cids.contains(&"hw-2"),
+        "relevant documents should appear in top results with weighted fusion"
+    );
+}
+
+#[test]
+fn hybrid_search_fusion_none_uses_default() {
+    let l = layer("hybrid_default", 0);
+
+    insert_with_text_and_vector(&l, "Doc", "hd-1", "machine learning algorithms", &[1.0, 0.0, 0.0]);
+    insert_with_text_and_vector(&l, "Doc", "hd-2", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
+
+    l.create_text_index("Doc", "body").unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+
+    let hits = l.hybrid_search(
+        "Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 3, None,
+    ).unwrap();
+
+    assert!(!hits.is_empty());
+    let top_cid = hits[0].canonical_id.as_deref();
+    assert_eq!(top_cid, Some("hd-1"), "default fusion should rank relevant document first");
 }
 
 // ── index lifecycle ───────────────────────────────────────────

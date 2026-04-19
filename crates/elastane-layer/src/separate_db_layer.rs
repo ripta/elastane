@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use grafeo::{Config, GrafeoDB, NodeId, QueryResult, Value};
 use grafeo_common::types::PropertyKey;
 
-use elastane_core::{ImportResult, Layer, LayerId, Priority, Provenance, SearchHit, Subgraph, SubgraphEdge};
+use grafeo_core::index::text::FusionMethod;
+
+use elastane_core::{ImportResult, Layer, LayerId, PerLayerFusion, Priority, Provenance, SearchHit, Subgraph, SubgraphEdge};
 
 use crate::Error;
 
@@ -351,7 +353,14 @@ impl Layer for SeparateDbLayer {
         query_text: &str,
         query_vector: &[f32],
         k: usize,
+        fusion: Option<&PerLayerFusion>,
     ) -> elastane_core::Result<Vec<SearchHit>> {
+        let grafeo_fusion = fusion.map(|f| match f {
+            PerLayerFusion::Rrf { k } => FusionMethod::Rrf { k: *k },
+            PerLayerFusion::Weighted { text_weight, vector_weight } => {
+                FusionMethod::Weighted { weights: vec![*text_weight, *vector_weight] }
+            }
+        });
         let raw = self.db.hybrid_search(
             label,
             text_property,
@@ -359,7 +368,7 @@ impl Layer for SeparateDbLayer {
             query_text,
             Some(query_vector),
             k * 2,
-            None,
+            grafeo_fusion,
         )?;
         Ok(self.resolve_hits(raw, k))
     }

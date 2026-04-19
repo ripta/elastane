@@ -346,6 +346,7 @@ dependencies = [
  "elastane-core",
  "grafeo",
  "grafeo-common",
+ "grafeo-core",
  "thiserror",
 ]
 

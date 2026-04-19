@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use elastane_core::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
     ConsensusDecision, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, Priority, Provenance,
-    RankedHit, RankingPolicy, SearchHit, SearchRequest,
+    PerLayerFusion, RankedHit, RankingPolicy, SearchHit, SearchRequest,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -377,9 +377,10 @@ impl LayerStack {
         query_text: &str,
         query_vector: &[f32],
         k: usize,
+        fusion: Option<&PerLayerFusion>,
     ) -> Result<Vec<SearchHit>> {
         self.search_dedup(|layer| {
-            layer.hybrid_search(label, text_property, vector_property, query_text, query_vector, k)
+            layer.hybrid_search(label, text_property, vector_property, query_text, query_vector, k, fusion)
         })
     }
 
@@ -469,6 +470,7 @@ impl LayerStack {
                         &t.query_text,
                         &v.query_vector,
                         request.k,
+                        None,
                     )?,
                     (Some(v), None) => layer.vector_search(
                         &request.label,

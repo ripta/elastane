@@ -9,6 +9,7 @@ rust-version.workspace = true
 elastane-core = { path = "../elastane-core" }
 grafeo.workspace = true
 grafeo-common.workspace = true
+grafeo-core.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
