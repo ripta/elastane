@@ -305,6 +305,70 @@ impl PartialEq for RankingPolicy {
     }
 }
 
+/// Policy for fusing text and vector results within a single layer (stage-1).
+///
+/// Only takes effect for hybrid searches (both `vector` and `text` set).
+/// When only one search type is active, this is silently ignored.
+pub enum PerLayerFusion {
+    /// Reciprocal Rank Fusion. Text and vector result lists are fused using
+    /// RRF with the given `k` parameter.
+    Rrf { k: usize },
+
+    /// Weighted fusion. Text and vector scores are normalized and combined
+    /// using the given weights.
+    Weighted { text_weight: f64, vector_weight: f64 },
+}
+
+impl Clone for PerLayerFusion {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Rrf { k } => Self::Rrf { k: *k },
+            Self::Weighted {
+                text_weight,
+                vector_weight,
+            } => Self::Weighted {
+                text_weight: *text_weight,
+                vector_weight: *vector_weight,
+            },
+        }
+    }
+}
+
+impl fmt::Debug for PerLayerFusion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rrf { k } => f.debug_struct("Rrf").field("k", k).finish(),
+            Self::Weighted {
+                text_weight,
+                vector_weight,
+            } => f
+                .debug_struct("Weighted")
+                .field("text_weight", text_weight)
+                .field("vector_weight", vector_weight)
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for PerLayerFusion {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Rrf { k: a }, Self::Rrf { k: b }) => a == b,
+            (
+                Self::Weighted {
+                    text_weight: tw_a,
+                    vector_weight: vw_a,
+                },
+                Self::Weighted {
+                    text_weight: tw_b,
+                    vector_weight: vw_b,
+                },
+            ) => tw_a == tw_b && vw_a == vw_b,
+            _ => false,
+        }
+    }
+}
+
 /// A composable search request specifying what to search and how to rank.
 ///
 /// At least one of `vector` or `text` must be set. When both are set, the
@@ -320,8 +384,11 @@ pub struct SearchRequest {
     pub text: Option<TextQuery>,
     /// Maximum results to return.
     pub k: usize,
-    /// How to fuse results across layers.
+    /// How to fuse results across layers (stage-2).
     pub ranking: RankingPolicy,
+    /// How to fuse text and vector results within each layer (stage-1).
+    /// `None` uses the default (RRF k=60). Silently ignored for non-hybrid searches.
+    pub per_layer_fusion: Option<PerLayerFusion>,
 }
 
 /// A single search result with cross-layer fused score and source layer info.
@@ -549,6 +616,7 @@ mod tests {
             }),
             k: 10,
             ranking: RankingPolicy::default(),
+            per_layer_fusion: None,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_some());
@@ -568,6 +636,7 @@ mod tests {
             text: None,
             k: 5,
             ranking: RankingPolicy::RelevanceOnly,
+            per_layer_fusion: None,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_none());
@@ -584,6 +653,7 @@ mod tests {
             }),
             k: 20,
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            per_layer_fusion: None,
         };
         assert!(req.text.is_some());
         assert!(req.vector.is_none());
@@ -605,6 +675,71 @@ mod tests {
         assert_eq!(hit.source_layer, layer);
         assert_eq!(hit.source_priority, priority);
         assert_eq!(hit.score, 0.85);
+    }
+
+    #[test]
+    fn per_layer_fusion_rrf_clone_debug_eq() {
+        let a = PerLayerFusion::Rrf { k: 30 };
+        let b = a.clone();
+        assert_eq!(a, b);
+        let dbg = format!("{:?}", a);
+        assert!(dbg.contains("Rrf"));
+        assert!(dbg.contains("30"));
+    }
+
+    #[test]
+    fn per_layer_fusion_weighted_clone_debug_eq() {
+        let a = PerLayerFusion::Weighted {
+            text_weight: 0.7,
+            vector_weight: 0.3,
+        };
+        let b = a.clone();
+        assert_eq!(a, b);
+        let dbg = format!("{:?}", a);
+        assert!(dbg.contains("Weighted"));
+        assert!(dbg.contains("0.7"));
+        assert!(dbg.contains("0.3"));
+    }
+
+    #[test]
+    fn per_layer_fusion_variants_not_equal() {
+        let rrf = PerLayerFusion::Rrf { k: 60 };
+        let weighted = PerLayerFusion::Weighted {
+            text_weight: 0.5,
+            vector_weight: 0.5,
+        };
+        assert_ne!(rrf, weighted);
+    }
+
+    #[test]
+    fn search_request_with_per_layer_fusion() {
+        let req = SearchRequest {
+            label: "Memory".to_string(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_string(),
+                query_vector: vec![0.1, 0.2],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "content".to_string(),
+                query_text: "test".to_string(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::default(),
+            per_layer_fusion: Some(PerLayerFusion::Weighted {
+                text_weight: 0.8,
+                vector_weight: 0.2,
+            }),
+        };
+        assert!(req.per_layer_fusion.is_some());
+        assert_eq!(
+            req.per_layer_fusion,
+            Some(PerLayerFusion::Weighted {
+                text_weight: 0.8,
+                vector_weight: 0.2,
+            })
+        );
     }
 
     #[test]
