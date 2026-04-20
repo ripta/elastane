@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -61,6 +61,162 @@ impl Priority {
 impl fmt::Display for Priority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// A tier name within a hierarchy. Restricted to lowercase ASCII alphanumeric,
+/// hyphens, and underscores.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TierName(String);
+
+impl TierName {
+    /// Creates a new `TierName`, validating that it is non-empty and contains
+    /// only lowercase ASCII letters, digits, hyphens, and underscores.
+    pub fn new(name: impl Into<String>) -> crate::Result<Self> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(Error::InvalidTierName {
+                name,
+                reason: "tier name must not be empty".to_string(),
+            });
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            return Err(Error::InvalidTierName {
+                name,
+                reason: "tier name must contain only lowercase ASCII letters, digits, hyphens, and underscores".to_string(),
+            });
+        }
+        Ok(Self(name))
+    }
+
+    /// Returns the tier name as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TierName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for TierName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// An ordered list of tier names defining the authority hierarchy.
+///
+/// The first tier is the most authoritative (lowest priority number). Priority
+/// values are derived from position: index 0 gets `Priority(0)`, index 1 gets
+/// `Priority(1)`, and so on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierHierarchy {
+    tiers: Vec<TierName>,
+}
+
+impl TierHierarchy {
+    /// Creates a new tier hierarchy, validating that it contains at least one
+    /// tier and has no duplicates.
+    pub fn new(tiers: Vec<TierName>) -> crate::Result<Self> {
+        if tiers.is_empty() {
+            return Err(Error::InvalidTierHierarchy {
+                reason: "hierarchy must contain at least one tier".to_string(),
+            });
+        }
+        let mut seen = HashSet::with_capacity(tiers.len());
+        for tier in &tiers {
+            if !seen.insert(tier) {
+                return Err(Error::InvalidTierHierarchy {
+                    reason: format!("duplicate tier name '{}'", tier),
+                });
+            }
+        }
+        Ok(Self { tiers })
+    }
+
+    /// Returns the priority for a tier name, or `None` if the tier is not in
+    /// the hierarchy. Position 0 (most authoritative) maps to `Priority(0)`.
+    pub fn priority_of(&self, name: &TierName) -> Option<Priority> {
+        self.tiers
+            .iter()
+            .position(|t| t == name)
+            .map(|i| Priority::new(i as i32))
+    }
+
+    /// Returns whether the hierarchy contains the given tier name.
+    pub fn contains(&self, name: &TierName) -> bool {
+        self.tiers.contains(name)
+    }
+
+    /// Returns the ordered slice of tier names.
+    pub fn tiers(&self) -> &[TierName] {
+        &self.tiers
+    }
+
+    /// Returns the number of tiers in the hierarchy.
+    pub fn len(&self) -> usize {
+        self.tiers.len()
+    }
+
+    /// Returns whether the hierarchy is empty (always false after construction).
+    pub fn is_empty(&self) -> bool {
+        self.tiers.is_empty()
+    }
+
+    /// Returns an iterator over the tier names.
+    pub fn iter(&self) -> impl Iterator<Item = &TierName> {
+        self.tiers.iter()
+    }
+
+    /// Validates this (proposed) hierarchy against a locked (persisted)
+    /// hierarchy, given the set of tier names that currently have data.
+    ///
+    /// Rules:
+    /// - A locked tier with data that is missing from this hierarchy is an error.
+    /// - Reordering locked tiers that have data is an error.
+    /// - Adding new tiers or removing empty (no-data) tiers is allowed.
+    pub fn validate_against(
+        &self,
+        locked: &TierHierarchy,
+        tiers_with_data: &HashSet<TierName>,
+    ) -> crate::Result<()> {
+        // Check for missing tiers that have data.
+        for tier in &locked.tiers {
+            if tiers_with_data.contains(tier) && !self.contains(tier) {
+                return Err(Error::TierHierarchyConflict {
+                    reason: format!(
+                        "tier '{}' has data but is not in the configured hierarchy",
+                        tier
+                    ),
+                });
+            }
+        }
+
+        // Check that the relative ordering of tiers with data is preserved.
+        let locked_data_order: Vec<&TierName> = locked
+            .tiers
+            .iter()
+            .filter(|t| tiers_with_data.contains(*t))
+            .collect();
+        let proposed_data_order: Vec<&TierName> = self
+            .tiers
+            .iter()
+            .filter(|t| tiers_with_data.contains(*t))
+            .collect();
+
+        if locked_data_order != proposed_data_order {
+            return Err(Error::TierHierarchyConflict {
+                reason: "tiers with data have been reordered".to_string(),
+            });
+        }
+
+        Ok(())
     }
 }
 
@@ -740,6 +896,195 @@ mod tests {
                 vector_weight: 0.2,
             })
         );
+    }
+
+    // ── TierName tests ──────────────────────────────────────────────
+
+    #[test]
+    fn tier_name_rejects_empty() {
+        let result = TierName::new("");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn tier_name_rejects_invalid_chars() {
+        assert!(TierName::new("has space").is_err());
+        assert!(TierName::new("has/slash").is_err());
+        assert!(TierName::new("Uppercase").is_err());
+        assert!(TierName::new("dot.name").is_err());
+    }
+
+    #[test]
+    fn tier_name_accepts_valid() {
+        assert!(TierName::new("user").is_ok());
+        assert!(TierName::new("my-tier").is_ok());
+        assert!(TierName::new("tier_2").is_ok());
+        assert!(TierName::new("shared").is_ok());
+    }
+
+    #[test]
+    fn tier_name_display() {
+        let name = TierName::new("shared").unwrap();
+        assert_eq!(name.to_string(), "shared");
+        assert_eq!(name.as_str(), "shared");
+    }
+
+    // ── TierHierarchy construction tests ────────────────────────────
+
+    #[test]
+    fn hierarchy_rejects_empty() {
+        let result = TierHierarchy::new(vec![]);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("at least one tier"));
+    }
+
+    #[test]
+    fn hierarchy_rejects_duplicates() {
+        let shared = TierName::new("shared").unwrap();
+        let result = TierHierarchy::new(vec![shared.clone(), shared]);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn hierarchy_accepts_single_tier() {
+        let h = TierHierarchy::new(vec![TierName::new("shared").unwrap()]).unwrap();
+        assert_eq!(h.len(), 1);
+        assert!(!h.is_empty());
+    }
+
+    #[test]
+    fn hierarchy_accepts_multi_tier() {
+        let h = TierHierarchy::new(vec![
+            TierName::new("shared").unwrap(),
+            TierName::new("language").unwrap(),
+            TierName::new("project").unwrap(),
+            TierName::new("user").unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(h.len(), 4);
+    }
+
+    // ── Priority derivation tests ───────────────────────────────────
+
+    #[test]
+    fn hierarchy_priority_of_first_is_zero() {
+        let shared = TierName::new("shared").unwrap();
+        let h = TierHierarchy::new(vec![
+            shared.clone(),
+            TierName::new("user").unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(h.priority_of(&shared), Some(Priority::new(0)));
+    }
+
+    #[test]
+    fn hierarchy_priority_of_last() {
+        let user = TierName::new("user").unwrap();
+        let h = TierHierarchy::new(vec![
+            TierName::new("shared").unwrap(),
+            TierName::new("language").unwrap(),
+            TierName::new("project").unwrap(),
+            user.clone(),
+        ])
+        .unwrap();
+        assert_eq!(h.priority_of(&user), Some(Priority::new(3)));
+    }
+
+    #[test]
+    fn hierarchy_priority_of_absent_is_none() {
+        let h = TierHierarchy::new(vec![TierName::new("shared").unwrap()]).unwrap();
+        let unknown = TierName::new("unknown").unwrap();
+        assert_eq!(h.priority_of(&unknown), None);
+    }
+
+    // ── Lock-on-first-use validation tests ──────────────────────────
+
+    fn tier(name: &str) -> TierName {
+        TierName::new(name).unwrap()
+    }
+
+    fn hierarchy(names: &[&str]) -> TierHierarchy {
+        TierHierarchy::new(names.iter().map(|n| tier(n)).collect()).unwrap()
+    }
+
+    fn data_set(names: &[&str]) -> HashSet<TierName> {
+        names.iter().map(|n| tier(n)).collect()
+    }
+
+    #[test]
+    fn validate_identical_hierarchies_ok() {
+        let locked = hierarchy(&["shared", "language", "project", "user"]);
+        let proposed = hierarchy(&["shared", "language", "project", "user"]);
+        let data = data_set(&["shared", "language", "project", "user"]);
+        assert!(proposed.validate_against(&locked, &data).is_ok());
+    }
+
+    #[test]
+    fn validate_adding_new_empty_tier_ok() {
+        let locked = hierarchy(&["shared", "user"]);
+        let proposed = hierarchy(&["shared", "language", "user"]);
+        let data = data_set(&["shared", "user"]);
+        assert!(proposed.validate_against(&locked, &data).is_ok());
+    }
+
+    #[test]
+    fn validate_removing_empty_tier_ok() {
+        let locked = hierarchy(&["shared", "language", "user"]);
+        let proposed = hierarchy(&["shared", "user"]);
+        let data = data_set(&["shared", "user"]);
+        assert!(proposed.validate_against(&locked, &data).is_ok());
+    }
+
+    #[test]
+    fn validate_missing_tier_with_data_fails() {
+        let locked = hierarchy(&["shared", "language", "user"]);
+        let proposed = hierarchy(&["shared", "user"]);
+        let data = data_set(&["shared", "language", "user"]);
+        let err = proposed.validate_against(&locked, &data).unwrap_err();
+        assert!(err.to_string().contains("language"));
+        assert!(err.to_string().contains("has data"));
+    }
+
+    #[test]
+    fn validate_reordered_tiers_with_data_fails() {
+        let locked = hierarchy(&["shared", "language", "project", "user"]);
+        let proposed = hierarchy(&["shared", "project", "language", "user"]);
+        let data = data_set(&["language", "project"]);
+        let err = proposed.validate_against(&locked, &data).unwrap_err();
+        assert!(err.to_string().contains("reordered"));
+    }
+
+    #[test]
+    fn validate_reordering_tier_without_data_ok() {
+        let locked = hierarchy(&["shared", "language", "project", "user"]);
+        let proposed = hierarchy(&["shared", "project", "language", "user"]);
+        // Only "shared" and "user" have data; "language" and "project" are empty.
+        let data = data_set(&["shared", "user"]);
+        assert!(proposed.validate_against(&locked, &data).is_ok());
+    }
+
+    #[test]
+    fn validate_no_tiers_with_data_allows_anything() {
+        let locked = hierarchy(&["shared", "language", "user"]);
+        let proposed = hierarchy(&["org", "team", "contributor"]);
+        let data = data_set(&[]);
+        assert!(proposed.validate_against(&locked, &data).is_ok());
+    }
+
+    #[test]
+    fn validate_missing_tier_error_message() {
+        let locked = hierarchy(&["shared", "project", "user"]);
+        let proposed = hierarchy(&["shared", "user"]);
+        let data = data_set(&["project"]);
+        let err = proposed.validate_against(&locked, &data).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("project"));
+        assert!(msg.contains("has data but is not in the configured hierarchy"));
     }
 
     #[test]

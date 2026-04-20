@@ -18,6 +18,18 @@ pub enum Error {
     #[error("invalid canonical ID: {0}")]
     InvalidCanonicalId(String),
 
+    /// A tier name failed validation.
+    #[error("invalid tier name `{name}`: {reason}")]
+    InvalidTierName { name: String, reason: String },
+
+    /// A tier hierarchy failed validation.
+    #[error("invalid tier hierarchy: {reason}")]
+    InvalidTierHierarchy { reason: String },
+
+    /// The configured tier hierarchy conflicts with the locked (persisted) hierarchy.
+    #[error("tier hierarchy conflict: {reason}")]
+    TierHierarchyConflict { reason: String },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
@@ -48,6 +60,40 @@ mod tests {
     fn invalid_canonical_id_display() {
         let err = Error::InvalidCanonicalId("bad-id".to_string());
         assert_eq!(err.to_string(), "invalid canonical ID: bad-id");
+    }
+
+    #[test]
+    fn invalid_tier_name_display() {
+        let err = Error::InvalidTierName {
+            name: "Bad Name".to_string(),
+            reason: "contains invalid characters".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "invalid tier name `Bad Name`: contains invalid characters"
+        );
+    }
+
+    #[test]
+    fn invalid_tier_hierarchy_display() {
+        let err = Error::InvalidTierHierarchy {
+            reason: "hierarchy must contain at least one tier".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "invalid tier hierarchy: hierarchy must contain at least one tier"
+        );
+    }
+
+    #[test]
+    fn tier_hierarchy_conflict_display() {
+        let err = Error::TierHierarchyConflict {
+            reason: "tier 'language' has data but is not in the configured hierarchy".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "tier hierarchy conflict: tier 'language' has data but is not in the configured hierarchy"
+        );
     }
 
     #[test]
