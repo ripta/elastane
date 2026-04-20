@@ -3991,3 +3991,213 @@ fn search_per_layer_fusion_ignored_for_text_only() {
 
     assert!(!hits.is_empty(), "per_layer_fusion should be silently ignored for text-only search");
 }
+
+// ── Per-layer fusion: multi-layer integration tests ─────────
+
+#[test]
+fn search_per_layer_fusion_rrf_across_layers() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-ml-rrf-s",
+        "multi layer rrf fusion shared document",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "plf-ml-rrf-t",
+        "multi layer rrf fusion team document",
+        &[0.0, 1.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![0.7, 0.7, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "multi layer rrf fusion".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: Some(PerLayerFusion::Rrf { k: 1 }),
+        })
+        .unwrap();
+
+    let has_shared = hits.iter().any(|h| h.canonical_id.as_deref() == Some("plf-ml-rrf-s"));
+    let has_team = hits.iter().any(|h| h.canonical_id.as_deref() == Some("plf-ml-rrf-t"));
+    assert!(has_shared, "shared layer hit should be present");
+    assert!(has_team, "team layer hit should be present");
+}
+
+#[test]
+fn search_per_layer_fusion_weighted_across_layers() {
+    let stack = build_search_stack();
+
+    // Both competing docs in shared layer — stage-1 weighted fusion ranks them.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-ml-w-text",
+        "weighted cross layer text dominant document",
+        &[0.1, 0.1, 0.9],
+    );
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-ml-w-vec",
+        "unrelated filler noise here",
+        &[1.0, 0.0, 0.0],
+    );
+    // Additional doc in team layer proves cross-layer fusion is active.
+    insert_search_hybrid(
+        stack.get_layer("team").unwrap(),
+        "plf-ml-w-team",
+        "weighted cross layer team entry",
+        &[0.5, 0.5, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "weighted cross layer text dominant".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: Some(PerLayerFusion::Weighted {
+                text_weight: 0.9,
+                vector_weight: 0.1,
+            }),
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "should return results with weighted fusion across layers");
+
+    let text_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-ml-w-text"));
+    let vec_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-ml-w-vec"));
+    let team_hit = hits.iter().any(|h| h.canonical_id.as_deref() == Some("plf-ml-w-team"));
+
+    assert!(text_pos.is_some(), "text-dominant hit should be present");
+    assert!(vec_pos.is_some(), "vector-dominant hit should be present");
+    assert!(team_hit, "team layer hit should be present (cross-layer fusion active)");
+    assert!(
+        text_pos.unwrap() < vec_pos.unwrap(),
+        "text-dominant hit should rank above vector-dominant hit when text_weight=0.9",
+    );
+}
+
+#[test]
+fn search_per_layer_fusion_with_cross_layer_dedup() {
+    let stack = build_search_stack();
+
+    // Same canonical_id in two layers.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-ml-dup",
+        "cross layer dedup fusion document",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "plf-ml-dup",
+        "cross layer dedup fusion document",
+        &[1.0, 0.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "cross layer dedup fusion".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: Some(PerLayerFusion::Rrf { k: 1 }),
+        })
+        .unwrap();
+
+    let dup_count = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("plf-ml-dup"))
+        .count();
+    assert_eq!(dup_count, 1, "duplicate canonical_id should be deduplicated across layers");
+}
+
+#[test]
+fn search_per_layer_fusion_weighted_with_priority_weighted_ranking() {
+    let stack = build_search_stack();
+
+    // Unique doc in shared (priority 0).
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-ml-pw-s",
+        "priority weighted fusion shared entry",
+        &[0.9, 0.1, 0.0],
+    );
+    // Unique doc in personal (priority 10).
+    insert_search_hybrid(
+        stack.get_layer("personal").unwrap(),
+        "plf-ml-pw-p",
+        "priority weighted fusion personal entry",
+        &[0.9, 0.1, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "priority weighted fusion".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::PriorityWeighted { base_weight: 0.8 },
+            per_layer_fusion: Some(PerLayerFusion::Weighted {
+                text_weight: 0.5,
+                vector_weight: 0.5,
+            }),
+        })
+        .unwrap();
+
+    let shared_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-ml-pw-s"));
+    let personal_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-ml-pw-p"));
+
+    assert!(shared_pos.is_some(), "shared layer hit should be present");
+    assert!(personal_pos.is_some(), "personal layer hit should be present");
+    assert!(
+        shared_pos.unwrap() < personal_pos.unwrap(),
+        "shared layer hit (priority 0) should rank above personal (priority 10) with PriorityWeighted base_weight=0.8",
+    );
+}
