@@ -470,7 +470,7 @@ impl LayerStack {
                         &t.query_text,
                         &v.query_vector,
                         request.k,
-                        None,
+                        request.per_layer_fusion.as_ref(),
                     )?,
                     (Some(v), None) => layer.vector_search(
                         &request.label,

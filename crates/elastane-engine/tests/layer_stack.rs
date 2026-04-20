@@ -4,8 +4,8 @@ use std::sync::Arc;
 use grafeo::Value;
 
 use elastane_core::{
-    ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, Priority, RankingPolicy,
-    SearchRequest, TextQuery, VectorQuery,
+    ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, PerLayerFusion, Priority,
+    RankingPolicy, SearchRequest, TextQuery, VectorQuery,
 };
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
@@ -3774,4 +3774,220 @@ fn integration_source_layer_and_priority_populated() {
             policy, unique_layers,
         );
     }
+}
+
+// ── Per-layer fusion (stage-1) through LayerStack::search ────
+
+#[test]
+fn search_per_layer_fusion_rrf_custom_k() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-rrf-1",
+        "per layer fusion rrf test document",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-rrf-2",
+        "per layer fusion rrf filler",
+        &[0.5, 0.5, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "per layer fusion rrf".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: Some(PerLayerFusion::Rrf { k: 1 }),
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "should return results with custom RRF k");
+    assert!(
+        hits.iter().any(|h| h.canonical_id.as_deref() == Some("plf-rrf-1")),
+        "expected hit should be present",
+    );
+}
+
+#[test]
+fn search_per_layer_fusion_weighted() {
+    let stack = build_search_stack();
+
+    // Text-strong hit: good text match, weak vector match.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-w-text",
+        "weighted fusion text dominant document",
+        &[0.1, 0.1, 0.9],
+    );
+    // Vector-strong hit: weak text match, strong vector match.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-w-vec",
+        "unrelated filler content here",
+        &[1.0, 0.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    // Heavily weight text (0.9) over vector (0.1).
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "weighted fusion text dominant".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: Some(PerLayerFusion::Weighted {
+                text_weight: 0.9,
+                vector_weight: 0.1,
+            }),
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "should return results with weighted fusion");
+
+    let text_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-w-text"));
+    let vec_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-w-vec"));
+
+    assert!(
+        text_pos.is_some() && vec_pos.is_some(),
+        "both hits should be present",
+    );
+    assert!(
+        text_pos.unwrap() < vec_pos.unwrap(),
+        "text-dominant hit should rank above vector-dominant hit when text_weight=0.9",
+    );
+}
+
+#[test]
+fn search_per_layer_fusion_none_uses_default() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-default-1",
+        "default fusion behavior document",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-default-2",
+        "default fusion filler content",
+        &[0.5, 0.5, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "default fusion".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: None,
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "None fusion should use default RRF and return results");
+    assert!(
+        hits.iter().any(|h| h.canonical_id.as_deref() == Some("plf-default-1")),
+        "expected hit should be present with default fusion",
+    );
+}
+
+#[test]
+fn search_per_layer_fusion_ignored_for_vector_only() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-vonly-1",
+        "vector only fusion ignored",
+        &[1.0, 0.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_owned(),
+                query_vector: vec![1.0, 0.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: None,
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: Some(PerLayerFusion::Rrf { k: 1 }),
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "per_layer_fusion should be silently ignored for vector-only search");
+}
+
+#[test]
+fn search_per_layer_fusion_ignored_for_text_only() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "plf-tonly-1",
+        "text only fusion ignored document",
+        &[1.0, 0.0, 0.0],
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&SearchRequest {
+            label: "Doc".to_owned(),
+            vector: None,
+            text: Some(TextQuery {
+                property: "body".to_owned(),
+                query_text: "text only fusion ignored".to_owned(),
+            }),
+            k: 10,
+            ranking: RankingPolicy::Rrf { k: 60 },
+            per_layer_fusion: Some(PerLayerFusion::Weighted {
+                text_weight: 0.8,
+                vector_weight: 0.2,
+            }),
+        })
+        .unwrap();
+
+    assert!(!hits.is_empty(), "per_layer_fusion should be silently ignored for text-only search");
 }
