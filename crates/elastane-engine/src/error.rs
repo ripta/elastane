@@ -37,4 +37,16 @@ pub enum Error {
     /// A layer database with this ID is already managed.
     #[error("layer already exists in database manager: {id}")]
     LayerAlreadyExists { id: String },
+
+    /// A layer database path resolved outside the project base directory.
+    #[error("path containment violation: `{resolved}` is not within `{base_dir}`")]
+    PathContainmentViolation { resolved: String, base_dir: String },
+
+    /// A layer was not found in the database manager despite being registered.
+    #[error("layer `{id}` is not registered in the registry")]
+    LayerNotRegistered { id: String },
+
+    /// A registry-dependent method was called without a loaded registry.
+    #[error("registry not loaded; use open_with_registry()")]
+    RegistryNotLoaded,
 }

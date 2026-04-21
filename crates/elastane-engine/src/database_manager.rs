@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fs2::FileExt;
-use grafeo::GrafeoDB;
+use grafeo::{GrafeoDB, Value};
 
-use elastane_core::LayerId;
+use elastane_core::{LayerId, LayerRegistry, TierHierarchy, TierName};
+use elastane_layer::SeparateDbLayer;
 
 use crate::error::{Error, Result};
+use crate::LayerStack;
 
 /// The filename used for the advisory lock within the project database directory.
 const LOCK_FILENAME: &str = ".lock";
@@ -16,52 +18,167 @@ const LOCK_FILENAME: &str = ".lock";
 /// The filename used for the timeline database.
 const TIMELINE_FILENAME: &str = "_timeline.db";
 
+/// The filename used for the layer registry database.
+const REGISTRY_FILENAME: &str = "_registry.db";
+
+/// The label used for sentinel metadata nodes inside each layer database.
+const SENTINEL_LABEL: &str = "_ElastaneMeta";
+
 /// Manages the lifecycle of per-layer and timeline [`GrafeoDB`] instances.
 ///
 /// `DatabaseManager` creates the project database directory, opens per-layer
 /// databases eagerly, and holds an advisory file lock to prevent multi-process
 /// corruption.
 ///
-/// Each layer's database is stored at `{base_dir}/{layer_id}.db`. The timeline
-/// database is stored at `{base_dir}/_timeline.db`.
+/// When opened with [`open_with_registry`](Self::open_with_registry), layer
+/// databases use MD5-hashed filenames looked up from the registry. The plain
+/// [`open`](Self::open) constructor preserves the legacy `{layer_id}.db` naming
+/// for backward compatibility.
 pub struct DatabaseManager {
     base_dir: PathBuf,
     _lock_file: File,
     databases: HashMap<String, Arc<GrafeoDB>>,
     timeline_db: Option<Arc<GrafeoDB>>,
+    registry: Option<LayerRegistry>,
+    hierarchy: Option<TierHierarchy>,
 }
 
 impl DatabaseManager {
     /// Opens (or creates) the project database directory and acquires an
     /// advisory file lock.
     ///
-    /// Returns an error if the directory cannot be created or the lock is
-    /// already held by another process.
+    /// This constructor does **not** load a registry. Layer databases use the
+    /// legacy `{layer_id}.db` naming scheme. Use
+    /// [`open_with_registry`](Self::open_with_registry) for registry-aware
+    /// operation.
     pub fn open(base_dir: &Path) -> Result<Self> {
-        fs::create_dir_all(base_dir).map_err(|e| Error::DirectoryCreationFailed {
-            path: base_dir.display().to_string(),
-            reason: e.to_string(),
-        })?;
-
-        let lock_path = base_dir.join(LOCK_FILENAME);
-        let lock_file = File::create(&lock_path).map_err(|e| Error::LockAcquisitionFailed {
-            path: lock_path.display().to_string(),
-            reason: e.to_string(),
-        })?;
-
-        lock_file
-            .try_lock_exclusive()
-            .map_err(|e| Error::LockAcquisitionFailed {
-                path: lock_path.display().to_string(),
-                reason: e.to_string(),
-            })?;
+        let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
 
         Ok(Self {
-            base_dir: base_dir.to_path_buf(),
+            base_dir,
             _lock_file: lock_file,
             databases: HashMap::new(),
             timeline_db: None,
+            registry: None,
+            hierarchy: None,
         })
+    }
+
+    /// Opens (or creates) the project database directory with registry support.
+    ///
+    /// Loads the layer registry from `_registry.db`, validates the provided
+    /// tier hierarchy against any persisted (locked) hierarchy, and opens all
+    /// registered layer databases using their MD5-hashed filenames.
+    pub fn open_with_registry(base_dir: &Path, hierarchy: TierHierarchy) -> Result<Self> {
+        let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
+
+        // Open (or create) the registry.
+        let registry_path = base_dir.join(REGISTRY_FILENAME);
+        let registry = LayerRegistry::open(&registry_path)?;
+
+        // Validate the configured hierarchy against the locked one.
+        if let Some(locked) = registry.load_hierarchy()? {
+            let tiers_with_data = registry.tiers_with_data()?;
+            hierarchy.validate_against(&locked, &tiers_with_data)?;
+        }
+
+        // Open all registered layers using hash-based filenames.
+        let mut databases = HashMap::new();
+        for reg in registry.list_layers()? {
+            let db_path = base_dir.join(&reg.filename);
+            Self::validate_path_containment(&base_dir, &db_path)?;
+            let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+                path: db_path.display().to_string(),
+                reason: e.to_string(),
+            })?);
+            databases.insert(reg.layer_id.as_str().to_owned(), db);
+        }
+
+        Ok(Self {
+            base_dir,
+            _lock_file: lock_file,
+            databases,
+            timeline_db: None,
+            registry: Some(registry),
+            hierarchy: Some(hierarchy),
+        })
+    }
+
+    /// Creates a new layer in the registry and opens its database.
+    ///
+    /// Requires a registry (i.e. the manager was opened via
+    /// [`open_with_registry`](Self::open_with_registry)). On the first call,
+    /// the tier hierarchy is persisted to the registry (lock-on-first-use).
+    ///
+    /// The layer database is named `{md5(layer_id)}.db` and a sentinel
+    /// `_ElastaneMeta` node is written for disaster recovery.
+    pub fn create_layer(
+        &mut self,
+        layer_id: &LayerId,
+        name: &str,
+        tier: &TierName,
+        parent_layer_id: Option<&LayerId>,
+        selectors: &BTreeMap<String, String>,
+    ) -> Result<Arc<GrafeoDB>> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+
+        // Lock-on-first-use: persist hierarchy if not yet stored.
+        if let Some(ref hierarchy) = self.hierarchy {
+            if registry.load_hierarchy()?.is_none() {
+                registry.store_hierarchy(hierarchy)?;
+            }
+        }
+
+        // Register (validates tier, checks collision, computes MD5 filename).
+        let registration =
+            registry.register_layer(layer_id, name, tier, parent_layer_id, selectors)?;
+
+        // Path containment.
+        let db_path = self.base_dir.join(&registration.filename);
+        Self::validate_path_containment(&self.base_dir, &db_path)?;
+
+        // Open database.
+        let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+            path: db_path.display().to_string(),
+            reason: e.to_string(),
+        })?);
+
+        // Sentinel node.
+        Self::create_sentinel_node(&db, layer_id, name, registration.created_at)?;
+
+        self.databases
+            .insert(layer_id.as_str().to_owned(), Arc::clone(&db));
+        Ok(db)
+    }
+
+    /// Builds a [`LayerStack`] from all registered layers.
+    ///
+    /// Each layer's priority is derived from its tier position in the
+    /// hierarchy. Requires a registry and hierarchy.
+    pub fn build_layer_stack(&self) -> Result<LayerStack> {
+        let hierarchy = self.hierarchy.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+
+        let mut stack = LayerStack::new();
+
+        for reg in registry.list_layers()? {
+            let priority = hierarchy.priority_of(&reg.tier).ok_or_else(|| {
+                Error::Core(elastane_core::Error::TierNotInHierarchy {
+                    tier: reg.tier.as_str().to_owned(),
+                })
+            })?;
+
+            let db = self.databases.get(reg.layer_id.as_str()).ok_or_else(|| {
+                Error::LayerNotRegistered {
+                    id: reg.layer_id.as_str().to_owned(),
+                }
+            })?;
+
+            let layer = SeparateDbLayer::from_db(Arc::clone(db), reg.layer_id, priority);
+            stack.add_layer(Box::new(layer));
+        }
+
+        Ok(stack)
     }
 
     /// Opens a layer database at `{base_dir}/{id}.db` and registers it.
@@ -123,6 +240,36 @@ impl DatabaseManager {
         &self.base_dir
     }
 
+    /// Returns the layer registry, or `None` if opened without one.
+    pub fn registry(&self) -> Option<&LayerRegistry> {
+        self.registry.as_ref()
+    }
+
+    // ── Private helpers ───────────────────────────────────────────────
+
+    /// Creates the project directory and acquires the advisory file lock.
+    fn acquire_lock(base_dir: &Path) -> Result<(PathBuf, File)> {
+        fs::create_dir_all(base_dir).map_err(|e| Error::DirectoryCreationFailed {
+            path: base_dir.display().to_string(),
+            reason: e.to_string(),
+        })?;
+
+        let lock_path = base_dir.join(LOCK_FILENAME);
+        let lock_file = File::create(&lock_path).map_err(|e| Error::LockAcquisitionFailed {
+            path: lock_path.display().to_string(),
+            reason: e.to_string(),
+        })?;
+
+        lock_file
+            .try_lock_exclusive()
+            .map_err(|e| Error::LockAcquisitionFailed {
+                path: lock_path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+
+        Ok((base_dir.to_path_buf(), lock_file))
+    }
+
     fn open_db(&self, filename: &str) -> Result<Arc<GrafeoDB>> {
         let db_path = self.base_dir.join(filename);
         let db = GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
@@ -130,5 +277,72 @@ impl DatabaseManager {
             reason: e.to_string(),
         })?;
         Ok(Arc::new(db))
+    }
+
+    /// Validates that `db_path` resolves to a location inside `base_dir`.
+    fn validate_path_containment(base_dir: &Path, db_path: &Path) -> Result<()> {
+        let canonical_base =
+            base_dir
+                .canonicalize()
+                .map_err(|e| Error::DirectoryCreationFailed {
+                    path: base_dir.display().to_string(),
+                    reason: e.to_string(),
+                })?;
+
+        // The database file may not exist yet, so canonicalize its parent
+        // directory and re-append the filename.
+        let parent = db_path.parent().unwrap_or(db_path);
+        let canonical_parent =
+            parent
+                .canonicalize()
+                .map_err(|e| Error::DirectoryCreationFailed {
+                    path: parent.display().to_string(),
+                    reason: e.to_string(),
+                })?;
+
+        let file_name = db_path
+            .file_name()
+            .expect("db_path must have a filename component");
+        let canonical_path = canonical_parent.join(file_name);
+
+        if !canonical_path.starts_with(&canonical_base) {
+            return Err(Error::PathContainmentViolation {
+                resolved: canonical_path.display().to_string(),
+                base_dir: canonical_base.display().to_string(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Inserts a sentinel `_ElastaneMeta` node into a layer database.
+    fn create_sentinel_node(
+        db: &GrafeoDB,
+        layer_id: &LayerId,
+        layer_name: &str,
+        created_at: i64,
+    ) -> Result<()> {
+        let session = db.session();
+        let mut params = HashMap::new();
+        params.insert(
+            "lid".to_owned(),
+            Value::String(layer_id.as_str().into()),
+        );
+        params.insert("lname".to_owned(), Value::String(layer_name.into()));
+        params.insert("cat".to_owned(), Value::Int64(created_at));
+
+        session
+            .execute_with_params(
+                &format!(
+                    "INSERT (:{SENTINEL_LABEL} {{layer_id: $lid, layer_name: $lname, created_at: $cat}})"
+                ),
+                params,
+            )
+            .map_err(|e| Error::DatabaseOpenFailed {
+                path: "<sentinel>".to_string(),
+                reason: e.to_string(),
+            })?;
+
+        Ok(())
     }
 }

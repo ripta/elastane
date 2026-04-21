@@ -42,6 +42,14 @@ impl SeparateDbLayer {
         Self { db, id, priority }
     }
 
+    /// Creates a layer from a pre-opened database.
+    ///
+    /// This allows callers (such as `DatabaseManager`) to open the database
+    /// themselves and hand it to the layer without re-deriving the filename.
+    pub fn from_db(db: Arc<GrafeoDB>, id: LayerId, priority: Priority) -> Self {
+        Self { db, id, priority }
+    }
+
     /// Creates a layer backed by an in-memory database with CDC enabled (for tests).
     pub fn new_in_memory_with_cdc(id: LayerId, priority: Priority) -> crate::Result<Self> {
         let db =
