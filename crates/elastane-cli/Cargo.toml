@@ -6,4 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
+elastane-core = { path = "../elastane-core" }
 elastane-engine = { path = "../elastane-engine" }

@@ -7,11 +7,13 @@
 mod error;
 mod layer;
 mod registry;
+mod templates;
 mod types;
 
 pub use error::{Error, Result};
 pub use layer::Layer;
 pub use registry::LayerRegistry;
+pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
     ConsensusDecision, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult, PerLayerFusion,
