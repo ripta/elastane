@@ -5,7 +5,7 @@ use grafeo::Value;
 
 use elastane_core::{
     ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, PerLayerFusion, Priority,
-    RankingPolicy, SearchRequest, TextQuery, VectorQuery,
+    RankingPolicy, SearchRequest, TextQuery, TierConfig, TierConfigMap, TierName, VectorQuery,
 };
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
@@ -4200,4 +4200,192 @@ fn search_per_layer_fusion_weighted_with_priority_weighted_ranking() {
         shared_pos.unwrap() < personal_pos.unwrap(),
         "shared layer hit (priority 0) should rank above personal (priority 10) with PriorityWeighted base_weight=0.8",
     );
+}
+
+// ── Per-tier consensus threshold tests ────────────────────────
+
+fn tier(name: &str) -> TierName {
+    TierName::new(name).unwrap()
+}
+
+/// Builds a stack with tier-aware layers and per-tier config.
+fn build_tiered_stack(user_threshold: usize) -> LayerStack {
+    let mut configs = TierConfigMap::new();
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: user_threshold,
+        },
+    );
+
+    let mut stack = LayerStack::new();
+    stack.set_tier_configs(configs);
+    stack.add_layer_with_tier(Box::new(layer("shared", 0)), tier("shared"));
+    stack.add_layer_with_tier(Box::new(layer("alice", 10)), tier("user"));
+    stack.add_layer_with_tier(Box::new(layer("bob", 20)), tier("user"));
+    stack.add_layer_with_tier(Box::new(layer("charlie", 30)), tier("user"));
+    stack
+}
+
+#[test]
+fn evaluate_consensus_for_tier_uses_per_tier_threshold_k2() {
+    let stack = build_tiered_stack(2);
+
+    // Insert identical nodes in alice and bob only (2 agreeing layers).
+    for id in ["alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(id).unwrap(),
+            "tier-k2",
+            "Concept",
+            &[("name", Value::String("shared-fact".into()))],
+        );
+    }
+
+    let decision = stack
+        .evaluate_consensus_for_tier("tier-k2", "shared", &tier("user"))
+        .unwrap();
+
+    assert!(decision.quorum_met, "K=2 should be met with 2 agreeing layers");
+    assert_eq!(decision.quorum_k, 2);
+    assert_eq!(decision.min_layers, 2);
+    assert_layer_ids(&decision.agreeing_layers, &["alice", "bob"]);
+}
+
+#[test]
+fn evaluate_consensus_for_tier_uses_per_tier_threshold_k3() {
+    let stack = build_tiered_stack(3);
+
+    // Insert identical nodes in alice and bob only (2 agreeing layers).
+    for id in ["alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(id).unwrap(),
+            "tier-k3",
+            "Concept",
+            &[("name", Value::String("shared-fact".into()))],
+        );
+    }
+
+    let decision = stack
+        .evaluate_consensus_for_tier("tier-k3", "shared", &tier("user"))
+        .unwrap();
+
+    assert!(
+        !decision.quorum_met,
+        "K=3 should not be met with only 2 agreeing layers"
+    );
+}
+
+#[test]
+fn evaluate_consensus_for_tier_k3_passes_with_three_agreeing() {
+    let stack = build_tiered_stack(3);
+
+    for id in ["alice", "bob", "charlie"] {
+        insert_node_with_properties(
+            stack.get_layer(id).unwrap(),
+            "tier-k3-pass",
+            "Concept",
+            &[("name", Value::String("shared-fact".into()))],
+        );
+    }
+
+    let decision = stack
+        .evaluate_consensus_for_tier("tier-k3-pass", "shared", &tier("user"))
+        .unwrap();
+
+    assert!(decision.quorum_met, "K=3 should be met with 3 agreeing layers");
+    assert_eq!(decision.quorum_k, 3);
+    assert_layer_ids(&decision.agreeing_layers, &["alice", "bob", "charlie"]);
+}
+
+#[test]
+fn evaluate_consensus_for_tier_falls_back_to_default() {
+    let stack = build_tiered_stack(3); // only "user" tier configured
+
+    // "shared" tier has no explicit config — should use default K=2.
+    // We need layers in a non-shared tier to evaluate. Let's test with
+    // the "user" tier having explicit K=3 and verify "shared" tier uses
+    // the default by looking up the config directly.
+    let config = stack.tier_configs_for_test();
+    assert_eq!(config.get(&tier("shared")).consensus_threshold, 2);
+    assert_eq!(config.get(&tier("user")).consensus_threshold, 3);
+}
+
+#[test]
+fn promote_by_consensus_for_tier_promotes_with_k2() {
+    let mut stack = LayerStack::new();
+    let mut configs = TierConfigMap::new();
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 2 });
+    stack.set_tier_configs(configs);
+
+    stack.add_layer_with_tier(Box::new(cdc_layer("shared", 0)), tier("shared"));
+    stack.add_layer_with_tier(Box::new(cdc_layer("alice", 10)), tier("user"));
+    stack.add_layer_with_tier(Box::new(cdc_layer("bob", 20)), tier("user"));
+
+    for id in ["alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(id).unwrap(),
+            "promo-tier-1",
+            "Concept",
+            &[("name", Value::String("promoted-fact".into()))],
+        );
+    }
+
+    let result = stack
+        .promote_by_consensus_for_tier("promo-tier-1", "shared", &tier("user"), "system")
+        .unwrap();
+
+    assert!(result.is_some(), "promotion should succeed with K=2 and 2 agreeing");
+    let (decision, _import) = result.unwrap();
+    assert!(decision.quorum_met);
+    assert_eq!(decision.quorum_k, 2);
+}
+
+#[test]
+fn promote_by_consensus_for_tier_skips_with_insufficient_agreement() {
+    let mut stack = LayerStack::new();
+    let mut configs = TierConfigMap::new();
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 3 });
+    stack.set_tier_configs(configs);
+
+    stack.add_layer_with_tier(Box::new(cdc_layer("shared", 0)), tier("shared"));
+    stack.add_layer_with_tier(Box::new(cdc_layer("alice", 10)), tier("user"));
+    stack.add_layer_with_tier(Box::new(cdc_layer("bob", 20)), tier("user"));
+
+    for id in ["alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(id).unwrap(),
+            "promo-tier-2",
+            "Concept",
+            &[("name", Value::String("not-enough".into()))],
+        );
+    }
+
+    let result = stack
+        .promote_by_consensus_for_tier("promo-tier-2", "shared", &tier("user"), "system")
+        .unwrap();
+
+    assert!(result.is_none(), "promotion should not happen with K=3 and only 2 agreeing");
+}
+
+#[test]
+fn report_conflicts_for_tier_uses_per_tier_threshold() {
+    let stack = build_tiered_stack(2);
+
+    for id in ["alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(id).unwrap(),
+            "cr-tier-1",
+            "Concept",
+            &[("name", Value::String("agreed".into()))],
+        );
+    }
+
+    let report = stack
+        .report_conflicts_for_tier("cr-tier-1", "shared", &tier("user"))
+        .unwrap();
+
+    assert!(report.quorum_met);
+    assert_eq!(report.config.quorum_k, 2);
+    assert_eq!(report.groups.len(), 1);
+    assert_eq!(report.groups[0].layer_count, 2);
 }

@@ -277,7 +277,7 @@ fn path_containment_rejects_escape() {
     let reg_path = tmp.path().join("_registry.db");
     let registry = LayerRegistry::open(&reg_path).unwrap();
     let h = hierarchy(&["shared", "user"]);
-    registry.store_hierarchy(&h).unwrap();
+    registry.store_hierarchy(&h, &elastane_core::TierConfigMap::new()).unwrap();
 
     // We can't use create_layer (it computes the MD5), so we test path
     // containment by opening a manager and checking that a crafted path

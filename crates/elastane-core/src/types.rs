@@ -220,6 +220,66 @@ impl TierHierarchy {
     }
 }
 
+/// Per-tier configuration stored in the layer registry alongside the tier
+/// hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TierConfig {
+    /// How many layers of this tier must agree before materialization is
+    /// triggered.
+    pub consensus_threshold: usize,
+}
+
+impl Default for TierConfig {
+    fn default() -> Self {
+        Self {
+            consensus_threshold: 2,
+        }
+    }
+}
+
+impl TierConfig {
+    /// Converts this tier config into a [`ConsensusConfig`] suitable for
+    /// consensus evaluation, setting both `quorum_k` and `min_layers` to
+    /// the consensus threshold.
+    pub fn to_consensus_config(self) -> ConsensusConfig {
+        ConsensusConfig {
+            quorum_k: self.consensus_threshold,
+            min_layers: self.consensus_threshold,
+        }
+    }
+}
+
+/// Maps tier names to their per-tier configuration.
+///
+/// Tiers not present in the map fall back to [`TierConfig::default()`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TierConfigMap {
+    configs: HashMap<TierName, TierConfig>,
+}
+
+impl TierConfigMap {
+    /// Creates an empty map (all tiers use defaults).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the config for a tier, falling back to the default if not
+    /// explicitly configured.
+    pub fn get(&self, tier: &TierName) -> TierConfig {
+        self.configs.get(tier).copied().unwrap_or_default()
+    }
+
+    /// Inserts or replaces the config for a tier.
+    pub fn insert(&mut self, tier: TierName, config: TierConfig) {
+        self.configs.insert(tier, config);
+    }
+
+    /// Returns an iterator over all explicitly configured tiers.
+    pub fn iter(&self) -> impl Iterator<Item = (&TierName, &TierConfig)> {
+        self.configs.iter()
+    }
+}
+
 /// Metadata for a registered layer, as stored in the layer registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerRegistration {
@@ -642,8 +702,8 @@ pub struct ConsensusConfig {
 impl Default for ConsensusConfig {
     fn default() -> Self {
         Self {
-            quorum_k: 3,
-            min_layers: 3,
+            quorum_k: 2,
+            min_layers: 2,
         }
     }
 }

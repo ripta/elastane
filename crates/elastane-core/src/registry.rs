@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use grafeo::{Config, GrafeoDB, Value};
 
-use crate::{Error, LayerId, LayerRegistration, Result, TierHierarchy, TierName};
+use crate::{Error, LayerId, LayerRegistration, Result, TierConfig, TierConfigMap, TierHierarchy, TierName};
 
 /// Manages the layer registry database (`_registry.db`).
 ///
@@ -37,11 +37,17 @@ impl LayerRegistry {
 
     // ── Tier hierarchy operations ──────────────────────────────────
 
-    /// Persists the tier hierarchy in the registry.
+    /// Persists the tier hierarchy and per-tier configuration in the registry.
     ///
-    /// Inserts one `_TierEntry` node per tier with its name and position.
-    /// Returns an error if a hierarchy has already been persisted.
-    pub fn store_hierarchy(&self, hierarchy: &TierHierarchy) -> Result<()> {
+    /// Inserts one `_TierEntry` node per tier with its name, position, and
+    /// consensus threshold. Tiers not present in `tier_configs` use the
+    /// default threshold. Returns an error if a hierarchy has already been
+    /// persisted.
+    pub fn store_hierarchy(
+        &self,
+        hierarchy: &TierHierarchy,
+        tier_configs: &TierConfigMap,
+    ) -> Result<()> {
         // Check if tiers already exist.
         let session = self.db.session();
         let existing = session.execute("MATCH (n:_TierEntry) RETURN n.tier_name")?;
@@ -50,12 +56,17 @@ impl LayerRegistry {
         }
 
         for (position, tier) in hierarchy.iter().enumerate() {
+            let config = tier_configs.get(tier);
             let mut params = HashMap::new();
             params.insert("p0".to_owned(), Value::String(tier.as_str().into()));
             params.insert("p1".to_owned(), Value::Int64(position as i64));
+            params.insert(
+                "p2".to_owned(),
+                Value::Int64(config.consensus_threshold as i64),
+            );
 
             session.execute_with_params(
-                "INSERT (:_TierEntry {tier_name: $p0, position: $p1})",
+                "INSERT (:_TierEntry {tier_name: $p0, position: $p1, consensus_threshold: $p2})",
                 params,
             )?;
         }
@@ -63,11 +74,15 @@ impl LayerRegistry {
         Ok(())
     }
 
-    /// Loads the persisted tier hierarchy, or `None` if none has been stored.
-    pub fn load_hierarchy(&self) -> Result<Option<TierHierarchy>> {
+    /// Loads the persisted tier hierarchy and per-tier configuration, or
+    /// `None` if none has been stored.
+    ///
+    /// Missing `consensus_threshold` values (from registries created before
+    /// per-tier config support) default to [`TierConfig::default()`].
+    pub fn load_hierarchy(&self) -> Result<Option<(TierHierarchy, TierConfigMap)>> {
         let session = self.db.session();
         let result = session.execute(
-            "MATCH (n:_TierEntry) RETURN n.tier_name, n.position ORDER BY n.position",
+            "MATCH (n:_TierEntry) RETURN n.tier_name, n.position, n.consensus_threshold ORDER BY n.position",
         )?;
 
         if result.is_empty() {
@@ -75,12 +90,52 @@ impl LayerRegistry {
         }
 
         let mut tiers = Vec::new();
+        let mut configs = TierConfigMap::new();
         for row in result.rows() {
             let name_str = value_as_str(&row[0]).unwrap_or_default();
-            tiers.push(TierName::new(name_str)?);
+            let tier_name = TierName::new(name_str)?;
+
+            let threshold = match &row[2] {
+                Value::Int64(n) => *n as usize,
+                _ => TierConfig::default().consensus_threshold,
+            };
+
+            configs.insert(
+                tier_name.clone(),
+                TierConfig {
+                    consensus_threshold: threshold,
+                },
+            );
+            tiers.push(tier_name);
         }
 
-        Ok(Some(TierHierarchy::new(tiers)?))
+        Ok(Some((TierHierarchy::new(tiers)?, configs)))
+    }
+
+    /// Updates the consensus threshold for an existing tier.
+    ///
+    /// Returns an error if the tier does not exist in the persisted hierarchy.
+    pub fn update_tier_config(&self, tier: &TierName, config: TierConfig) -> Result<()> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(tier.as_str().into()));
+        params.insert(
+            "p1".to_owned(),
+            Value::Int64(config.consensus_threshold as i64),
+        );
+
+        let result = session.execute_with_params(
+            "MATCH (n:_TierEntry WHERE n.tier_name = $p0) SET n.consensus_threshold = $p1 RETURN n.tier_name",
+            params,
+        )?;
+
+        if result.is_empty() {
+            return Err(Error::TierNotInHierarchy {
+                tier: tier.as_str().to_string(),
+            });
+        }
+
+        Ok(())
     }
 
     /// Returns the set of tier names that have at least one registered layer.
@@ -137,7 +192,7 @@ impl LayerRegistry {
         }
 
         // Validate tier exists in persisted hierarchy (if one exists).
-        if let Some(hierarchy) = self.load_hierarchy()? {
+        if let Some((hierarchy, _)) = self.load_hierarchy()? {
             if !hierarchy.contains(tier) {
                 return Err(Error::TierNotInHierarchy {
                     tier: tier.as_str().to_string(),
@@ -378,6 +433,7 @@ fn registration_from_row(row: &[Value]) -> Result<LayerRegistration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TierConfigMap;
 
     fn tier(name: &str) -> TierName {
         TierName::new(name).unwrap()
@@ -385,6 +441,10 @@ mod tests {
 
     fn hierarchy(names: &[&str]) -> TierHierarchy {
         TierHierarchy::new(names.iter().map(|n| tier(n)).collect()).unwrap()
+    }
+
+    fn default_configs() -> TierConfigMap {
+        TierConfigMap::new()
     }
 
     fn layer_id(name: &str) -> LayerId {
@@ -423,10 +483,14 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let h = hierarchy(&["shared", "language", "project", "user"]);
 
-        reg.store_hierarchy(&h).unwrap();
+        reg.store_hierarchy(&h, &default_configs()).unwrap();
 
-        let loaded = reg.load_hierarchy().unwrap().unwrap();
+        let (loaded, configs) = reg.load_hierarchy().unwrap().unwrap();
         assert_eq!(loaded, h);
+        // All tiers should have the default threshold (2).
+        for t in loaded.iter() {
+            assert_eq!(configs.get(t).consensus_threshold, 2);
+        }
     }
 
     #[test]
@@ -434,8 +498,8 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let h = hierarchy(&["shared", "user"]);
 
-        reg.store_hierarchy(&h).unwrap();
-        let err = reg.store_hierarchy(&h).unwrap_err();
+        reg.store_hierarchy(&h, &default_configs()).unwrap();
+        let err = reg.store_hierarchy(&h, &default_configs()).unwrap_err();
         assert!(matches!(err, Error::HierarchyAlreadyPersisted));
     }
 
@@ -702,7 +766,7 @@ mod tests {
     #[test]
     fn register_validates_tier_in_hierarchy() {
         let reg = LayerRegistry::in_memory().unwrap();
-        reg.store_hierarchy(&hierarchy(&["shared", "user"])).unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs()).unwrap();
 
         // Tier "project" is not in the hierarchy.
         let err = reg
@@ -726,7 +790,7 @@ mod tests {
     #[test]
     fn register_allows_tier_in_hierarchy() {
         let reg = LayerRegistry::in_memory().unwrap();
-        reg.store_hierarchy(&hierarchy(&["shared", "user"])).unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs()).unwrap();
 
         // Tier "user" is in the hierarchy — should succeed.
         let entry = reg
@@ -756,5 +820,67 @@ mod tests {
             )
             .unwrap();
         assert_eq!(entry.tier, tier("custom"));
+    }
+
+    // ── Per-tier config tests ─────────────────────────────────────
+
+    #[test]
+    fn store_and_load_custom_thresholds() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let h = hierarchy(&["shared", "user"]);
+        let mut configs = TierConfigMap::new();
+        configs.insert(tier("user"), TierConfig { consensus_threshold: 3 });
+
+        reg.store_hierarchy(&h, &configs).unwrap();
+
+        let (_, loaded_configs) = reg.load_hierarchy().unwrap().unwrap();
+        assert_eq!(loaded_configs.get(&tier("user")).consensus_threshold, 3);
+        // "shared" was not in configs — should get the default (2).
+        assert_eq!(loaded_configs.get(&tier("shared")).consensus_threshold, 2);
+    }
+
+    #[test]
+    fn update_tier_config_modifies_threshold() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let h = hierarchy(&["shared", "user"]);
+        reg.store_hierarchy(&h, &default_configs()).unwrap();
+
+        reg.update_tier_config(&tier("user"), TierConfig { consensus_threshold: 5 })
+            .unwrap();
+
+        let (_, configs) = reg.load_hierarchy().unwrap().unwrap();
+        assert_eq!(configs.get(&tier("user")).consensus_threshold, 5);
+        assert_eq!(configs.get(&tier("shared")).consensus_threshold, 2);
+    }
+
+    #[test]
+    fn update_tier_config_nonexistent_tier_fails() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let h = hierarchy(&["shared", "user"]);
+        reg.store_hierarchy(&h, &default_configs()).unwrap();
+
+        let err = reg
+            .update_tier_config(&tier("project"), TierConfig { consensus_threshold: 3 })
+            .unwrap_err();
+        assert!(matches!(err, Error::TierNotInHierarchy { .. }));
+    }
+
+    #[test]
+    fn load_hierarchy_defaults_missing_threshold() {
+        // Simulate a legacy registry where _TierEntry nodes lack
+        // consensus_threshold by inserting nodes without the property.
+        let reg = LayerRegistry::in_memory().unwrap();
+        let session = reg.db().session();
+        session
+            .execute("INSERT (:_TierEntry {tier_name: 'shared', position: 0})")
+            .unwrap();
+        session
+            .execute("INSERT (:_TierEntry {tier_name: 'user', position: 1})")
+            .unwrap();
+
+        let (h, configs) = reg.load_hierarchy().unwrap().unwrap();
+        assert_eq!(h.tiers().len(), 2);
+        assert_eq!(configs.get(&tier("shared")).consensus_threshold, 2);
+        assert_eq!(configs.get(&tier("user")).consensus_threshold, 2);
     }
 }

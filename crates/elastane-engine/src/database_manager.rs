@@ -6,7 +6,7 @@ use std::sync::Arc;
 use fs2::FileExt;
 use grafeo::{GrafeoDB, Value};
 
-use elastane_core::{LayerId, LayerRegistry, TierHierarchy, TierName};
+use elastane_core::{LayerId, LayerRegistry, TierConfigMap, TierHierarchy, TierName};
 use elastane_layer::SeparateDbLayer;
 
 use crate::error::{Error, Result};
@@ -41,6 +41,7 @@ pub struct DatabaseManager {
     timeline_db: Option<Arc<GrafeoDB>>,
     registry: Option<LayerRegistry>,
     hierarchy: Option<TierHierarchy>,
+    tier_configs: TierConfigMap,
 }
 
 impl DatabaseManager {
@@ -61,6 +62,7 @@ impl DatabaseManager {
             timeline_db: None,
             registry: None,
             hierarchy: None,
+            tier_configs: TierConfigMap::new(),
         })
     }
 
@@ -76,10 +78,13 @@ impl DatabaseManager {
         let registry_path = base_dir.join(REGISTRY_FILENAME);
         let registry = LayerRegistry::open(&registry_path)?;
 
-        // Validate the configured hierarchy against the locked one.
-        if let Some(locked) = registry.load_hierarchy()? {
+        // Validate the configured hierarchy against the locked one and load
+        // per-tier configuration.
+        let mut tier_configs = TierConfigMap::new();
+        if let Some((locked, configs)) = registry.load_hierarchy()? {
             let tiers_with_data = registry.tiers_with_data()?;
             hierarchy.validate_against(&locked, &tiers_with_data)?;
+            tier_configs = configs;
         }
 
         // Open all registered layers using hash-based filenames.
@@ -101,6 +106,7 @@ impl DatabaseManager {
             timeline_db: None,
             registry: Some(registry),
             hierarchy: Some(hierarchy),
+            tier_configs,
         })
     }
 
@@ -125,7 +131,7 @@ impl DatabaseManager {
         // Lock-on-first-use: persist hierarchy if not yet stored.
         if let Some(ref hierarchy) = self.hierarchy {
             if registry.load_hierarchy()?.is_none() {
-                registry.store_hierarchy(hierarchy)?;
+                registry.store_hierarchy(hierarchy, &self.tier_configs)?;
             }
         }
 
@@ -160,6 +166,7 @@ impl DatabaseManager {
         let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
 
         let mut stack = LayerStack::new();
+        stack.set_tier_configs(self.tier_configs.clone());
 
         for reg in registry.list_layers()? {
             let priority = hierarchy.priority_of(&reg.tier).ok_or_else(|| {
@@ -175,7 +182,7 @@ impl DatabaseManager {
             })?;
 
             let layer = SeparateDbLayer::from_db(Arc::clone(db), reg.layer_id, priority);
-            stack.add_layer(Box::new(layer));
+            stack.add_layer_with_tier(Box::new(layer), reg.tier.clone());
         }
 
         Ok(stack)
@@ -243,6 +250,11 @@ impl DatabaseManager {
     /// Returns the layer registry, or `None` if opened without one.
     pub fn registry(&self) -> Option<&LayerRegistry> {
         self.registry.as_ref()
+    }
+
+    /// Returns the per-tier configuration loaded from the registry.
+    pub fn tier_configs(&self) -> &TierConfigMap {
+        &self.tier_configs
     }
 
     // ── Private helpers ───────────────────────────────────────────────

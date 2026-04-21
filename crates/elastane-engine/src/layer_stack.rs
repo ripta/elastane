@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use elastane_core::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
     ConsensusDecision, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, Priority, Provenance,
-    PerLayerFusion, RankedHit, RankingPolicy, SearchHit, SearchRequest,
+    PerLayerFusion, RankedHit, RankingPolicy, SearchHit, SearchRequest, TierConfigMap, TierName,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -24,6 +24,8 @@ pub struct LayerStack {
     layers: HashMap<String, Box<dyn Layer>>,
     conflict_policy: ConflictPolicy,
     timeline: Option<Arc<Timeline>>,
+    tier_configs: TierConfigMap,
+    layer_tier_map: HashMap<String, TierName>,
 }
 
 /// Direction of a cross-layer transfer.
@@ -55,6 +57,8 @@ impl LayerStack {
             layers: HashMap::new(),
             conflict_policy: ConflictPolicy::default(),
             timeline: None,
+            tier_configs: TierConfigMap::new(),
+            layer_tier_map: HashMap::new(),
         }
     }
 
@@ -68,11 +72,31 @@ impl LayerStack {
         self.timeline = Some(timeline);
     }
 
+    /// Sets the per-tier configuration map for tier-aware consensus evaluation.
+    pub fn set_tier_configs(&mut self, configs: TierConfigMap) {
+        self.tier_configs = configs;
+    }
+
+    /// Returns a reference to the per-tier configuration map.
+    pub fn tier_configs_for_test(&self) -> &TierConfigMap {
+        &self.tier_configs
+    }
+
     /// Adds a layer to the stack, keyed by its layer ID.
     ///
     /// If a layer with the same ID already exists, it is replaced.
     pub fn add_layer(&mut self, layer: Box<dyn Layer>) {
         let key = layer.id().as_str().to_owned();
+        self.layers.insert(key, layer);
+    }
+
+    /// Adds a layer to the stack with its associated tier name.
+    ///
+    /// This records the layer-to-tier mapping so tier-aware consensus methods
+    /// can look up the correct per-tier threshold.
+    pub fn add_layer_with_tier(&mut self, layer: Box<dyn Layer>, tier: TierName) {
+        let key = layer.id().as_str().to_owned();
+        self.layer_tier_map.insert(key.clone(), tier);
         self.layers.insert(key, layer);
     }
 
@@ -318,6 +342,48 @@ impl LayerStack {
         }
 
         Ok(Some((decision, result)))
+    }
+
+    // ── Tier-aware consensus methods ──────────────────────────────
+
+    /// Evaluates consensus for a single `canonical_id` using the threshold
+    /// configured for the given tier.
+    ///
+    /// Falls back to [`TierConfig::default()`](elastane_core::TierConfig) (K=2)
+    /// when the tier has no explicit configuration.
+    pub fn evaluate_consensus_for_tier(
+        &self,
+        canonical_id: &str,
+        shared_layer_id: &str,
+        tier: &TierName,
+    ) -> Result<ConsensusDecision> {
+        let config = self.tier_configs.get(tier).to_consensus_config();
+        self.evaluate_consensus(canonical_id, shared_layer_id, config)
+    }
+
+    /// Produces a conflict report using the threshold configured for the given
+    /// tier.
+    pub fn report_conflicts_for_tier(
+        &self,
+        canonical_id: &str,
+        shared_layer_id: &str,
+        tier: &TierName,
+    ) -> Result<ConflictReport> {
+        let config = self.tier_configs.get(tier).to_consensus_config();
+        self.report_conflicts(canonical_id, shared_layer_id, config)
+    }
+
+    /// Promotes a node by consensus using the threshold configured for the
+    /// given tier.
+    pub fn promote_by_consensus_for_tier(
+        &self,
+        canonical_id: &str,
+        shared_layer_id: &str,
+        tier: &TierName,
+        actor: &str,
+    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        let config = self.tier_configs.get(tier).to_consensus_config();
+        self.promote_by_consensus(canonical_id, shared_layer_id, config, actor)
     }
 
     /// Fans out a GQL query to all layers and returns results merged according
