@@ -8,7 +8,9 @@ use grafeo_common::types::PropertyKey;
 
 use grafeo_core::index::text::FusionMethod;
 
-use elastane_core::{ImportResult, Layer, LayerId, PerLayerFusion, Priority, Provenance, SearchHit, Subgraph, SubgraphEdge};
+use elastane_core::{
+    ImportResult, Layer, LayerId, PerLayerFusion, Priority, Provenance, SearchHit, Subgraph, SubgraphEdge,
+};
 
 use crate::Error;
 
@@ -342,13 +344,7 @@ impl Layer for SeparateDbLayer {
         Ok(self.resolve_hits(raw.into_iter().map(|(id, dist)| (id, f64::from(dist))), k))
     }
 
-    fn text_search(
-        &self,
-        label: &str,
-        property: &str,
-        query: &str,
-        k: usize,
-    ) -> elastane_core::Result<Vec<SearchHit>> {
+    fn text_search(&self, label: &str, property: &str, query: &str, k: usize) -> elastane_core::Result<Vec<SearchHit>> {
         let raw = self.db.text_search(label, property, query, k * 2)?;
         Ok(self.resolve_hits(raw, k))
     }
@@ -365,9 +361,12 @@ impl Layer for SeparateDbLayer {
     ) -> elastane_core::Result<Vec<SearchHit>> {
         let grafeo_fusion = fusion.map(|f| match f {
             PerLayerFusion::Rrf { k } => FusionMethod::Rrf { k: *k },
-            PerLayerFusion::Weighted { text_weight, vector_weight } => {
-                FusionMethod::Weighted { weights: vec![*text_weight, *vector_weight] }
-            }
+            PerLayerFusion::Weighted {
+                text_weight,
+                vector_weight,
+            } => FusionMethod::Weighted {
+                weights: vec![*text_weight, *vector_weight],
+            },
         });
         let raw = self.db.hybrid_search(
             label,
@@ -388,7 +387,8 @@ impl Layer for SeparateDbLayer {
         dimensions: Option<usize>,
         metric: Option<&str>,
     ) -> elastane_core::Result<()> {
-        self.db.create_vector_index(label, property, dimensions, metric, None, None)?;
+        self.db
+            .create_vector_index(label, property, dimensions, metric, None, None)?;
         Ok(())
     }
 

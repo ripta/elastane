@@ -9,8 +9,8 @@ use grafeo::{GrafeoDB, Value};
 use elastane_core::{LayerId, LayerRegistry, TierConfigMap, TierHierarchy, TierName};
 use elastane_layer::SeparateDbLayer;
 
-use crate::error::{Error, Result};
 use crate::LayerStack;
+use crate::error::{Error, Result};
 
 /// The filename used for the advisory lock within the project database directory.
 const LOCK_FILENAME: &str = ".lock";
@@ -136,8 +136,7 @@ impl DatabaseManager {
         }
 
         // Register (validates tier, checks collision, computes MD5 filename).
-        let registration =
-            registry.register_layer(layer_id, name, tier, parent_layer_id, selectors)?;
+        let registration = registry.register_layer(layer_id, name, tier, parent_layer_id, selectors)?;
 
         // Path containment.
         let db_path = self.base_dir.join(&registration.filename);
@@ -152,8 +151,7 @@ impl DatabaseManager {
         // Sentinel node.
         Self::create_sentinel_node(&db, layer_id, name, registration.created_at)?;
 
-        self.databases
-            .insert(layer_id.as_str().to_owned(), Arc::clone(&db));
+        self.databases.insert(layer_id.as_str().to_owned(), Arc::clone(&db));
         Ok(db)
     }
 
@@ -175,11 +173,12 @@ impl DatabaseManager {
                 })
             })?;
 
-            let db = self.databases.get(reg.layer_id.as_str()).ok_or_else(|| {
-                Error::LayerNotRegistered {
+            let db = self
+                .databases
+                .get(reg.layer_id.as_str())
+                .ok_or_else(|| Error::LayerNotRegistered {
                     id: reg.layer_id.as_str().to_owned(),
-                }
-            })?;
+                })?;
 
             let layer = SeparateDbLayer::from_db(Arc::clone(db), reg.layer_id, priority);
             stack.add_layer_with_tier(Box::new(layer), reg.tier.clone());
@@ -293,28 +292,20 @@ impl DatabaseManager {
 
     /// Validates that `db_path` resolves to a location inside `base_dir`.
     fn validate_path_containment(base_dir: &Path, db_path: &Path) -> Result<()> {
-        let canonical_base =
-            base_dir
-                .canonicalize()
-                .map_err(|e| Error::DirectoryCreationFailed {
-                    path: base_dir.display().to_string(),
-                    reason: e.to_string(),
-                })?;
+        let canonical_base = base_dir.canonicalize().map_err(|e| Error::DirectoryCreationFailed {
+            path: base_dir.display().to_string(),
+            reason: e.to_string(),
+        })?;
 
         // The database file may not exist yet, so canonicalize its parent
         // directory and re-append the filename.
         let parent = db_path.parent().unwrap_or(db_path);
-        let canonical_parent =
-            parent
-                .canonicalize()
-                .map_err(|e| Error::DirectoryCreationFailed {
-                    path: parent.display().to_string(),
-                    reason: e.to_string(),
-                })?;
+        let canonical_parent = parent.canonicalize().map_err(|e| Error::DirectoryCreationFailed {
+            path: parent.display().to_string(),
+            reason: e.to_string(),
+        })?;
 
-        let file_name = db_path
-            .file_name()
-            .expect("db_path must have a filename component");
+        let file_name = db_path.file_name().expect("db_path must have a filename component");
         let canonical_path = canonical_parent.join(file_name);
 
         if !canonical_path.starts_with(&canonical_base) {
@@ -328,26 +319,16 @@ impl DatabaseManager {
     }
 
     /// Inserts a sentinel `_ElastaneMeta` node into a layer database.
-    fn create_sentinel_node(
-        db: &GrafeoDB,
-        layer_id: &LayerId,
-        layer_name: &str,
-        created_at: i64,
-    ) -> Result<()> {
+    fn create_sentinel_node(db: &GrafeoDB, layer_id: &LayerId, layer_name: &str, created_at: i64) -> Result<()> {
         let session = db.session();
         let mut params = HashMap::new();
-        params.insert(
-            "lid".to_owned(),
-            Value::String(layer_id.as_str().into()),
-        );
+        params.insert("lid".to_owned(), Value::String(layer_id.as_str().into()));
         params.insert("lname".to_owned(), Value::String(layer_name.into()));
         params.insert("cat".to_owned(), Value::Int64(created_at));
 
         session
             .execute_with_params(
-                &format!(
-                    "INSERT (:{SENTINEL_LABEL} {{layer_id: $lid, layer_name: $lname, created_at: $cat}})"
-                ),
+                &format!("INSERT (:{SENTINEL_LABEL} {{layer_id: $lid, layer_name: $lname, created_at: $cat}})"),
                 params,
             )
             .map_err(|e| Error::DatabaseOpenFailed {

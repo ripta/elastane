@@ -517,15 +517,21 @@ fn vector_search_returns_nearest_neighbors() {
     insert_with_vector(&l, "Doc", "d-2", &[0.0, 1.0, 0.0]);
     insert_with_vector(&l, "Doc", "d-3", &[0.9, 0.1, 0.0]);
 
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
-    let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 2, None, None).unwrap();
+    let hits = l
+        .vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 2, None, None)
+        .unwrap();
 
     assert_eq!(hits.len(), 2);
     // Closest to [1,0,0] should be d-1, then d-3.
     assert_eq!(hits[0].canonical_id.as_deref(), Some("d-1"));
     assert_eq!(hits[1].canonical_id.as_deref(), Some("d-3"));
-    assert!(hits[0].score <= hits[1].score, "results should be sorted by distance ascending");
+    assert!(
+        hits[0].score <= hits[1].score,
+        "results should be sorted by distance ascending"
+    );
 }
 
 #[test]
@@ -535,11 +541,14 @@ fn vector_search_excludes_soft_deleted_nodes() {
     insert_with_vector(&l, "Doc", "d-a", &[1.0, 0.0, 0.0]);
     insert_with_vector(&l, "Doc", "d-b", &[0.9, 0.1, 0.0]);
 
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
     l.remove_node("d-a").unwrap();
 
-    let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 10, None, None).unwrap();
+    let hits = l
+        .vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 10, None, None)
+        .unwrap();
 
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].canonical_id.as_deref(), Some("d-b"));
@@ -553,9 +562,12 @@ fn vector_search_returns_at_most_k_results() {
         insert_with_vector(&l, "Doc", &format!("v-{i}"), &[(i + 1) as f32, 0.0, 0.0]);
     }
 
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
-    let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 2, None, None).unwrap();
+    let hits = l
+        .vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 2, None, None)
+        .unwrap();
     assert!(hits.len() <= 2);
 }
 
@@ -567,8 +579,10 @@ fn text_search_returns_bm25_results() {
 
     l.insert("INSERT (:Article {canonical_id: 'a-1', body: 'the quick brown fox jumps over the lazy dog'})")
         .unwrap();
-    l.insert("INSERT (:Article {canonical_id: 'a-2', body: 'a lazy cat sleeps on the mat'})").unwrap();
-    l.insert("INSERT (:Article {canonical_id: 'a-3', body: 'the fox and the hound'})").unwrap();
+    l.insert("INSERT (:Article {canonical_id: 'a-2', body: 'a lazy cat sleeps on the mat'})")
+        .unwrap();
+    l.insert("INSERT (:Article {canonical_id: 'a-3', body: 'the fox and the hound'})")
+        .unwrap();
 
     l.create_text_index("Article", "body").unwrap();
 
@@ -603,13 +617,7 @@ fn text_search_excludes_soft_deleted_nodes() {
 // ── hybrid_search ──────────────────────────────────────────────
 
 /// Inserts a node with both text and vector properties.
-fn insert_with_text_and_vector(
-    l: &SeparateDbLayer,
-    label: &str,
-    canonical_id: &str,
-    body: &str,
-    embedding: &[f32],
-) {
+fn insert_with_text_and_vector(l: &SeparateDbLayer, label: &str, canonical_id: &str, body: &str, embedding: &[f32]) {
     let mut props = HashMap::new();
     props.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
     props.insert("body".to_owned(), grafeo::Value::String(body.into()));
@@ -626,17 +634,12 @@ fn hybrid_search_combines_text_and_vector() {
     insert_with_text_and_vector(&l, "Doc", "h-3", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
 
     l.create_text_index("Doc", "body").unwrap();
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
-    let hits = l.hybrid_search(
-        "Doc",
-        "body",
-        "embedding",
-        "learning",
-        &[1.0, 0.0, 0.0],
-        3,
-        None,
-    ).unwrap();
+    let hits = l
+        .hybrid_search("Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 3, None)
+        .unwrap();
 
     assert!(!hits.is_empty());
     // h-1 and h-2 should rank higher than h-3 (relevant both textually and by vector).
@@ -655,11 +658,14 @@ fn hybrid_search_excludes_soft_deleted_nodes() {
     insert_with_text_and_vector(&l, "Doc", "hd-2", "other target content", &[0.9, 0.1, 0.0]);
 
     l.create_text_index("Doc", "body").unwrap();
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
     l.remove_node("hd-1").unwrap();
 
-    let hits = l.hybrid_search("Doc", "body", "embedding", "target", &[1.0, 0.0, 0.0], 10, None).unwrap();
+    let hits = l
+        .hybrid_search("Doc", "body", "embedding", "target", &[1.0, 0.0, 0.0], 10, None)
+        .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
     assert!(!cids.contains(&"hd-1"), "soft-deleted node should be excluded");
@@ -674,12 +680,21 @@ fn hybrid_search_with_custom_rrf() {
     insert_with_text_and_vector(&l, "Doc", "hr-3", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
 
     l.create_text_index("Doc", "body").unwrap();
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
     let fusion = PerLayerFusion::Rrf { k: 30 };
-    let hits = l.hybrid_search(
-        "Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 3, Some(&fusion),
-    ).unwrap();
+    let hits = l
+        .hybrid_search(
+            "Doc",
+            "body",
+            "embedding",
+            "learning",
+            &[1.0, 0.0, 0.0],
+            3,
+            Some(&fusion),
+        )
+        .unwrap();
 
     assert!(!hits.is_empty());
     let top_cids: Vec<_> = hits.iter().take(2).filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -698,12 +713,24 @@ fn hybrid_search_with_weighted_fusion() {
     insert_with_text_and_vector(&l, "Doc", "hw-3", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
 
     l.create_text_index("Doc", "body").unwrap();
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
-    let fusion = PerLayerFusion::Weighted { text_weight: 0.8, vector_weight: 0.2 };
-    let hits = l.hybrid_search(
-        "Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 3, Some(&fusion),
-    ).unwrap();
+    let fusion = PerLayerFusion::Weighted {
+        text_weight: 0.8,
+        vector_weight: 0.2,
+    };
+    let hits = l
+        .hybrid_search(
+            "Doc",
+            "body",
+            "embedding",
+            "learning",
+            &[1.0, 0.0, 0.0],
+            3,
+            Some(&fusion),
+        )
+        .unwrap();
 
     assert!(!hits.is_empty());
     let top_cids: Vec<_> = hits.iter().take(2).filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -721,15 +748,20 @@ fn hybrid_search_fusion_none_uses_default() {
     insert_with_text_and_vector(&l, "Doc", "hd-2", "cooking recipes for beginners", &[0.0, 0.0, 1.0]);
 
     l.create_text_index("Doc", "body").unwrap();
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
-    let hits = l.hybrid_search(
-        "Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 3, None,
-    ).unwrap();
+    let hits = l
+        .hybrid_search("Doc", "body", "embedding", "learning", &[1.0, 0.0, 0.0], 3, None)
+        .unwrap();
 
     assert!(!hits.is_empty());
     let top_cid = hits[0].canonical_id.as_deref();
-    assert_eq!(top_cid, Some("hd-1"), "default fusion should rank relevant document first");
+    assert_eq!(
+        top_cid,
+        Some("hd-1"),
+        "default fusion should rank relevant document first"
+    );
 }
 
 // ── index lifecycle ───────────────────────────────────────────
@@ -740,9 +772,12 @@ fn create_vector_index_succeeds() {
 
     insert_with_vector(&l, "Doc", "iv-1", &[1.0, 0.0, 0.0]);
 
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 
-    let hits = l.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 1, None, None).unwrap();
+    let hits = l
+        .vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 1, None, None)
+        .unwrap();
     assert_eq!(hits.len(), 1);
 }
 
@@ -752,15 +787,18 @@ fn create_vector_index_is_idempotent() {
 
     insert_with_vector(&l, "Doc", "iv-2", &[1.0, 0.0, 0.0]);
 
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
-    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
 }
 
 #[test]
 fn create_text_index_succeeds() {
     let l = layer("idx_text", 0);
 
-    l.insert("INSERT (:Article {canonical_id: 'it-1', body: 'hello world'})").unwrap();
+    l.insert("INSERT (:Article {canonical_id: 'it-1', body: 'hello world'})")
+        .unwrap();
 
     l.create_text_index("Article", "body").unwrap();
 
@@ -772,7 +810,8 @@ fn create_text_index_succeeds() {
 fn create_text_index_is_idempotent() {
     let l = layer("idx_text_idem", 0);
 
-    l.insert("INSERT (:Article {canonical_id: 'it-2', body: 'hello world'})").unwrap();
+    l.insert("INSERT (:Article {canonical_id: 'it-2', body: 'hello world'})")
+        .unwrap();
 
     l.create_text_index("Article", "body").unwrap();
     l.create_text_index("Article", "body").unwrap();

@@ -179,10 +179,7 @@ fn open_with_registry_validates_hierarchy_conflict() {
         Err(e) => e.to_string(),
         Ok(_) => panic!("expected error"),
     };
-    assert!(
-        msg.contains("reordered"),
-        "error should mention reordering: {msg}"
-    );
+    assert!(msg.contains("reordered"), "error should mention reordering: {msg}");
 }
 
 #[test]
@@ -193,8 +190,7 @@ fn create_layer_uses_md5_filename() {
 
     let id = LayerId::new("shared").unwrap();
     let tier = TierName::new("shared").unwrap();
-    mgr.create_layer(&id, "Shared", &tier, None, &BTreeMap::new())
-        .unwrap();
+    mgr.create_layer(&id, "Shared", &tier, None, &BTreeMap::new()).unwrap();
 
     // MD5 of "shared" = 9e81e7b963c71363e2fb3eefcfecfc0e
     let expected = tmp.path().join("9e81e7b963c71363e2fb3eefcfecfc0e.db");
@@ -215,19 +211,14 @@ fn create_layer_persists_hierarchy_on_first_use() {
 
     // Before any layer creation, hierarchy should not be persisted.
     assert!(
-        mgr.registry()
-            .unwrap()
-            .load_hierarchy()
-            .unwrap()
-            .is_none(),
+        mgr.registry().unwrap().load_hierarchy().unwrap().is_none(),
         "hierarchy should not be persisted before first layer"
     );
 
     // Create a layer — hierarchy should now be persisted.
     let id = LayerId::new("alice").unwrap();
     let tier = TierName::new("user").unwrap();
-    mgr.create_layer(&id, "Alice", &tier, None, &BTreeMap::new())
-        .unwrap();
+    mgr.create_layer(&id, "Alice", &tier, None, &BTreeMap::new()).unwrap();
 
     let locked = mgr.registry().unwrap().load_hierarchy().unwrap();
     assert!(locked.is_some(), "hierarchy should be persisted after first layer");
@@ -241,9 +232,7 @@ fn create_layer_creates_sentinel_node() {
 
     let id = LayerId::new("alice").unwrap();
     let tier = TierName::new("user").unwrap();
-    let db = mgr
-        .create_layer(&id, "Alice", &tier, None, &BTreeMap::new())
-        .unwrap();
+    let db = mgr.create_layer(&id, "Alice", &tier, None, &BTreeMap::new()).unwrap();
 
     // Query for the sentinel node.
     let session = db.session();
@@ -277,7 +266,9 @@ fn path_containment_rejects_escape() {
     let reg_path = tmp.path().join("_registry.db");
     let registry = LayerRegistry::open(&reg_path).unwrap();
     let h = hierarchy(&["shared", "user"]);
-    registry.store_hierarchy(&h, &elastane_core::TierConfigMap::new()).unwrap();
+    registry
+        .store_hierarchy(&h, &elastane_core::TierConfigMap::new())
+        .unwrap();
 
     // We can't use create_layer (it computes the MD5), so we test path
     // containment by opening a manager and checking that a crafted path
@@ -295,8 +286,7 @@ fn path_containment_rejects_escape() {
     let id = LayerId::new("test").unwrap();
     let tier = TierName::new("user").unwrap();
     assert!(
-        mgr.create_layer(&id, "Test", &tier, None, &BTreeMap::new())
-            .is_ok(),
+        mgr.create_layer(&id, "Test", &tier, None, &BTreeMap::new()).is_ok(),
         "layer inside base_dir should succeed"
     );
 }
@@ -314,14 +304,8 @@ fn build_layer_stack_returns_all_layers() {
 
     let alice_id = LayerId::new("alice").unwrap();
     let user_tier = TierName::new("user").unwrap();
-    mgr.create_layer(
-        &alice_id,
-        "Alice",
-        &user_tier,
-        Some(&shared_id),
-        &BTreeMap::new(),
-    )
-    .unwrap();
+    mgr.create_layer(&alice_id, "Alice", &user_tier, Some(&shared_id), &BTreeMap::new())
+        .unwrap();
 
     let stack = mgr.build_layer_stack().unwrap();
 
@@ -382,8 +366,5 @@ fn create_layer_without_registry_fails() {
         Err(e) => e.to_string(),
         Ok(_) => panic!("expected error"),
     };
-    assert!(
-        msg.contains("registry not loaded"),
-        "should mention registry: {msg}"
-    );
+    assert!(msg.contains("registry not loaded"), "should mention registry: {msg}");
 }

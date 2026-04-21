@@ -43,11 +43,7 @@ impl LayerRegistry {
     /// consensus threshold. Tiers not present in `tier_configs` use the
     /// default threshold. Returns an error if a hierarchy has already been
     /// persisted.
-    pub fn store_hierarchy(
-        &self,
-        hierarchy: &TierHierarchy,
-        tier_configs: &TierConfigMap,
-    ) -> Result<()> {
+    pub fn store_hierarchy(&self, hierarchy: &TierHierarchy, tier_configs: &TierConfigMap) -> Result<()> {
         // Check if tiers already exist.
         let session = self.db.session();
         let existing = session.execute("MATCH (n:_TierEntry) RETURN n.tier_name")?;
@@ -60,10 +56,7 @@ impl LayerRegistry {
             let mut params = HashMap::new();
             params.insert("p0".to_owned(), Value::String(tier.as_str().into()));
             params.insert("p1".to_owned(), Value::Int64(position as i64));
-            params.insert(
-                "p2".to_owned(),
-                Value::Int64(config.consensus_threshold as i64),
-            );
+            params.insert("p2".to_owned(), Value::Int64(config.consensus_threshold as i64));
 
             session.execute_with_params(
                 "INSERT (:_TierEntry {tier_name: $p0, position: $p1, consensus_threshold: $p2})",
@@ -119,10 +112,7 @@ impl LayerRegistry {
         let session = self.db.session();
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(tier.as_str().into()));
-        params.insert(
-            "p1".to_owned(),
-            Value::Int64(config.consensus_threshold as i64),
-        );
+        params.insert("p1".to_owned(), Value::Int64(config.consensus_threshold as i64));
 
         let result = session.execute_with_params(
             "MATCH (n:_TierEntry WHERE n.tier_name = $p0) SET n.consensus_threshold = $p1 RETURN n.tier_name",
@@ -175,15 +165,11 @@ impl LayerRegistry {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(filename.as_str().into()));
 
-        let collision = session.execute_with_params(
-            "MATCH (n:_LayerEntry WHERE n.filename = $p0) RETURN n.layer_id",
-            params,
-        )?;
+        let collision =
+            session.execute_with_params("MATCH (n:_LayerEntry WHERE n.filename = $p0) RETURN n.layer_id", params)?;
 
         if !collision.is_empty() {
-            let existing_id = value_as_str(&collision.rows()[0][0])
-                .unwrap_or_default()
-                .to_string();
+            let existing_id = value_as_str(&collision.rows()[0][0]).unwrap_or_default().to_string();
             return Err(Error::FilenameCollision {
                 new_layer_id: layer_id.as_str().to_string(),
                 existing_layer_id: existing_id,
@@ -256,8 +242,8 @@ impl LayerRegistry {
             );
         }
 
-        let selectors_json = serde_json::to_string(selectors)
-            .expect("BTreeMap<String, String> serialization cannot fail");
+        let selectors_json =
+            serde_json::to_string(selectors).expect("BTreeMap<String, String> serialization cannot fail");
         add_param(
             &mut prop_parts,
             &mut params,
@@ -286,15 +272,10 @@ impl LayerRegistry {
     pub fn get_layer(&self, layer_id: &LayerId) -> Result<Option<LayerRegistration>> {
         let session = self.db.session();
         let mut params = HashMap::new();
-        params.insert(
-            "p0".to_owned(),
-            Value::String(layer_id.as_str().into()),
-        );
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
 
         let result = session.execute_with_params(
-            &format!(
-                "MATCH (n:_LayerEntry WHERE n.layer_id = $p0) RETURN {LAYER_RETURN_COLUMNS}"
-            ),
+            &format!("MATCH (n:_LayerEntry WHERE n.layer_id = $p0) RETURN {LAYER_RETURN_COLUMNS}"),
             params,
         )?;
 
@@ -312,11 +293,7 @@ impl LayerRegistry {
             "MATCH (n:_LayerEntry) RETURN {LAYER_RETURN_COLUMNS} ORDER BY n.created_at"
         ))?;
 
-        result
-            .rows()
-            .iter()
-            .map(|row| registration_from_row(row))
-            .collect()
+        result.rows().iter().map(|row| registration_from_row(row)).collect()
     }
 
     /// Returns registered layers for the given tier, ordered by creation time.
@@ -326,42 +303,27 @@ impl LayerRegistry {
         params.insert("p0".to_owned(), Value::String(tier.as_str().into()));
 
         let result = session.execute_with_params(
-            &format!(
-                "MATCH (n:_LayerEntry WHERE n.tier = $p0) RETURN {LAYER_RETURN_COLUMNS} ORDER BY n.created_at"
-            ),
+            &format!("MATCH (n:_LayerEntry WHERE n.tier = $p0) RETURN {LAYER_RETURN_COLUMNS} ORDER BY n.created_at"),
             params,
         )?;
 
-        result
-            .rows()
-            .iter()
-            .map(|row| registration_from_row(row))
-            .collect()
+        result.rows().iter().map(|row| registration_from_row(row)).collect()
     }
 
     /// Returns the filename for a layer, or `None` if not registered.
     pub fn filename_for(&self, layer_id: &LayerId) -> Result<Option<String>> {
         let session = self.db.session();
         let mut params = HashMap::new();
-        params.insert(
-            "p0".to_owned(),
-            Value::String(layer_id.as_str().into()),
-        );
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
 
-        let result = session.execute_with_params(
-            "MATCH (n:_LayerEntry WHERE n.layer_id = $p0) RETURN n.filename",
-            params,
-        )?;
+        let result =
+            session.execute_with_params("MATCH (n:_LayerEntry WHERE n.layer_id = $p0) RETURN n.filename", params)?;
 
         if result.is_empty() {
             return Ok(None);
         }
 
-        Ok(Some(
-            value_as_str(&result.rows()[0][0])
-                .unwrap_or_default()
-                .to_string(),
-        ))
+        Ok(Some(value_as_str(&result.rows()[0][0]).unwrap_or_default().to_string()))
     }
 }
 
@@ -377,13 +339,7 @@ fn md5_filename(layer_id: &str) -> String {
 }
 
 /// Adds a parameterized property to a query builder.
-fn add_param(
-    props: &mut Vec<String>,
-    params: &mut HashMap<String, Value>,
-    idx: &mut usize,
-    key: &str,
-    value: Value,
-) {
+fn add_param(props: &mut Vec<String>, params: &mut HashMap<String, Value>, idx: &mut usize, key: &str, value: Value) {
     let param_name = format!("p{idx}");
     props.push(format!("{key}: ${param_name}"));
     params.insert(param_name, value);
@@ -565,9 +521,7 @@ mod tests {
         let mut selectors = BTreeMap::new();
         selectors.insert("scope".to_string(), "global".to_string());
 
-        let registered = reg
-            .register_layer(&id, "Shared", &t, None, &selectors)
-            .unwrap();
+        let registered = reg.register_layer(&id, "Shared", &t, None, &selectors).unwrap();
 
         let retrieved = reg.get_layer(&id).unwrap().unwrap();
         assert_eq!(retrieved.layer_id, registered.layer_id);
@@ -587,14 +541,8 @@ mod tests {
 
         reg.register_layer(&parent, "Shared", &tier("shared"), None, &BTreeMap::new())
             .unwrap();
-        reg.register_layer(
-            &child,
-            "Alice",
-            &tier("user"),
-            Some(&parent),
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        reg.register_layer(&child, "Alice", &tier("user"), Some(&parent), &BTreeMap::new())
+            .unwrap();
 
         let retrieved = reg.get_layer(&child).unwrap().unwrap();
         assert_eq!(retrieved.parent_layer_id, Some(parent));
@@ -612,30 +560,12 @@ mod tests {
     fn list_layers_returns_all() {
         let reg = LayerRegistry::in_memory().unwrap();
 
-        reg.register_layer(
-            &layer_id("shared"),
-            "Shared",
-            &tier("shared"),
-            None,
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        reg.register_layer(
-            &layer_id("alice"),
-            "Alice",
-            &tier("user"),
-            None,
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        reg.register_layer(
-            &layer_id("bob"),
-            "Bob",
-            &tier("user"),
-            None,
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        reg.register_layer(&layer_id("shared"), "Shared", &tier("shared"), None, &BTreeMap::new())
+            .unwrap();
+        reg.register_layer(&layer_id("alice"), "Alice", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
+        reg.register_layer(&layer_id("bob"), "Bob", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
 
         let layers = reg.list_layers().unwrap();
         assert_eq!(layers.len(), 3);
@@ -645,30 +575,12 @@ mod tests {
     fn list_layers_by_tier_filters() {
         let reg = LayerRegistry::in_memory().unwrap();
 
-        reg.register_layer(
-            &layer_id("shared"),
-            "Shared",
-            &tier("shared"),
-            None,
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        reg.register_layer(
-            &layer_id("alice"),
-            "Alice",
-            &tier("user"),
-            None,
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        reg.register_layer(
-            &layer_id("bob"),
-            "Bob",
-            &tier("user"),
-            None,
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        reg.register_layer(&layer_id("shared"), "Shared", &tier("shared"), None, &BTreeMap::new())
+            .unwrap();
+        reg.register_layer(&layer_id("alice"), "Alice", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
+        reg.register_layer(&layer_id("bob"), "Bob", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
 
         let user_layers = reg.list_layers_by_tier(&tier("user")).unwrap();
         assert_eq!(user_layers.len(), 2);
@@ -706,8 +618,7 @@ mod tests {
         let id = layer_id("shared");
         let t = tier("shared");
 
-        reg.register_layer(&id, "Shared", &t, None, &BTreeMap::new())
-            .unwrap();
+        reg.register_layer(&id, "Shared", &t, None, &BTreeMap::new()).unwrap();
 
         let err = reg
             .register_layer(&id, "Shared Again", &t, None, &BTreeMap::new())
@@ -738,22 +649,10 @@ mod tests {
     fn tiers_with_data_reflects_registered_layers() {
         let reg = LayerRegistry::in_memory().unwrap();
 
-        reg.register_layer(
-            &layer_id("shared"),
-            "Shared",
-            &tier("shared"),
-            None,
-            &BTreeMap::new(),
-        )
-        .unwrap();
-        reg.register_layer(
-            &layer_id("alice"),
-            "Alice",
-            &tier("user"),
-            None,
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        reg.register_layer(&layer_id("shared"), "Shared", &tier("shared"), None, &BTreeMap::new())
+            .unwrap();
+        reg.register_layer(&layer_id("alice"), "Alice", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
 
         let tiers = reg.tiers_with_data().unwrap();
         assert_eq!(tiers.len(), 2);
@@ -766,7 +665,8 @@ mod tests {
     #[test]
     fn register_validates_tier_in_hierarchy() {
         let reg = LayerRegistry::in_memory().unwrap();
-        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs()).unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs())
+            .unwrap();
 
         // Tier "project" is not in the hierarchy.
         let err = reg
@@ -790,17 +690,12 @@ mod tests {
     #[test]
     fn register_allows_tier_in_hierarchy() {
         let reg = LayerRegistry::in_memory().unwrap();
-        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs()).unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs())
+            .unwrap();
 
         // Tier "user" is in the hierarchy — should succeed.
         let entry = reg
-            .register_layer(
-                &layer_id("alice"),
-                "Alice",
-                &tier("user"),
-                None,
-                &BTreeMap::new(),
-            )
+            .register_layer(&layer_id("alice"), "Alice", &tier("user"), None, &BTreeMap::new())
             .unwrap();
         assert_eq!(entry.tier, tier("user"));
     }

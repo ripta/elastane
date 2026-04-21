@@ -4,8 +4,8 @@ use std::sync::Arc;
 use grafeo::Value;
 
 use elastane_core::{
-    ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, PerLayerFusion, Priority,
-    RankingPolicy, SearchRequest, TextQuery, TierConfig, TierConfigMap, TierName, VectorQuery,
+    ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, PerLayerFusion, Priority, RankingPolicy,
+    SearchRequest, TextQuery, TierConfig, TierConfigMap, TierName, VectorQuery,
 };
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
@@ -1909,12 +1909,7 @@ fn insert_search_vector(layer: &dyn Layer, canonical_id: &str, embedding: &[f32]
 }
 
 /// Inserts a node with both text and vector properties into a layer.
-fn insert_search_hybrid(
-    layer: &dyn Layer,
-    canonical_id: &str,
-    body: &str,
-    embedding: &[f32],
-) {
+fn insert_search_hybrid(layer: &dyn Layer, canonical_id: &str, body: &str, embedding: &[f32]) {
     let mut props = HashMap::new();
     props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
     props.insert("body".to_owned(), Value::String(body.into()));
@@ -1940,7 +1935,9 @@ fn insert_search_hybrid_timestamped(
 
 /// Creates search indexes on a layer for the `Doc` label.
 fn create_search_indexes(layer: &dyn Layer) {
-    layer.create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+    layer
+        .create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
     layer.create_text_index("Doc", "body").unwrap();
 }
 
@@ -1974,11 +1971,16 @@ fn federated_vector_search_dedup_higher_priority_wins() {
 
     // Indexes must be created after data insertion.
     for name in &["shared", "team", "personal"] {
-        stack.get_layer(name).unwrap()
-            .create_vector_index("Doc", "embedding", Some(3), Some("cosine")).unwrap();
+        stack
+            .get_layer(name)
+            .unwrap()
+            .create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+            .unwrap();
     }
 
-    let hits = stack.vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 10, None, None).unwrap();
+    let hits = stack
+        .vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 10, None, None)
+        .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
     assert!(cids.contains(&"doc-1"), "doc-1 should appear");
@@ -2130,7 +2132,15 @@ fn federated_hybrid_search_return_all() {
     create_search_indexes_all(&stack);
 
     let hits = stack
-        .hybrid_search("Doc", "body", "embedding", "version content", &[1.0, 0.0, 0.0], 10, None)
+        .hybrid_search(
+            "Doc",
+            "body",
+            "embedding",
+            "version content",
+            &[1.0, 0.0, 0.0],
+            10,
+            None,
+        )
         .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -2151,11 +2161,15 @@ fn federated_search_includes_hits_without_canonical_id() {
     let stack = build_search_stack();
 
     // Nodes without canonical_id inserted via raw GQL.
-    stack.get_layer("shared").unwrap()
+    stack
+        .get_layer("shared")
+        .unwrap()
         .execute_query("INSERT (:Doc {body: 'orphan document alpha', embedding: [1.0, 0.0, 0.0]})")
         .unwrap();
 
-    stack.get_layer("team").unwrap()
+    stack
+        .get_layer("team")
+        .unwrap()
         .execute_query("INSERT (:Doc {body: 'orphan document beta', embedding: [0.9, 0.1, 0.0]})")
         .unwrap();
 
@@ -2236,7 +2250,15 @@ fn federated_search_after_promotion() {
     create_search_indexes_all(&stack);
 
     let hits = stack
-        .hybrid_search("Doc", "body", "embedding", "promoted document", &[1.0, 0.0, 0.0], 10, None)
+        .hybrid_search(
+            "Doc",
+            "body",
+            "embedding",
+            "promoted document",
+            &[1.0, 0.0, 0.0],
+            10,
+            None,
+        )
         .unwrap();
 
     let cids: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
@@ -2247,7 +2269,10 @@ fn federated_search_after_promotion() {
         "promoted doc should appear exactly once"
     );
     // Verify it was found in shared (properties should include provenance).
-    let hit = hits.iter().find(|h| h.canonical_id.as_deref() == Some("promo-1")).unwrap();
+    let hit = hits
+        .iter()
+        .find(|h| h.canonical_id.as_deref() == Some("promo-1"))
+        .unwrap();
     assert_eq!(
         hit.properties.get("_provenance_promoted_from"),
         Some(&Value::String("personal".into())),
@@ -2677,9 +2702,7 @@ fn search_priority_weighted_favors_higher_priority() {
 
     // Shared layer has weight 0.6 vs personal's lower weight, so pw-shared
     // should rank at or above pw-personal despite slightly lower raw score.
-    let shared_pos = hits
-        .iter()
-        .position(|h| h.canonical_id.as_deref() == Some("pw-shared"));
+    let shared_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("pw-shared"));
     let personal_pos = hits
         .iter()
         .position(|h| h.canonical_id.as_deref() == Some("pw-personal"));
@@ -2747,9 +2770,7 @@ fn search_priority_weighted_high_relevance_overcomes_low_priority() {
     assert!(!hits.is_empty(), "should return results");
 
     // pw-strong should not be suppressed — it should appear in results.
-    let strong_present = hits
-        .iter()
-        .any(|h| h.canonical_id.as_deref() == Some("pw-strong"));
+    let strong_present = hits.iter().any(|h| h.canonical_id.as_deref() == Some("pw-strong"));
     assert!(
         strong_present,
         "highly relevant hit from low-priority layer should not be suppressed"
@@ -2858,10 +2879,7 @@ fn search_priority_weighted_hybrid() {
     }
     // Results should be sorted by descending score.
     for w in hits.windows(2) {
-        assert!(
-            w[0].score >= w[1].score,
-            "results should be sorted by descending score"
-        );
+        assert!(w[0].score >= w[1].score, "results should be sorted by descending score");
     }
 }
 
@@ -3090,16 +3108,12 @@ fn search_conflict_policy_no_cid_never_deduped() {
     stack
         .get_layer("shared")
         .unwrap()
-        .execute_query(
-            "INSERT (:Doc {body: 'orphan alpha for conflict policy', embedding: [1.0, 0.0, 0.0]})",
-        )
+        .execute_query("INSERT (:Doc {body: 'orphan alpha for conflict policy', embedding: [1.0, 0.0, 0.0]})")
         .unwrap();
     stack
         .get_layer("personal")
         .unwrap()
-        .execute_query(
-            "INSERT (:Doc {body: 'orphan beta for conflict policy', embedding: [0.9, 0.1, 0.0]})",
-        )
+        .execute_query("INSERT (:Doc {body: 'orphan beta for conflict policy', embedding: [0.9, 0.1, 0.0]})")
         .unwrap();
 
     create_search_indexes_all(&stack);
@@ -3177,10 +3191,7 @@ fn search_conflict_policy_results_sorted_by_score() {
 
     assert!(hits.len() >= 2, "should return multiple results");
     for w in hits.windows(2) {
-        assert!(
-            w[0].score >= w[1].score,
-            "results should be sorted by descending score"
-        );
+        assert!(w[0].score >= w[1].score, "results should be sorted by descending score");
     }
 }
 
@@ -3283,7 +3294,10 @@ fn integration_all_policies_same_data() {
         ("Rrf", RankingPolicy::Rrf { k: 60 }),
         ("PriorityWeighted", RankingPolicy::PriorityWeighted { base_weight: 0.6 }),
         ("RelevanceOnly", RankingPolicy::RelevanceOnly),
-        ("ConflictPolicy(HPW)", RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins)),
+        (
+            "ConflictPolicy(HPW)",
+            RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+        ),
     ];
 
     for (name, policy) in &policies {
@@ -3294,7 +3308,12 @@ fn integration_all_policies_same_data() {
 
         // All scores are non-negative and finite.
         for hit in &hits {
-            assert!(hit.score >= 0.0, "{}: score should be non-negative, got {}", name, hit.score);
+            assert!(
+                hit.score >= 0.0,
+                "{}: score should be non-negative, got {}",
+                name,
+                hit.score
+            );
             assert!(hit.score.is_finite(), "{}: score should be finite", name);
         }
 
@@ -3303,7 +3322,9 @@ fn integration_all_policies_same_data() {
             assert!(
                 w[0].score >= w[1].score,
                 "{}: results should be sorted by descending score ({} >= {})",
-                name, w[0].score, w[1].score,
+                name,
+                w[0].score,
+                w[1].score,
             );
         }
 
@@ -3313,7 +3334,9 @@ fn integration_all_policies_same_data() {
             assert!(
                 valid_layers.contains(&hit.source_layer.as_str()),
                 "{}: source_layer '{}' should be one of {:?}",
-                name, hit.source_layer, valid_layers,
+                name,
+                hit.source_layer,
+                valid_layers,
             );
         }
 
@@ -3329,7 +3352,8 @@ fn integration_all_policies_same_data() {
                 hit.source_priority,
                 Priority::new(expected_priority),
                 "{}: source_priority mismatch for layer '{}'",
-                name, hit.source_layer,
+                name,
+                hit.source_layer,
             );
         }
 
@@ -3668,16 +3692,12 @@ fn integration_no_canonical_id_never_deduped() {
     stack
         .get_layer("shared")
         .unwrap()
-        .execute_query(
-            "INSERT (:Doc {body: 'integration orphan alpha document', embedding: [1.0, 0.0, 0.0]})",
-        )
+        .execute_query("INSERT (:Doc {body: 'integration orphan alpha document', embedding: [1.0, 0.0, 0.0]})")
         .unwrap();
     stack
         .get_layer("personal")
         .unwrap()
-        .execute_query(
-            "INSERT (:Doc {body: 'integration orphan beta document', embedding: [0.9, 0.1, 0.0]})",
-        )
+        .execute_query("INSERT (:Doc {body: 'integration orphan beta document', embedding: [0.9, 0.1, 0.0]})")
         .unwrap();
 
     // Also add a normal doc for normalization.
@@ -3694,7 +3714,10 @@ fn integration_no_canonical_id_never_deduped() {
         ("Rrf", RankingPolicy::Rrf { k: 60 }),
         ("PriorityWeighted", RankingPolicy::PriorityWeighted { base_weight: 0.6 }),
         ("RelevanceOnly", RankingPolicy::RelevanceOnly),
-        ("ConflictPolicy(HPW)", RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins)),
+        (
+            "ConflictPolicy(HPW)",
+            RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+        ),
     ];
 
     for (name, policy) in &policies {
@@ -3721,7 +3744,8 @@ fn integration_no_canonical_id_never_deduped() {
         assert!(
             without_cid >= 2,
             "{}: hits without canonical_id should never be deduplicated, got {}",
-            name, without_cid,
+            name,
+            without_cid,
         );
     }
 }
@@ -3737,10 +3761,7 @@ fn integration_source_layer_and_priority_populated() {
         RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
     ];
 
-    let priority_map: HashMap<&str, i32> = [("shared", 0), ("team", 5), ("personal", 10)]
-        .iter()
-        .cloned()
-        .collect();
+    let priority_map: HashMap<&str, i32> = [("shared", 0), ("team", 5), ("personal", 10)].iter().cloned().collect();
 
     for policy in &policies {
         let hits = stack.search(&integration_request(policy.clone())).unwrap();
@@ -3753,7 +3774,8 @@ fn integration_source_layer_and_priority_populated() {
             assert!(
                 priority_map.contains_key(layer_name),
                 "{:?}: unknown source_layer '{}'",
-                policy, layer_name,
+                policy,
+                layer_name,
             );
 
             // source_priority should match the layer's configured priority.
@@ -3766,12 +3788,12 @@ fn integration_source_layer_and_priority_populated() {
         }
 
         // At least 2 different source layers should appear (we have data in all 3).
-        let unique_layers: std::collections::HashSet<&str> =
-            hits.iter().map(|h| h.source_layer.as_str()).collect();
+        let unique_layers: std::collections::HashSet<&str> = hits.iter().map(|h| h.source_layer.as_str()).collect();
         assert!(
             unique_layers.len() >= 2,
             "{:?}: results should come from at least 2 layers, got {:?}",
-            policy, unique_layers,
+            policy,
+            unique_layers,
         );
     }
 }
@@ -3869,13 +3891,12 @@ fn search_per_layer_fusion_weighted() {
 
     assert!(!hits.is_empty(), "should return results with weighted fusion");
 
-    let text_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-w-text"));
+    let text_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("plf-w-text"));
     let vec_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-w-vec"));
 
-    assert!(
-        text_pos.is_some() && vec_pos.is_some(),
-        "both hits should be present",
-    );
+    assert!(text_pos.is_some() && vec_pos.is_some(), "both hits should be present",);
     assert!(
         text_pos.unwrap() < vec_pos.unwrap(),
         "text-dominant hit should rank above vector-dominant hit when text_weight=0.9",
@@ -3920,7 +3941,10 @@ fn search_per_layer_fusion_none_uses_default() {
         })
         .unwrap();
 
-    assert!(!hits.is_empty(), "None fusion should use default RRF and return results");
+    assert!(
+        !hits.is_empty(),
+        "None fusion should use default RRF and return results"
+    );
     assert!(
         hits.iter().any(|h| h.canonical_id.as_deref() == Some("plf-default-1")),
         "expected hit should be present with default fusion",
@@ -3956,7 +3980,10 @@ fn search_per_layer_fusion_ignored_for_vector_only() {
         })
         .unwrap();
 
-    assert!(!hits.is_empty(), "per_layer_fusion should be silently ignored for vector-only search");
+    assert!(
+        !hits.is_empty(),
+        "per_layer_fusion should be silently ignored for vector-only search"
+    );
 }
 
 #[test]
@@ -3989,7 +4016,10 @@ fn search_per_layer_fusion_ignored_for_text_only() {
         })
         .unwrap();
 
-    assert!(!hits.is_empty(), "per_layer_fusion should be silently ignored for text-only search");
+    assert!(
+        !hits.is_empty(),
+        "per_layer_fusion should be silently ignored for text-only search"
+    );
 }
 
 // ── Per-layer fusion: multi-layer integration tests ─────────
@@ -4087,10 +4117,17 @@ fn search_per_layer_fusion_weighted_across_layers() {
         })
         .unwrap();
 
-    assert!(!hits.is_empty(), "should return results with weighted fusion across layers");
+    assert!(
+        !hits.is_empty(),
+        "should return results with weighted fusion across layers"
+    );
 
-    let text_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-ml-w-text"));
-    let vec_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-ml-w-vec"));
+    let text_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("plf-ml-w-text"));
+    let vec_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("plf-ml-w-vec"));
     let team_hit = hits.iter().any(|h| h.canonical_id.as_deref() == Some("plf-ml-w-team"));
 
     assert!(text_pos.is_some(), "text-dominant hit should be present");
@@ -4145,7 +4182,10 @@ fn search_per_layer_fusion_with_cross_layer_dedup() {
         .iter()
         .filter(|h| h.canonical_id.as_deref() == Some("plf-ml-dup"))
         .count();
-    assert_eq!(dup_count, 1, "duplicate canonical_id should be deduplicated across layers");
+    assert_eq!(
+        dup_count, 1,
+        "duplicate canonical_id should be deduplicated across layers"
+    );
 }
 
 #[test]
@@ -4191,8 +4231,12 @@ fn search_per_layer_fusion_weighted_with_priority_weighted_ranking() {
         })
         .unwrap();
 
-    let shared_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-ml-pw-s"));
-    let personal_pos = hits.iter().position(|h| h.canonical_id.as_deref() == Some("plf-ml-pw-p"));
+    let shared_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("plf-ml-pw-s"));
+    let personal_pos = hits
+        .iter()
+        .position(|h| h.canonical_id.as_deref() == Some("plf-ml-pw-p"));
 
     assert!(shared_pos.is_some(), "shared layer hit should be present");
     assert!(personal_pos.is_some(), "personal layer hit should be present");
@@ -4364,7 +4408,10 @@ fn promote_by_consensus_for_tier_skips_with_insufficient_agreement() {
         .promote_by_consensus_for_tier("promo-tier-2", "shared", &tier("user"), "system")
         .unwrap();
 
-    assert!(result.is_none(), "promotion should not happen with K=3 and only 2 agreeing");
+    assert!(
+        result.is_none(),
+        "promotion should not happen with K=3 and only 2 agreeing"
+    );
 }
 
 #[test]

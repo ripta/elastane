@@ -86,7 +86,8 @@ impl TierName {
         {
             return Err(Error::InvalidTierName {
                 name,
-                reason: "tier name must contain only lowercase ASCII letters, digits, hyphens, and underscores".to_string(),
+                reason: "tier name must contain only lowercase ASCII letters, digits, hyphens, and underscores"
+                    .to_string(),
             });
         }
         Ok(Self(name))
@@ -181,34 +182,19 @@ impl TierHierarchy {
     /// - A locked tier with data that is missing from this hierarchy is an error.
     /// - Reordering locked tiers that have data is an error.
     /// - Adding new tiers or removing empty (no-data) tiers is allowed.
-    pub fn validate_against(
-        &self,
-        locked: &TierHierarchy,
-        tiers_with_data: &HashSet<TierName>,
-    ) -> crate::Result<()> {
+    pub fn validate_against(&self, locked: &TierHierarchy, tiers_with_data: &HashSet<TierName>) -> crate::Result<()> {
         // Check for missing tiers that have data.
         for tier in &locked.tiers {
             if tiers_with_data.contains(tier) && !self.contains(tier) {
                 return Err(Error::TierHierarchyConflict {
-                    reason: format!(
-                        "tier '{}' has data but is not in the configured hierarchy",
-                        tier
-                    ),
+                    reason: format!("tier '{}' has data but is not in the configured hierarchy", tier),
                 });
             }
         }
 
         // Check that the relative ordering of tiers with data is preserved.
-        let locked_data_order: Vec<&TierName> = locked
-            .tiers
-            .iter()
-            .filter(|t| tiers_with_data.contains(*t))
-            .collect();
-        let proposed_data_order: Vec<&TierName> = self
-            .tiers
-            .iter()
-            .filter(|t| tiers_with_data.contains(*t))
-            .collect();
+        let locked_data_order: Vec<&TierName> = locked.tiers.iter().filter(|t| tiers_with_data.contains(*t)).collect();
+        let proposed_data_order: Vec<&TierName> = self.tiers.iter().filter(|t| tiers_with_data.contains(*t)).collect();
 
         if locked_data_order != proposed_data_order {
             return Err(Error::TierHierarchyConflict {
@@ -231,9 +217,7 @@ pub struct TierConfig {
 
 impl Default for TierConfig {
     fn default() -> Self {
-        Self {
-            consensus_threshold: 2,
-        }
+        Self { consensus_threshold: 2 }
     }
 }
 
@@ -1015,10 +999,7 @@ mod tests {
     fn hierarchy_rejects_empty() {
         let result = TierHierarchy::new(vec![]);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("at least one tier"));
+        assert!(result.unwrap_err().to_string().contains("at least one tier"));
     }
 
     #[test]
@@ -1053,11 +1034,7 @@ mod tests {
     #[test]
     fn hierarchy_priority_of_first_is_zero() {
         let shared = TierName::new("shared").unwrap();
-        let h = TierHierarchy::new(vec![
-            shared.clone(),
-            TierName::new("user").unwrap(),
-        ])
-        .unwrap();
+        let h = TierHierarchy::new(vec![shared.clone(), TierName::new("user").unwrap()]).unwrap();
         assert_eq!(h.priority_of(&shared), Some(Priority::new(0)));
     }
 

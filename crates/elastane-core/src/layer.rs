@@ -102,13 +102,7 @@ pub trait Layer: Send + Sync {
     ///
     /// Returns up to `k` results sorted by descending relevance score.
     /// Excludes soft-deleted nodes.
-    fn text_search(
-        &self,
-        label: &str,
-        property: &str,
-        query: &str,
-        k: usize,
-    ) -> Result<Vec<SearchHit>>;
+    fn text_search(&self, label: &str, property: &str, query: &str, k: usize) -> Result<Vec<SearchHit>>;
 
     /// Performs hybrid search combining text (BM25) and vector similarity.
     ///

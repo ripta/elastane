@@ -31,7 +31,9 @@ pub enum Error {
     TierHierarchyConflict { reason: String },
 
     /// A layer registration failed because the MD5 filename collides with an existing layer.
-    #[error("filename collision: layer `{new_layer_id}` maps to filename `{filename}` which is already used by layer `{existing_layer_id}`")]
+    #[error(
+        "filename collision: layer `{new_layer_id}` maps to filename `{filename}` which is already used by layer `{existing_layer_id}`"
+    )]
     FilenameCollision {
         new_layer_id: String,
         existing_layer_id: String,
@@ -128,10 +130,7 @@ mod tests {
     #[test]
     fn hierarchy_already_persisted_display() {
         let err = Error::HierarchyAlreadyPersisted;
-        assert_eq!(
-            err.to_string(),
-            "tier hierarchy already persisted in registry"
-        );
+        assert_eq!(err.to_string(), "tier hierarchy already persisted in registry");
     }
 
     #[test]
@@ -139,10 +138,7 @@ mod tests {
         let err = Error::TierNotInHierarchy {
             tier: "unknown".to_string(),
         };
-        assert_eq!(
-            err.to_string(),
-            "tier `unknown` is not in the persisted hierarchy"
-        );
+        assert_eq!(err.to_string(), "tier `unknown` is not in the persisted hierarchy");
     }
 
     #[test]
