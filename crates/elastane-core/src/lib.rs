@@ -6,13 +6,15 @@
 
 mod error;
 mod layer;
+mod registry;
 mod types;
 
 pub use error::{Error, Result};
 pub use layer::Layer;
+pub use registry::LayerRegistry;
 pub use types::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ImportResult, LayerId, LayeredEntity, LayeredQueryResult, PerLayerFusion, Priority,
-    Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, Subgraph, SubgraphEdge, TextQuery,
-    TierHierarchy, TierName, VectorQuery,
+    ConsensusDecision, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
+    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, Subgraph,
+    SubgraphEdge, TextQuery, TierHierarchy, TierName, VectorQuery,
 };

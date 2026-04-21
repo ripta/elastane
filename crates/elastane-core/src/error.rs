@@ -30,6 +30,22 @@ pub enum Error {
     #[error("tier hierarchy conflict: {reason}")]
     TierHierarchyConflict { reason: String },
 
+    /// A layer registration failed because the MD5 filename collides with an existing layer.
+    #[error("filename collision: layer `{new_layer_id}` maps to filename `{filename}` which is already used by layer `{existing_layer_id}`")]
+    FilenameCollision {
+        new_layer_id: String,
+        existing_layer_id: String,
+        filename: String,
+    },
+
+    /// The tier hierarchy has already been persisted in the registry.
+    #[error("tier hierarchy already persisted in registry")]
+    HierarchyAlreadyPersisted,
+
+    /// A layer's tier is not present in the persisted hierarchy.
+    #[error("tier `{tier}` is not in the persisted hierarchy")]
+    TierNotInHierarchy { tier: String },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
@@ -93,6 +109,39 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "tier hierarchy conflict: tier 'language' has data but is not in the configured hierarchy"
+        );
+    }
+
+    #[test]
+    fn filename_collision_display() {
+        let err = Error::FilenameCollision {
+            new_layer_id: "bob".to_string(),
+            existing_layer_id: "alice".to_string(),
+            filename: "abc123.db".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "filename collision: layer `bob` maps to filename `abc123.db` which is already used by layer `alice`"
+        );
+    }
+
+    #[test]
+    fn hierarchy_already_persisted_display() {
+        let err = Error::HierarchyAlreadyPersisted;
+        assert_eq!(
+            err.to_string(),
+            "tier hierarchy already persisted in registry"
+        );
+    }
+
+    #[test]
+    fn tier_not_in_hierarchy_display() {
+        let err = Error::TierNotInHierarchy {
+            tier: "unknown".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "tier `unknown` is not in the persisted hierarchy"
         );
     }
 

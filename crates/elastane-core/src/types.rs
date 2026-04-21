@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -218,6 +218,25 @@ impl TierHierarchy {
 
         Ok(())
     }
+}
+
+/// Metadata for a registered layer, as stored in the layer registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerRegistration {
+    /// The unique layer identifier.
+    pub layer_id: LayerId,
+    /// Human-readable name for the layer.
+    pub name: String,
+    /// The tier this layer belongs to.
+    pub tier: TierName,
+    /// When the layer was created (UTC seconds since Unix epoch).
+    pub created_at: i64,
+    /// The parent layer ID (next more-authoritative tier), or `None` for root layers.
+    pub parent_layer_id: Option<LayerId>,
+    /// The MD5-hashed filename (`{md5(layer_id)}.db`).
+    pub filename: String,
+    /// Selector attributes for activation and routing (e.g., `"user"` → `"bob"`).
+    pub selectors: BTreeMap<String, String>,
 }
 
 /// Tracks the origin and transfer history of an entity across layers.
