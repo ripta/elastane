@@ -26,6 +26,10 @@ pub enum Error {
     #[error("invalid extraction configuration: {reason}")]
     InvalidExtractionConfig { reason: String },
 
+    /// Failed to construct or use a rate-limited embedding wrapper.
+    #[error("invalid rate limit configuration: {reason}")]
+    InvalidRateLimitConfig { reason: String },
+
     /// The remote API rejected the request.
     #[error("OpenAI API request failed with status {status}: {message}")]
     OpenAiApi { status: u16, message: String },

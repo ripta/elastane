@@ -1,6 +1,9 @@
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::Result;
 
@@ -27,4 +30,170 @@ pub trait EmbeddingProvider: Send + Sync {
 
     /// Returns the configured embedding vector dimensions.
     fn dimensions(&self) -> usize;
+}
+
+/// Lower-level provider interface for backends that execute one embedding batch at a time.
+#[async_trait]
+pub trait BatchedEmbeddingProvider: EmbeddingProvider {
+    /// Execute one provider-sized embedding batch.
+    async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+
+    /// Maximum number of texts supported in a single provider request.
+    fn max_batch_size(&self) -> usize;
+}
+
+/// Events emitted by [`embed_as_stream`] and [`EmbeddingProviderStreamExt::embed_as_stream`].
+#[derive(Debug, PartialEq)]
+pub enum EmbedStreamEvent {
+    /// One internal embedding batch completed.
+    Progress(EmbedProgress),
+    /// The full embedding call completed successfully.
+    Complete(Vec<Vec<f32>>),
+}
+
+/// Concrete stream returned by embedding stream helpers.
+pub type EmbedStream = UnboundedReceiverStream<Result<EmbedStreamEvent>>;
+
+/// Spawn a task that adapts callback-based embedding progress into a stream.
+pub fn embed_as_stream<P>(provider: Arc<P>, texts: Vec<String>) -> EmbedStream
+where
+    P: EmbeddingProvider + Send + Sync + 'static,
+{
+    let (sender, receiver) = mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+
+        let progress_sender = sender.clone();
+        let callback = move |update: EmbedProgress| {
+            if progress_sender.send(Ok(EmbedStreamEvent::Progress(update))).is_err() {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        };
+
+        let result = provider.embed(&text_refs, Some(&callback)).await;
+        match result {
+            Ok(embeddings) => {
+                let _ = sender.send(Ok(EmbedStreamEvent::Complete(embeddings)));
+            }
+            Err(error) => {
+                let _ = sender.send(Err(error));
+            }
+        }
+    });
+
+    UnboundedReceiverStream::new(receiver)
+}
+
+/// Convenience extension for calling [`embed_as_stream`] on an `Arc` provider.
+pub trait EmbeddingProviderStreamExt: EmbeddingProvider + Sized + 'static {
+    /// Convert the callback-based embedding API into a stream of progress and completion events.
+    fn embed_as_stream(self: Arc<Self>, texts: Vec<String>) -> EmbedStream {
+        embed_as_stream(self, texts)
+    }
+}
+
+impl<T> EmbeddingProviderStreamExt for T where T: EmbeddingProvider + Send + Sync + 'static {}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::ControlFlow;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use tokio_stream::StreamExt;
+
+    use super::{EmbedProgress, EmbedStreamEvent, EmbeddingProvider, EmbeddingProviderStreamExt, ProgressCallback};
+    use crate::{Error, Result};
+
+    struct StubProvider;
+    struct FailingProvider;
+
+    #[async_trait]
+    impl EmbeddingProvider for StubProvider {
+        async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
+            if texts.is_empty() {
+                return Err(Error::EmptyInput);
+            }
+
+            if let Some(callback) = progress {
+                if let ControlFlow::Break(()) = callback(EmbedProgress {
+                    completed: 1,
+                    total: texts.len(),
+                }) {
+                    return Err(Error::Cancelled);
+                }
+            }
+
+            Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())
+        }
+
+        fn model_id(&self) -> &str {
+            "stub-model"
+        }
+
+        fn dimensions(&self) -> usize {
+            1
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for FailingProvider {
+        async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
+            if texts.is_empty() {
+                return Err(Error::EmptyInput);
+            }
+
+            if let Some(callback) = progress {
+                let _ = callback(EmbedProgress {
+                    completed: 1,
+                    total: texts.len(),
+                });
+            }
+
+            Err(Error::OpenAiResponse {
+                reason: "mock failure".to_owned(),
+            })
+        }
+
+        fn model_id(&self) -> &str {
+            "failing-model"
+        }
+
+        fn dimensions(&self) -> usize {
+            1
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_emits_progress_then_completion() {
+        let provider = Arc::new(StubProvider);
+        let mut stream = provider.embed_as_stream(vec!["alpha".to_owned(), "beta".to_owned()]);
+
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            EmbedStreamEvent::Progress(EmbedProgress { completed: 1, total: 2 })
+        );
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            EmbedStreamEvent::Complete(vec![vec![5.0], vec![4.0]])
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_surfaces_terminal_errors() {
+        let provider = Arc::new(FailingProvider);
+        let mut stream = provider.embed_as_stream(vec!["alpha".to_owned()]);
+
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            EmbedStreamEvent::Progress(EmbedProgress { completed: 1, total: 1 })
+        );
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap_err(),
+            Error::OpenAiResponse { reason } if reason == "mock failure"
+        ));
+    }
 }

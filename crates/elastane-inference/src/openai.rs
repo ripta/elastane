@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
-use crate::embedding::{EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
 use crate::{Error, Result};
 
@@ -169,6 +169,17 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
 
     fn dimensions(&self) -> usize {
         self.dimensions
+    }
+}
+
+#[async_trait]
+impl BatchedEmbeddingProvider for OpenAiEmbeddingProvider {
+    async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.embed_chunk(texts).await
+    }
+
+    fn max_batch_size(&self) -> usize {
+        self.batch_size
     }
 }
 
