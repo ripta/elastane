@@ -128,6 +128,16 @@ impl LayerRegistry {
         Ok(())
     }
 
+    /// Replaces the persisted hierarchy and per-tier config with a new one.
+    ///
+    /// Existing `_TierEntry` nodes are deleted before the new hierarchy is
+    /// stored. Layer registrations are not modified by this method.
+    pub fn replace_hierarchy(&self, hierarchy: &TierHierarchy, tier_configs: &TierConfigMap) -> Result<()> {
+        let session = self.db.session();
+        session.execute("MATCH (n:_TierEntry) DELETE n")?;
+        self.store_hierarchy(hierarchy, tier_configs)
+    }
+
     /// Returns the set of tier names that have at least one registered layer.
     pub fn tiers_with_data(&self) -> Result<HashSet<TierName>> {
         let session = self.db.session();
@@ -324,6 +334,77 @@ impl LayerRegistry {
         }
 
         Ok(Some(value_as_str(&result.rows()[0][0]).unwrap_or_default().to_string()))
+    }
+
+    /// Updates the tier and parent metadata for an existing layer registration.
+    ///
+    /// The target tier must exist in the persisted hierarchy if one has been
+    /// stored. If `parent_layer_id` is provided, it must refer to an existing
+    /// registered layer.
+    pub fn update_layer_registration(
+        &self,
+        layer_id: &LayerId,
+        tier: &TierName,
+        parent_layer_id: Option<&LayerId>,
+    ) -> Result<LayerRegistration> {
+        if let Some((hierarchy, _)) = self.load_hierarchy()? {
+            if !hierarchy.contains(tier) {
+                return Err(Error::TierNotInHierarchy {
+                    tier: tier.as_str().to_string(),
+                });
+            }
+        }
+
+        if let Some(parent_id) = parent_layer_id {
+            if self.get_layer(parent_id)?.is_none() {
+                return Err(Error::ParentLayerNotFound {
+                    id: parent_id.as_str().to_string(),
+                });
+            }
+        }
+
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(tier.as_str().into()));
+        params.insert(
+            "p2".to_owned(),
+            match parent_layer_id {
+                Some(parent_id) => Value::String(parent_id.as_str().into()),
+                None => Value::String("".into()),
+            },
+        );
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_LayerEntry WHERE n.layer_id = $p0) \
+                 SET n.tier = $p1, n.parent_layer_id = $p2 \
+                 RETURN {LAYER_RETURN_COLUMNS}"
+            ),
+            params,
+        )?;
+
+        if result.is_empty() {
+            return Err(Error::LayerNotFound {
+                id: layer_id.as_str().to_string(),
+            });
+        }
+
+        registration_from_row(&result.rows()[0])
+    }
+
+    /// Deletes a layer registration and returns the removed metadata.
+    pub fn delete_layer_registration(&self, layer_id: &LayerId) -> Result<LayerRegistration> {
+        let existing = self.get_layer(layer_id)?.ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.as_str().to_string(),
+        })?;
+
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        session.execute_with_params("MATCH (n:_LayerEntry WHERE n.layer_id = $p0) DELETE n", params)?;
+
+        Ok(existing)
     }
 }
 
@@ -777,5 +858,97 @@ mod tests {
         assert_eq!(h.tiers().len(), 2);
         assert_eq!(configs.get(&tier("shared")).consensus_threshold, 2);
         assert_eq!(configs.get(&tier("user")).consensus_threshold, 2);
+    }
+
+    #[test]
+    fn replace_hierarchy_overwrites_existing_entries() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs())
+            .unwrap();
+
+        let mut configs = TierConfigMap::new();
+        configs.insert(tier("project"), TierConfig { consensus_threshold: 3 });
+        reg.replace_hierarchy(&hierarchy(&["shared", "project"]), &configs)
+            .unwrap();
+
+        let (loaded, loaded_configs) = reg.load_hierarchy().unwrap().unwrap();
+        assert_eq!(loaded, hierarchy(&["shared", "project"]));
+        assert_eq!(loaded_configs.get(&tier("project")).consensus_threshold, 3);
+        assert_eq!(loaded_configs.get(&tier("shared")).consensus_threshold, 2);
+    }
+
+    #[test]
+    fn update_layer_registration_changes_tier_and_parent() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "project", "user"]), &default_configs())
+            .unwrap();
+
+        let shared = layer_id("shared");
+        let project = layer_id("web");
+        let user = layer_id("alice");
+        reg.register_layer(&shared, "Shared", &tier("shared"), None, &BTreeMap::new())
+            .unwrap();
+        reg.register_layer(&project, "Web", &tier("project"), Some(&shared), &BTreeMap::new())
+            .unwrap();
+        reg.register_layer(&user, "Alice", &tier("user"), Some(&shared), &BTreeMap::new())
+            .unwrap();
+
+        let updated = reg
+            .update_layer_registration(&user, &tier("user"), Some(&project))
+            .unwrap();
+        assert_eq!(updated.parent_layer_id, Some(project.clone()));
+
+        let retrieved = reg.get_layer(&user).unwrap().unwrap();
+        assert_eq!(retrieved.tier, tier("user"));
+        assert_eq!(retrieved.parent_layer_id, Some(project));
+    }
+
+    #[test]
+    fn update_layer_registration_clears_parent_when_none() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs())
+            .unwrap();
+
+        let shared = layer_id("shared");
+        reg.register_layer(&shared, "Shared", &tier("shared"), None, &BTreeMap::new())
+            .unwrap();
+
+        let alice = layer_id("alice");
+        reg.register_layer(&alice, "Alice", &tier("user"), Some(&shared), &BTreeMap::new())
+            .unwrap();
+
+        let updated = reg
+            .update_layer_registration(&alice, &tier("shared"), None)
+            .unwrap();
+        assert_eq!(updated.tier, tier("shared"));
+        assert!(updated.parent_layer_id.is_none());
+    }
+
+    #[test]
+    fn update_layer_registration_missing_parent_fails() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "user"]), &default_configs())
+            .unwrap();
+
+        let alice = layer_id("alice");
+        reg.register_layer(&alice, "Alice", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
+
+        let err = reg
+            .update_layer_registration(&alice, &tier("user"), Some(&layer_id("missing")))
+            .unwrap_err();
+        assert!(matches!(err, Error::ParentLayerNotFound { .. }));
+    }
+
+    #[test]
+    fn delete_layer_registration_removes_entry() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let alice = layer_id("alice");
+        reg.register_layer(&alice, "Alice", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
+
+        let deleted = reg.delete_layer_registration(&alice).unwrap();
+        assert_eq!(deleted.layer_id, alice);
+        assert!(reg.get_layer(&layer_id("alice")).unwrap().is_none());
     }
 }

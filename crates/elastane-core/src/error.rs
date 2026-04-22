@@ -48,6 +48,10 @@ pub enum Error {
     #[error("tier `{tier}` is not in the persisted hierarchy")]
     TierNotInHierarchy { tier: String },
 
+    /// A requested layer registration update referenced an unknown parent.
+    #[error("parent layer not found: {id}")]
+    ParentLayerNotFound { id: String },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
@@ -139,6 +143,14 @@ mod tests {
             tier: "unknown".to_string(),
         };
         assert_eq!(err.to_string(), "tier `unknown` is not in the persisted hierarchy");
+    }
+
+    #[test]
+    fn parent_layer_not_found_display() {
+        let err = Error::ParentLayerNotFound {
+            id: "shared".to_string(),
+        };
+        assert_eq!(err.to_string(), "parent layer not found: shared");
     }
 
     #[test]

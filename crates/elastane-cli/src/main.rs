@@ -1,9 +1,13 @@
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use clap::{Parser, Subcommand};
+use serde::Deserialize;
+use thiserror::Error;
 
-use elastane_core::StarterTemplate;
+use elastane_core::{LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap, TierHierarchy, TierName};
 use elastane_engine::DatabaseManager;
 
 #[derive(Parser)]
@@ -13,7 +17,7 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Subcommand)]
+#[derive(Debug, Subcommand)]
 enum Command {
     /// Initialize a new database with a starter template.
     Init {
@@ -25,6 +29,125 @@ enum Command {
         #[arg(long)]
         db_dir: PathBuf,
     },
+
+    /// Preview or apply a destructive tier-hierarchy migration.
+    MigrateTier {
+        /// Database directory path.
+        #[arg(long)]
+        db_dir: PathBuf,
+
+        /// Migration plan TOML file.
+        #[arg(long)]
+        plan: PathBuf,
+
+        /// Apply the migration after validation.
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Debug, Error)]
+enum CliError {
+    #[error("unknown template `{name}`. Valid templates: {valid}")]
+    UnknownTemplate { name: String, valid: String },
+
+    #[error("failed to read migration plan `{path}`: {reason}")]
+    PlanRead { path: String, reason: String },
+
+    #[error("invalid migration plan `{path}`: {reason}")]
+    PlanParse { path: String, reason: String },
+
+    #[error("migration validation failed: {reason}")]
+    Validation { reason: String },
+
+    #[error("failed to delete migrated layer database `{path}`: {reason}")]
+    FileDelete { path: String, reason: String },
+
+    #[error("database `{path}` has no locked tier hierarchy to migrate")]
+    UninitializedDatabase { path: String },
+
+    #[error(transparent)]
+    Core(#[from] elastane_core::Error),
+
+    #[error(transparent)]
+    Engine(#[from] elastane_engine::Error),
+}
+
+type CliResult<T> = Result<T, CliError>;
+
+#[derive(Debug, Deserialize)]
+struct MigrateTierPlanFile {
+    source_hierarchy: Vec<String>,
+    target_hierarchy: Vec<String>,
+    #[serde(default)]
+    actions: Vec<MigrateTierActionFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrateTierActionFile {
+    layer_id: String,
+    expect_tier: String,
+    action: PlanActionKind,
+    new_tier: Option<String>,
+    new_parent_layer_id: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum PlanActionKind {
+    Move,
+    Delete,
+}
+
+#[derive(Debug)]
+struct MigrateTierPlan {
+    source_hierarchy: TierHierarchy,
+    target_hierarchy: TierHierarchy,
+    actions: Vec<MigrateTierAction>,
+}
+
+#[derive(Debug)]
+struct MigrateTierAction {
+    layer_id: LayerId,
+    expect_tier: TierName,
+    kind: PlanActionKind,
+    new_tier: Option<TierName>,
+    new_parent_layer_id: Option<LayerId>,
+    reason: Option<String>,
+}
+
+#[derive(Debug)]
+struct RegistryState {
+    hierarchy: TierHierarchy,
+    tier_configs: TierConfigMap,
+    layers: Vec<LayerRegistration>,
+}
+
+#[derive(Debug)]
+struct ValidatedMigration {
+    source_hierarchy: TierHierarchy,
+    target_hierarchy: TierHierarchy,
+    target_tier_configs: TierConfigMap,
+    actions: Vec<ValidatedAction>,
+}
+
+#[derive(Debug)]
+struct ValidatedAction {
+    layer_id: LayerId,
+    layer_name: String,
+    expect_tier: TierName,
+    kind: ValidatedActionKind,
+    reason: Option<String>,
+}
+
+#[derive(Debug)]
+enum ValidatedActionKind {
+    Move {
+        new_tier: TierName,
+        new_parent_layer_id: Option<LayerId>,
+    },
+    Delete,
 }
 
 fn main() {
@@ -36,31 +159,27 @@ fn main() {
     }
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+fn run(cli: Cli) -> CliResult<()> {
     match cli.command {
         Command::Init { template, db_dir } => cmd_init(&template, &db_dir),
+        Command::MigrateTier { db_dir, plan, apply } => cmd_migrate_tier(&db_dir, &plan, apply),
     }
 }
 
-fn cmd_init(template_name: &str, db_dir: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_init(template_name: &str, db_dir: &Path) -> CliResult<()> {
     let template = StarterTemplate::from_name(template_name).ok_or_else(|| {
         let valid: Vec<&str> = StarterTemplate::all().iter().map(|t| t.name()).collect();
-        format!(
-            "unknown template '{}'. Valid templates: {}",
-            template_name,
-            valid.join(", ")
-        )
+        CliError::UnknownTemplate {
+            name: template_name.to_string(),
+            valid: valid.join(", "),
+        }
     })?;
 
     let hierarchy = template.tier_hierarchy();
     let tier_configs = template.tier_config_map();
 
-    // Open the database directory with registry support. This validates
-    // against any existing locked hierarchy and creates _registry.db if
-    // needed.
     let manager = DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
 
-    // Persist the hierarchy and tier configs if not already locked.
     if let Some(registry) = manager.registry() {
         if registry.load_hierarchy()?.is_none() {
             registry.store_hierarchy(&hierarchy, &tier_configs)?;
@@ -82,4 +201,561 @@ fn cmd_init(template_name: &str, db_dir: &PathBuf) -> Result<(), Box<dyn std::er
     }
 
     Ok(())
+}
+
+fn cmd_migrate_tier(db_dir: &Path, plan_path: &Path, apply: bool) -> CliResult<()> {
+    let plan = load_plan(plan_path)?;
+    let state = load_registry_state(db_dir)?;
+    let validated = validate_migration(&plan, &state)?;
+
+    print_migration_report(&validated, apply);
+    if !apply {
+        println!("Dry run only. Re-run with --apply to execute this migration.");
+        return Ok(());
+    }
+
+    let mut manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
+    let locked_state = load_registry_state(db_dir)?;
+    let validated = validate_migration(&plan, &locked_state)?;
+    let deleted_files = apply_migration(&mut manager, &validated)?;
+    drop(manager);
+    delete_layer_files(db_dir, &deleted_files)?;
+
+    println!("Migration applied successfully.");
+    Ok(())
+}
+
+fn load_plan(path: &Path) -> CliResult<MigrateTierPlan> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::PlanRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+    let raw: MigrateTierPlanFile = toml::from_str(&text).map_err(|e| CliError::PlanParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let source_hierarchy = parse_tier_hierarchy(&raw.source_hierarchy)?;
+    let target_hierarchy = parse_tier_hierarchy(&raw.target_hierarchy)?;
+    let mut actions = Vec::with_capacity(raw.actions.len());
+
+    for action in raw.actions {
+        let layer_id = LayerId::new(action.layer_id)?;
+        let expect_tier = TierName::new(action.expect_tier)?;
+        let new_tier = action.new_tier.map(TierName::new).transpose()?;
+        let new_parent_layer_id = action.new_parent_layer_id.map(LayerId::new).transpose()?;
+
+        match action.action {
+            PlanActionKind::Move => {
+                if new_tier.is_none() {
+                    return Err(CliError::Validation {
+                        reason: format!("layer `{}` move action is missing `new_tier`", layer_id),
+                    });
+                }
+            }
+            PlanActionKind::Delete => {
+                if new_tier.is_some() || new_parent_layer_id.is_some() {
+                    return Err(CliError::Validation {
+                        reason: format!(
+                            "layer `{}` delete action must not set `new_tier` or `new_parent_layer_id`",
+                            layer_id
+                        ),
+                    });
+                }
+            }
+        }
+
+        actions.push(MigrateTierAction {
+            layer_id,
+            expect_tier,
+            kind: action.action,
+            new_tier,
+            new_parent_layer_id,
+            reason: action.reason,
+        });
+    }
+
+    Ok(MigrateTierPlan {
+        source_hierarchy,
+        target_hierarchy,
+        actions,
+    })
+}
+
+fn parse_tier_hierarchy(names: &[String]) -> CliResult<TierHierarchy> {
+    let tiers = names.iter().cloned().map(TierName::new).collect::<Result<Vec<_>, _>>()?;
+    Ok(TierHierarchy::new(tiers)?)
+}
+
+fn load_registry_state(db_dir: &Path) -> CliResult<RegistryState> {
+    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
+    let (hierarchy, tier_configs) = registry.load_hierarchy()?.ok_or_else(|| CliError::UninitializedDatabase {
+        path: db_dir.display().to_string(),
+    })?;
+    let layers = registry.list_layers()?;
+    Ok(RegistryState {
+        hierarchy,
+        tier_configs,
+        layers,
+    })
+}
+
+fn validate_migration(plan: &MigrateTierPlan, state: &RegistryState) -> CliResult<ValidatedMigration> {
+    if plan.source_hierarchy != state.hierarchy {
+        return Err(CliError::Validation {
+            reason: format!(
+                "plan source hierarchy {:?} does not match locked hierarchy {:?}",
+                tier_names(&plan.source_hierarchy),
+                tier_names(&state.hierarchy)
+            ),
+        });
+    }
+
+    let current_layers = state
+        .layers
+        .iter()
+        .cloned()
+        .map(|layer| (layer.layer_id.as_str().to_string(), layer))
+        .collect::<HashMap<_, _>>();
+
+    let removed_tiers = state
+        .hierarchy
+        .iter()
+        .filter(|tier| !plan.target_hierarchy.contains(tier))
+        .cloned()
+        .collect::<HashSet<_>>();
+
+    let mut action_layer_ids = HashSet::new();
+    for action in &plan.actions {
+        let inserted = action_layer_ids.insert(action.layer_id.as_str().to_string());
+        if !inserted {
+            return Err(CliError::Validation {
+                reason: format!("layer `{}` appears more than once in the migration plan", action.layer_id),
+            });
+        }
+    }
+
+    for layer in state.layers.iter().filter(|layer| removed_tiers.contains(&layer.tier)) {
+        if !action_layer_ids.contains(layer.layer_id.as_str()) {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "layer `{}` is in removed tier `{}` and must be moved or deleted explicitly",
+                    layer.layer_id, layer.tier
+                ),
+            });
+        }
+    }
+
+    let mut final_layers = current_layers.clone();
+    let mut actions = Vec::with_capacity(plan.actions.len());
+
+    for action in &plan.actions {
+        let current = current_layers.get(action.layer_id.as_str()).ok_or_else(|| CliError::Validation {
+            reason: format!("layer `{}` is not registered in the registry", action.layer_id),
+        })?;
+
+        if current.tier != action.expect_tier {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "layer `{}` expected tier `{}` but registry has `{}`",
+                    action.layer_id, action.expect_tier, current.tier
+                ),
+            });
+        }
+
+        match action.kind {
+            PlanActionKind::Move => {
+                let new_tier = action.new_tier.clone().expect("validated during load");
+                if !plan.target_hierarchy.contains(&new_tier) {
+                    return Err(CliError::Validation {
+                        reason: format!(
+                            "layer `{}` move target tier `{}` is not in the target hierarchy",
+                            action.layer_id, new_tier
+                        ),
+                    });
+                }
+
+                let layer = final_layers
+                    .get_mut(action.layer_id.as_str())
+                    .expect("current layer must exist in final map");
+                layer.tier = new_tier.clone();
+                layer.parent_layer_id = action.new_parent_layer_id.clone();
+
+                actions.push(ValidatedAction {
+                    layer_id: action.layer_id.clone(),
+                    layer_name: current.name.clone(),
+                    expect_tier: action.expect_tier.clone(),
+                    kind: ValidatedActionKind::Move {
+                        new_tier,
+                        new_parent_layer_id: action.new_parent_layer_id.clone(),
+                    },
+                    reason: action.reason.clone(),
+                });
+            }
+            PlanActionKind::Delete => {
+                final_layers.remove(action.layer_id.as_str());
+                actions.push(ValidatedAction {
+                    layer_id: action.layer_id.clone(),
+                    layer_name: current.name.clone(),
+                    expect_tier: action.expect_tier.clone(),
+                    kind: ValidatedActionKind::Delete,
+                    reason: action.reason.clone(),
+                });
+            }
+        }
+    }
+
+    validate_final_layers(&final_layers, &plan.target_hierarchy)?;
+
+    let mut target_tier_configs = TierConfigMap::new();
+    for tier in plan.target_hierarchy.iter() {
+        target_tier_configs.insert(tier.clone(), state.tier_configs.get(tier));
+    }
+
+    Ok(ValidatedMigration {
+        source_hierarchy: plan.source_hierarchy.clone(),
+        target_hierarchy: plan.target_hierarchy.clone(),
+        target_tier_configs,
+        actions,
+    })
+}
+
+fn validate_final_layers(layers: &HashMap<String, LayerRegistration>, target_hierarchy: &TierHierarchy) -> CliResult<()> {
+    for layer in layers.values() {
+        let Some(priority) = target_hierarchy.priority_of(&layer.tier) else {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "layer `{}` remains in tier `{}` which is not present in the target hierarchy",
+                    layer.layer_id, layer.tier
+                ),
+            });
+        };
+
+        if priority.value() == 0 {
+            if layer.parent_layer_id.is_some() {
+                return Err(CliError::Validation {
+                    reason: format!(
+                        "root-tier layer `{}` in `{}` must not have a parent",
+                        layer.layer_id, layer.tier
+                    ),
+                });
+            }
+            continue;
+        }
+
+        let parent_id = layer.parent_layer_id.as_ref().ok_or_else(|| CliError::Validation {
+            reason: format!(
+                "layer `{}` in tier `{}` must name a parent in the next more-authoritative tier",
+                layer.layer_id, layer.tier
+            ),
+        })?;
+
+        let parent = layers.get(parent_id.as_str()).ok_or_else(|| CliError::Validation {
+            reason: format!(
+                "layer `{}` references missing parent layer `{}` after migration",
+                layer.layer_id, parent_id
+            ),
+        })?;
+
+        let parent_priority = target_hierarchy.priority_of(&parent.tier).ok_or_else(|| CliError::Validation {
+            reason: format!(
+                "parent layer `{}` remains in tier `{}` which is not present in the target hierarchy",
+                parent.layer_id, parent.tier
+            ),
+        })?;
+
+        if parent_priority.value() != priority.value() - 1 {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "layer `{}` in tier `{}` must point to a parent in the next more-authoritative tier, \
+                     but `{}` is in `{}`",
+                    layer.layer_id, layer.tier, parent.layer_id, parent.tier
+                ),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn apply_migration(manager: &mut DatabaseManager, migration: &ValidatedMigration) -> CliResult<Vec<(LayerId, String)>> {
+    let mut deleted_files = Vec::new();
+
+    for action in &migration.actions {
+        match &action.kind {
+            ValidatedActionKind::Move {
+                new_tier,
+                new_parent_layer_id,
+            } => {
+                manager
+                    .registry()
+                    .expect("manager opened with registry")
+                    .update_layer_registration(&action.layer_id, new_tier, new_parent_layer_id.as_ref())?;
+            }
+            ValidatedActionKind::Delete => {
+                let removed = manager
+                    .registry()
+                    .expect("manager opened with registry")
+                    .delete_layer_registration(&action.layer_id)?;
+                deleted_files.push((action.layer_id.clone(), removed.filename));
+            }
+        }
+    }
+
+    manager
+        .registry()
+        .expect("manager opened with registry")
+        .replace_hierarchy(&migration.target_hierarchy, &migration.target_tier_configs)?;
+    Ok(deleted_files)
+}
+
+fn delete_layer_files(db_dir: &Path, deleted_files: &[(LayerId, String)]) -> CliResult<()> {
+    let canonical_base = db_dir.canonicalize().map_err(|e| CliError::FileDelete {
+        path: db_dir.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    for (_, filename) in deleted_files {
+        let path = canonical_base.join(filename);
+        if !path.starts_with(&canonical_base) {
+            return Err(CliError::FileDelete {
+                path: path.display().to_string(),
+                reason: format!("resolved path escapes base directory `{}`", canonical_base.display()),
+            });
+        }
+
+        if let Err(remove_err) = fs::remove_file(&path) {
+            let tombstone = canonical_base.join(format!("{filename}.deleted"));
+            fs::rename(&path, &tombstone).map_err(|rename_err| CliError::FileDelete {
+                path: path.display().to_string(),
+                reason: format!(
+                    "remove failed: {}; rename to tombstone failed: {}",
+                    remove_err, rename_err
+                ),
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn print_migration_report(migration: &ValidatedMigration, apply: bool) {
+    println!(
+        "{} migration plan:",
+        if apply { "Applying" } else { "Validated" }
+    );
+    println!("  Source hierarchy: {}", tier_names(&migration.source_hierarchy).join(" > "));
+    println!("  Target hierarchy: {}", tier_names(&migration.target_hierarchy).join(" > "));
+
+    if migration.actions.is_empty() {
+        println!("  Actions: none");
+        return;
+    }
+
+    println!("  Actions:");
+    for action in &migration.actions {
+        match &action.kind {
+            ValidatedActionKind::Move {
+                new_tier,
+                new_parent_layer_id,
+            } => {
+                let parent = new_parent_layer_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_string())
+                    .unwrap_or_else(|| "<none>".to_string());
+                println!(
+                    "    move {} ({}) from {} to {} with parent {}",
+                    action.layer_name, action.layer_id, action.expect_tier, new_tier, parent
+                );
+            }
+            ValidatedActionKind::Delete => {
+                println!(
+                    "    delete {} ({}) from {}",
+                    action.layer_name, action.layer_id, action.expect_tier
+                );
+            }
+        }
+        if let Some(reason) = &action.reason {
+            println!("      reason: {}", reason);
+        }
+    }
+}
+
+fn tier_names(hierarchy: &TierHierarchy) -> Vec<String> {
+    hierarchy.iter().map(|tier| tier.as_str().to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn hierarchy(names: &[&str]) -> TierHierarchy {
+        TierHierarchy::new(
+            names
+                .iter()
+                .map(|name| TierName::new(*name).unwrap())
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn layer(layer_id: &str, name: &str, tier: &str, parent: Option<&str>) -> LayerRegistration {
+        LayerRegistration {
+            layer_id: LayerId::new(layer_id).unwrap(),
+            name: name.to_string(),
+            tier: TierName::new(tier).unwrap(),
+            created_at: 1,
+            parent_layer_id: parent.map(|id| LayerId::new(id).unwrap()),
+            filename: format!("{layer_id}.db"),
+            selectors: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn clap_parses_migrate_tier_command() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "migrate-tier",
+            "--db-dir",
+            "/tmp/db",
+            "--plan",
+            "/tmp/plan.toml",
+            "--apply",
+        ]);
+
+        match cli.command {
+            Command::MigrateTier { db_dir, plan, apply } => {
+                assert_eq!(db_dir, PathBuf::from("/tmp/db"));
+                assert_eq!(plan, PathBuf::from("/tmp/plan.toml"));
+                assert!(apply);
+            }
+            other => panic!("expected migrate-tier command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validation_requires_actions_for_layers_in_removed_tiers() {
+        let plan = MigrateTierPlan {
+            source_hierarchy: hierarchy(&["shared", "language", "user"]),
+            target_hierarchy: hierarchy(&["shared", "user"]),
+            actions: vec![],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "language", "user"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![
+                layer("shared", "Shared", "shared", None),
+                layer("rust", "Rust", "language", Some("shared")),
+                layer("alice", "Alice", "user", Some("rust")),
+            ],
+        };
+
+        let err = validate_migration(&plan, &state).unwrap_err();
+        assert!(err.to_string().contains("must be moved or deleted explicitly"));
+    }
+
+    #[test]
+    fn validation_allows_reorder_without_actions() {
+        let plan = MigrateTierPlan {
+            source_hierarchy: hierarchy(&["shared", "language", "user"]),
+            target_hierarchy: hierarchy(&["shared", "user", "language"]),
+            actions: vec![],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "language", "user"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![layer("shared", "Shared", "shared", None)],
+        };
+
+        let validated = validate_migration(&plan, &state).unwrap();
+        assert!(validated.actions.is_empty());
+        assert_eq!(
+            tier_names(&validated.target_hierarchy),
+            vec!["shared".to_string(), "user".to_string(), "language".to_string()]
+        );
+    }
+
+    #[test]
+    fn migrate_tier_apply_updates_registry_and_deletes_layer_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let source = hierarchy(&["shared", "language", "user"]);
+        let mut manager = DatabaseManager::open_with_registry(db_dir, source.clone()).unwrap();
+
+        let shared = LayerId::new("shared").unwrap();
+        let rust = LayerId::new("rust").unwrap();
+        let alice = LayerId::new("alice").unwrap();
+
+        manager
+            .create_layer(
+                &shared,
+                "Shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .create_layer(
+                &rust,
+                "Rust",
+                &TierName::new("language").unwrap(),
+                Some(&shared),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let rust_filename = manager.registry().unwrap().filename_for(&rust).unwrap().unwrap();
+        manager
+            .create_layer(
+                &alice,
+                "Alice",
+                &TierName::new("user").unwrap(),
+                Some(&rust),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        drop(manager);
+
+        let plan_path = db_dir.join("migrate-tier.toml");
+        fs::write(
+            &plan_path,
+            r#"
+source_hierarchy = ["shared", "language", "user"]
+target_hierarchy = ["shared", "user"]
+
+[[actions]]
+layer_id = "rust"
+expect_tier = "language"
+action = "delete"
+reason = "Collapse language tier"
+
+[[actions]]
+layer_id = "alice"
+expect_tier = "user"
+action = "move"
+new_tier = "user"
+new_parent_layer_id = "shared"
+"#,
+        )
+        .unwrap();
+
+        cmd_migrate_tier(db_dir, &plan_path, true).unwrap();
+
+        let state = load_registry_state(db_dir).unwrap();
+        assert_eq!(tier_names(&state.hierarchy), vec!["shared".to_string(), "user".to_string()]);
+        assert_eq!(state.layers.len(), 2);
+        assert!(state.layers.iter().all(|layer| layer.layer_id.as_str() != "rust"));
+        let alice = state
+            .layers
+            .iter()
+            .find(|layer| layer.layer_id.as_str() == "alice")
+            .unwrap();
+        assert_eq!(alice.parent_layer_id.as_ref().map(|id| id.as_str()), Some("shared"));
+
+        let registry = LayerRegistry::open(&db_dir.join("_registry.db")).unwrap();
+        assert!(registry.get_layer(&LayerId::new("rust").unwrap()).unwrap().is_none());
+        assert!(!db_dir.join(rust_filename).exists());
+    }
 }
