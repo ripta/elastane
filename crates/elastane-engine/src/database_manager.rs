@@ -6,7 +6,10 @@ use std::sync::Arc;
 use fs2::FileExt;
 use grafeo::{GrafeoDB, Value};
 
-use elastane_core::{LayerId, LayerRegistry, TierConfigMap, TierHierarchy, TierName};
+use elastane_core::{
+    ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, ResolvedActivation, TierConfigMap,
+    TierHierarchy, TierName, resolve_activation,
+};
 use elastane_layer::SeparateDbLayer;
 
 use crate::LayerStack;
@@ -167,6 +170,53 @@ impl DatabaseManager {
         stack.set_tier_configs(self.tier_configs.clone());
 
         for reg in registry.list_layers()? {
+            let priority = hierarchy.priority_of(&reg.tier).ok_or_else(|| {
+                Error::Core(elastane_core::Error::TierNotInHierarchy {
+                    tier: reg.tier.as_str().to_owned(),
+                })
+            })?;
+
+            let db = self
+                .databases
+                .get(reg.layer_id.as_str())
+                .ok_or_else(|| Error::LayerNotRegistered {
+                    id: reg.layer_id.as_str().to_owned(),
+                })?;
+
+            let layer = SeparateDbLayer::from_db(Arc::clone(db), reg.layer_id, priority);
+            stack.add_layer_with_tier(Box::new(layer), reg.tier.clone());
+        }
+
+        Ok(stack)
+    }
+
+    /// Resolves the active layers for the given activation input.
+    pub fn resolve_active_layers(
+        &self,
+        activation: &ActivationContext,
+        project: &ProjectActivationConfig,
+    ) -> Result<ResolvedActivation> {
+        let hierarchy = self.hierarchy.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let layers = registry.list_layers()?;
+
+        Ok(resolve_activation(hierarchy, &layers, activation, project)?)
+    }
+
+    /// Builds a [`LayerStack`] containing only the layers active for the given
+    /// activation input.
+    pub fn build_active_layer_stack(
+        &self,
+        activation: &ActivationContext,
+        project: &ProjectActivationConfig,
+    ) -> Result<LayerStack> {
+        let hierarchy = self.hierarchy.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let resolved = self.resolve_active_layers(activation, project)?;
+
+        let mut stack = LayerStack::new();
+        stack.set_tier_configs(self.tier_configs.clone());
+
+        for reg in resolved.active_layers {
             let priority = hierarchy.priority_of(&reg.tier).ok_or_else(|| {
                 Error::Core(elastane_core::Error::TierNotInHierarchy {
                     tier: reg.tier.as_str().to_owned(),

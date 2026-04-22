@@ -4,12 +4,16 @@
 //! crates depend on: layer identity, priority, provenance tracking, conflict
 //! resolution policy, and the read-only [`Layer`] trait.
 
+mod activation;
 mod error;
 mod layer;
 mod registry;
 mod templates;
 mod types;
 
+pub use activation::{
+    ActivationContext, PathLanguageContext, ProjectActivationConfig, ResolvedActivation, resolve_activation,
+};
 pub use error::{Error, Result};
 pub use layer::Layer;
 pub use registry::LayerRegistry;

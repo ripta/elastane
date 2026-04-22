@@ -52,6 +52,26 @@ pub enum Error {
     #[error("parent layer not found: {id}")]
     ParentLayerNotFound { id: String },
 
+    /// A layer would duplicate an existing semantic branch identity.
+    #[error(
+        "duplicate layer branch identity: layer `{layer_id}` conflicts with existing layer `{conflicting_layer_id}` at tier `{tier}` with parent `{parent_layer_id}` and selectors {selectors_json}"
+    )]
+    DuplicateLayerBranchIdentity {
+        layer_id: String,
+        conflicting_layer_id: String,
+        tier: String,
+        parent_layer_id: String,
+        selectors_json: String,
+    },
+
+    /// The project activation configuration is invalid.
+    #[error("invalid project activation config: {reason}")]
+    InvalidProjectActivationConfig { reason: String },
+
+    /// Layer activation encountered inconsistent registry topology.
+    #[error("activation topology inconsistency: {reason}")]
+    ActivationTopologyInconsistent { reason: String },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
@@ -151,6 +171,43 @@ mod tests {
             id: "shared".to_string(),
         };
         assert_eq!(err.to_string(), "parent layer not found: shared");
+    }
+
+    #[test]
+    fn duplicate_layer_branch_identity_display() {
+        let err = Error::DuplicateLayerBranchIdentity {
+            layer_id: "layer-123".to_string(),
+            conflicting_layer_id: "layer-987".to_string(),
+            tier: "project".to_string(),
+            parent_layer_id: "typescript".to_string(),
+            selectors_json: r#"{"project":"web-frontend"}"#.to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "duplicate layer branch identity: layer `layer-123` conflicts with existing layer `layer-987` at tier `project` with parent `typescript` and selectors {\"project\":\"web-frontend\"}"
+        );
+    }
+
+    #[test]
+    fn invalid_project_activation_config_display() {
+        let err = Error::InvalidProjectActivationConfig {
+            reason: "path prefix must not be empty".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "invalid project activation config: path prefix must not be empty"
+        );
+    }
+
+    #[test]
+    fn activation_topology_inconsistency_display() {
+        let err = Error::ActivationTopologyInconsistent {
+            reason: "layer `alice` references missing parent `shared`".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "activation topology inconsistency: layer `alice` references missing parent `shared`"
+        );
     }
 
     #[test]

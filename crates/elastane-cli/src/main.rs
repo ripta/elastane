@@ -1,3 +1,5 @@
+mod project_config;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -7,7 +9,9 @@ use clap::{Parser, Subcommand};
 use serde::Deserialize;
 use thiserror::Error;
 
-use elastane_core::{LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap, TierHierarchy, TierName};
+use elastane_core::{
+    LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
+};
 use elastane_engine::DatabaseManager;
 
 #[derive(Parser)]
@@ -56,6 +60,12 @@ enum CliError {
 
     #[error("invalid migration plan `{path}`: {reason}")]
     PlanParse { path: String, reason: String },
+
+    #[error("failed to read project config `{path}`: {reason}")]
+    ConfigRead { path: String, reason: String },
+
+    #[error("invalid project config `{path}`: {reason}")]
+    ConfigParse { path: String, reason: String },
 
     #[error("migration validation failed: {reason}")]
     Validation { reason: String },
@@ -283,15 +293,21 @@ fn load_plan(path: &Path) -> CliResult<MigrateTierPlan> {
 }
 
 fn parse_tier_hierarchy(names: &[String]) -> CliResult<TierHierarchy> {
-    let tiers = names.iter().cloned().map(TierName::new).collect::<Result<Vec<_>, _>>()?;
+    let tiers = names
+        .iter()
+        .cloned()
+        .map(TierName::new)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(TierHierarchy::new(tiers)?)
 }
 
 fn load_registry_state(db_dir: &Path) -> CliResult<RegistryState> {
     let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
-    let (hierarchy, tier_configs) = registry.load_hierarchy()?.ok_or_else(|| CliError::UninitializedDatabase {
-        path: db_dir.display().to_string(),
-    })?;
+    let (hierarchy, tier_configs) = registry
+        .load_hierarchy()?
+        .ok_or_else(|| CliError::UninitializedDatabase {
+            path: db_dir.display().to_string(),
+        })?;
     let layers = registry.list_layers()?;
     Ok(RegistryState {
         hierarchy,
@@ -330,7 +346,10 @@ fn validate_migration(plan: &MigrateTierPlan, state: &RegistryState) -> CliResul
         let inserted = action_layer_ids.insert(action.layer_id.as_str().to_string());
         if !inserted {
             return Err(CliError::Validation {
-                reason: format!("layer `{}` appears more than once in the migration plan", action.layer_id),
+                reason: format!(
+                    "layer `{}` appears more than once in the migration plan",
+                    action.layer_id
+                ),
             });
         }
     }
@@ -350,9 +369,11 @@ fn validate_migration(plan: &MigrateTierPlan, state: &RegistryState) -> CliResul
     let mut actions = Vec::with_capacity(plan.actions.len());
 
     for action in &plan.actions {
-        let current = current_layers.get(action.layer_id.as_str()).ok_or_else(|| CliError::Validation {
-            reason: format!("layer `{}` is not registered in the registry", action.layer_id),
-        })?;
+        let current = current_layers
+            .get(action.layer_id.as_str())
+            .ok_or_else(|| CliError::Validation {
+                reason: format!("layer `{}` is not registered in the registry", action.layer_id),
+            })?;
 
         if current.tier != action.expect_tier {
             return Err(CliError::Validation {
@@ -420,7 +441,10 @@ fn validate_migration(plan: &MigrateTierPlan, state: &RegistryState) -> CliResul
     })
 }
 
-fn validate_final_layers(layers: &HashMap<String, LayerRegistration>, target_hierarchy: &TierHierarchy) -> CliResult<()> {
+fn validate_final_layers(
+    layers: &HashMap<String, LayerRegistration>,
+    target_hierarchy: &TierHierarchy,
+) -> CliResult<()> {
     for layer in layers.values() {
         let Some(priority) = target_hierarchy.priority_of(&layer.tier) else {
             return Err(CliError::Validation {
@@ -457,12 +481,14 @@ fn validate_final_layers(layers: &HashMap<String, LayerRegistration>, target_hie
             ),
         })?;
 
-        let parent_priority = target_hierarchy.priority_of(&parent.tier).ok_or_else(|| CliError::Validation {
-            reason: format!(
-                "parent layer `{}` remains in tier `{}` which is not present in the target hierarchy",
-                parent.layer_id, parent.tier
-            ),
-        })?;
+        let parent_priority = target_hierarchy
+            .priority_of(&parent.tier)
+            .ok_or_else(|| CliError::Validation {
+                reason: format!(
+                    "parent layer `{}` remains in tier `{}` which is not present in the target hierarchy",
+                    parent.layer_id, parent.tier
+                ),
+            })?;
 
         if parent_priority.value() != priority.value() - 1 {
             return Err(CliError::Validation {
@@ -540,12 +566,15 @@ fn delete_layer_files(db_dir: &Path, deleted_files: &[(LayerId, String)]) -> Cli
 }
 
 fn print_migration_report(migration: &ValidatedMigration, apply: bool) {
+    println!("{} migration plan:", if apply { "Applying" } else { "Validated" });
     println!(
-        "{} migration plan:",
-        if apply { "Applying" } else { "Validated" }
+        "  Source hierarchy: {}",
+        tier_names(&migration.source_hierarchy).join(" > ")
     );
-    println!("  Source hierarchy: {}", tier_names(&migration.source_hierarchy).join(" > "));
-    println!("  Target hierarchy: {}", tier_names(&migration.target_hierarchy).join(" > "));
+    println!(
+        "  Target hierarchy: {}",
+        tier_names(&migration.target_hierarchy).join(" > ")
+    );
 
     if migration.actions.is_empty() {
         println!("  Actions: none");
@@ -591,13 +620,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn hierarchy(names: &[&str]) -> TierHierarchy {
-        TierHierarchy::new(
-            names
-                .iter()
-                .map(|name| TierName::new(*name).unwrap())
-                .collect(),
-        )
-        .unwrap()
+        TierHierarchy::new(names.iter().map(|name| TierName::new(*name).unwrap()).collect()).unwrap()
     }
 
     fn layer(layer_id: &str, name: &str, tier: &str, parent: Option<&str>) -> LayerRegistration {
@@ -744,7 +767,10 @@ new_parent_layer_id = "shared"
         cmd_migrate_tier(db_dir, &plan_path, true).unwrap();
 
         let state = load_registry_state(db_dir).unwrap();
-        assert_eq!(tier_names(&state.hierarchy), vec!["shared".to_string(), "user".to_string()]);
+        assert_eq!(
+            tier_names(&state.hierarchy),
+            vec!["shared".to_string(), "user".to_string()]
+        );
         assert_eq!(state.layers.len(), 2);
         assert!(state.layers.iter().all(|layer| layer.layer_id.as_str() != "rust"));
         let alice = state

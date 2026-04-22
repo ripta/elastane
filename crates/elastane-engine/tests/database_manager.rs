@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use elastane_core::{LayerId, LayerRegistry, TierHierarchy, TierName};
+use elastane_core::{
+    ActivationContext, LayerId, LayerRegistry, PathLanguageContext, ProjectActivationConfig, TierHierarchy, TierName,
+};
 use elastane_engine::DatabaseManager;
 
 #[test]
@@ -367,4 +369,168 @@ fn create_layer_without_registry_fails() {
         Ok(_) => panic!("expected error"),
     };
     assert!(msg.contains("registry not loaded"), "should mention registry: {msg}");
+}
+
+#[test]
+fn resolve_active_layers_filters_to_matching_branches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "language", "project", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let shared = LayerId::new("shared").unwrap();
+    mgr.create_layer(
+        &shared,
+        "Shared",
+        &TierName::new("shared").unwrap(),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let mut ts_selectors = BTreeMap::new();
+    ts_selectors.insert("language".to_string(), "typescript".to_string());
+    let ts = LayerId::new("typescript").unwrap();
+    mgr.create_layer(
+        &ts,
+        "TypeScript",
+        &TierName::new("language").unwrap(),
+        Some(&shared),
+        &ts_selectors,
+    )
+    .unwrap();
+
+    let mut go_selectors = BTreeMap::new();
+    go_selectors.insert("language".to_string(), "golang".to_string());
+    let go = LayerId::new("golang").unwrap();
+    mgr.create_layer(
+        &go,
+        "Go",
+        &TierName::new("language").unwrap(),
+        Some(&shared),
+        &go_selectors,
+    )
+    .unwrap();
+
+    let mut frontend_selectors = BTreeMap::new();
+    frontend_selectors.insert("project".to_string(), "web-frontend".to_string());
+    let frontend = LayerId::new("web-frontend").unwrap();
+    mgr.create_layer(
+        &frontend,
+        "Frontend",
+        &TierName::new("project").unwrap(),
+        Some(&ts),
+        &frontend_selectors,
+    )
+    .unwrap();
+
+    let mut backend_selectors = BTreeMap::new();
+    backend_selectors.insert("project".to_string(), "web-backend".to_string());
+    let backend = LayerId::new("web-backend").unwrap();
+    mgr.create_layer(
+        &backend,
+        "Backend",
+        &TierName::new("project").unwrap(),
+        Some(&go),
+        &backend_selectors,
+    )
+    .unwrap();
+
+    let mut bob_selectors = BTreeMap::new();
+    bob_selectors.insert("user".to_string(), "bob".to_string());
+    let bob = LayerId::new("bob").unwrap();
+    mgr.create_layer(
+        &bob,
+        "Bob",
+        &TierName::new("user").unwrap(),
+        Some(&frontend),
+        &bob_selectors,
+    )
+    .unwrap();
+
+    let activation = ActivationContext {
+        selectors: BTreeMap::from([
+            (
+                "project".to_string(),
+                std::collections::BTreeSet::from(["web-frontend".to_string()]),
+            ),
+            (
+                "user".to_string(),
+                std::collections::BTreeSet::from(["bob".to_string()]),
+            ),
+        ]),
+        file_path: Some(std::path::PathBuf::from("frontend/src/App.tsx")),
+    };
+    let project = ProjectActivationConfig {
+        default_languages: None,
+        contexts: vec![PathLanguageContext {
+            path_prefix: "frontend/".to_string(),
+            languages: vec!["typescript".to_string()],
+        }],
+    };
+
+    let resolved = mgr.resolve_active_layers(&activation, &project).unwrap();
+    let ids: Vec<String> = resolved
+        .active_layers
+        .into_iter()
+        .map(|layer| layer.layer_id.to_string())
+        .collect();
+    assert_eq!(ids, vec!["shared", "typescript", "web-frontend", "bob"]);
+}
+
+#[test]
+fn build_active_layer_stack_only_contains_active_layers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "language", "project"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let shared = LayerId::new("shared").unwrap();
+    mgr.create_layer(
+        &shared,
+        "Shared",
+        &TierName::new("shared").unwrap(),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let mut ts_selectors = BTreeMap::new();
+    ts_selectors.insert("language".to_string(), "typescript".to_string());
+    let ts = LayerId::new("typescript").unwrap();
+    mgr.create_layer(
+        &ts,
+        "TypeScript",
+        &TierName::new("language").unwrap(),
+        Some(&shared),
+        &ts_selectors,
+    )
+    .unwrap();
+
+    let mut go_selectors = BTreeMap::new();
+    go_selectors.insert("language".to_string(), "golang".to_string());
+    let go = LayerId::new("golang").unwrap();
+    mgr.create_layer(
+        &go,
+        "Go",
+        &TierName::new("language").unwrap(),
+        Some(&shared),
+        &go_selectors,
+    )
+    .unwrap();
+
+    let activation = ActivationContext {
+        selectors: BTreeMap::new(),
+        file_path: Some(std::path::PathBuf::from("frontend/app.ts")),
+    };
+    let project = ProjectActivationConfig {
+        default_languages: None,
+        contexts: vec![PathLanguageContext {
+            path_prefix: "frontend/".to_string(),
+            languages: vec!["typescript".to_string()],
+        }],
+    };
+
+    let stack = mgr.build_active_layer_stack(&activation, &project).unwrap();
+    assert!(stack.get_layer("shared").is_some());
+    assert!(stack.get_layer("typescript").is_some());
+    assert!(stack.get_layer("golang").is_none());
 }

@@ -196,6 +196,8 @@ impl LayerRegistry {
             }
         }
 
+        self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, selectors)?;
+
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock before Unix epoch")
@@ -347,6 +349,10 @@ impl LayerRegistry {
         tier: &TierName,
         parent_layer_id: Option<&LayerId>,
     ) -> Result<LayerRegistration> {
+        let existing = self.get_layer(layer_id)?.ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.as_str().to_string(),
+        })?;
+
         if let Some((hierarchy, _)) = self.load_hierarchy()? {
             if !hierarchy.contains(tier) {
                 return Err(Error::TierNotInHierarchy {
@@ -362,6 +368,8 @@ impl LayerRegistry {
                 });
             }
         }
+
+        self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, &existing.selectors)?;
 
         let session = self.db.session();
         let mut params = HashMap::new();
@@ -391,6 +399,34 @@ impl LayerRegistry {
         }
 
         registration_from_row(&result.rows()[0])
+    }
+
+    fn ensure_unique_branch_identity(
+        &self,
+        layer_id: &LayerId,
+        tier: &TierName,
+        parent_layer_id: Option<&LayerId>,
+        selectors: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        for existing in self.list_layers_by_tier(tier)? {
+            if existing.layer_id == *layer_id {
+                continue;
+            }
+
+            if existing.parent_layer_id.as_ref() == parent_layer_id && existing.selectors == *selectors {
+                return Err(Error::DuplicateLayerBranchIdentity {
+                    layer_id: layer_id.as_str().to_string(),
+                    conflicting_layer_id: existing.layer_id.as_str().to_string(),
+                    tier: tier.as_str().to_string(),
+                    parent_layer_id: parent_layer_id
+                        .map(|parent| parent.as_str().to_string())
+                        .unwrap_or_else(|| "<root>".to_string()),
+                    selectors_json: selectors_json(selectors),
+                });
+            }
+        }
+
+        Ok(())
     }
 
     /// Deletes a layer registration and returns the removed metadata.
@@ -433,6 +469,10 @@ fn value_as_str(v: &Value) -> Option<&str> {
         Value::String(s) => Some(s.as_ref()),
         _ => None,
     }
+}
+
+fn selectors_json(selectors: &BTreeMap<String, String>) -> String {
+    serde_json::to_string(selectors).expect("BTreeMap<String, String> serialization cannot fail")
 }
 
 /// Reconstructs a [`LayerRegistration`] from a query result row.
@@ -643,9 +683,13 @@ mod tests {
 
         reg.register_layer(&layer_id("shared"), "Shared", &tier("shared"), None, &BTreeMap::new())
             .unwrap();
-        reg.register_layer(&layer_id("alice"), "Alice", &tier("user"), None, &BTreeMap::new())
+        let mut alice_selectors = BTreeMap::new();
+        alice_selectors.insert("user".to_string(), "alice".to_string());
+        reg.register_layer(&layer_id("alice"), "Alice", &tier("user"), None, &alice_selectors)
             .unwrap();
-        reg.register_layer(&layer_id("bob"), "Bob", &tier("user"), None, &BTreeMap::new())
+        let mut bob_selectors = BTreeMap::new();
+        bob_selectors.insert("user".to_string(), "bob".to_string());
+        reg.register_layer(&layer_id("bob"), "Bob", &tier("user"), None, &bob_selectors)
             .unwrap();
 
         let layers = reg.list_layers().unwrap();
@@ -658,9 +702,13 @@ mod tests {
 
         reg.register_layer(&layer_id("shared"), "Shared", &tier("shared"), None, &BTreeMap::new())
             .unwrap();
-        reg.register_layer(&layer_id("alice"), "Alice", &tier("user"), None, &BTreeMap::new())
+        let mut alice_selectors = BTreeMap::new();
+        alice_selectors.insert("user".to_string(), "alice".to_string());
+        reg.register_layer(&layer_id("alice"), "Alice", &tier("user"), None, &alice_selectors)
             .unwrap();
-        reg.register_layer(&layer_id("bob"), "Bob", &tier("user"), None, &BTreeMap::new())
+        let mut bob_selectors = BTreeMap::new();
+        bob_selectors.insert("user".to_string(), "bob".to_string());
+        reg.register_layer(&layer_id("bob"), "Bob", &tier("user"), None, &bob_selectors)
             .unwrap();
 
         let user_layers = reg.list_layers_by_tier(&tier("user")).unwrap();
@@ -716,6 +764,79 @@ mod tests {
             }
             _ => panic!("expected FilenameCollision, got {err:?}"),
         }
+    }
+
+    #[test]
+    fn duplicate_branch_identity_rejected_for_same_parent_tier_and_selectors() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let shared = layer_id("shared");
+        reg.register_layer(&shared, "Shared", &tier("shared"), None, &BTreeMap::new())
+            .unwrap();
+
+        let mut selectors = BTreeMap::new();
+        selectors.insert("project".to_string(), "web-frontend".to_string());
+
+        reg.register_layer(
+            &layer_id("layer-123"),
+            "Web Frontend",
+            &tier("project"),
+            Some(&shared),
+            &selectors,
+        )
+        .unwrap();
+
+        let err = reg
+            .register_layer(
+                &layer_id("layer-987"),
+                "Frontend Copy",
+                &tier("project"),
+                Some(&shared),
+                &selectors,
+            )
+            .unwrap_err();
+
+        assert!(matches!(err, Error::DuplicateLayerBranchIdentity { .. }));
+    }
+
+    #[test]
+    fn duplicate_branch_identity_allowed_under_different_parents() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let shared = layer_id("shared");
+        let ts = layer_id("typescript");
+        let go = layer_id("golang");
+
+        reg.register_layer(&shared, "Shared", &tier("shared"), None, &BTreeMap::new())
+            .unwrap();
+
+        let mut ts_selectors = BTreeMap::new();
+        ts_selectors.insert("language".to_string(), "typescript".to_string());
+        reg.register_layer(&ts, "TypeScript", &tier("language"), Some(&shared), &ts_selectors)
+            .unwrap();
+
+        let mut go_selectors = BTreeMap::new();
+        go_selectors.insert("language".to_string(), "golang".to_string());
+        reg.register_layer(&go, "Go", &tier("language"), Some(&shared), &go_selectors)
+            .unwrap();
+
+        let mut selectors = BTreeMap::new();
+        selectors.insert("project".to_string(), "web-frontend".to_string());
+
+        reg.register_layer(
+            &layer_id("frontend-ts"),
+            "Frontend TS",
+            &tier("project"),
+            Some(&ts),
+            &selectors,
+        )
+        .unwrap();
+        let second = reg.register_layer(
+            &layer_id("frontend-go"),
+            "Frontend Go",
+            &tier("project"),
+            Some(&go),
+            &selectors,
+        );
+        assert!(second.is_ok());
     }
 
     // ── tiers_with_data ────────────────────────────────────────────
@@ -914,12 +1035,12 @@ mod tests {
             .unwrap();
 
         let alice = layer_id("alice");
-        reg.register_layer(&alice, "Alice", &tier("user"), Some(&shared), &BTreeMap::new())
+        let mut alice_selectors = BTreeMap::new();
+        alice_selectors.insert("scope".to_string(), "alice".to_string());
+        reg.register_layer(&alice, "Alice", &tier("user"), Some(&shared), &alice_selectors)
             .unwrap();
 
-        let updated = reg
-            .update_layer_registration(&alice, &tier("shared"), None)
-            .unwrap();
+        let updated = reg.update_layer_registration(&alice, &tier("shared"), None).unwrap();
         assert_eq!(updated.tier, tier("shared"));
         assert!(updated.parent_layer_id.is_none());
     }
@@ -938,6 +1059,36 @@ mod tests {
             .update_layer_registration(&alice, &tier("user"), Some(&layer_id("missing")))
             .unwrap_err();
         assert!(matches!(err, Error::ParentLayerNotFound { .. }));
+    }
+
+    #[test]
+    fn update_layer_registration_rejects_duplicate_branch_identity() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_hierarchy(&hierarchy(&["shared", "project"]), &default_configs())
+            .unwrap();
+
+        let shared = layer_id("shared");
+        reg.register_layer(&shared, "Shared", &tier("shared"), None, &BTreeMap::new())
+            .unwrap();
+
+        let mut selectors = BTreeMap::new();
+        selectors.insert("project".to_string(), "web-frontend".to_string());
+
+        reg.register_layer(
+            &layer_id("frontend"),
+            "Frontend",
+            &tier("project"),
+            Some(&shared),
+            &selectors,
+        )
+        .unwrap();
+        reg.register_layer(&layer_id("docs"), "Docs", &tier("project"), None, &selectors)
+            .unwrap();
+
+        let err = reg
+            .update_layer_registration(&layer_id("docs"), &tier("project"), Some(&shared))
+            .unwrap_err();
+        assert!(matches!(err, Error::DuplicateLayerBranchIdentity { .. }));
     }
 
     #[test]
