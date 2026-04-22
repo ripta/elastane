@@ -6,6 +6,7 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::embedding::{EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
 use crate::{Error, Result};
 
 const DEFAULT_EMBEDDING_BATCH_SIZE: usize = 2048;
@@ -20,6 +21,15 @@ pub struct OpenAiEmbeddingProvider {
     model: String,
     dimensions: usize,
     batch_size: usize,
+}
+
+/// OpenAI extraction provider using JSON-only chat completions.
+#[derive(Clone, Debug)]
+pub struct OpenAiExtractionProvider {
+    client: Client,
+    endpoint: Url,
+    api_key: String,
+    model: String,
 }
 
 impl OpenAiEmbeddingProvider {
@@ -110,6 +120,23 @@ impl OpenAiEmbeddingProvider {
     }
 }
 
+impl OpenAiExtractionProvider {
+    /// Creates a provider using the default OpenAI API base URL.
+    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Result<Self> {
+        Self::builder(api_key, model).build()
+    }
+
+    /// Creates a configurable builder for the provider.
+    pub fn builder(api_key: impl Into<String>, model: impl Into<String>) -> OpenAiExtractionProviderBuilder {
+        OpenAiExtractionProviderBuilder {
+            api_key: api_key.into(),
+            model: model.into(),
+            base_url: "https://api.openai.com".to_owned(),
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        }
+    }
+}
+
 #[async_trait]
 impl EmbeddingProvider for OpenAiEmbeddingProvider {
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
@@ -145,6 +172,76 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
     }
 }
 
+#[async_trait]
+impl ExtractionProvider for OpenAiExtractionProvider {
+    async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult> {
+        if text.trim().is_empty() {
+            return Err(Error::EmptyExtractionInput);
+        }
+
+        let response = self
+            .client
+            .post(self.endpoint.clone())
+            .bearer_auth(&self.api_key)
+            .json(&ChatCompletionRequest {
+                model: &self.model,
+                response_format: JsonResponseFormat {
+                    format_type: "json_object",
+                },
+                messages: vec![
+                    ChatMessage {
+                        role: "system",
+                        content: context.prompt(),
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: format!(
+                            "memory_type: {}\ntext:\n{}",
+                            context.memory_type.as_prompt_label(),
+                            text
+                        ),
+                    },
+                ],
+            })
+            .send()
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let message = response
+                .json::<OpenAiErrorEnvelope>()
+                .await
+                .map(|payload| payload.error.message)
+                .unwrap_or_else(|_| status.canonical_reason().unwrap_or("unknown API error").to_owned());
+            return Err(Error::ExtractionApi {
+                status: status.as_u16(),
+                message,
+            });
+        }
+
+        let payload: ChatCompletionResponse = response.json().await?;
+        let content = payload
+            .choices
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::ExtractionResponse {
+                reason: "response did not contain any choices".to_owned(),
+            })?
+            .message
+            .content;
+
+        if content.trim().is_empty() {
+            return Err(Error::ExtractionResponse {
+                reason: "response content was empty".to_owned(),
+            });
+        }
+
+        serde_json::from_str(&content).map_err(|err| Error::ExtractionResponse {
+            reason: format!("response content was not valid extraction JSON: {err}"),
+        })
+    }
+}
+
 /// Builder for [`OpenAiEmbeddingProvider`].
 #[derive(Clone, Debug)]
 pub struct OpenAiEmbeddingProviderBuilder {
@@ -154,6 +251,15 @@ pub struct OpenAiEmbeddingProviderBuilder {
     base_url: String,
     timeout: Duration,
     batch_size: usize,
+}
+
+/// Builder for [`OpenAiExtractionProvider`].
+#[derive(Clone, Debug)]
+pub struct OpenAiExtractionProviderBuilder {
+    api_key: String,
+    model: String,
+    base_url: String,
+    timeout: Duration,
 }
 
 impl OpenAiEmbeddingProviderBuilder {
@@ -220,6 +326,52 @@ impl OpenAiEmbeddingProviderBuilder {
     }
 }
 
+impl OpenAiExtractionProviderBuilder {
+    /// Overrides the API base URL. Useful for testing or OpenAI-compatible endpoints.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Overrides the HTTP timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Builds the provider.
+    pub fn build(self) -> Result<OpenAiExtractionProvider> {
+        if self.api_key.trim().is_empty() {
+            return Err(Error::InvalidExtractionConfig {
+                reason: "api key must not be empty".to_owned(),
+            });
+        }
+        if self.model.trim().is_empty() {
+            return Err(Error::InvalidExtractionConfig {
+                reason: "model must not be empty".to_owned(),
+            });
+        }
+
+        let mut endpoint = Url::parse(&self.base_url).map_err(|err| Error::InvalidExtractionConfig {
+            reason: format!("invalid base URL: {err}"),
+        })?;
+        endpoint = endpoint
+            .join("v1/chat/completions")
+            .map_err(|err| Error::InvalidExtractionConfig {
+                reason: format!("failed to derive extraction endpoint: {err}"),
+            })?;
+
+        let client = Client::builder().timeout(self.timeout).build()?;
+
+        Ok(OpenAiExtractionProvider {
+            client,
+            endpoint,
+            api_key: self.api_key,
+            model: self.model,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct EmbeddingRequest<'a> {
     model: &'a str,
@@ -249,6 +401,40 @@ struct OpenAiErrorPayload {
     message: String,
 }
 
+#[derive(Debug, Serialize)]
+struct ChatCompletionRequest<'a> {
+    model: &'a str,
+    messages: Vec<ChatMessage>,
+    response_format: JsonResponseFormat<'a>,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatMessage {
+    role: &'static str,
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonResponseFormat<'a> {
+    #[serde(rename = "type")]
+    format_type: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionResponse {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatCompletionMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionMessage {
+    content: String,
+}
+
 #[cfg(test)]
 mod tests {
     use std::ops::ControlFlow;
@@ -258,9 +444,12 @@ mod tests {
     use wiremock::matchers::{body_json_string, header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    use super::OpenAiEmbeddingProvider;
+    use super::{OpenAiEmbeddingProvider, OpenAiExtractionProvider};
     use crate::Error;
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::extraction::{
+        Entity, ExtractionContext, ExtractionProvider, ExtractionResult, Fact, MemoryType, Relation,
+    };
 
     #[tokio::test]
     async fn embeds_single_batch() {
@@ -435,5 +624,140 @@ mod tests {
 
         let error = provider.embed(&["alpha"], None).await.unwrap_err();
         assert!(matches!(error, Error::OpenAiResponse { .. }));
+    }
+
+    #[tokio::test]
+    async fn extracts_structured_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "{\"facts\":[{\"text\":\"Rust is used\"}],\"entities\":[{\"name\":\"Rust\",\"entity_type\":\"language\"}],\"relations\":[{\"source\":\"Rust\",\"target\":\"used\",\"relation_type\":\"describes\"}]}"
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let result = provider
+            .extract("Rust is used", &ExtractionContext::new(MemoryType::Semantic))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            ExtractionResult {
+                facts: vec![Fact {
+                    text: "Rust is used".to_owned()
+                }],
+                entities: vec![Entity {
+                    name: "Rust".to_owned(),
+                    entity_type: "language".to_owned()
+                }],
+                relations: vec![Relation {
+                    source: "Rust".to_owned(),
+                    target: "used".to_owned(),
+                    relation_type: "describes".to_owned()
+                }],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn extraction_reports_api_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "error": { "message": "rate limited" }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let error = provider
+            .extract("Rust is used", &ExtractionContext::new(MemoryType::Semantic))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::ExtractionApi {
+                status: 429,
+                message
+            } if message == "rate limited"
+        ));
+    }
+
+    #[tokio::test]
+    async fn extraction_rejects_malformed_json_payload() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": "{\"facts\":[{\"text\":\"ok\"}],\"entities\":\"bad\",\"relations\":[]}"
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .with_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let error = provider
+            .extract("Rust is used", &ExtractionContext::new(MemoryType::Semantic))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::ExtractionResponse { .. }));
+    }
+
+    #[tokio::test]
+    async fn extraction_rejects_empty_input() {
+        let provider = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .build()
+            .unwrap();
+
+        let error = provider
+            .extract("   ", &ExtractionContext::new(MemoryType::Semantic))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::EmptyExtractionInput));
+    }
+
+    #[test]
+    fn extraction_builder_rejects_invalid_configuration() {
+        let error = OpenAiExtractionProvider::builder("", "gpt-4o-mini")
+            .build()
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidExtractionConfig { .. }));
+
+        let error = OpenAiExtractionProvider::builder("test-key", "").build().unwrap_err();
+        assert!(matches!(error, Error::InvalidExtractionConfig { .. }));
+
+        let error = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .with_base_url("://not-a-url")
+            .build()
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidExtractionConfig { .. }));
     }
 }

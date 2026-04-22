@@ -10,6 +10,10 @@ pub enum Error {
     #[error("embedding input is empty")]
     EmptyInput,
 
+    /// No extraction input text was provided.
+    #[error("extraction input is empty")]
+    EmptyExtractionInput,
+
     /// A progress callback requested early termination.
     #[error("embedding operation cancelled")]
     Cancelled,
@@ -18,13 +22,25 @@ pub enum Error {
     #[error("invalid OpenAI configuration: {reason}")]
     InvalidOpenAiConfig { reason: String },
 
+    /// Failed to construct an extraction backend with invalid settings.
+    #[error("invalid extraction configuration: {reason}")]
+    InvalidExtractionConfig { reason: String },
+
     /// The remote API rejected the request.
     #[error("OpenAI API request failed with status {status}: {message}")]
     OpenAiApi { status: u16, message: String },
 
+    /// The remote extraction API rejected the request.
+    #[error("extraction API request failed with status {status}: {message}")]
+    ExtractionApi { status: u16, message: String },
+
     /// The response payload did not match expectations.
     #[error("unexpected OpenAI response: {reason}")]
     OpenAiResponse { reason: String },
+
+    /// The extraction response payload did not match expectations.
+    #[error("unexpected extraction response: {reason}")]
+    ExtractionResponse { reason: String },
 
     /// The HTTP request failed before a usable response was produced.
     #[error("OpenAI transport error: {0}")]
