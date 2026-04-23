@@ -18,9 +18,9 @@ pub enum Error {
     #[error("embedding operation cancelled")]
     Cancelled,
 
-    /// Failed to construct an OpenAI backend with invalid settings.
-    #[error("invalid OpenAI configuration: {reason}")]
-    InvalidOpenAiConfig { reason: String },
+    /// Failed to construct an embedding backend with invalid settings.
+    #[error("invalid {provider} embedding configuration: {reason}")]
+    InvalidEmbeddingConfig { provider: &'static str, reason: String },
 
     /// Failed to construct an extraction backend with invalid settings.
     #[error("invalid extraction configuration: {reason}")]
@@ -30,17 +30,21 @@ pub enum Error {
     #[error("invalid rate limit configuration: {reason}")]
     InvalidRateLimitConfig { reason: String },
 
-    /// The remote API rejected the request.
-    #[error("OpenAI API request failed with status {status}: {message}")]
-    OpenAiApi { status: u16, message: String },
+    /// The remote embedding API rejected the request.
+    #[error("{provider} embedding API request failed with status {status}: {message}")]
+    EmbeddingApi {
+        provider: &'static str,
+        status: u16,
+        message: String,
+    },
 
     /// The remote extraction API rejected the request.
     #[error("extraction API request failed with status {status}: {message}")]
     ExtractionApi { status: u16, message: String },
 
-    /// The response payload did not match expectations.
-    #[error("unexpected OpenAI response: {reason}")]
-    OpenAiResponse { reason: String },
+    /// The embedding response payload did not match expectations.
+    #[error("unexpected {provider} embedding response: {reason}")]
+    EmbeddingResponse { provider: &'static str, reason: String },
 
     /// The extraction response payload did not match expectations.
     #[error("unexpected extraction response: {reason}")]

@@ -1,0 +1,429 @@
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::{Error, Result};
+
+const PROVIDER: &str = "Bedrock";
+const DEFAULT_EMBEDDING_BATCH_SIZE: usize = 1;
+
+type DynBedrockInvoker = dyn BedrockInvoker + Send + Sync;
+
+#[async_trait]
+trait BedrockInvoker {
+    async fn invoke(&self, model_id: &str, body: Vec<u8>) -> Result<Vec<u8>>;
+}
+
+#[async_trait]
+impl BedrockInvoker for aws_sdk_bedrockruntime::Client {
+    async fn invoke(&self, model_id: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+        let output = self
+            .invoke_model()
+            .model_id(model_id)
+            .content_type("application/json")
+            .accept("application/json")
+            .body(aws_sdk_bedrockruntime::primitives::Blob::new(body))
+            .send()
+            .await
+            .map_err(|err| Error::EmbeddingApi {
+                provider: PROVIDER,
+                // The high-level AWS SDK error hides service-specific status behind
+                // generic types; keep retry behavior conservative for transport/service failures.
+                status: 500,
+                message: err.to_string(),
+            })?;
+
+        Ok(output.body().as_ref().to_vec())
+    }
+}
+
+/// AWS Bedrock embedding provider for Titan-compatible text embedding models.
+#[derive(Clone)]
+pub struct BedrockEmbeddingProvider {
+    invoker: Arc<DynBedrockInvoker>,
+    model: String,
+    dimensions: usize,
+    batch_size: usize,
+}
+
+impl BedrockEmbeddingProvider {
+    /// Creates a provider from caller-supplied AWS SDK configuration.
+    pub fn new(
+        config: &aws_types::SdkConfig,
+        model: impl Into<String>,
+        dimensions: usize,
+    ) -> Result<BedrockEmbeddingProvider> {
+        Self::builder(config, model, dimensions).build()
+    }
+
+    /// Creates a configurable builder from caller-supplied AWS SDK configuration.
+    pub fn builder(
+        config: &aws_types::SdkConfig,
+        model: impl Into<String>,
+        dimensions: usize,
+    ) -> BedrockEmbeddingProviderBuilder {
+        BedrockEmbeddingProviderBuilder {
+            client: aws_sdk_bedrockruntime::Client::new(config),
+            model: model.into(),
+            dimensions,
+            batch_size: DEFAULT_EMBEDDING_BATCH_SIZE,
+        }
+    }
+
+    /// Creates a provider from a preconfigured Bedrock Runtime client.
+    pub fn from_client(
+        client: aws_sdk_bedrockruntime::Client,
+        model: impl Into<String>,
+        dimensions: usize,
+    ) -> Result<BedrockEmbeddingProvider> {
+        BedrockEmbeddingProviderBuilder {
+            client,
+            model: model.into(),
+            dimensions,
+            batch_size: DEFAULT_EMBEDDING_BATCH_SIZE,
+        }
+        .build()
+    }
+
+    #[cfg(test)]
+    fn from_invoker(
+        model: impl Into<String>,
+        dimensions: usize,
+        batch_size: usize,
+        invoker: impl BedrockInvoker + Send + Sync + 'static,
+    ) -> Result<Self> {
+        build_provider(model.into(), dimensions, batch_size, Arc::new(invoker))
+    }
+
+    async fn embed_chunk(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.len() > self.batch_size {
+            return Err(Error::EmbeddingResponse {
+                provider: PROVIDER,
+                reason: format!(
+                    "embed_batch received {} inputs but Bedrock batch size is {}",
+                    texts.len(),
+                    self.batch_size
+                ),
+            });
+        }
+
+        let mut embeddings = Vec::with_capacity(texts.len());
+        for text in texts {
+            let body = serde_json::to_vec(&TitanEmbeddingRequest { input_text: text }).map_err(|err| {
+                Error::EmbeddingResponse {
+                    provider: PROVIDER,
+                    reason: format!("failed to encode request JSON: {err}"),
+                }
+            })?;
+            let response = self.invoker.invoke(&self.model, body).await?;
+            let payload: TitanEmbeddingResponse =
+                serde_json::from_slice(&response).map_err(|err| Error::EmbeddingResponse {
+                    provider: PROVIDER,
+                    reason: format!("response body was not valid embedding JSON: {err}"),
+                })?;
+
+            if payload.embedding.len() != self.dimensions {
+                return Err(Error::EmbeddingResponse {
+                    provider: PROVIDER,
+                    reason: format!(
+                        "response dimensions {} did not match configured dimensions {}",
+                        payload.embedding.len(),
+                        self.dimensions
+                    ),
+                });
+            }
+            embeddings.push(payload.embedding);
+        }
+
+        Ok(embeddings)
+    }
+}
+
+#[async_trait]
+impl EmbeddingProvider for BedrockEmbeddingProvider {
+    async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Err(Error::EmptyInput);
+        }
+
+        let total = texts.len();
+        let mut completed = 0usize;
+        let mut all_embeddings = Vec::with_capacity(total);
+
+        for chunk in texts.chunks(self.batch_size) {
+            let embeddings = self.embed_chunk(chunk).await?;
+            completed += chunk.len();
+            all_embeddings.extend(embeddings);
+
+            if let Some(callback) = progress {
+                if let ControlFlow::Break(()) = callback(EmbedProgress { completed, total }) {
+                    return Err(Error::Cancelled);
+                }
+            }
+        }
+
+        Ok(all_embeddings)
+    }
+
+    fn model_id(&self) -> &str {
+        &self.model
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+}
+
+#[async_trait]
+impl BatchedEmbeddingProvider for BedrockEmbeddingProvider {
+    async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.embed_chunk(texts).await
+    }
+
+    fn max_batch_size(&self) -> usize {
+        self.batch_size
+    }
+}
+
+/// Builder for [`BedrockEmbeddingProvider`].
+#[derive(Clone)]
+pub struct BedrockEmbeddingProviderBuilder {
+    client: aws_sdk_bedrockruntime::Client,
+    model: String,
+    dimensions: usize,
+    batch_size: usize,
+}
+
+impl BedrockEmbeddingProviderBuilder {
+    /// Overrides the internal request chunk size.
+    ///
+    /// Titan-compatible Bedrock embedding calls are single-input requests, so
+    /// callers should normally leave this as `1`.
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size;
+        self
+    }
+
+    /// Builds the provider.
+    pub fn build(self) -> Result<BedrockEmbeddingProvider> {
+        build_provider(self.model, self.dimensions, self.batch_size, Arc::new(self.client))
+    }
+}
+
+fn build_provider(
+    model: String,
+    dimensions: usize,
+    batch_size: usize,
+    invoker: Arc<DynBedrockInvoker>,
+) -> Result<BedrockEmbeddingProvider> {
+    if model.trim().is_empty() {
+        return invalid_config("model must not be empty");
+    }
+    if dimensions == 0 {
+        return invalid_config("dimensions must be greater than zero");
+    }
+    if batch_size == 0 {
+        return invalid_config("batch size must be greater than zero");
+    }
+
+    Ok(BedrockEmbeddingProvider {
+        invoker,
+        model,
+        dimensions,
+        batch_size,
+    })
+}
+
+fn invalid_config<T>(reason: impl Into<String>) -> Result<T> {
+    Err(Error::InvalidEmbeddingConfig {
+        provider: PROVIDER,
+        reason: reason.into(),
+    })
+}
+
+#[derive(Debug, Serialize)]
+struct TitanEmbeddingRequest<'a> {
+    #[serde(rename = "inputText")]
+    input_text: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct TitanEmbeddingResponse {
+    embedding: Vec<f32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ops::ControlFlow;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+
+    use super::{BedrockEmbeddingProvider, BedrockInvoker};
+    use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::{Error, Result};
+
+    #[derive(Default)]
+    struct StubInvoker {
+        calls: Mutex<Vec<(String, String)>>,
+        responses: Mutex<Vec<Result<Vec<u8>>>>,
+    }
+
+    impl StubInvoker {
+        fn with_responses(responses: Vec<Result<serde_json::Value>>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                responses: Mutex::new(
+                    responses
+                        .into_iter()
+                        .map(|response| response.map(|value| serde_json::to_vec(&value).unwrap()))
+                        .collect(),
+                ),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BedrockInvoker for StubInvoker {
+        async fn invoke(&self, model_id: &str, body: Vec<u8>) -> Result<Vec<u8>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((model_id.to_owned(), String::from_utf8(body).unwrap()));
+            self.responses.lock().unwrap().remove(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn embeds_titan_response() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3]
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
+
+        let embeddings = provider.embed(&["alpha"], None).await.unwrap();
+
+        assert_eq!(embeddings, vec![vec![0.1, 0.2, 0.3]]);
+        assert_eq!(provider.model_id(), "amazon.titan-embed-text-v2:0");
+        assert_eq!(provider.dimensions(), 3);
+    }
+
+    #[tokio::test]
+    async fn auto_chunks_and_preserves_order() {
+        let invoker = Arc::new(StubInvoker::with_responses(vec![
+            Ok(serde_json::json!({ "embedding": [1.0, 1.5] })),
+            Ok(serde_json::json!({ "embedding": [2.0, 2.5] })),
+            Ok(serde_json::json!({ "embedding": [3.0, 3.5] })),
+        ]));
+        let provider =
+            BedrockEmbeddingProvider::from_invoker_arc(invoker.clone(), "amazon.titan-embed-text-v2:0", 2, 1)
+                .expect("provider");
+        let progress = Arc::new(Mutex::new(Vec::new()));
+        let callback_progress = progress.clone();
+        let callback = move |update: EmbedProgress| {
+            callback_progress.lock().unwrap().push(update);
+            ControlFlow::Continue(())
+        };
+
+        let embeddings = provider
+            .embed(&["text-1", "text-2", "text-3"], Some(&callback))
+            .await
+            .unwrap();
+
+        assert_eq!(embeddings, vec![vec![1.0, 1.5], vec![2.0, 2.5], vec![3.0, 3.5]]);
+        assert_eq!(
+            *progress.lock().unwrap(),
+            vec![
+                EmbedProgress { completed: 1, total: 3 },
+                EmbedProgress { completed: 2, total: 3 },
+                EmbedProgress { completed: 3, total: 3 }
+            ]
+        );
+        assert_eq!(invoker.calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_after_completed_chunk() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2]
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 2, 1, invoker).expect("provider");
+
+        let callback = |_update: EmbedProgress| ControlFlow::Break(());
+        let error = provider
+            .embed(&["text-1", "text-2"], Some(&callback))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn reports_service_errors() {
+        let invoker = StubInvoker::with_responses(vec![Err(Error::EmbeddingApi {
+            provider: "Bedrock",
+            status: 500,
+            message: "service unavailable".to_owned(),
+        })]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 2, 1, invoker).expect("provider");
+
+        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::EmbeddingApi {
+                provider: "Bedrock",
+                status: 500,
+                message
+            } if message == "service unavailable"
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_payloads() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1]
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 2, 1, invoker).expect("provider");
+
+        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::EmbeddingResponse {
+                provider: "Bedrock",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn builder_rejects_invalid_configuration() {
+        let invoker = StubInvoker::default();
+        let error = BedrockEmbeddingProvider::from_invoker("", 2, 1, invoker).err().unwrap();
+
+        assert!(matches!(
+            error,
+            Error::InvalidEmbeddingConfig {
+                provider: "Bedrock",
+                ..
+            }
+        ));
+    }
+
+    impl BedrockEmbeddingProvider {
+        fn from_invoker_arc(
+            invoker: Arc<StubInvoker>,
+            model: impl Into<String>,
+            dimensions: usize,
+            batch_size: usize,
+        ) -> Result<Self> {
+            super::build_provider(model.into(), dimensions, batch_size, invoker)
+        }
+    }
+}

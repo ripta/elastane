@@ -272,7 +272,7 @@ impl RateLimitState {
 fn is_retryable(error: &Error) -> bool {
     match error {
         Error::Transport(_) => true,
-        Error::OpenAiApi { status, .. } | Error::ExtractionApi { status, .. } => {
+        Error::EmbeddingApi { status, .. } | Error::ExtractionApi { status, .. } => {
             RETRYABLE_STATUS_CODES.contains(status)
         }
         _ => false,
@@ -502,7 +502,8 @@ mod tests {
         let error = wrapper.embed(&["a"], None).await.unwrap_err();
         assert!(matches!(
             error,
-            Error::OpenAiApi {
+            Error::EmbeddingApi {
+                provider: "OpenAI",
                 status: 401,
                 message
             } if message == "invalid API key"

@@ -3,11 +3,14 @@
 //! This provides batch embedding support plus extraction support with
 //! provider-backed implementations.
 
+pub mod bedrock;
 mod embedding;
 mod error;
 mod extraction;
+pub mod mistral;
 pub mod openai;
 mod rate_limit;
+pub mod voyage;
 
 pub use embedding::{
     BatchedEmbeddingProvider, EmbedProgress, EmbedStream, EmbedStreamEvent, EmbeddingProvider,

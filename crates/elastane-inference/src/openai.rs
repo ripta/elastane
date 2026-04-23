@@ -9,6 +9,7 @@ use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvide
 use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
 use crate::{Error, Result};
 
+const PROVIDER: &str = "OpenAI";
 const DEFAULT_EMBEDDING_BATCH_SIZE: usize = 2048;
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
@@ -74,7 +75,8 @@ impl OpenAiEmbeddingProvider {
                 .await
                 .map(|payload| payload.error.message)
                 .unwrap_or_else(|_| status.canonical_reason().unwrap_or("unknown API error").to_owned());
-            return Err(Error::OpenAiApi {
+            return Err(Error::EmbeddingApi {
+                provider: PROVIDER,
                 status: status.as_u16(),
                 message,
             });
@@ -82,7 +84,8 @@ impl OpenAiEmbeddingProvider {
 
         let payload: EmbeddingResponse = response.json().await?;
         if payload.data.len() != texts.len() {
-            return Err(Error::OpenAiResponse {
+            return Err(Error::EmbeddingResponse {
+                provider: PROVIDER,
                 reason: format!(
                     "response contained {} embeddings for {} inputs",
                     payload.data.len(),
@@ -94,12 +97,14 @@ impl OpenAiEmbeddingProvider {
         let mut embeddings = vec![Vec::new(); texts.len()];
         for item in payload.data {
             if item.index >= texts.len() {
-                return Err(Error::OpenAiResponse {
+                return Err(Error::EmbeddingResponse {
+                    provider: PROVIDER,
                     reason: format!("response index {} out of bounds for {} inputs", item.index, texts.len()),
                 });
             }
             if item.embedding.len() != self.dimensions {
-                return Err(Error::OpenAiResponse {
+                return Err(Error::EmbeddingResponse {
+                    provider: PROVIDER,
                     reason: format!(
                         "response dimensions {} did not match configured dimensions {}",
                         item.embedding.len(),
@@ -111,7 +116,8 @@ impl OpenAiEmbeddingProvider {
         }
 
         if embeddings.iter().any(Vec::is_empty) {
-            return Err(Error::OpenAiResponse {
+            return Err(Error::EmbeddingResponse {
+                provider: PROVIDER,
                 reason: "response omitted one or more embeddings".to_owned(),
             });
         }
@@ -295,32 +301,38 @@ impl OpenAiEmbeddingProviderBuilder {
     /// Builds the provider.
     pub fn build(self) -> Result<OpenAiEmbeddingProvider> {
         if self.api_key.trim().is_empty() {
-            return Err(Error::InvalidOpenAiConfig {
+            return Err(Error::InvalidEmbeddingConfig {
+                provider: PROVIDER,
                 reason: "api key must not be empty".to_owned(),
             });
         }
         if self.model.trim().is_empty() {
-            return Err(Error::InvalidOpenAiConfig {
+            return Err(Error::InvalidEmbeddingConfig {
+                provider: PROVIDER,
                 reason: "model must not be empty".to_owned(),
             });
         }
         if self.dimensions == 0 {
-            return Err(Error::InvalidOpenAiConfig {
+            return Err(Error::InvalidEmbeddingConfig {
+                provider: PROVIDER,
                 reason: "dimensions must be greater than zero".to_owned(),
             });
         }
         if self.batch_size == 0 {
-            return Err(Error::InvalidOpenAiConfig {
+            return Err(Error::InvalidEmbeddingConfig {
+                provider: PROVIDER,
                 reason: "batch size must be greater than zero".to_owned(),
             });
         }
 
-        let mut endpoint = Url::parse(&self.base_url).map_err(|err| Error::InvalidOpenAiConfig {
+        let mut endpoint = Url::parse(&self.base_url).map_err(|err| Error::InvalidEmbeddingConfig {
+            provider: PROVIDER,
             reason: format!("invalid base URL: {err}"),
         })?;
         endpoint = endpoint
             .join("v1/embeddings")
-            .map_err(|err| Error::InvalidOpenAiConfig {
+            .map_err(|err| Error::InvalidEmbeddingConfig {
+                provider: PROVIDER,
                 reason: format!("failed to derive embeddings endpoint: {err}"),
             })?;
 
@@ -599,7 +611,8 @@ mod tests {
         let error = provider.embed(&["alpha"], None).await.unwrap_err();
         assert!(matches!(
             error,
-            Error::OpenAiApi {
+            Error::EmbeddingApi {
+                provider: "OpenAI",
                 status: 401,
                 message
             } if message == "invalid API key"
@@ -634,7 +647,7 @@ mod tests {
             .unwrap();
 
         let error = provider.embed(&["alpha"], None).await.unwrap_err();
-        assert!(matches!(error, Error::OpenAiResponse { .. }));
+        assert!(matches!(error, Error::EmbeddingResponse { provider: "OpenAI", .. }));
     }
 
     #[tokio::test]

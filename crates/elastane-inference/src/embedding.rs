@@ -152,7 +152,8 @@ mod tests {
                 });
             }
 
-            Err(Error::OpenAiResponse {
+            Err(Error::EmbeddingResponse {
+                provider: "test",
                 reason: "mock failure".to_owned(),
             })
         }
@@ -193,7 +194,7 @@ mod tests {
         );
         assert!(matches!(
             stream.next().await.unwrap().unwrap_err(),
-            Error::OpenAiResponse { reason } if reason == "mock failure"
+            Error::EmbeddingResponse { provider: "test", reason } if reason == "mock failure"
         ));
     }
 }
