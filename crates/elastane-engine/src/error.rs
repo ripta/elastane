@@ -89,4 +89,8 @@ pub enum Error {
     /// The agreeing layers have no shared ancestor in the context tree.
     #[error("no shared ancestor for agreeing layers on canonical_id={canonical_id}")]
     NoSharedAncestor { canonical_id: String },
+
+    /// LLM synthesis was requested but no ContentSynthesizer was provided.
+    #[error("LLM synthesis strategy requires a ContentSynthesizer but none was provided")]
+    SynthesizerRequired,
 }

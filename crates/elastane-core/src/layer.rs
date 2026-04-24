@@ -138,3 +138,13 @@ pub trait Layer: Send + Sync {
     /// Idempotent — safe to call when the index already exists.
     fn create_text_index(&self, label: &str, property: &str) -> Result<()>;
 }
+
+/// Merges content from multiple agreeing subgraphs into a single materialized
+/// subgraph.
+///
+/// Implementations may call an LLM or apply any other synthesis strategy.
+/// The returned [`Subgraph`] must have the same `canonical_id` as the sources.
+pub trait ContentSynthesizer: Send + Sync {
+    /// Synthesizes a single subgraph from multiple source subgraphs.
+    fn synthesize(&self, sources: &[&Subgraph]) -> Result<Subgraph>;
+}

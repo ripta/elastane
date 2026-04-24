@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use grafeo::{NodeId, QueryResult, Value};
@@ -8,8 +8,9 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ContextTree, ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult,
-    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, TierConfigMap, TierName,
+    ConsensusDecision, ContentSynthesizer, ContextTree, ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity,
+    LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy,
+    SearchHit, SearchRequest, TierConfigMap, TierName,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -27,6 +28,9 @@ pub struct LayerStack {
     tier_configs: TierConfigMap,
     layer_tier_map: HashMap<String, TierName>,
     context_tree: Option<ContextTree>,
+    /// Guards against re-entrant materialization at the same tier.
+    /// Key is `(canonical_id, tier_name)`.
+    materialization_guards: Mutex<HashSet<(String, String)>>,
 }
 
 /// Direction of a cross-layer transfer.
@@ -61,6 +65,7 @@ impl LayerStack {
             tier_configs: TierConfigMap::new(),
             layer_tier_map: HashMap::new(),
             context_tree: None,
+            materialization_guards: Mutex::new(HashSet::new()),
         }
     }
 
@@ -795,6 +800,174 @@ impl LayerStack {
         let tier = tree.tier_of(&trigger_lid)?;
         let config = self.tier_configs.get(tier).to_consensus_config();
         self.promote_by_consensus_in_context(canonical_id, trigger_layer_id, config, actor)
+    }
+
+    /// Materializes an entity by consensus: detects agreement among sibling
+    /// layers, resolves the nearest shared ancestor as the target, and creates
+    /// a new entity with materialization provenance.
+    ///
+    /// Uses the tier's configured [`MaterializationStrategy`] to determine
+    /// content: `CopyWinner` takes the highest-priority agreeing layer's
+    /// version, `LlmSynthesis` calls the provided `synthesizer`.
+    ///
+    /// A per-(canonical_id, tier) re-entrancy guard prevents the same
+    /// materialization from being triggered recursively at the same tier.
+    ///
+    /// Returns `Ok(None)` when quorum is not met or the guard is already held.
+    pub fn materialize_by_consensus(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+        actor: &str,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        let tree = self.require_context_tree()?;
+        let trigger_lid = LayerId::new(trigger_layer_id)?;
+        let tier = tree.tier_of(&trigger_lid)?;
+        let tier_config = self.tier_configs.get(tier);
+        let config = tier_config.to_consensus_config();
+
+        let decision = self.evaluate_consensus_in_context(canonical_id, trigger_layer_id, config)?;
+        if !decision.quorum_met {
+            return Ok(None);
+        }
+
+        // Re-entrancy guard: prevent same-tier re-triggering.
+        let guard_key = (canonical_id.to_owned(), tier.as_str().to_owned());
+        {
+            let mut guards = self.materialization_guards.lock().unwrap();
+            if !guards.insert(guard_key.clone()) {
+                return Ok(None);
+            }
+        }
+
+        let result = self.do_materialize(
+            canonical_id,
+            &decision,
+            tier_config.materialization_strategy,
+            synthesizer,
+            actor,
+        );
+
+        // Always release the guard.
+        {
+            let mut guards = self.materialization_guards.lock().unwrap();
+            guards.remove(&guard_key);
+        }
+
+        result
+    }
+
+    /// Internal helper that performs the actual materialization after consensus
+    /// has been confirmed and the re-entrancy guard acquired.
+    fn do_materialize(
+        &self,
+        canonical_id: &str,
+        decision: &ConsensusDecision,
+        strategy: MaterializationStrategy,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+        actor: &str,
+    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        let target_lid = self.resolve_materialization_target(canonical_id, &decision.agreeing_layers)?;
+
+        // Build the subgraph content based on strategy.
+        let subgraph = match strategy {
+            MaterializationStrategy::CopyWinner => {
+                let source_layer_id = decision
+                    .agreeing_layers
+                    .first()
+                    .expect("quorum_met requires at least one agreeing layer");
+                let source = self
+                    .layers
+                    .get(source_layer_id.as_str())
+                    .ok_or_else(|| Error::LayerNotFound {
+                        id: source_layer_id.as_str().to_owned(),
+                    })?;
+                source.export_subgraph(canonical_id).map_err(|e| match e {
+                    elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                        canonical_id: canonical_id.to_owned(),
+                        layer_id: source_layer_id.as_str().to_owned(),
+                    },
+                    other => Error::Core(other),
+                })?
+            }
+            MaterializationStrategy::LlmSynthesis => {
+                let synth = synthesizer.ok_or(Error::SynthesizerRequired)?;
+                let mut source_subgraphs = Vec::new();
+                for layer_id in &decision.agreeing_layers {
+                    let layer = self
+                        .layers
+                        .get(layer_id.as_str())
+                        .ok_or_else(|| Error::LayerNotFound {
+                            id: layer_id.as_str().to_owned(),
+                        })?;
+                    let sg = layer.export_subgraph(canonical_id).map_err(|e| match e {
+                        elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                            canonical_id: canonical_id.to_owned(),
+                            layer_id: layer_id.as_str().to_owned(),
+                        },
+                        other => Error::Core(other),
+                    })?;
+                    source_subgraphs.push(sg);
+                }
+                let refs: Vec<&_> = source_subgraphs.iter().collect();
+                synth.synthesize(&refs).map_err(Error::Core)?
+            }
+        };
+
+        let target = self
+            .layers
+            .get(target_lid.as_str())
+            .ok_or_else(|| Error::LayerNotFound {
+                id: target_lid.as_str().to_owned(),
+            })?;
+
+        let now_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+
+        let mut provenance = Provenance::new(target_lid.clone(), actor, now_millis);
+        provenance.transferred_at = Some(now_millis);
+        provenance.agreeing_layers = decision.agreeing_layers.clone();
+        provenance.dissenting_layers = decision.dissenting_layers.clone();
+        provenance.materialized_from = decision.agreeing_layers.clone();
+        provenance.materialization_type = Some("consensus".to_owned());
+
+        let import_result = target.import_subgraph(
+            &subgraph,
+            &ImportMetadata {
+                provenance: Some(provenance),
+                sync: None,
+            },
+        )?;
+
+        if let Some(ref timeline) = self.timeline {
+            let before = serde_json::to_value(&subgraph.properties).ok();
+            let after = target
+                .export_subgraph(canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+
+            let action = ChangeAction::Materialize {
+                sources: decision.agreeing_layers.clone(),
+                target: target.id().clone(),
+            };
+
+            if let Err(e) = timeline.record(
+                actor,
+                target.id(),
+                action,
+                EntityKind::Node,
+                canonical_id,
+                before,
+                after,
+            ) {
+                eprintln!("warning: failed to record changelog entry: {e}");
+            }
+        }
+
+        Ok(Some((decision.clone(), import_result)))
     }
 
     /// Fans out a GQL query to all layers and returns results merged according

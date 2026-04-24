@@ -99,6 +99,7 @@ impl LayerRegistry {
                 tier_name.clone(),
                 TierConfig {
                     consensus_threshold: threshold,
+                    ..TierConfig::default()
                 },
             );
             tiers.push(tier_name);
@@ -1032,7 +1033,7 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let h = hierarchy(&["shared", "user"]);
         let mut configs = TierConfigMap::new();
-        configs.insert(tier("user"), TierConfig { consensus_threshold: 3 });
+        configs.insert(tier("user"), TierConfig { consensus_threshold: 3, ..TierConfig::default() });
 
         reg.store_hierarchy(&h, &configs).unwrap();
 
@@ -1048,7 +1049,7 @@ mod tests {
         let h = hierarchy(&["shared", "user"]);
         reg.store_hierarchy(&h, &default_configs()).unwrap();
 
-        reg.update_tier_config(&tier("user"), TierConfig { consensus_threshold: 5 })
+        reg.update_tier_config(&tier("user"), TierConfig { consensus_threshold: 5, ..TierConfig::default() })
             .unwrap();
 
         let (_, configs) = reg.load_hierarchy().unwrap().unwrap();
@@ -1063,7 +1064,7 @@ mod tests {
         reg.store_hierarchy(&h, &default_configs()).unwrap();
 
         let err = reg
-            .update_tier_config(&tier("project"), TierConfig { consensus_threshold: 3 })
+            .update_tier_config(&tier("project"), TierConfig { consensus_threshold: 3, ..TierConfig::default() })
             .unwrap_err();
         assert!(matches!(err, Error::TierNotInHierarchy { .. }));
     }
@@ -1094,7 +1095,7 @@ mod tests {
             .unwrap();
 
         let mut configs = TierConfigMap::new();
-        configs.insert(tier("project"), TierConfig { consensus_threshold: 3 });
+        configs.insert(tier("project"), TierConfig { consensus_threshold: 3, ..TierConfig::default() });
         reg.replace_hierarchy(&hierarchy(&["shared", "project"]), &configs)
             .unwrap();
 

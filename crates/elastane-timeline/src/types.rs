@@ -22,6 +22,8 @@ pub enum ChangeAction {
     Demote { from: LayerId, to: LayerId },
     /// An entity was promoted by automated consensus.
     ConsensusPromote { from: LayerId, to: LayerId },
+    /// An entity was materialized from consensus across multiple source layers.
+    Materialize { sources: Vec<LayerId>, target: LayerId },
 }
 
 impl fmt::Display for ChangeAction {
@@ -33,6 +35,7 @@ impl fmt::Display for ChangeAction {
             Self::Promote { .. } => write!(f, "Promote"),
             Self::Demote { .. } => write!(f, "Demote"),
             Self::ConsensusPromote { .. } => write!(f, "ConsensusPromote"),
+            Self::Materialize { .. } => write!(f, "Materialize"),
         }
     }
 }
@@ -128,6 +131,14 @@ mod tests {
             }
             .to_string(),
             "ConsensusPromote"
+        );
+        assert_eq!(
+            ChangeAction::Materialize {
+                sources: vec![test_layer_id("alice"), test_layer_id("bob")],
+                target: test_layer_id("team-foo"),
+            }
+            .to_string(),
+            "Materialize"
         );
     }
 

@@ -4,8 +4,9 @@ use std::sync::Arc;
 use grafeo::Value;
 
 use elastane_core::{
-    ConflictPolicy, ConsensusConfig, ContextTree, Layer, LayerId, LayerRegistration, LayeredQueryResult, PerLayerFusion,
-    Priority, RankingPolicy, SearchRequest, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
+    ConflictPolicy, ConsensusConfig, ContentSynthesizer, ContextTree, Layer, LayerId, LayerRegistration,
+    LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, RankingPolicy, SearchRequest, Subgraph,
+    TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
 };
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
@@ -4259,6 +4260,7 @@ fn build_tiered_stack(user_threshold: usize) -> LayerStack {
         tier("user"),
         TierConfig {
             consensus_threshold: user_threshold,
+            ..TierConfig::default()
         },
     );
 
@@ -4358,7 +4360,7 @@ fn evaluate_consensus_for_tier_falls_back_to_default() {
 fn promote_by_consensus_for_tier_promotes_with_k2() {
     let mut stack = LayerStack::new();
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 2 });
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
     stack.set_tier_configs(configs);
 
     stack.add_layer_with_tier(Box::new(cdc_layer("shared", 0)), tier("shared"));
@@ -4388,7 +4390,7 @@ fn promote_by_consensus_for_tier_promotes_with_k2() {
 fn promote_by_consensus_for_tier_skips_with_insufficient_agreement() {
     let mut stack = LayerStack::new();
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 3 });
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 3, ..TierConfig::default() });
     stack.set_tier_configs(configs);
 
     stack.add_layer_with_tier(Box::new(cdc_layer("shared", 0)), tier("shared"));
@@ -4483,8 +4485,8 @@ fn build_context_stack() -> LayerStack {
     stack.set_context_tree(tree);
 
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 2 });
-    configs.insert(tier("team"), TierConfig { consensus_threshold: 2 });
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(tier("team"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
     stack.set_tier_configs(configs);
 
     stack
@@ -4822,4 +4824,252 @@ fn promote_in_context_uses_ancestry_target() {
     let global = stack.get_layer("global").unwrap();
     let node = global.node_by_canonical_id("anc-6").unwrap();
     assert!(node.is_some(), "node should exist in global (nearest common ancestor)");
+}
+
+// ── Materialization tests ─────────────────────────────────────
+
+#[test]
+fn materialize_creates_entity_in_target_with_own_identity() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "mat-1", "Concept");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node(bob, "mat-1", "Concept");
+
+    let result = stack
+        .materialize_by_consensus("mat-1", "alice", "test-actor", None)
+        .unwrap();
+
+    assert!(result.is_some(), "materialization should succeed");
+
+    // Materialized entity exists in parent (team-foo).
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let node = team_foo.node_by_canonical_id("mat-1").unwrap();
+    assert!(node.is_some(), "materialized entity should exist in team-foo");
+
+    // Source entities remain untouched.
+    assert!(alice.node_by_canonical_id("mat-1").unwrap().is_some());
+    assert!(bob.node_by_canonical_id("mat-1").unwrap().is_some());
+}
+
+#[test]
+fn materialize_records_materialization_provenance() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "mat-2", "Concept");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node(bob, "mat-2", "Concept");
+
+    stack
+        .materialize_by_consensus("mat-2", "alice", "test-actor", None)
+        .unwrap();
+
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let sg = team_foo.export_subgraph("mat-2").unwrap();
+
+    // Materialization-specific provenance.
+    assert_eq!(
+        sg.properties.get("_provenance_materialization_type"),
+        Some(&Value::String("consensus".into())),
+    );
+    let materialized_from = sg.properties.get("_provenance_materialized_from").unwrap();
+    if let Value::String(s) = materialized_from {
+        let s: &str = s.as_ref();
+        let layers: Vec<&str> = s.split(',').collect();
+        assert!(layers.contains(&"alice"), "materialized_from should include alice");
+        assert!(layers.contains(&"bob"), "materialized_from should include bob");
+    } else {
+        panic!("expected string for _provenance_materialized_from");
+    }
+
+    // Origin layer is the target (team-foo) — this is a new entity.
+    assert_eq!(
+        sg.properties.get("_provenance_origin_layer"),
+        Some(&Value::String("team-foo".into())),
+    );
+}
+
+#[test]
+fn materialize_copy_winner_uses_highest_priority() {
+    let stack = build_context_stack();
+
+    // Both layers agree on the same properties (required for consensus).
+    // alice has priority 10 (higher priority = lower number), bob has 20.
+    // We add a system property (updated_at) that differs — it's excluded
+    // from consensus comparison but lets us verify which layer was used.
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node_with_properties(
+        alice,
+        "mat-3",
+        "Concept",
+        &[
+            ("name", Value::String("shared-fact".into())),
+            ("updated_at", Value::Int64(100)),
+        ],
+    );
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node_with_properties(
+        bob,
+        "mat-3",
+        "Concept",
+        &[
+            ("name", Value::String("shared-fact".into())),
+            ("updated_at", Value::Int64(200)),
+        ],
+    );
+
+    stack
+        .materialize_by_consensus("mat-3", "alice", "test-actor", None)
+        .unwrap();
+
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let sg = team_foo.export_subgraph("mat-3").unwrap();
+
+    // Copy-winner should use alice's version (higher priority = lower number).
+    // alice's updated_at was 100.
+    assert_eq!(sg.properties.get("name"), Some(&Value::String("shared-fact".into())));
+    assert_eq!(sg.properties.get("updated_at"), Some(&Value::Int64(100)));
+}
+
+/// A mock ContentSynthesizer that merges updated_at values from sources.
+struct MockSynthesizer;
+
+impl ContentSynthesizer for MockSynthesizer {
+    fn synthesize(&self, sources: &[&Subgraph]) -> elastane_core::Result<Subgraph> {
+        // Collect all updated_at values and sum them to prove synthesis used all sources.
+        let sum: i64 = sources
+            .iter()
+            .filter_map(|sg| match sg.properties.get("updated_at") {
+                Some(Value::Int64(v)) => Some(*v),
+                _ => None,
+            })
+            .sum();
+
+        let mut props = sources[0].properties.clone();
+        props.insert("synthesized".to_owned(), Value::Int64(sum));
+
+        Ok(Subgraph {
+            canonical_id: sources[0].canonical_id.clone(),
+            label: sources[0].label.clone(),
+            properties: props,
+            edges: vec![],
+        })
+    }
+}
+
+#[test]
+fn materialize_llm_synthesis_calls_synthesizer() {
+    let mut stack = build_context_stack();
+
+    // Configure user tier to use LLM synthesis.
+    let mut configs = TierConfigMap::new();
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 2,
+            materialization_strategy: MaterializationStrategy::LlmSynthesis,
+        },
+    );
+    configs.insert(tier("team"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    stack.set_tier_configs(configs);
+
+    // Both layers agree on name (consensus match), differ on updated_at (system field).
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node_with_properties(
+        alice,
+        "mat-4",
+        "Concept",
+        &[("name", Value::String("shared".into())), ("updated_at", Value::Int64(100))],
+    );
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node_with_properties(
+        bob,
+        "mat-4",
+        "Concept",
+        &[("name", Value::String("shared".into())), ("updated_at", Value::Int64(200))],
+    );
+
+    let synth = MockSynthesizer;
+    let result = stack
+        .materialize_by_consensus("mat-4", "alice", "test-actor", Some(&synth))
+        .unwrap();
+
+    assert!(result.is_some());
+
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let sg = team_foo.export_subgraph("mat-4").unwrap();
+
+    // Synthesizer summed updated_at values: 100 + 200 = 300.
+    assert_eq!(sg.properties.get("synthesized"), Some(&Value::Int64(300)));
+}
+
+#[test]
+fn materialize_rejects_synthesis_without_synthesizer() {
+    let mut stack = build_context_stack();
+
+    let mut configs = TierConfigMap::new();
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 2,
+            materialization_strategy: MaterializationStrategy::LlmSynthesis,
+        },
+    );
+    stack.set_tier_configs(configs);
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "mat-5", "Concept");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node(bob, "mat-5", "Concept");
+
+    let err = stack
+        .materialize_by_consensus("mat-5", "alice", "test-actor", None)
+        .unwrap_err();
+
+    assert!(
+        err.to_string().contains("ContentSynthesizer"),
+        "error should mention missing synthesizer, got: {err}"
+    );
+}
+
+#[test]
+fn materialize_source_entities_unchanged() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node_with_properties(alice, "mat-6", "Concept", &[("name", Value::String("original".into()))]);
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node_with_properties(bob, "mat-6", "Concept", &[("name", Value::String("original".into()))]);
+
+    // Capture source subgraphs before materialization.
+    let alice_before = alice.export_subgraph("mat-6").unwrap();
+    let bob_before = bob.export_subgraph("mat-6").unwrap();
+
+    stack
+        .materialize_by_consensus("mat-6", "alice", "test-actor", None)
+        .unwrap();
+
+    // Source entities are identical after materialization.
+    let alice_after = alice.export_subgraph("mat-6").unwrap();
+    let bob_after = bob.export_subgraph("mat-6").unwrap();
+
+    assert_eq!(alice_before.properties, alice_after.properties);
+    assert_eq!(bob_before.properties, bob_after.properties);
+}
+
+#[test]
+fn materialize_no_quorum_returns_none() {
+    let stack = build_context_stack();
+
+    // Only one layer has the entity — quorum not met.
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "mat-7", "Concept");
+
+    let result = stack
+        .materialize_by_consensus("mat-7", "alice", "test-actor", None)
+        .unwrap();
+
+    assert!(result.is_none(), "should return None when quorum not met");
 }

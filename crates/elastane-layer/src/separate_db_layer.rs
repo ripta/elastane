@@ -453,6 +453,21 @@ impl Layer for SeparateDbLayer {
                     .join(",");
                 props.insert("_provenance_dissenting_layers".to_owned(), Value::String(val.into()));
             }
+            if !provenance.materialized_from.is_empty() {
+                let val = provenance
+                    .materialized_from
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                props.insert("_provenance_materialized_from".to_owned(), Value::String(val.into()));
+            }
+            if let Some(ref mtype) = provenance.materialization_type {
+                props.insert(
+                    "_provenance_materialization_type".to_owned(),
+                    Value::String(mtype.clone().into()),
+                );
+            }
         }
 
         if let Some(sync) = &metadata.sync {

@@ -17,12 +17,13 @@ pub use activation::{
 };
 pub use context::{ContextPath, ContextTree};
 pub use error::{Error, Result};
-pub use layer::Layer;
+pub use layer::{ContentSynthesizer, Layer};
 pub use registry::LayerRegistry;
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
     ConsensusDecision, ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
     PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, Subgraph, SubgraphEdge,
-    SyncCursor, SyncMetadata, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
+    SyncCursor, SyncMetadata, TextQuery, MaterializationStrategy, TierConfig, TierConfigMap, TierHierarchy, TierName,
+    VectorQuery,
 };

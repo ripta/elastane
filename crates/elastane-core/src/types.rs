@@ -207,6 +207,22 @@ impl TierHierarchy {
     }
 }
 
+/// Content strategy for materialized entities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterializationStrategy {
+    /// Use the version from the highest-priority agreeing layer.
+    CopyWinner,
+    /// Call a [`ContentSynthesizer`](crate::ContentSynthesizer) to merge
+    /// agreeing versions into a single synthesized entry.
+    LlmSynthesis,
+}
+
+impl Default for MaterializationStrategy {
+    fn default() -> Self {
+        Self::CopyWinner
+    }
+}
+
 /// Per-tier configuration stored in the layer registry alongside the tier
 /// hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,11 +230,16 @@ pub struct TierConfig {
     /// How many layers of this tier must agree before materialization is
     /// triggered.
     pub consensus_threshold: usize,
+    /// Content strategy used when materializing entities at this tier.
+    pub materialization_strategy: MaterializationStrategy,
 }
 
 impl Default for TierConfig {
     fn default() -> Self {
-        Self { consensus_threshold: 2 }
+        Self {
+            consensus_threshold: 2,
+            materialization_strategy: MaterializationStrategy::default(),
+        }
     }
 }
 
@@ -326,6 +347,10 @@ pub struct Provenance {
     pub agreeing_layers: Vec<LayerId>,
     /// Layers that dissented during consensus-driven promotion.
     pub dissenting_layers: Vec<LayerId>,
+    /// Source layers that contributed to a materialized entity.
+    pub materialized_from: Vec<LayerId>,
+    /// The type of materialization (e.g. `"consensus"`).
+    pub materialization_type: Option<String>,
 }
 
 impl Provenance {
@@ -342,6 +367,8 @@ impl Provenance {
             transferred_at: None,
             agreeing_layers: Vec::new(),
             dissenting_layers: Vec::new(),
+            materialized_from: Vec::new(),
+            materialization_type: None,
         }
     }
 }

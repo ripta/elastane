@@ -928,3 +928,61 @@ fn create_text_index_is_idempotent() {
     l.create_text_index("Article", "body").unwrap();
     l.create_text_index("Article", "body").unwrap();
 }
+
+// ── materialization provenance serialization ────────────────────
+
+#[test]
+fn import_subgraph_serializes_materialization_provenance() {
+    let l = layer("import_mat_prov", 0);
+
+    let sg = Subgraph {
+        canonical_id: "mat-p1".to_string(),
+        label: "Concept".to_string(),
+        properties: {
+            let mut m = HashMap::new();
+            m.insert("title".to_owned(), grafeo::Value::String("Materialized".into()));
+            m
+        },
+        edges: vec![],
+    };
+
+    let mut prov = Provenance::new(LayerId::new("team-foo").unwrap(), "system", 1_000_000);
+    prov.transferred_at = Some(2_000_000);
+    prov.materialized_from = vec![
+        LayerId::new("alice").unwrap(),
+        LayerId::new("bob").unwrap(),
+    ];
+    prov.materialization_type = Some("consensus".to_string());
+    prov.agreeing_layers = vec![
+        LayerId::new("alice").unwrap(),
+        LayerId::new("bob").unwrap(),
+    ];
+
+    l.import_subgraph(
+        &sg,
+        &ImportMetadata {
+            provenance: Some(prov),
+            sync: None,
+        },
+    )
+    .unwrap();
+
+    let exported = l.export_subgraph("mat-p1").unwrap();
+
+    assert_eq!(
+        exported.properties.get("_provenance_materialized_from"),
+        Some(&grafeo::Value::String("alice,bob".into())),
+    );
+    assert_eq!(
+        exported.properties.get("_provenance_materialization_type"),
+        Some(&grafeo::Value::String("consensus".into())),
+    );
+    assert_eq!(
+        exported.properties.get("_provenance_origin_layer"),
+        Some(&grafeo::Value::String("team-foo".into())),
+    );
+    assert_eq!(
+        exported.properties.get("_provenance_agreeing_layers"),
+        Some(&grafeo::Value::String("alice,bob".into())),
+    );
+}
