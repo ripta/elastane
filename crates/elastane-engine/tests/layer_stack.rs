@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use grafeo::Value;
 
 use elastane_core::{
-    ConflictPolicy, ConsensusConfig, Layer, LayerId, LayeredQueryResult, PerLayerFusion, Priority, RankingPolicy,
-    SearchRequest, TextQuery, TierConfig, TierConfigMap, TierName, VectorQuery,
+    ConflictPolicy, ConsensusConfig, ContextTree, Layer, LayerId, LayerRegistration, LayeredQueryResult, PerLayerFusion,
+    Priority, RankingPolicy, SearchRequest, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
 };
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
@@ -4435,4 +4435,285 @@ fn report_conflicts_for_tier_uses_per_tier_threshold() {
     assert_eq!(report.config.quorum_k, 2);
     assert_eq!(report.groups.len(), 1);
     assert_eq!(report.groups[0].layer_count, 2);
+}
+
+// ── Context-scoped consensus tests ────────────────────────────
+
+fn reg(id: &str, tier_name: &str, parent: Option<&str>) -> LayerRegistration {
+    LayerRegistration {
+        layer_id: LayerId::new(id).unwrap(),
+        name: id.to_string(),
+        tier: tier(tier_name),
+        created_at: 1,
+        parent_layer_id: parent.map(|v| LayerId::new(v).unwrap()),
+        filename: format!("{id}.db"),
+        selectors: BTreeMap::new(),
+    }
+}
+
+/// Builds a stack with context tree:
+///
+/// ```text
+/// global (priority=0, tier=global)
+/// ├── team-foo (priority=5, tier=team)
+/// │   ├── alice (priority=10, tier=user)
+/// │   └── bob (priority=20, tier=user)
+/// └── team-bar (priority=5, tier=team)
+///     └── charlie (priority=15, tier=user)
+/// ```
+fn build_context_stack() -> LayerStack {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer("global", 0)));
+    stack.add_layer(Box::new(layer("team-foo", 5)));
+    stack.add_layer(Box::new(layer("team-bar", 5)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
+    stack.add_layer(Box::new(layer("charlie", 15)));
+
+    let hierarchy = TierHierarchy::new(vec![tier("global"), tier("team"), tier("user")]).unwrap();
+    let registrations = vec![
+        reg("global", "global", None),
+        reg("team-foo", "team", Some("global")),
+        reg("team-bar", "team", Some("global")),
+        reg("alice", "user", Some("team-foo")),
+        reg("bob", "user", Some("team-foo")),
+        reg("charlie", "user", Some("team-bar")),
+    ];
+    let tree = ContextTree::build(&registrations, &hierarchy).unwrap();
+    stack.set_context_tree(tree);
+
+    let mut configs = TierConfigMap::new();
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 2 });
+    configs.insert(tier("team"), TierConfig { consensus_threshold: 2 });
+    stack.set_tier_configs(configs);
+
+    stack
+}
+
+#[test]
+fn scan_in_context_returns_only_siblings() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob", "charlie"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node(l, "ctx-1", "Concept");
+    }
+
+    let candidates = stack.scan_consensus_candidates_in_context("ctx-1", "alice").unwrap();
+
+    let layer_ids: Vec<&str> = candidates.iter().map(|c| c.layer.as_str()).collect();
+    assert_eq!(layer_ids, vec!["alice", "bob"]);
+}
+
+#[test]
+fn scan_in_context_cross_context_isolation() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "ctx-2", "Concept");
+    let charlie = stack.get_layer("charlie").unwrap();
+    insert_node(charlie, "ctx-2", "Concept");
+
+    let candidates = stack.scan_consensus_candidates_in_context("ctx-2", "alice").unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].layer.as_str(), "alice");
+}
+
+#[test]
+fn evaluate_consensus_in_context_quorum_met_with_siblings() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node(l, "ctx-3", "Concept");
+    }
+
+    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let decision = stack.evaluate_consensus_in_context("ctx-3", "alice", config).unwrap();
+
+    assert!(decision.quorum_met);
+    assert_eq!(decision.agreeing_layers.len(), 2);
+}
+
+#[test]
+fn evaluate_consensus_in_context_quorum_not_met_without_cross_context() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "ctx-4", "Concept");
+    let charlie = stack.get_layer("charlie").unwrap();
+    insert_node(charlie, "ctx-4", "Concept");
+
+    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let decision = stack.evaluate_consensus_in_context("ctx-4", "alice", config).unwrap();
+
+    assert!(!decision.quorum_met);
+    assert_eq!(decision.total_layers, 1);
+}
+
+#[test]
+fn evaluate_consensus_in_context_for_tier_uses_tier_from_tree() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node(l, "ctx-5", "Concept");
+    }
+
+    let decision = stack.evaluate_consensus_in_context_for_tier("ctx-5", "alice").unwrap();
+
+    assert!(decision.quorum_met);
+    assert_eq!(decision.quorum_k, 2);
+}
+
+#[test]
+fn report_conflicts_in_context_groups_only_siblings() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_named_node(alice, "ctx-6", "Concept", "version-a");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_named_node(bob, "ctx-6", "Concept", "version-b");
+    let charlie = stack.get_layer("charlie").unwrap();
+    insert_named_node(charlie, "ctx-6", "Concept", "version-c");
+
+    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let report = stack.report_conflicts_in_context("ctx-6", "alice", config).unwrap();
+
+    assert!(!report.quorum_met);
+    assert_eq!(report.total_layers, 2);
+    assert_eq!(report.groups.len(), 2);
+
+    let all_layers: Vec<&str> = report
+        .groups
+        .iter()
+        .flat_map(|g| g.layers.iter().map(|l| l.as_str()))
+        .collect();
+    assert!(!all_layers.contains(&"charlie"));
+}
+
+#[test]
+fn promote_in_context_targets_parent() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node(l, "ctx-7", "Concept");
+    }
+
+    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let result = stack
+        .promote_by_consensus_in_context("ctx-7", "alice", config, "test-actor")
+        .unwrap();
+
+    assert!(result.is_some());
+
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let node = team_foo.node_by_canonical_id("ctx-7").unwrap();
+    assert!(node.is_some(), "node should exist in parent layer team-foo");
+
+    let global = stack.get_layer("global").unwrap();
+    let node = global.node_by_canonical_id("ctx-7").unwrap();
+    assert!(node.is_none(), "node should not exist in global");
+}
+
+#[test]
+fn promote_in_context_errors_for_root_layer() {
+    let stack = build_context_stack();
+
+    let global = stack.get_layer("global").unwrap();
+    insert_node(global, "ctx-8", "Concept");
+
+    let config = ConsensusConfig { quorum_k: 1, min_layers: 1 };
+    let err = stack
+        .promote_by_consensus_in_context("ctx-8", "global", config, "test-actor")
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("no parent"), "got: {msg}");
+}
+
+#[test]
+fn context_consensus_errors_without_context_tree() {
+    let stack = build_stack();
+
+    let err = stack
+        .scan_consensus_candidates_in_context("x", "private")
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("context tree not configured"), "got: {msg}");
+}
+
+#[test]
+fn context_consensus_errors_for_unknown_trigger_layer() {
+    let stack = build_context_stack();
+
+    let err = stack
+        .scan_consensus_candidates_in_context("x", "unknown-layer")
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("not found in the context tree") || msg.contains("not in"), "got: {msg}");
+}
+
+#[test]
+fn scan_in_context_trigger_layer_included_in_candidates() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "ctx-10", "Concept");
+
+    let candidates = stack.scan_consensus_candidates_in_context("ctx-10", "alice").unwrap();
+
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].layer.as_str(), "alice");
+}
+
+#[test]
+fn promote_in_context_records_provenance() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node(l, "ctx-11", "Concept");
+    }
+
+    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    stack
+        .promote_by_consensus_in_context("ctx-11", "alice", config, "test-actor")
+        .unwrap();
+
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let subgraph = team_foo.export_subgraph("ctx-11").unwrap();
+
+    assert!(
+        subgraph.properties.contains_key("_provenance_agreeing_layers"),
+        "provenance should record agreeing layers"
+    );
+    assert!(
+        subgraph.properties.contains_key("_provenance_promoted_from"),
+        "provenance should record source layer"
+    );
+}
+
+#[test]
+fn promote_in_context_for_tier_works() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node(l, "ctx-12", "Concept");
+    }
+
+    let result = stack
+        .promote_by_consensus_in_context_for_tier("ctx-12", "alice", "test-actor")
+        .unwrap();
+
+    assert!(result.is_some());
+    let (decision, _) = result.unwrap();
+    assert!(decision.quorum_met);
+    assert_eq!(decision.quorum_k, 2);
+
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let node = team_foo.node_by_canonical_id("ctx-12").unwrap();
+    assert!(node.is_some());
 }

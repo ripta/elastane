@@ -8,8 +8,8 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, PerLayerFusion,
-    Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, TierConfigMap, TierName,
+    ConsensusDecision, ContextTree, ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult,
+    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, TierConfigMap, TierName,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -26,6 +26,7 @@ pub struct LayerStack {
     timeline: Option<Arc<Timeline>>,
     tier_configs: TierConfigMap,
     layer_tier_map: HashMap<String, TierName>,
+    context_tree: Option<ContextTree>,
 }
 
 /// Direction of a cross-layer transfer.
@@ -59,6 +60,7 @@ impl LayerStack {
             timeline: None,
             tier_configs: TierConfigMap::new(),
             layer_tier_map: HashMap::new(),
+            context_tree: None,
         }
     }
 
@@ -80,6 +82,16 @@ impl LayerStack {
     /// Returns a reference to the per-tier configuration map.
     pub fn tier_configs_for_test(&self) -> &TierConfigMap {
         &self.tier_configs
+    }
+
+    /// Sets the context tree for context-scoped consensus detection.
+    pub fn set_context_tree(&mut self, tree: ContextTree) {
+        self.context_tree = Some(tree);
+    }
+
+    /// Returns a reference to the context tree, if configured.
+    pub fn context_tree(&self) -> Option<&ContextTree> {
+        self.context_tree.as_ref()
     }
 
     /// Adds a layer to the stack, keyed by its layer ID.
@@ -497,6 +509,264 @@ impl LayerStack {
     ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
         let config = self.tier_configs.get(tier).to_consensus_config();
         self.promote_by_consensus(canonical_id, shared_layer_id, config, actor)
+    }
+
+    // ── Context-scoped consensus methods ─────────────────────────
+
+    /// Returns a reference to the context tree, or an error if not configured.
+    fn require_context_tree(&self) -> Result<&ContextTree> {
+        self.context_tree.as_ref().ok_or(Error::ContextTreeNotConfigured)
+    }
+
+    /// Scans sibling layers in the context tree for a single `canonical_id`.
+    ///
+    /// Given `trigger_layer_id` (the layer where a write occurred), this
+    /// method finds its siblings in the context tree (layers sharing the
+    /// same parent) and scans only those siblings plus the trigger layer
+    /// itself. The parent layer is excluded.
+    ///
+    /// Returned candidates are ordered by layer priority (lower value first).
+    /// Retired and missing nodes are skipped.
+    pub fn scan_consensus_candidates_in_context(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+    ) -> Result<Vec<ConsensusCandidate>> {
+        let tree = self.require_context_tree()?;
+        let trigger_lid = LayerId::new(trigger_layer_id)?;
+
+        let siblings = tree.siblings(&trigger_lid)?;
+        let mut participants: HashSet<&str> = siblings.iter().map(|id| id.as_str()).collect();
+        participants.insert(trigger_layer_id);
+
+        let mut candidates = Vec::new();
+
+        for layer in self.layers_by_priority() {
+            if !participants.contains(layer.id().as_str()) {
+                continue;
+            }
+
+            let Some(_) = layer.node_by_canonical_id(canonical_id)? else {
+                continue;
+            };
+            let subgraph = layer.export_subgraph(canonical_id)?;
+
+            candidates.push(ConsensusCandidate {
+                layer: layer.id().clone(),
+                priority: layer.priority(),
+                canonical_id: subgraph.canonical_id,
+                label: subgraph.label,
+                properties: subgraph.properties,
+            });
+        }
+
+        Ok(candidates)
+    }
+
+    /// Evaluates quorum consensus for a single `canonical_id` scoped to
+    /// sibling layers of the trigger layer in the context tree.
+    ///
+    /// This method is side-effect free.
+    pub fn evaluate_consensus_in_context(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+        config: ConsensusConfig,
+    ) -> Result<ConsensusDecision> {
+        let candidates = self.scan_consensus_candidates_in_context(canonical_id, trigger_layer_id)?;
+        Ok(build_decision(canonical_id, &candidates, config))
+    }
+
+    /// Evaluates context-scoped consensus using the threshold configured for
+    /// the trigger layer's tier (looked up from the context tree).
+    pub fn evaluate_consensus_in_context_for_tier(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+    ) -> Result<ConsensusDecision> {
+        let tree = self.require_context_tree()?;
+        let trigger_lid = LayerId::new(trigger_layer_id)?;
+        let tier = tree.tier_of(&trigger_lid)?;
+        let config = self.tier_configs.get(tier).to_consensus_config();
+        self.evaluate_consensus_in_context(canonical_id, trigger_layer_id, config)
+    }
+
+    /// Produces a structured conflict report scoped to sibling layers
+    /// in the context tree.
+    pub fn report_conflicts_in_context(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+        config: ConsensusConfig,
+    ) -> Result<ConflictReport> {
+        let candidates = self.scan_consensus_candidates_in_context(canonical_id, trigger_layer_id)?;
+        let total_layers = candidates.len();
+        let decision = build_decision(canonical_id, &candidates, config);
+
+        if candidates.is_empty() {
+            return Ok(ConflictReport {
+                canonical_id: canonical_id.to_owned(),
+                total_layers,
+                config,
+                quorum_met: false,
+                groups: Vec::new(),
+                decision,
+            });
+        }
+
+        let mut groups = group_consensus_candidates(&candidates);
+        sort_consensus_groups(&mut groups);
+
+        let agreement_groups: Vec<AgreementGroup> = groups
+            .into_iter()
+            .enumerate()
+            .map(|(i, group)| AgreementGroup {
+                label: group.label,
+                properties: group.properties,
+                layers: group.candidates.iter().map(|c| c.layer.clone()).collect(),
+                layer_count: group.candidates.len(),
+                is_winner: i == 0,
+            })
+            .collect();
+
+        Ok(ConflictReport {
+            canonical_id: canonical_id.to_owned(),
+            total_layers,
+            config,
+            quorum_met: decision.quorum_met,
+            groups: agreement_groups,
+            decision,
+        })
+    }
+
+    /// Produces a context-scoped conflict report using the threshold
+    /// configured for the trigger layer's tier.
+    pub fn report_conflicts_in_context_for_tier(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+    ) -> Result<ConflictReport> {
+        let tree = self.require_context_tree()?;
+        let trigger_lid = LayerId::new(trigger_layer_id)?;
+        let tier = tree.tier_of(&trigger_lid)?;
+        let config = self.tier_configs.get(tier).to_consensus_config();
+        self.report_conflicts_in_context(canonical_id, trigger_layer_id, config)
+    }
+
+    /// Evaluates context-scoped consensus and, if quorum is met, promotes
+    /// the winning version to the parent layer in the context tree.
+    ///
+    /// The target layer is determined by `context_tree.parent_of(trigger_layer_id)`.
+    /// Returns an error if the trigger layer is a root (no parent).
+    pub fn promote_by_consensus_in_context(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+        config: ConsensusConfig,
+        actor: &str,
+    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        let tree = self.require_context_tree()?;
+        let trigger_lid = LayerId::new(trigger_layer_id)?;
+
+        let parent_lid = tree
+            .parent_of(&trigger_lid)
+            ?
+            .ok_or_else(|| Error::NoParentLayer {
+                id: trigger_layer_id.to_owned(),
+            })?;
+
+        let decision = self.evaluate_consensus_in_context(canonical_id, trigger_layer_id, config)?;
+        if !decision.quorum_met {
+            return Ok(None);
+        }
+
+        let source_layer_id = decision
+            .agreeing_layers
+            .first()
+            .expect("quorum_met requires at least one agreeing layer");
+
+        let source = self
+            .layers
+            .get(source_layer_id.as_str())
+            .ok_or_else(|| Error::LayerNotFound {
+                id: source_layer_id.as_str().to_owned(),
+            })?;
+        let target = self
+            .layers
+            .get(parent_lid.as_str())
+            .ok_or_else(|| Error::LayerNotFound {
+                id: parent_lid.as_str().to_owned(),
+            })?;
+
+        let subgraph = source.export_subgraph(canonical_id).map_err(|e| match e {
+            elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: source_layer_id.as_str().to_owned(),
+            },
+            other => Error::Core(other),
+        })?;
+
+        let now_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+
+        let mut provenance = Provenance::new(source.id().clone(), actor, now_millis);
+        provenance.promoted_from = Some(source.id().clone());
+        provenance.promoted_by = Some(actor.to_owned());
+        provenance.transferred_at = Some(now_millis);
+        provenance.agreeing_layers = decision.agreeing_layers.clone();
+        provenance.dissenting_layers = decision.dissenting_layers.clone();
+
+        let result = target.import_subgraph(
+            &subgraph,
+            &ImportMetadata {
+                provenance: Some(provenance),
+                sync: None,
+            },
+        )?;
+
+        if let Some(ref timeline) = self.timeline {
+            let before = serde_json::to_value(&subgraph.properties).ok();
+            let after = target
+                .export_subgraph(canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+
+            let action = ChangeAction::ConsensusPromote {
+                from: source.id().clone(),
+                to: target.id().clone(),
+            };
+
+            if let Err(e) = timeline.record(
+                actor,
+                target.id(),
+                action,
+                EntityKind::Node,
+                canonical_id,
+                before,
+                after,
+            ) {
+                eprintln!("warning: failed to record changelog entry: {e}");
+            }
+        }
+
+        Ok(Some((decision, result)))
+    }
+
+    /// Promotes by context-scoped consensus using the threshold configured for
+    /// the trigger layer's tier.
+    pub fn promote_by_consensus_in_context_for_tier(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+        actor: &str,
+    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        let tree = self.require_context_tree()?;
+        let trigger_lid = LayerId::new(trigger_layer_id)?;
+        let tier = tree.tier_of(&trigger_lid)?;
+        let config = self.tier_configs.get(tier).to_consensus_config();
+        self.promote_by_consensus_in_context(canonical_id, trigger_layer_id, config, actor)
     }
 
     /// Fans out a GQL query to all layers and returns results merged according

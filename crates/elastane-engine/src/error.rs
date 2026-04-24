@@ -77,4 +77,12 @@ pub enum Error {
     /// A configured remote sync endpoint was invalid.
     #[error("invalid remote sync endpoint `{endpoint}`: {reason}")]
     InvalidRemoteEndpoint { endpoint: String, reason: String },
+
+    /// Context tree is required but not configured on the LayerStack.
+    #[error("context tree not configured on LayerStack")]
+    ContextTreeNotConfigured,
+
+    /// The trigger layer has no parent in the context tree (root layer).
+    #[error("layer `{id}` has no parent in the context tree")]
+    NoParentLayer { id: String },
 }
