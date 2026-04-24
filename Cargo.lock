@@ -945,6 +945,7 @@ dependencies = [
  "grafeo",
  "grafeo-common",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

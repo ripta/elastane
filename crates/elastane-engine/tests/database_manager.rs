@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use elastane_core::{
-    ActivationContext, LayerId, LayerRegistry, PathLanguageContext, ProjectActivationConfig, TierHierarchy, TierName,
+    ActivationContext, LayerId, LayerRegistry, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierHierarchy,
+    TierName,
 };
 use elastane_engine::DatabaseManager;
 
@@ -149,6 +150,36 @@ fn open_with_registry_creates_registry_db() {
     let _mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
 
     assert!(tmp.path().join("_registry.db").exists());
+}
+
+#[test]
+fn sync_cursor_round_trips_through_registry_backed_manager() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let cursor = SyncCursor {
+        source_db_dir: "/tmp/source".to_string(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: "/tmp/target".to_string(),
+        target_layer: LayerId::new("shared").unwrap(),
+        last_entry_id: 42,
+        last_timestamp_ms: 1234,
+        updated_at_ms: 5678,
+    };
+
+    mgr.upsert_sync_cursor(&cursor).unwrap();
+
+    let loaded = mgr
+        .get_sync_cursor(
+            &cursor.source_db_dir,
+            &cursor.source_layer,
+            &cursor.target_db_dir,
+            &cursor.target_layer,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded, cursor);
 }
 
 #[test]

@@ -12,7 +12,7 @@ use thiserror::Error;
 use elastane_core::{
     LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
 };
-use elastane_engine::{DatabaseManager, SyncConflictStrategy, SyncOptions, sync_local_layers};
+use elastane_engine::{DatabaseManager, SyncConflictStrategy, SyncMode, SyncOptions, sync_local_layers};
 
 #[derive(Parser)]
 #[command(name = "elastane", about = "Layered knowledge management")]
@@ -70,6 +70,10 @@ enum Command {
         /// Conflict strategy when the target already has the same canonical_id.
         #[arg(long, value_enum, default_value_t = SyncConflictArg::SourceWins)]
         conflict: SyncConflictArg,
+
+        /// Replay only source timeline entries after the stored sync cursor.
+        #[arg(long)]
+        incremental: bool,
     },
 }
 
@@ -222,12 +226,18 @@ fn run(cli: Cli) -> CliResult<()> {
             target_db_dir,
             target_layer,
             conflict,
+            incremental,
         } => cmd_sync(
             &source_db_dir,
             &source_layer,
             &target_db_dir,
             &target_layer,
             conflict.into(),
+            if incremental {
+                SyncMode::Incremental
+            } else {
+                SyncMode::Full
+            },
         ),
     }
 }
@@ -297,6 +307,7 @@ fn cmd_sync(
     target_db_dir: &Path,
     target_layer: &str,
     conflict: SyncConflictStrategy,
+    mode: SyncMode,
 ) -> CliResult<()> {
     let options = SyncOptions {
         source_db_dir: source_db_dir.to_path_buf(),
@@ -304,23 +315,29 @@ fn cmd_sync(
         target_db_dir: target_db_dir.to_path_buf(),
         target_layer: LayerId::new(target_layer)?,
         conflict,
+        mode,
     };
 
     let report = sync_local_layers(&options)?;
 
     println!(
-        "Synced layer `{}` from {} to layer `{}` in {}",
+        "Synced layer `{}` from {} to layer `{}` in {} ({})",
         source_layer,
         source_db_dir.display(),
         target_layer,
-        target_db_dir.display()
+        target_db_dir.display(),
+        match mode {
+            SyncMode::Full => "full",
+            SyncMode::Incremental => "incremental",
+        }
     );
     println!(
-        "Scanned: {}, imported: {}, skipped: {}, overwritten: {}, edges imported: {}, dropped edges: {}",
+        "Scanned: {}, imported: {}, skipped: {}, overwritten: {}, deleted: {}, edges imported: {}, dropped edges: {}",
         report.scanned,
         report.imported,
         report.skipped,
         report.overwritten,
+        report.deleted,
         report.edges_imported,
         report.dropped_edges.len()
     );
@@ -776,12 +793,14 @@ mod tests {
                 target_db_dir,
                 target_layer,
                 conflict,
+                incremental,
             } => {
                 assert_eq!(source_db_dir, PathBuf::from("/tmp/source"));
                 assert_eq!(source_layer, "language:golang");
                 assert_eq!(target_db_dir, PathBuf::from("/tmp/target"));
                 assert_eq!(target_layer, "user:ripta");
                 assert_eq!(conflict, SyncConflictArg::NewestWins);
+                assert!(!incremental);
             }
             other => panic!("expected sync command, got {other:?}"),
         }
@@ -803,7 +822,34 @@ mod tests {
         ]);
 
         match cli.command {
-            Command::Sync { conflict, .. } => assert_eq!(conflict, SyncConflictArg::SourceWins),
+            Command::Sync {
+                conflict, incremental, ..
+            } => {
+                assert_eq!(conflict, SyncConflictArg::SourceWins);
+                assert!(!incremental);
+            }
+            other => panic!("expected sync command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_incremental_sync_flag() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "sync",
+            "--source-db-dir",
+            "/tmp/source",
+            "--source-layer",
+            "src",
+            "--target-db-dir",
+            "/tmp/target",
+            "--target-layer",
+            "dst",
+            "--incremental",
+        ]);
+
+        match cli.command {
+            Command::Sync { incremental, .. } => assert!(incremental),
             other => panic!("expected sync command, got {other:?}"),
         }
     }

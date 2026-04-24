@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use grafeo::{Config, GrafeoDB, Value};
 
-use crate::{Error, LayerId, LayerRegistration, Result, TierConfig, TierConfigMap, TierHierarchy, TierName};
+use crate::{
+    Error, LayerId, LayerRegistration, Result, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName,
+};
 
 /// Manages the layer registry database (`_registry.db`).
 ///
@@ -442,6 +444,77 @@ impl LayerRegistry {
 
         Ok(existing)
     }
+
+    // ── Sync cursor operations ─────────────────────────────────────
+
+    /// Returns the persisted sync cursor for a source/target pair, if present.
+    pub fn get_sync_cursor(
+        &self,
+        source_db_dir: &str,
+        source_layer: &LayerId,
+        target_db_dir: &str,
+        target_layer: &LayerId,
+    ) -> Result<Option<SyncCursor>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(source_db_dir.into()));
+        params.insert("p1".to_owned(), Value::String(source_layer.as_str().into()));
+        params.insert("p2".to_owned(), Value::String(target_db_dir.into()));
+        params.insert("p3".to_owned(), Value::String(target_layer.as_str().into()));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_SyncCursorEntry \
+                 WHERE n.source_db_dir = $p0 AND n.source_layer = $p1 \
+                   AND n.target_db_dir = $p2 AND n.target_layer = $p3) \
+                 RETURN {SYNC_CURSOR_RETURN_COLUMNS}"
+            ),
+            params,
+        )?;
+
+        if result.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(sync_cursor_from_row(&result.rows()[0])?))
+    }
+
+    /// Inserts or replaces the sync cursor for a source/target pair.
+    pub fn upsert_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
+        let session = self.db.session();
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(cursor.source_db_dir.clone().into()));
+        delete_params.insert("p1".to_owned(), Value::String(cursor.source_layer.as_str().into()));
+        delete_params.insert("p2".to_owned(), Value::String(cursor.target_db_dir.clone().into()));
+        delete_params.insert("p3".to_owned(), Value::String(cursor.target_layer.as_str().into()));
+        session.execute_with_params(
+            "MATCH (n:_SyncCursorEntry \
+             WHERE n.source_db_dir = $p0 AND n.source_layer = $p1 \
+               AND n.target_db_dir = $p2 AND n.target_layer = $p3) \
+             DELETE n",
+            delete_params,
+        )?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(cursor.source_db_dir.clone().into()));
+        params.insert("p1".to_owned(), Value::String(cursor.source_layer.as_str().into()));
+        params.insert("p2".to_owned(), Value::String(cursor.target_db_dir.clone().into()));
+        params.insert("p3".to_owned(), Value::String(cursor.target_layer.as_str().into()));
+        params.insert("p4".to_owned(), Value::Int64(cursor.last_entry_id as i64));
+        params.insert("p5".to_owned(), Value::Int64(cursor.last_timestamp_ms));
+        params.insert("p6".to_owned(), Value::Int64(cursor.updated_at_ms));
+
+        session.execute_with_params(
+            "INSERT (:_SyncCursorEntry {\
+                source_db_dir: $p0, source_layer: $p1, \
+                target_db_dir: $p2, target_layer: $p3, \
+                last_entry_id: $p4, last_timestamp_ms: $p5, updated_at_ms: $p6\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -449,6 +522,9 @@ impl LayerRegistry {
 /// Columns returned by layer queries, in fixed order.
 const LAYER_RETURN_COLUMNS: &str =
     "n.layer_id, n.name, n.tier, n.created_at, n.parent_layer_id, n.filename, n.selectors_json";
+
+/// Columns returned by sync cursor queries, in fixed order.
+const SYNC_CURSOR_RETURN_COLUMNS: &str = "n.source_db_dir, n.source_layer, n.target_db_dir, n.target_layer, n.last_entry_id, n.last_timestamp_ms, n.updated_at_ms";
 
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
@@ -504,6 +580,36 @@ fn registration_from_row(row: &[Value]) -> Result<LayerRegistration> {
         parent_layer_id,
         filename,
         selectors,
+    })
+}
+
+/// Reconstructs a [`SyncCursor`] from a query result row.
+fn sync_cursor_from_row(row: &[Value]) -> Result<SyncCursor> {
+    let source_db_dir = value_as_str(&row[0]).unwrap_or_default().to_string();
+    let source_layer = LayerId::new(value_as_str(&row[1]).unwrap_or_default())?;
+    let target_db_dir = value_as_str(&row[2]).unwrap_or_default().to_string();
+    let target_layer = LayerId::new(value_as_str(&row[3]).unwrap_or_default())?;
+    let last_entry_id = match &row[4] {
+        Value::Int64(n) if *n >= 0 => *n as u64,
+        _ => 0,
+    };
+    let last_timestamp_ms = match &row[5] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let updated_at_ms = match &row[6] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+
+    Ok(SyncCursor {
+        source_db_dir,
+        source_layer,
+        target_db_dir,
+        target_layer,
+        last_entry_id,
+        last_timestamp_ms,
+        updated_at_ms,
     })
 }
 

@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, TierHierarchy, TierName};
-use elastane_engine::{DatabaseManager, Error, SyncConflictStrategy, SyncOptions, sync_local_layers};
+use elastane_engine::{
+    DatabaseManager, Error, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, sync_local_layers,
+};
+use elastane_timeline::Timeline;
 
 fn hierarchy() -> TierHierarchy {
     TierHierarchy::new(
@@ -19,13 +23,7 @@ fn init_db(dir: &std::path::Path, layer_id: &str) {
     let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
     let id = LayerId::new(layer_id).unwrap();
     manager
-        .create_layer(
-            &id,
-            layer_id,
-            &TierName::new("user").unwrap(),
-            None,
-            &BTreeMap::new(),
-        )
+        .create_layer(&id, layer_id, &TierName::new("user").unwrap(), None, &BTreeMap::new())
         .unwrap();
 }
 
@@ -39,6 +37,17 @@ where
     f(layer);
 }
 
+fn with_timeline_stack<F>(dir: &std::path::Path, f: F)
+where
+    F: FnOnce(&LayerStack),
+{
+    let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+    let timeline = Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
+    let mut stack = manager.build_layer_stack().unwrap();
+    stack.set_timeline(timeline);
+    f(&stack);
+}
+
 fn insert_node(layer: &dyn Layer, canonical_id: &str, name: &str, updated_at: Option<i64>) {
     let mut props = HashMap::new();
     props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
@@ -47,6 +56,32 @@ fn insert_node(layer: &dyn Layer, canonical_id: &str, name: &str, updated_at: Op
         props.insert("updated_at".to_owned(), Value::Int64(updated_at));
     }
     layer.insert_node("Concept", props).unwrap();
+}
+
+fn stack_insert_node(dir: &std::path::Path, layer_id: &str, canonical_id: &str, name: &str, updated_at: Option<i64>) {
+    with_timeline_stack(dir, |stack| {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("name".to_owned(), Value::String(name.into()));
+        if let Some(updated_at) = updated_at {
+            props.insert("updated_at".to_owned(), Value::Int64(updated_at));
+        }
+        stack.insert_node(layer_id, "Concept", props, "alice").unwrap();
+    });
+}
+
+fn stack_remove_node(dir: &std::path::Path, layer_id: &str, canonical_id: &str) {
+    with_timeline_stack(dir, |stack| {
+        assert!(stack.remove_node(layer_id, canonical_id, "alice").unwrap());
+    });
+}
+
+fn stack_insert_edge(dir: &std::path::Path, layer_id: &str, from: &str, to: &str, edge_type: &str) {
+    with_timeline_stack(dir, |stack| {
+        stack
+            .insert_edge(layer_id, from, to, edge_type, HashMap::new(), "alice")
+            .unwrap();
+    });
 }
 
 #[test]
@@ -67,6 +102,7 @@ fn sync_imports_all_source_only_nodes() {
         target_db_dir: target.path().to_path_buf(),
         target_layer: LayerId::new("shared").unwrap(),
         conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
     })
     .unwrap();
 
@@ -93,6 +129,7 @@ fn sync_errors_for_missing_layer() {
         target_db_dir: target.path().to_path_buf(),
         target_layer: LayerId::new("shared").unwrap(),
         conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
     })
     .unwrap_err();
 
@@ -106,8 +143,12 @@ fn source_wins_overwrites_target_version() {
     init_db(source.path(), "alice");
     init_db(target.path(), "shared");
 
-    with_layer(source.path(), "alice", |layer| insert_node(layer, "n-1", "source", Some(200)));
-    with_layer(target.path(), "shared", |layer| insert_node(layer, "n-1", "target", Some(100)));
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "n-1", "source", Some(200))
+    });
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "n-1", "target", Some(100))
+    });
 
     let report = sync_local_layers(&SyncOptions {
         source_db_dir: source.path().to_path_buf(),
@@ -115,6 +156,7 @@ fn source_wins_overwrites_target_version() {
         target_db_dir: target.path().to_path_buf(),
         target_layer: LayerId::new("shared").unwrap(),
         conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
     })
     .unwrap();
 
@@ -134,8 +176,12 @@ fn target_wins_preserves_target_version() {
     init_db(source.path(), "alice");
     init_db(target.path(), "shared");
 
-    with_layer(source.path(), "alice", |layer| insert_node(layer, "n-1", "source", Some(200)));
-    with_layer(target.path(), "shared", |layer| insert_node(layer, "n-1", "target", Some(100)));
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "n-1", "source", Some(200))
+    });
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "n-1", "target", Some(100))
+    });
 
     let report = sync_local_layers(&SyncOptions {
         source_db_dir: source.path().to_path_buf(),
@@ -143,6 +189,7 @@ fn target_wins_preserves_target_version() {
         target_db_dir: target.path().to_path_buf(),
         target_layer: LayerId::new("shared").unwrap(),
         conflict: SyncConflictStrategy::TargetWins,
+        mode: SyncMode::Full,
     })
     .unwrap();
 
@@ -162,10 +209,18 @@ fn newest_wins_uses_updated_at_and_ties_keep_target() {
     init_db(source.path(), "alice");
     init_db(target.path(), "shared");
 
-    with_layer(source.path(), "alice", |layer| insert_node(layer, "newer", "source-newer", Some(300)));
-    with_layer(target.path(), "shared", |layer| insert_node(layer, "newer", "target-older", Some(100)));
-    with_layer(source.path(), "alice", |layer| insert_node(layer, "tie", "source-tie", Some(100)));
-    with_layer(target.path(), "shared", |layer| insert_node(layer, "tie", "target-tie", Some(100)));
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "newer", "source-newer", Some(300))
+    });
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "newer", "target-older", Some(100))
+    });
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "tie", "source-tie", Some(100))
+    });
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "tie", "target-tie", Some(100))
+    });
 
     let report = sync_local_layers(&SyncOptions {
         source_db_dir: source.path().to_path_buf(),
@@ -173,6 +228,7 @@ fn newest_wins_uses_updated_at_and_ties_keep_target() {
         target_db_dir: target.path().to_path_buf(),
         target_layer: LayerId::new("shared").unwrap(),
         conflict: SyncConflictStrategy::NewestWins,
+        mode: SyncMode::Full,
     })
     .unwrap();
 
@@ -182,7 +238,10 @@ fn newest_wins_uses_updated_at_and_ties_keep_target() {
 
     with_layer(target.path(), "shared", |layer| {
         let newer = layer.export_subgraph("newer").unwrap();
-        assert_eq!(newer.properties.get("name"), Some(&Value::String("source-newer".into())));
+        assert_eq!(
+            newer.properties.get("name"),
+            Some(&Value::String("source-newer".into()))
+        );
 
         let tie = layer.export_subgraph("tie").unwrap();
         assert_eq!(tie.properties.get("name"), Some(&Value::String("target-tie".into())));
@@ -208,6 +267,7 @@ fn sync_imports_edges_after_all_nodes_exist() {
         target_db_dir: target.path().to_path_buf(),
         target_layer: LayerId::new("shared").unwrap(),
         conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
     })
     .unwrap();
 
@@ -239,6 +299,7 @@ fn sync_skips_retired_source_nodes() {
         target_db_dir: target.path().to_path_buf(),
         target_layer: LayerId::new("shared").unwrap(),
         conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
     })
     .unwrap();
 
@@ -261,6 +322,7 @@ fn sync_errors_for_uninitialized_database() {
         target_db_dir: target.path().to_path_buf(),
         target_layer: LayerId::new("shared").unwrap(),
         conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
     })
     .unwrap_err();
 
@@ -278,8 +340,284 @@ fn sync_errors_for_same_database_directory() {
         target_db_dir: db.path().to_path_buf(),
         target_layer: LayerId::new("alice").unwrap(),
         conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
     })
     .unwrap_err();
 
     assert!(matches!(err, Error::InvalidSyncEndpoints { .. }));
+}
+
+#[test]
+fn incremental_sync_without_cursor_falls_back_to_full_and_persists_cursor() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+
+    stack_insert_node(source.path(), "alice", "go-1", "golang", Some(100));
+    stack_insert_node(source.path(), "alice", "rs-1", "rust", Some(200));
+
+    let report = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    assert_eq!(report.imported, 2);
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.node_by_canonical_id("go-1").unwrap().is_some());
+        assert!(layer.node_by_canonical_id("rs-1").unwrap().is_some());
+    });
+
+    let manager = DatabaseManager::open_with_registry(target.path(), hierarchy()).unwrap();
+    let cursor = manager
+        .get_sync_cursor(
+            &source.path().canonicalize().unwrap().display().to_string(),
+            &LayerId::new("alice").unwrap(),
+            &target.path().canonicalize().unwrap().display().to_string(),
+            &LayerId::new("shared").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(cursor.last_entry_id, 2);
+}
+
+#[test]
+fn incremental_sync_only_replays_changes_after_cursor() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+
+    stack_insert_node(source.path(), "alice", "go-1", "golang", Some(100));
+    sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    stack_insert_node(source.path(), "alice", "rs-1", "rust", Some(200));
+
+    let report = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.imported, 1);
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.node_by_canonical_id("go-1").unwrap().is_some());
+        assert!(layer.node_by_canonical_id("rs-1").unwrap().is_some());
+    });
+}
+
+#[test]
+fn incremental_sync_source_wins_propagates_deletes() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+
+    stack_insert_node(source.path(), "alice", "gone", "to-retire", Some(100));
+    sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    stack_remove_node(source.path(), "alice", "gone");
+
+    let report = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    assert_eq!(report.deleted, 1);
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.node_by_canonical_id("gone").unwrap().is_none());
+    });
+}
+
+#[test]
+fn incremental_sync_target_wins_preserves_deleted_target() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+
+    stack_insert_node(source.path(), "alice", "keep", "source", Some(100));
+    sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    stack_remove_node(source.path(), "alice", "keep");
+
+    let report = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::TargetWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    assert_eq!(report.deleted, 0);
+    assert_eq!(report.skipped, 1);
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.node_by_canonical_id("keep").unwrap().is_some());
+    });
+}
+
+#[test]
+fn incremental_sync_newest_wins_compares_delete_timestamp_to_target_version() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+
+    stack_insert_node(source.path(), "alice", "newest", "source", Some(100));
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "newest", "target", Some(i64::MAX))
+    });
+
+    sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::TargetWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    stack_remove_node(source.path(), "alice", "newest");
+
+    let report = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::NewestWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    assert_eq!(report.deleted, 0);
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.node_by_canonical_id("newest").unwrap().is_some());
+    });
+}
+
+#[test]
+fn incremental_sync_replays_edge_changes_by_reimporting_source_node() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+
+    stack_insert_node(source.path(), "alice", "a", "alpha", Some(100));
+    stack_insert_node(source.path(), "alice", "b", "beta", Some(100));
+    sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    stack_insert_edge(source.path(), "alice", "a", "b", "LINKS_TO");
+
+    let report = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.edges_imported, 1);
+    with_layer(target.path(), "shared", |layer| {
+        let sg = layer.export_subgraph("a").unwrap();
+        assert_eq!(sg.edges.len(), 1);
+        assert_eq!(sg.edges[0].target_canonical_id, "b");
+    });
+}
+
+#[test]
+fn incremental_sync_fails_loudly_when_cursor_is_ahead_of_source_timeline() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+
+    stack_insert_node(source.path(), "alice", "go-1", "golang", Some(100));
+    sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap();
+
+    let manager = DatabaseManager::open_with_registry(target.path(), hierarchy()).unwrap();
+    manager
+        .upsert_sync_cursor(&elastane_core::SyncCursor {
+            source_db_dir: source.path().canonicalize().unwrap().display().to_string(),
+            source_layer: LayerId::new("alice").unwrap(),
+            target_db_dir: target.path().canonicalize().unwrap().display().to_string(),
+            target_layer: LayerId::new("shared").unwrap(),
+            last_entry_id: 999,
+            last_timestamp_ms: 0,
+            updated_at_ms: 0,
+        })
+        .unwrap();
+    drop(manager);
+
+    let err = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Incremental,
+    })
+    .unwrap_err();
+
+    assert!(matches!(err, Error::InvalidSyncCursor { .. }));
 }

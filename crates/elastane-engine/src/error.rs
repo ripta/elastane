@@ -10,6 +10,10 @@ pub enum Error {
     #[error(transparent)]
     Core(#[from] elastane_core::Error),
 
+    /// An error propagated from `elastane-timeline`.
+    #[error(transparent)]
+    Timeline(#[from] elastane_timeline::Error),
+
     /// The requested layer was not found in the stack.
     #[error("layer not found in stack: {id}")]
     LayerNotFound { id: String },
@@ -53,6 +57,10 @@ pub enum Error {
     /// A sync operation was requested with invalid source/target endpoints.
     #[error("invalid sync endpoints: {reason}")]
     InvalidSyncEndpoints { reason: String },
+
+    /// Stored sync state is inconsistent with the source timeline.
+    #[error("invalid sync cursor: {reason}")]
+    InvalidSyncCursor { reason: String },
 
     /// A database directory has no locked tier hierarchy.
     #[error("database `{path}` has no locked tier hierarchy")]

@@ -34,8 +34,8 @@ impl Timeline {
     pub fn open(db_path: &Path) -> Result<Self> {
         let db = Arc::new(GrafeoDB::open(db_path)?);
         Ok(Self {
+            next_id: AtomicU64::new(next_entry_id(&db)?),
             db,
-            next_id: AtomicU64::new(1),
             epoch_map: Mutex::new(EpochTimestampMap::new()),
         })
     }
@@ -47,8 +47,20 @@ impl Timeline {
     pub fn in_memory() -> Result<Self> {
         let db = Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc())?);
         Ok(Self {
+            next_id: AtomicU64::new(next_entry_id(&db)?),
             db,
-            next_id: AtomicU64::new(1),
+            epoch_map: Mutex::new(EpochTimestampMap::new()),
+        })
+    }
+
+    /// Creates a new timeline backed by a dedicated database.
+    ///
+    /// The database should be a dedicated timeline instance (e.g., `_timeline.db`),
+    /// not shared with any layer database.
+    pub fn from_db(db: Arc<GrafeoDB>) -> Result<Self> {
+        Ok(Self {
+            next_id: AtomicU64::new(next_entry_id(&db)?),
+            db,
             epoch_map: Mutex::new(EpochTimestampMap::new()),
         })
     }
@@ -59,11 +71,7 @@ impl Timeline {
     /// not shared with any layer database.
     #[deprecated(note = "use Timeline::open() or Timeline::in_memory()")]
     pub fn new(db: Arc<GrafeoDB>) -> Result<Self> {
-        Ok(Self {
-            db,
-            next_id: AtomicU64::new(1),
-            epoch_map: Mutex::new(EpochTimestampMap::new()),
-        })
+        Self::from_db(db)
     }
 
     /// Returns a reference to the timeline's database.
@@ -292,6 +300,40 @@ impl Timeline {
         self.execute_query(&query, params)
     }
 
+    /// Returns all changelog entries for the given layer after the given entry ID.
+    pub fn query_layer_after_entry_id(&self, layer: &LayerId, after_id: u64) -> Result<Vec<ChangelogEntry>> {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer.as_str().into()));
+        params.insert("p1".to_owned(), Value::Int64(after_id as i64));
+
+        let query = format!(
+            "MATCH (n:ChangelogEntry WHERE n.layer = $p0 AND n.entry_id > $p1) \
+             RETURN {} ORDER BY n.entry_id",
+            RETURN_COLUMNS,
+        );
+
+        self.execute_query(&query, params)
+    }
+
+    /// Returns the latest changelog entry ID for the given layer, if any.
+    pub fn latest_layer_entry_id(&self, layer: &LayerId) -> Result<Option<u64>> {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer.as_str().into()));
+        let result = self.db.session().execute_with_params(
+            "MATCH (n:ChangelogEntry WHERE n.layer = $p0) RETURN n.entry_id ORDER BY n.entry_id DESC LIMIT 1",
+            params,
+        )?;
+
+        let Some(row) = result.rows().first() else {
+            return Ok(None);
+        };
+
+        match &row[0] {
+            Value::Int64(n) if *n >= 0 => Ok(Some(*n as u64)),
+            _ => Ok(None),
+        }
+    }
+
     /// Returns the full mutation history for the given entity.
     pub fn query_entity(&self, entity_id: &str) -> Result<Vec<ChangelogEntry>> {
         let mut params = HashMap::new();
@@ -325,6 +367,21 @@ fn timestamp_to_ms(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .expect("system clock before Unix epoch")
         .as_millis() as i64
+}
+
+fn next_entry_id(db: &GrafeoDB) -> Result<u64> {
+    let result = db
+        .session()
+        .execute("MATCH (n:ChangelogEntry) RETURN n.entry_id ORDER BY n.entry_id DESC LIMIT 1")?;
+
+    let Some(row) = result.rows().first() else {
+        return Ok(1);
+    };
+
+    match &row[0] {
+        Value::Int64(n) if *n >= 0 => Ok((*n as u64).saturating_add(1)),
+        _ => Ok(1),
+    }
 }
 
 /// Reconstructs a `ChangeAction` from stored string values.

@@ -218,6 +218,82 @@ fn query_layer_filters_by_layer() {
 }
 
 #[test]
+fn query_layer_after_entry_id_returns_only_newer_entries() {
+    let tl = Timeline::in_memory().unwrap();
+    let layer_id = LayerId::new("scratch").unwrap();
+
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "n-1",
+        None,
+        None,
+    )
+    .unwrap();
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Update,
+        EntityKind::Node,
+        "n-1",
+        None,
+        None,
+    )
+    .unwrap();
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "n-2",
+        None,
+        None,
+    )
+    .unwrap();
+
+    let entries = tl.query_layer_after_entry_id(&layer_id, 1).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].id, 2);
+    assert_eq!(entries[1].id, 3);
+}
+
+#[test]
+fn open_resumes_monotonic_entry_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("_timeline.db");
+    let layer_id = LayerId::new("scratch").unwrap();
+
+    let tl = Timeline::open(&path).unwrap();
+    tl.record(
+        "alice",
+        &layer_id,
+        ChangeAction::Create,
+        EntityKind::Node,
+        "n-1",
+        None,
+        None,
+    )
+    .unwrap();
+    drop(tl);
+
+    let reopened = Timeline::open(&path).unwrap();
+    let entry = reopened
+        .record(
+            "alice",
+            &layer_id,
+            ChangeAction::Create,
+            EntityKind::Node,
+            "n-2",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(entry.id, 2);
+}
+
+#[test]
 fn query_actor_filters_by_actor() {
     let tl = Timeline::in_memory().unwrap();
     let layer_id = LayerId::new("scratch").unwrap();

@@ -105,6 +105,95 @@ impl LayerStack {
         self.layers.get(id).map(|b| b.as_ref())
     }
 
+    /// Inserts a new node and records a changelog entry when a timeline is configured.
+    pub fn insert_node(
+        &self,
+        layer_id: &str,
+        label: &str,
+        properties: HashMap<String, Value>,
+        actor: &str,
+    ) -> Result<String> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let canonical_id = match properties.get("canonical_id") {
+            Some(Value::String(s)) => s.to_string(),
+            _ => {
+                return Err(Error::Core(elastane_core::Error::InvalidCanonicalId(
+                    "missing canonical_id property".to_string(),
+                )));
+            }
+        };
+
+        if layer.node_by_canonical_id(&canonical_id)?.is_some() {
+            return Err(Error::Core(elastane_core::Error::InvalidCanonicalId(format!(
+                "node already exists: {canonical_id}"
+            ))));
+        }
+
+        let inserted = layer.insert_node(label, properties)?;
+        self.record_timeline_entry(actor, layer.id(), ChangeAction::Create, &inserted, None, || {
+            layer
+                .export_subgraph(&inserted)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+        });
+        Ok(inserted)
+    }
+
+    /// Inserts an edge and records a node update entry for the source node.
+    pub fn insert_edge(
+        &self,
+        layer_id: &str,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+        actor: &str,
+    ) -> Result<()> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let before = layer
+            .export_subgraph(from_canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        layer.insert_edge(from_canonical_id, to_canonical_id, edge_type, properties)?;
+        self.record_timeline_entry(
+            actor,
+            layer.id(),
+            ChangeAction::Update,
+            from_canonical_id,
+            before,
+            || {
+                layer
+                    .export_subgraph(from_canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            },
+        );
+        Ok(())
+    }
+
+    /// Soft-deletes a node and records a changelog entry when a timeline is configured.
+    pub fn remove_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let before = layer
+            .export_subgraph(canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        let removed = layer.remove_node(canonical_id)?;
+        if removed {
+            self.record_timeline_entry(actor, layer.id(), ChangeAction::Delete, canonical_id, before, || None);
+        }
+        Ok(removed)
+    }
+
     /// Scans all non-shared layers for a single `canonical_id`.
     ///
     /// The layer identified by `shared_layer_id` is excluded even if it
@@ -143,6 +232,24 @@ impl LayerStack {
         }
 
         Ok(candidates)
+    }
+
+    fn record_timeline_entry<F>(
+        &self,
+        actor: &str,
+        layer_id: &LayerId,
+        action: ChangeAction,
+        entity_id: &str,
+        before: Option<serde_json::Value>,
+        after: F,
+    ) where
+        F: FnOnce() -> Option<serde_json::Value>,
+    {
+        if let Some(ref timeline) = self.timeline {
+            if let Err(e) = timeline.record(actor, layer_id, action, EntityKind::Node, entity_id, before, after()) {
+                eprintln!("warning: failed to record changelog entry: {e}");
+            }
+        }
     }
 
     /// Evaluates quorum consensus for a single `canonical_id` across all

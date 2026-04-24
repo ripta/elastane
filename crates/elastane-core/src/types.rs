@@ -283,6 +283,25 @@ pub struct LayerRegistration {
     pub selectors: BTreeMap<String, String>,
 }
 
+/// Persisted high-water mark for a one-way sync rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncCursor {
+    /// Canonicalized source database directory path.
+    pub source_db_dir: String,
+    /// Source layer ID.
+    pub source_layer: LayerId,
+    /// Canonicalized target database directory path.
+    pub target_db_dir: String,
+    /// Target layer ID.
+    pub target_layer: LayerId,
+    /// Last successfully applied source timeline entry ID.
+    pub last_entry_id: u64,
+    /// Timestamp of the last successfully applied source timeline entry.
+    pub last_timestamp_ms: i64,
+    /// When this cursor was last updated.
+    pub updated_at_ms: i64,
+}
+
 /// Tracks the origin and transfer history of an entity across layers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Provenance {

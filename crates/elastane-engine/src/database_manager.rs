@@ -7,7 +7,7 @@ use fs2::FileExt;
 use grafeo::{GrafeoDB, Value};
 
 use elastane_core::{
-    ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, ResolvedActivation, TierConfigMap,
+    ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, ResolvedActivation, SyncCursor, TierConfigMap,
     TierHierarchy, TierName, resolve_activation,
 };
 use elastane_layer::SeparateDbLayer;
@@ -299,6 +299,24 @@ impl DatabaseManager {
     /// Returns the layer registry, or `None` if opened without one.
     pub fn registry(&self) -> Option<&LayerRegistry> {
         self.registry.as_ref()
+    }
+
+    /// Returns the persisted sync cursor for a source/target pair.
+    pub fn get_sync_cursor(
+        &self,
+        source_db_dir: &str,
+        source_layer: &LayerId,
+        target_db_dir: &str,
+        target_layer: &LayerId,
+    ) -> Result<Option<SyncCursor>> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        Ok(registry.get_sync_cursor(source_db_dir, source_layer, target_db_dir, target_layer)?)
+    }
+
+    /// Inserts or replaces the sync cursor for a source/target pair.
+    pub fn upsert_sync_cursor(&self, cursor: &SyncCursor) -> Result<()> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        Ok(registry.upsert_sync_cursor(cursor)?)
     }
 
     /// Returns the per-tier configuration loaded from the registry.
