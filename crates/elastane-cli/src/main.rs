@@ -1,9 +1,12 @@
 mod project_config;
+mod sync_config;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
@@ -13,6 +16,7 @@ use elastane_core::{
     LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
 };
 use elastane_engine::{DatabaseManager, SyncConflictStrategy, SyncMode, SyncOptions, sync_local_layers};
+use sync_config::{SyncRule, default_sync_config_path, load_sync_rules};
 
 #[derive(Parser)]
 #[command(name = "elastane", about = "Layered knowledge management")]
@@ -51,21 +55,33 @@ enum Command {
 
     /// Perform a one-time full sync between two local database layers.
     Sync {
+        /// Run config-driven recurring sync rules from sync.toml.
+        #[arg(long)]
+        run_config: bool,
+
+        /// Override the sync config file path (defaults to ~/.config/elastane/sync.toml).
+        #[arg(long)]
+        config: Option<PathBuf>,
+
+        /// When used with --run-config, execute due rules once and exit.
+        #[arg(long)]
+        once: bool,
+
         /// Source database directory.
         #[arg(long)]
-        source_db_dir: PathBuf,
+        source_db_dir: Option<PathBuf>,
 
         /// Source layer ID.
         #[arg(long)]
-        source_layer: String,
+        source_layer: Option<String>,
 
         /// Target database directory.
         #[arg(long)]
-        target_db_dir: PathBuf,
+        target_db_dir: Option<PathBuf>,
 
         /// Target layer ID.
         #[arg(long)]
-        target_layer: String,
+        target_layer: Option<String>,
 
         /// Conflict strategy when the target already has the same canonical_id.
         #[arg(long, value_enum, default_value_t = SyncConflictArg::SourceWins)]
@@ -221,25 +237,44 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Init { template, db_dir } => cmd_init(&template, &db_dir),
         Command::MigrateTier { db_dir, plan, apply } => cmd_migrate_tier(&db_dir, &plan, apply),
         Command::Sync {
+            run_config,
+            config,
+            once,
             source_db_dir,
             source_layer,
             target_db_dir,
             target_layer,
             conflict,
             incremental,
-        } => cmd_sync(
-            &source_db_dir,
-            &source_layer,
-            &target_db_dir,
-            &target_layer,
-            conflict.into(),
-            if incremental {
-                SyncMode::Incremental
+        } => {
+            if run_config {
+                cmd_sync_run_config(config.as_deref(), once)
             } else {
-                SyncMode::Full
-            },
-        ),
+                let source_db_dir = require_sync_arg(source_db_dir, "--source-db-dir")?;
+                let source_layer = require_sync_arg(source_layer, "--source-layer")?;
+                let target_db_dir = require_sync_arg(target_db_dir, "--target-db-dir")?;
+                let target_layer = require_sync_arg(target_layer, "--target-layer")?;
+                cmd_sync(
+                    &source_db_dir,
+                    &source_layer,
+                    &target_db_dir,
+                    &target_layer,
+                    conflict.into(),
+                    if incremental {
+                        SyncMode::Incremental
+                    } else {
+                        SyncMode::Full
+                    },
+                )
+            }
+        }
     }
+}
+
+fn require_sync_arg<T>(value: Option<T>, flag: &str) -> CliResult<T> {
+    value.ok_or_else(|| CliError::Validation {
+        reason: format!("`{flag}` is required unless `--run-config` is set"),
+    })
 }
 
 fn cmd_init(template_name: &str, db_dir: &Path) -> CliResult<()> {
@@ -343,6 +378,124 @@ fn cmd_sync(
     );
 
     Ok(())
+}
+
+fn cmd_sync_run_config(config_path: Option<&Path>, once: bool) -> CliResult<()> {
+    let path = config_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_sync_config_path);
+    let rules = load_sync_rules(&path)?;
+
+    if once {
+        let reports = run_due_sync_rules_once(&rules)?;
+        println!("Executed {} sync rule(s).", reports.len());
+        for (rule, report) in reports {
+            println!(
+                "[{}] scanned: {}, imported: {}, skipped: {}, overwritten: {}, deleted: {}, edges imported: {}, dropped edges: {}",
+                rule.id,
+                report.scanned,
+                report.imported,
+                report.skipped,
+                report.overwritten,
+                report.deleted,
+                report.edges_imported,
+                report.dropped_edges.len()
+            );
+        }
+        return Ok(());
+    }
+
+    println!(
+        "Running recurring sync with {} rule(s) from {}",
+        rules.len(),
+        path.display()
+    );
+    loop {
+        for (rule, report) in run_due_sync_rules_once(&rules)? {
+            println!(
+                "[{}] scanned: {}, imported: {}, skipped: {}, overwritten: {}, deleted: {}, edges imported: {}, dropped edges: {}",
+                rule.id,
+                report.scanned,
+                report.imported,
+                report.skipped,
+                report.overwritten,
+                report.deleted,
+                report.edges_imported,
+                report.dropped_edges.len()
+            );
+        }
+        thread::sleep(Duration::from_secs(60));
+    }
+}
+
+fn run_due_sync_rules_once(rules: &[SyncRule]) -> CliResult<Vec<(SyncRule, elastane_engine::SyncReport)>> {
+    let now_ms = now_millis();
+    let mut reports = Vec::new();
+
+    for rule in rules {
+        if !sync_rule_is_due(rule, now_ms)? {
+            continue;
+        }
+
+        let options = rule.sync_options()?;
+        let report = sync_local_layers(&options)?;
+        reports.push((rule.clone(), report));
+    }
+
+    Ok(reports)
+}
+
+fn sync_rule_is_due(rule: &SyncRule, now_ms: i64) -> CliResult<bool> {
+    let options = rule.sync_options()?;
+    let source_db_dir = options.source_db_dir.canonicalize().map_err(|e| CliError::Validation {
+        reason: format!(
+            "failed to resolve source database for rule `{}` at `{}`: {}",
+            rule.id,
+            options.source_db_dir.display(),
+            e
+        ),
+    })?;
+    let target_db_dir = options.target_db_dir.canonicalize().map_err(|e| CliError::Validation {
+        reason: format!(
+            "failed to resolve target database for rule `{}` at `{}`: {}",
+            rule.id,
+            options.target_db_dir.display(),
+            e
+        ),
+    })?;
+
+    let hierarchy = load_locked_hierarchy(&target_db_dir)?;
+    let manager = DatabaseManager::open_with_registry(&target_db_dir, hierarchy)?;
+    let cursor = manager.get_sync_cursor(
+        &source_db_dir.display().to_string(),
+        &rule.source_layer,
+        &target_db_dir.display().to_string(),
+        &rule.target_layer,
+    )?;
+
+    let Some(cursor) = cursor else {
+        return Ok(true);
+    };
+
+    let elapsed_ms = now_ms.saturating_sub(cursor.updated_at_ms) as u64;
+    Ok(elapsed_ms >= rule.schedule.interval().as_millis() as u64)
+}
+
+fn load_locked_hierarchy(db_dir: &Path) -> CliResult<TierHierarchy> {
+    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
+    let (hierarchy, _) = registry
+        .load_hierarchy()?
+        .ok_or_else(|| CliError::UninitializedDatabase {
+            path: db_dir.display().to_string(),
+        })?;
+    Ok(hierarchy)
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_millis() as i64
 }
 
 fn load_plan(path: &Path) -> CliResult<MigrateTierPlan> {
@@ -794,11 +947,17 @@ mod tests {
                 target_layer,
                 conflict,
                 incremental,
+                run_config,
+                config,
+                once,
             } => {
-                assert_eq!(source_db_dir, PathBuf::from("/tmp/source"));
-                assert_eq!(source_layer, "language:golang");
-                assert_eq!(target_db_dir, PathBuf::from("/tmp/target"));
-                assert_eq!(target_layer, "user:ripta");
+                assert!(!run_config);
+                assert_eq!(config, None);
+                assert!(!once);
+                assert_eq!(source_db_dir, Some(PathBuf::from("/tmp/source")));
+                assert_eq!(source_layer.as_deref(), Some("language:golang"));
+                assert_eq!(target_db_dir, Some(PathBuf::from("/tmp/target")));
+                assert_eq!(target_layer.as_deref(), Some("user:ripta"));
                 assert_eq!(conflict, SyncConflictArg::NewestWins);
                 assert!(!incremental);
             }
@@ -850,6 +1009,42 @@ mod tests {
 
         match cli.command {
             Command::Sync { incremental, .. } => assert!(incremental),
+            other => panic!("expected sync command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_config_driven_sync_command() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "sync",
+            "--run-config",
+            "--config",
+            "/tmp/sync.toml",
+            "--once",
+        ]);
+
+        match cli.command {
+            Command::Sync {
+                run_config,
+                config,
+                once,
+                source_db_dir,
+                source_layer,
+                target_db_dir,
+                target_layer,
+                incremental,
+                ..
+            } => {
+                assert!(run_config);
+                assert_eq!(config, Some(PathBuf::from("/tmp/sync.toml")));
+                assert!(once);
+                assert_eq!(source_db_dir, None);
+                assert_eq!(source_layer, None);
+                assert_eq!(target_db_dir, None);
+                assert_eq!(target_layer, None);
+                assert!(!incremental);
+            }
             other => panic!("expected sync command, got {other:?}"),
         }
     }

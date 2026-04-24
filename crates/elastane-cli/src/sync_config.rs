@@ -1,0 +1,291 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use elastane_core::LayerId;
+use elastane_engine::{SyncConflictStrategy, SyncMode, SyncOptions};
+
+use crate::{CliError, CliResult};
+
+const DEFAULT_SYNC_CONFIG_PATH: &str = "~/.config/elastane/sync.toml";
+const DEFAULT_LOCAL_DB_BASE_DIR: &str = "~/.local/share/elastane/dbs";
+
+#[derive(Debug, Deserialize)]
+struct SyncConfigFile {
+    #[serde(default, rename = "sync")]
+    rules: Vec<SyncRuleFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncRuleFile {
+    from: SyncEndpointFile,
+    to: SyncEndpointFile,
+    conflict: Option<SyncConflictArgFile>,
+    schedule: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncEndpointFile {
+    instance: String,
+    layer: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum SyncConflictArgFile {
+    SourceWins,
+    TargetWins,
+    NewestWins,
+}
+
+impl From<SyncConflictArgFile> for SyncConflictStrategy {
+    fn from(value: SyncConflictArgFile) -> Self {
+        match value {
+            SyncConflictArgFile::SourceWins => SyncConflictStrategy::SourceWins,
+            SyncConflictArgFile::TargetWins => SyncConflictStrategy::TargetWins,
+            SyncConflictArgFile::NewestWins => SyncConflictStrategy::NewestWins,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SyncRule {
+    pub id: String,
+    pub source_instance: String,
+    pub source_layer: LayerId,
+    pub target_instance: String,
+    pub target_layer: LayerId,
+    pub conflict: SyncConflictStrategy,
+    pub schedule: SyncSchedule,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncSchedule {
+    Hourly,
+    Daily,
+    Every(Duration),
+}
+
+impl SyncSchedule {
+    pub(crate) fn interval(self) -> Duration {
+        match self {
+            SyncSchedule::Hourly => Duration::from_secs(60 * 60),
+            SyncSchedule::Daily => Duration::from_secs(60 * 60 * 24),
+            SyncSchedule::Every(duration) => duration,
+        }
+    }
+}
+
+impl SyncRule {
+    pub(crate) fn sync_options(&self) -> CliResult<SyncOptions> {
+        Ok(SyncOptions {
+            source_db_dir: resolve_instance_uri(&self.source_instance)?,
+            source_layer: self.source_layer.clone(),
+            target_db_dir: resolve_instance_uri(&self.target_instance)?,
+            target_layer: self.target_layer.clone(),
+            conflict: self.conflict,
+            mode: SyncMode::Incremental,
+        })
+    }
+}
+
+pub(crate) fn default_sync_config_path() -> PathBuf {
+    expand_tilde(DEFAULT_SYNC_CONFIG_PATH)
+}
+
+pub(crate) fn load_sync_rules(path: &Path) -> CliResult<Vec<SyncRule>> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: SyncConfigFile = toml::from_str(&text).map_err(|e| CliError::ConfigParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    if raw.rules.is_empty() {
+        return Err(CliError::Validation {
+            reason: format!(
+                "sync config `{}` must contain at least one [[sync]] rule",
+                path.display()
+            ),
+        });
+    }
+
+    raw.rules
+        .into_iter()
+        .enumerate()
+        .map(|(index, rule)| parse_rule(path, index, rule))
+        .collect()
+}
+
+fn parse_rule(path: &Path, index: usize, rule: SyncRuleFile) -> CliResult<SyncRule> {
+    let rule_num = index + 1;
+    let schedule = rule.schedule.ok_or_else(|| CliError::Validation {
+        reason: format!("sync config `{}` rule {} must set `schedule`", path.display(), rule_num),
+    })?;
+
+    let source_layer = LayerId::new(&rule.from.layer).map_err(|e| CliError::Validation {
+        reason: format!(
+            "sync config `{}` rule {} has invalid source layer `{}`: {}",
+            path.display(),
+            rule_num,
+            rule.from.layer,
+            e
+        ),
+    })?;
+    let target_layer = LayerId::new(&rule.to.layer).map_err(|e| CliError::Validation {
+        reason: format!(
+            "sync config `{}` rule {} has invalid target layer `{}`: {}",
+            path.display(),
+            rule_num,
+            rule.to.layer,
+            e
+        ),
+    })?;
+
+    Ok(SyncRule {
+        id: format!("sync-{}", rule_num),
+        source_instance: validate_instance_uri(path, rule_num, &rule.from.instance)?,
+        source_layer,
+        target_instance: validate_instance_uri(path, rule_num, &rule.to.instance)?,
+        target_layer,
+        conflict: rule.conflict.unwrap_or(SyncConflictArgFile::SourceWins).into(),
+        schedule: parse_schedule(path, rule_num, &schedule)?,
+    })
+}
+
+fn validate_instance_uri(path: &Path, rule_num: usize, value: &str) -> CliResult<String> {
+    if value.starts_with("local://") {
+        let slug = value.trim_start_matches("local://");
+        if slug.is_empty() {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "sync config `{}` rule {} has invalid local instance `{}`",
+                    path.display(),
+                    rule_num,
+                    value
+                ),
+            });
+        }
+        return Ok(value.to_string());
+    }
+
+    Err(CliError::Validation {
+        reason: format!(
+            "sync config `{}` rule {} uses unsupported instance URI `{}`; this phase only supports local://...",
+            path.display(),
+            rule_num,
+            value
+        ),
+    })
+}
+
+fn parse_schedule(path: &Path, rule_num: usize, value: &str) -> CliResult<SyncSchedule> {
+    match value {
+        "hourly" => Ok(SyncSchedule::Hourly),
+        "daily" => Ok(SyncSchedule::Daily),
+        _ => parse_every_schedule(value).ok_or_else(|| CliError::Validation {
+            reason: format!(
+                "sync config `{}` rule {} has invalid schedule `{}`; use `hourly`, `daily`, or `every:<n><s|m|h>`",
+                path.display(),
+                rule_num,
+                value
+            ),
+        }),
+    }
+}
+
+fn parse_every_schedule(value: &str) -> Option<SyncSchedule> {
+    let raw = value.strip_prefix("every:")?;
+    let (number, unit) = raw.split_at(raw.len().checked_sub(1)?);
+    let quantity: u64 = number.parse().ok()?;
+    if quantity == 0 {
+        return None;
+    }
+
+    let seconds = match unit {
+        "s" => quantity,
+        "m" => quantity.checked_mul(60)?,
+        "h" => quantity.checked_mul(60 * 60)?,
+        _ => return None,
+    };
+
+    Some(SyncSchedule::Every(Duration::from_secs(seconds)))
+}
+
+pub(crate) fn resolve_instance_uri(instance: &str) -> CliResult<PathBuf> {
+    if let Some(slug) = instance.strip_prefix("local://") {
+        return Ok(expand_tilde(DEFAULT_LOCAL_DB_BASE_DIR).join(slug));
+    }
+
+    Err(CliError::Validation {
+        reason: format!("unsupported instance URI `{instance}`; only local://... is supported in this phase"),
+    })
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(suffix) = path.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(suffix);
+        }
+    }
+
+    PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sync_rules_with_default_conflict_and_custom_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.toml");
+        fs::write(
+            &path,
+            r#"
+[[sync]]
+from = { instance = "local://personal", layer = "language:golang" }
+to = { instance = "local://work", layer = "user:ripta" }
+schedule = "every:15m"
+"#,
+        )
+        .unwrap();
+
+        let rules = load_sync_rules(&path).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, "sync-1");
+        assert_eq!(rules[0].source_instance, "local://personal");
+        assert_eq!(rules[0].target_instance, "local://work");
+        assert_eq!(rules[0].conflict, SyncConflictStrategy::SourceWins);
+        assert_eq!(rules[0].schedule.interval(), Duration::from_secs(15 * 60));
+    }
+
+    #[test]
+    fn rejects_missing_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.toml");
+        fs::write(
+            &path,
+            r#"
+[[sync]]
+from = { instance = "local://personal", layer = "language:golang" }
+to = { instance = "local://work", layer = "user:ripta" }
+"#,
+        )
+        .unwrap();
+
+        let err = load_sync_rules(&path).unwrap_err();
+        assert!(matches!(err, CliError::Validation { .. }));
+    }
+
+    #[test]
+    fn resolves_local_instance_uri() {
+        let resolved = resolve_instance_uri("local://team-db").unwrap();
+        assert!(resolved.ends_with("elastane/dbs/team-db"));
+    }
+}
