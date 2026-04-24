@@ -4,11 +4,20 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use grafeo::Value;
+use reqwest::Url;
+use reqwest::blocking::Client;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
-use elastane_core::{Layer, LayerId, LayerRegistry, Provenance, Subgraph, SyncCursor};
+use elastane_core::{Layer, LayerId, LayerRegistry, Provenance, Subgraph, SyncCursor, TierHierarchy};
+use elastane_protocol::{
+    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
+    LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, OptionalSubgraphResponse, RemovedNodeResponse,
+    SyncCursorLookupRequest, SyncCursorResponse, TimelineEntriesResponse,
+};
 use elastane_timeline::{ChangeAction, ChangelogEntry, EntityKind, Timeline};
 
-use crate::{DatabaseManager, Error, Result};
+use crate::{DatabaseManager, Error, LayerStack, Result};
 
 /// Conflict strategy for one-way layer sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,13 +30,31 @@ pub enum SyncConflictStrategy {
     NewestWins,
 }
 
-/// Execution mode for a one-shot local layer sync.
+/// Execution mode for a one-shot local or remote layer sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
     /// Scan the full source layer and copy all eligible entities.
     Full,
     /// Replay only source timeline entries after the stored sync cursor.
     Incremental,
+}
+
+/// A sync endpoint, either a local database directory or a remote `elastane serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncEndpoint {
+    Local { db_dir: PathBuf },
+    Remote { base_url: String },
+}
+
+/// General sync request between two endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRequest {
+    pub source: SyncEndpoint,
+    pub source_layer: LayerId,
+    pub target: SyncEndpoint,
+    pub target_layer: LayerId,
+    pub conflict: SyncConflictStrategy,
+    pub mode: SyncMode,
 }
 
 /// Options for a one-shot local layer sync.
@@ -58,57 +85,370 @@ struct SyncCandidate {
     overwrite_target: bool,
 }
 
+trait SyncPeer {
+    fn instance_id(&self) -> &str;
+    fn ensure_layer_exists(&mut self, layer: &LayerId) -> Result<()>;
+    fn list_canonical_ids(&mut self, layer: &LayerId) -> Result<Vec<String>>;
+    fn export_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Subgraph>;
+    fn export_optional_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Option<Subgraph>>;
+    fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>>;
+    fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>>;
+    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, provenance: &Provenance) -> Result<()>;
+    fn insert_edge(&mut self, layer: &LayerId, canonical_id: &str, edge: &elastane_core::SubgraphEdge) -> Result<()>;
+    fn remove_node(&mut self, layer: &LayerId, canonical_id: &str) -> Result<bool>;
+    fn get_sync_cursor(
+        &mut self,
+        source_instance: &str,
+        source_layer: &LayerId,
+        target_instance: &str,
+        target_layer: &LayerId,
+    ) -> Result<Option<SyncCursor>>;
+    fn upsert_sync_cursor(&mut self, cursor: &SyncCursor) -> Result<()>;
+}
+
+struct LocalSyncPeer {
+    instance_id: String,
+    manager: DatabaseManager,
+    stack: LayerStack,
+}
+
+impl LocalSyncPeer {
+    fn open(db_dir: &Path) -> Result<Self> {
+        let db_dir = canonicalize_db_dir(db_dir)?;
+        let hierarchy = load_locked_hierarchy(&db_dir)?;
+        let manager = DatabaseManager::open_with_registry(&db_dir, hierarchy)?;
+        let stack = manager.build_layer_stack()?;
+        Ok(Self {
+            instance_id: db_dir.display().to_string(),
+            manager,
+            stack,
+        })
+    }
+
+    fn layer(&self, layer: &LayerId) -> Result<&dyn Layer> {
+        self.stack
+            .get_layer(layer.as_str())
+            .ok_or_else(|| Error::LayerNotFound {
+                id: layer.as_str().to_owned(),
+            })
+    }
+}
+
+impl SyncPeer for LocalSyncPeer {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    fn ensure_layer_exists(&mut self, layer: &LayerId) -> Result<()> {
+        let _ = self.layer(layer)?;
+        Ok(())
+    }
+
+    fn list_canonical_ids(&mut self, layer: &LayerId) -> Result<Vec<String>> {
+        Ok(self.layer(layer)?.list_canonical_ids()?)
+    }
+
+    fn export_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Subgraph> {
+        Ok(self.layer(layer)?.export_subgraph(canonical_id)?)
+    }
+
+    fn export_optional_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Option<Subgraph>> {
+        let layer = self.layer(layer)?;
+        match layer.node_by_canonical_id(canonical_id)? {
+            Some(_) => Ok(Some(layer.export_subgraph(canonical_id)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>> {
+        let timeline = Timeline::from_db(self.manager.open_timeline()?)?;
+        Ok(timeline.latest_layer_entry_id(layer)?)
+    }
+
+    fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>> {
+        let timeline = Timeline::from_db(self.manager.open_timeline()?)?;
+        Ok(timeline.query_layer_after_entry_id(layer, after_entry_id)?)
+    }
+
+    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, provenance: &Provenance) -> Result<()> {
+        self.layer(layer)?.import_subgraph(subgraph, provenance)?;
+        Ok(())
+    }
+
+    fn insert_edge(&mut self, layer: &LayerId, canonical_id: &str, edge: &elastane_core::SubgraphEdge) -> Result<()> {
+        self.layer(layer)?.insert_edge(
+            canonical_id,
+            &edge.target_canonical_id,
+            &edge.edge_type,
+            edge.properties.clone(),
+        )?;
+        Ok(())
+    }
+
+    fn remove_node(&mut self, layer: &LayerId, canonical_id: &str) -> Result<bool> {
+        Ok(self.layer(layer)?.remove_node(canonical_id)?)
+    }
+
+    fn get_sync_cursor(
+        &mut self,
+        source_instance: &str,
+        source_layer: &LayerId,
+        target_instance: &str,
+        target_layer: &LayerId,
+    ) -> Result<Option<SyncCursor>> {
+        Ok(self
+            .manager
+            .get_sync_cursor(source_instance, source_layer, target_instance, target_layer)?)
+    }
+
+    fn upsert_sync_cursor(&mut self, cursor: &SyncCursor) -> Result<()> {
+        Ok(self.manager.upsert_sync_cursor(cursor)?)
+    }
+}
+
+struct RemoteSyncPeer {
+    instance_id: String,
+    base_url: Url,
+    client: Client,
+}
+
+impl RemoteSyncPeer {
+    fn new(base_url: &str) -> Result<Self> {
+        let base_url = Url::parse(base_url).map_err(|e| Error::InvalidRemoteEndpoint {
+            endpoint: base_url.to_owned(),
+            reason: e.to_string(),
+        })?;
+        Ok(Self {
+            instance_id: base_url.as_str().trim_end_matches('/').to_owned(),
+            base_url,
+            client: Client::new(),
+        })
+    }
+
+    fn post<Req, Res>(&self, path: &str, body: &Req) -> Result<Res>
+    where
+        Req: Serialize + ?Sized,
+        Res: DeserializeOwned,
+    {
+        let url = self
+            .base_url
+            .join(path)
+            .map_err(|e| Error::InvalidRemoteEndpoint {
+                endpoint: self.base_url.to_string(),
+                reason: e.to_string(),
+            })?;
+        let response = self.client.post(url.clone()).json(body).send()?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let body = response.text().unwrap_or_default();
+            return Err(Error::RemoteSyncRequestFailed {
+                url: url.to_string(),
+                status,
+                body,
+            });
+        }
+
+        Ok(response.json()?)
+    }
+}
+
+impl SyncPeer for RemoteSyncPeer {
+    fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    fn ensure_layer_exists(&mut self, layer: &LayerId) -> Result<()> {
+        let response: LayerExistsResponse =
+            self.post("sync/layer-exists", &LayerRequest { layer_id: layer.clone() })?;
+        if response.exists {
+            Ok(())
+        } else {
+            Err(Error::LayerNotFound {
+                id: layer.as_str().to_owned(),
+            })
+        }
+    }
+
+    fn list_canonical_ids(&mut self, layer: &LayerId) -> Result<Vec<String>> {
+        let response: CanonicalIdsResponse =
+            self.post("sync/list-canonical-ids", &LayerRequest { layer_id: layer.clone() })?;
+        Ok(response.canonical_ids)
+    }
+
+    fn export_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Subgraph> {
+        self.export_optional_subgraph(layer, canonical_id)?
+            .ok_or_else(|| Error::NodeNotFound {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: layer.as_str().to_owned(),
+            })
+    }
+
+    fn export_optional_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Option<Subgraph>> {
+        let response: OptionalSubgraphResponse = self.post(
+            "sync/export-subgraph",
+            &LayerNodeRequest {
+                layer_id: layer.clone(),
+                canonical_id: canonical_id.to_owned(),
+            },
+        )?;
+        Ok(response.subgraph)
+    }
+
+    fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>> {
+        let response: LatestEntryResponse =
+            self.post("sync/latest-entry-id", &LayerRequest { layer_id: layer.clone() })?;
+        Ok(response.latest_entry_id)
+    }
+
+    fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>> {
+        let response: TimelineEntriesResponse = self.post(
+            "sync/timeline-after",
+            &LayerTimelineAfterRequest {
+                layer_id: layer.clone(),
+                after_entry_id,
+            },
+        )?;
+        Ok(response.entries)
+    }
+
+    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, provenance: &Provenance) -> Result<()> {
+        let _: AckResponse = self.post(
+            "sync/import-subgraph",
+            &LayerImportRequest {
+                layer_id: layer.clone(),
+                subgraph: subgraph.clone(),
+                provenance: provenance.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn insert_edge(&mut self, layer: &LayerId, canonical_id: &str, edge: &elastane_core::SubgraphEdge) -> Result<()> {
+        let _: AckResponse = self.post(
+            "sync/insert-edge",
+            &InsertEdgeRequest {
+                layer_id: layer.clone(),
+                canonical_id: canonical_id.to_owned(),
+                edge: edge.clone(),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn remove_node(&mut self, layer: &LayerId, canonical_id: &str) -> Result<bool> {
+        let response: RemovedNodeResponse = self.post(
+            "sync/remove-node",
+            &LayerNodeRequest {
+                layer_id: layer.clone(),
+                canonical_id: canonical_id.to_owned(),
+            },
+        )?;
+        Ok(response.removed)
+    }
+
+    fn get_sync_cursor(
+        &mut self,
+        source_instance: &str,
+        source_layer: &LayerId,
+        target_instance: &str,
+        target_layer: &LayerId,
+    ) -> Result<Option<SyncCursor>> {
+        let response: SyncCursorResponse = self.post(
+            "sync/get-cursor",
+            &SyncCursorLookupRequest {
+                source_instance: source_instance.to_owned(),
+                source_layer: source_layer.clone(),
+                target_instance: target_instance.to_owned(),
+                target_layer: target_layer.clone(),
+            },
+        )?;
+        Ok(response.cursor)
+    }
+
+    fn upsert_sync_cursor(&mut self, cursor: &SyncCursor) -> Result<()> {
+        let _: AckResponse = self.post("sync/upsert-cursor", cursor)?;
+        Ok(())
+    }
+}
+
+/// Performs a one-shot sync between local or remote layers.
+pub fn sync_layers(request: &SyncRequest) -> Result<SyncReport> {
+    let mut source = open_sync_peer(&request.source)?;
+    let mut target = open_sync_peer(&request.target)?;
+    validate_distinct_instances(source.instance_id(), target.instance_id())?;
+    source.ensure_layer_exists(&request.source_layer)?;
+    target.ensure_layer_exists(&request.target_layer)?;
+
+    match request.mode {
+        SyncMode::Full => sync_full(
+            source.as_mut(),
+            &request.source_layer,
+            target.as_mut(),
+            &request.target_layer,
+            request.conflict,
+        ),
+        SyncMode::Incremental => sync_incremental(source.as_mut(), target.as_mut(), request),
+    }
+}
+
+/// Reads the persisted sync cursor for a source/target pair.
+pub fn lookup_sync_cursor(
+    source: &SyncEndpoint,
+    source_layer: &LayerId,
+    target: &SyncEndpoint,
+    target_layer: &LayerId,
+) -> Result<Option<SyncCursor>> {
+    let source = open_sync_peer(source)?;
+    let mut target = open_sync_peer(target)?;
+    let source_instance = source.instance_id().to_owned();
+    let target_instance = target.instance_id().to_owned();
+    target.get_sync_cursor(&source_instance, source_layer, &target_instance, target_layer)
+}
+
 /// Performs a one-shot sync from one local database layer to another.
 pub fn sync_local_layers(options: &SyncOptions) -> Result<SyncReport> {
     let source_db_dir = canonicalize_db_dir(&options.source_db_dir)?;
     let target_db_dir = canonicalize_db_dir(&options.target_db_dir)?;
-    validate_distinct_databases(&source_db_dir, &target_db_dir)?;
+    validate_distinct_instances(
+        &source_db_dir.display().to_string(),
+        &target_db_dir.display().to_string(),
+    )?;
 
-    let source_hierarchy = load_locked_hierarchy(&source_db_dir)?;
-    let target_hierarchy = load_locked_hierarchy(&target_db_dir)?;
+    sync_layers(&SyncRequest {
+        source: SyncEndpoint::Local {
+            db_dir: source_db_dir,
+        },
+        source_layer: options.source_layer.clone(),
+        target: SyncEndpoint::Local {
+            db_dir: target_db_dir,
+        },
+        target_layer: options.target_layer.clone(),
+        conflict: options.conflict,
+        mode: options.mode,
+    })
+}
 
-    let mut source_manager = DatabaseManager::open_with_registry(&source_db_dir, source_hierarchy)?;
-    let target_manager = DatabaseManager::open_with_registry(&target_db_dir, target_hierarchy)?;
-
-    let source_stack = source_manager.build_layer_stack()?;
-    let target_stack = target_manager.build_layer_stack()?;
-
-    let source = source_stack
-        .get_layer(options.source_layer.as_str())
-        .ok_or_else(|| Error::LayerNotFound {
-            id: options.source_layer.as_str().to_owned(),
-        })?;
-    let target = target_stack
-        .get_layer(options.target_layer.as_str())
-        .ok_or_else(|| Error::LayerNotFound {
-            id: options.target_layer.as_str().to_owned(),
-        })?;
-
-    match options.mode {
-        SyncMode::Full => sync_full(source, target, options.conflict),
-        SyncMode::Incremental => sync_incremental(
-            &source_db_dir,
-            &target_db_dir,
-            &mut source_manager,
-            &target_manager,
-            source,
-            target,
-            options,
-        ),
+fn open_sync_peer(endpoint: &SyncEndpoint) -> Result<Box<dyn SyncPeer>> {
+    match endpoint {
+        SyncEndpoint::Local { db_dir } => Ok(Box::new(LocalSyncPeer::open(db_dir)?)),
+        SyncEndpoint::Remote { base_url } => Ok(Box::new(RemoteSyncPeer::new(base_url)?)),
     }
 }
 
-fn sync_full(source: &dyn Layer, target: &dyn Layer, conflict: SyncConflictStrategy) -> Result<SyncReport> {
+fn sync_full(
+    source: &mut dyn SyncPeer,
+    source_layer: &LayerId,
+    target: &mut dyn SyncPeer,
+    target_layer: &LayerId,
+    conflict: SyncConflictStrategy,
+) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     let mut candidates = Vec::new();
 
-    for canonical_id in source.list_canonical_ids()? {
+    for canonical_id in source.list_canonical_ids(source_layer)? {
         report.scanned += 1;
-        let source_subgraph = source.export_subgraph(&canonical_id)?;
-        let target_subgraph = match target.node_by_canonical_id(&canonical_id)? {
-            Some(_) => Some(target.export_subgraph(&canonical_id)?),
-            None => None,
-        };
+        let source_subgraph = source.export_subgraph(source_layer, &canonical_id)?;
+        let target_subgraph = target.export_optional_subgraph(target_layer, &canonical_id)?;
 
         match sync_decision(&source_subgraph, target_subgraph.as_ref(), conflict) {
             SyncDecision::Import { overwrite_target } => {
@@ -117,76 +457,67 @@ fn sync_full(source: &dyn Layer, target: &dyn Layer, conflict: SyncConflictStrat
                     overwrite_target,
                 });
             }
-            SyncDecision::Skip => {
-                report.skipped += 1;
-            }
+            SyncDecision::Skip => report.skipped += 1,
         }
     }
 
-    let mut provenance = sync_provenance(source)?;
-    import_candidates(target, &mut provenance, candidates, &mut report)?;
+    let mut provenance = sync_provenance(source_layer.clone());
+    import_candidates(target, target_layer, &mut provenance, candidates, &mut report)?;
     Ok(report)
 }
 
-fn sync_incremental(
-    source_db_dir: &Path,
-    target_db_dir: &Path,
-    source_manager: &mut DatabaseManager,
-    target_manager: &DatabaseManager,
-    source: &dyn Layer,
-    target: &dyn Layer,
-    options: &SyncOptions,
-) -> Result<SyncReport> {
-    let source_timeline = Timeline::from_db(source_manager.open_timeline()?)?;
-    let source_db_dir_str = source_db_dir.display().to_string();
-    let target_db_dir_str = target_db_dir.display().to_string();
-    let cursor = target_manager.get_sync_cursor(
-        &source_db_dir_str,
-        &options.source_layer,
-        &target_db_dir_str,
-        &options.target_layer,
+fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, request: &SyncRequest) -> Result<SyncReport> {
+    let source_instance = source.instance_id().to_owned();
+    let target_instance = target.instance_id().to_owned();
+    let cursor = target.get_sync_cursor(
+        &source_instance,
+        &request.source_layer,
+        &target_instance,
+        &request.target_layer,
     )?;
-
-    let latest_entry_id = source_timeline
-        .latest_layer_entry_id(&options.source_layer)?
-        .unwrap_or(0);
+    let latest_entry_id = source.latest_layer_entry_id(&request.source_layer)?.unwrap_or(0);
 
     if let Some(ref cursor) = cursor {
         if cursor.last_entry_id > latest_entry_id {
             return Err(Error::InvalidSyncCursor {
                 reason: format!(
                     "stored cursor {} is ahead of source layer `{}` latest entry {}; rerun a full sync",
-                    cursor.last_entry_id, options.source_layer, latest_entry_id
+                    cursor.last_entry_id, request.source_layer, latest_entry_id
                 ),
             });
         }
     }
 
     if cursor.is_none() {
-        let report = sync_full(source, target, options.conflict)?;
+        let report = sync_full(
+            source,
+            &request.source_layer,
+            target,
+            &request.target_layer,
+            request.conflict,
+        )?;
         persist_sync_cursor(
-            target_manager,
-            &source_db_dir_str,
-            &options.source_layer,
-            &target_db_dir_str,
-            &options.target_layer,
+            target,
+            &source_instance,
+            &request.source_layer,
+            &target_instance,
+            &request.target_layer,
             latest_entry_id,
-            latest_entry_timestamp_ms(&source_timeline, &options.source_layer, latest_entry_id)?,
+            latest_entry_timestamp_ms(source, &request.source_layer, latest_entry_id)?,
         )?;
         return Ok(report);
     }
 
     let cursor = cursor.expect("checked is_some above");
-    let entries = source_timeline.query_layer_after_entry_id(&options.source_layer, cursor.last_entry_id)?;
+    let entries = source.query_layer_after_entry_id(&request.source_layer, cursor.last_entry_id)?;
     let latest_timestamp_ms = entries
         .last()
         .map(entry_timestamp_ms)
         .unwrap_or(cursor.last_timestamp_ms);
-
     let collapsed = collapse_entries(entries)?;
     let mut report = SyncReport::default();
     let mut candidates = Vec::new();
-    let mut provenance = sync_provenance(source)?;
+    let mut provenance = sync_provenance(request.source_layer.clone());
 
     for entry in collapsed {
         report.scanned += 1;
@@ -202,24 +533,20 @@ fn sync_incremental(
 
         match entry.action {
             ChangeAction::Delete => {
-                apply_delete_entry(target, &entry, options.conflict, &mut report)?;
+                apply_delete_entry(target, &request.target_layer, &entry, request.conflict, &mut report)?;
             }
             _ => {
-                let source_subgraph =
-                    source
-                        .export_subgraph(&entry.entity_id)
-                        .map_err(|_| Error::InvalidSyncCursor {
-                            reason: format!(
-                                "source changelog entry {} references missing active node `{}`; rerun a full sync",
-                                entry.id, entry.entity_id
-                            ),
-                        })?;
-                let target_subgraph = match target.node_by_canonical_id(&entry.entity_id)? {
-                    Some(_) => Some(target.export_subgraph(&entry.entity_id)?),
-                    None => None,
-                };
+                let source_subgraph = source
+                    .export_subgraph(&request.source_layer, &entry.entity_id)
+                    .map_err(|_| Error::InvalidSyncCursor {
+                        reason: format!(
+                            "source changelog entry {} references missing active node `{}`; rerun a full sync",
+                            entry.id, entry.entity_id
+                        ),
+                    })?;
+                let target_subgraph = target.export_optional_subgraph(&request.target_layer, &entry.entity_id)?;
 
-                match sync_decision(&source_subgraph, target_subgraph.as_ref(), options.conflict) {
+                match sync_decision(&source_subgraph, target_subgraph.as_ref(), request.conflict) {
                     SyncDecision::Import { overwrite_target } => candidates.push(SyncCandidate {
                         subgraph: source_subgraph,
                         overwrite_target,
@@ -230,16 +557,14 @@ fn sync_incremental(
         }
     }
 
-    import_candidates(target, &mut provenance, candidates, &mut report)?;
-
-    let last_applied_entry_id = collapsed_last_entry_id(&source_timeline, &options.source_layer, cursor.last_entry_id)?;
+    import_candidates(target, &request.target_layer, &mut provenance, candidates, &mut report)?;
     persist_sync_cursor(
-        target_manager,
-        &source_db_dir_str,
-        &options.source_layer,
-        &target_db_dir_str,
-        &options.target_layer,
-        last_applied_entry_id,
+        target,
+        &source_instance,
+        &request.source_layer,
+        &target_instance,
+        &request.target_layer,
+        collapsed_last_entry_id(source, &request.source_layer, cursor.last_entry_id)?,
         latest_timestamp_ms,
     )?;
 
@@ -247,16 +572,13 @@ fn sync_incremental(
 }
 
 fn apply_delete_entry(
-    target: &dyn Layer,
+    target: &mut dyn SyncPeer,
+    target_layer: &LayerId,
     entry: &ChangelogEntry,
     conflict: SyncConflictStrategy,
     report: &mut SyncReport,
 ) -> Result<()> {
-    let target_subgraph = match target.node_by_canonical_id(&entry.entity_id)? {
-        Some(_) => Some(target.export_subgraph(&entry.entity_id)?),
-        None => None,
-    };
-
+    let target_subgraph = target.export_optional_subgraph(target_layer, &entry.entity_id)?;
     let should_delete = match conflict {
         SyncConflictStrategy::SourceWins => true,
         SyncConflictStrategy::TargetWins => false,
@@ -271,7 +593,7 @@ fn apply_delete_entry(
         return Ok(());
     }
 
-    if target.remove_node(&entry.entity_id)? {
+    if target.remove_node(target_layer, &entry.entity_id)? {
         report.deleted += 1;
     } else {
         report.skipped += 1;
@@ -281,32 +603,31 @@ fn apply_delete_entry(
 }
 
 fn import_candidates(
-    target: &dyn Layer,
+    target: &mut dyn SyncPeer,
+    target_layer: &LayerId,
     provenance: &mut Provenance,
     candidates: Vec<SyncCandidate>,
     report: &mut SyncReport,
 ) -> Result<()> {
     for candidate in &candidates {
         if candidate.overwrite_target {
-            target.remove_node(&candidate.subgraph.canonical_id)?;
+            target.remove_node(target_layer, &candidate.subgraph.canonical_id)?;
             report.overwritten += 1;
         }
 
         let mut node_only = candidate.subgraph.clone();
         node_only.edges.clear();
-        target.import_subgraph(&node_only, provenance)?;
+        target.import_subgraph(target_layer, &node_only, provenance)?;
         report.imported += 1;
     }
 
     for candidate in &candidates {
         for edge in &candidate.subgraph.edges {
-            if target.node_by_canonical_id(&edge.target_canonical_id)?.is_some() {
-                target.insert_edge(
-                    &candidate.subgraph.canonical_id,
-                    &edge.target_canonical_id,
-                    &edge.edge_type,
-                    edge.properties.clone(),
-                )?;
+            if target
+                .export_optional_subgraph(target_layer, &edge.target_canonical_id)?
+                .is_some()
+            {
+                target.insert_edge(target_layer, &candidate.subgraph.canonical_id, edge)?;
                 report.edges_imported += 1;
             } else {
                 report
@@ -320,43 +641,42 @@ fn import_candidates(
 }
 
 fn persist_sync_cursor(
-    target_manager: &DatabaseManager,
-    source_db_dir: &str,
+    target: &mut dyn SyncPeer,
+    source_instance: &str,
     source_layer: &LayerId,
-    target_db_dir: &str,
+    target_instance: &str,
     target_layer: &LayerId,
     last_entry_id: u64,
     last_timestamp_ms: i64,
 ) -> Result<()> {
-    let now_ms = now_millis();
-    target_manager.upsert_sync_cursor(&SyncCursor {
-        source_db_dir: source_db_dir.to_owned(),
+    target.upsert_sync_cursor(&SyncCursor {
+        source_db_dir: source_instance.to_owned(),
         source_layer: source_layer.clone(),
-        target_db_dir: target_db_dir.to_owned(),
+        target_db_dir: target_instance.to_owned(),
         target_layer: target_layer.clone(),
         last_entry_id,
         last_timestamp_ms,
-        updated_at_ms: now_ms,
+        updated_at_ms: now_millis(),
     })
 }
 
-fn sync_provenance(source: &dyn Layer) -> Result<Provenance> {
+fn sync_provenance(source_layer: LayerId) -> Provenance {
     let now_millis = now_millis();
-    let mut provenance = Provenance::new(source.id().clone(), "elastane-sync", now_millis);
+    let mut provenance = Provenance::new(source_layer, "elastane-sync", now_millis);
     provenance.transferred_at = Some(now_millis);
-    Ok(provenance)
+    provenance
 }
 
-fn collapsed_last_entry_id(timeline: &Timeline, layer: &LayerId, default: u64) -> Result<u64> {
-    Ok(timeline.latest_layer_entry_id(layer)?.unwrap_or(default))
+fn collapsed_last_entry_id(source: &mut dyn SyncPeer, layer: &LayerId, default: u64) -> Result<u64> {
+    Ok(source.latest_layer_entry_id(layer)?.unwrap_or(default))
 }
 
-fn latest_entry_timestamp_ms(timeline: &Timeline, layer: &LayerId, latest_entry_id: u64) -> Result<i64> {
+fn latest_entry_timestamp_ms(source: &mut dyn SyncPeer, layer: &LayerId, latest_entry_id: u64) -> Result<i64> {
     if latest_entry_id == 0 {
         return Ok(0);
     }
 
-    Ok(timeline
+    Ok(source
         .query_layer_after_entry_id(layer, latest_entry_id.saturating_sub(1))?
         .first()
         .map(entry_timestamp_ms)
@@ -421,7 +741,7 @@ fn value_as_i64(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-fn load_locked_hierarchy(db_dir: &Path) -> Result<elastane_core::TierHierarchy> {
+fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy> {
     let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
     let (hierarchy, _) = registry.load_hierarchy()?.ok_or_else(|| Error::UninitializedDatabase {
         path: db_dir.display().to_string(),
@@ -436,10 +756,10 @@ fn canonicalize_db_dir(db_dir: &Path) -> Result<PathBuf> {
     })
 }
 
-fn validate_distinct_databases(source_db_dir: &Path, target_db_dir: &Path) -> Result<()> {
-    if source_db_dir == target_db_dir {
+fn validate_distinct_instances(source_instance: &str, target_instance: &str) -> Result<()> {
+    if source_instance == target_instance {
         return Err(Error::InvalidSyncEndpoints {
-            reason: "source and target database directories must be different".to_string(),
+            reason: "source and target instances must be different".to_string(),
         });
     }
 

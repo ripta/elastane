@@ -14,6 +14,10 @@ pub enum Error {
     #[error(transparent)]
     Timeline(#[from] elastane_timeline::Error),
 
+    /// An error propagated from reqwest.
+    #[error(transparent)]
+    Transport(#[from] reqwest::Error),
+
     /// The requested layer was not found in the stack.
     #[error("layer not found in stack: {id}")]
     LayerNotFound { id: String },
@@ -65,4 +69,12 @@ pub enum Error {
     /// A database directory has no locked tier hierarchy.
     #[error("database `{path}` has no locked tier hierarchy")]
     UninitializedDatabase { path: String },
+
+    /// A remote sync peer returned an unsuccessful HTTP status.
+    #[error("remote sync request to `{url}` failed with status {status}: {body}")]
+    RemoteSyncRequestFailed { url: String, status: u16, body: String },
+
+    /// A configured remote sync endpoint was invalid.
+    #[error("invalid remote sync endpoint `{endpoint}`: {reason}")]
+    InvalidRemoteEndpoint { endpoint: String, reason: String },
 }

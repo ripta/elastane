@@ -1,4 +1,5 @@
 mod project_config;
+mod serve;
 mod sync_config;
 
 use std::collections::{HashMap, HashSet};
@@ -15,7 +16,9 @@ use thiserror::Error;
 use elastane_core::{
     LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
 };
-use elastane_engine::{DatabaseManager, SyncConflictStrategy, SyncMode, SyncOptions, sync_local_layers};
+use elastane_engine::{
+    DatabaseManager, SyncConflictStrategy, SyncMode, SyncOptions, lookup_sync_cursor, sync_layers, sync_local_layers,
+};
 use sync_config::{SyncRule, default_sync_config_path, load_sync_rules};
 
 #[derive(Parser)]
@@ -91,6 +94,17 @@ enum Command {
         #[arg(long)]
         incremental: bool,
     },
+
+    /// Run a shared HTTP server for remote sync and future connection flows.
+    Serve {
+        /// Database directory path.
+        #[arg(long)]
+        db_dir: PathBuf,
+
+        /// Address to bind, such as 127.0.0.1:9090.
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        bind: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -138,6 +152,9 @@ enum CliError {
 
     #[error("database `{path}` has no locked tier hierarchy to migrate")]
     UninitializedDatabase { path: String },
+
+    #[error("failed to run server: {reason}")]
+    Server { reason: String },
 
     #[error(transparent)]
     Core(#[from] elastane_core::Error),
@@ -268,6 +285,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 )
             }
         }
+        Command::Serve { db_dir, bind } => cmd_serve(&db_dir, &bind),
     }
 }
 
@@ -437,8 +455,8 @@ fn run_due_sync_rules_once(rules: &[SyncRule]) -> CliResult<Vec<(SyncRule, elast
             continue;
         }
 
-        let options = rule.sync_options()?;
-        let report = sync_local_layers(&options)?;
+        let request = rule.sync_request()?;
+        let report = sync_layers(&request)?;
         reports.push((rule.clone(), report));
     }
 
@@ -446,32 +464,8 @@ fn run_due_sync_rules_once(rules: &[SyncRule]) -> CliResult<Vec<(SyncRule, elast
 }
 
 fn sync_rule_is_due(rule: &SyncRule, now_ms: i64) -> CliResult<bool> {
-    let options = rule.sync_options()?;
-    let source_db_dir = options.source_db_dir.canonicalize().map_err(|e| CliError::Validation {
-        reason: format!(
-            "failed to resolve source database for rule `{}` at `{}`: {}",
-            rule.id,
-            options.source_db_dir.display(),
-            e
-        ),
-    })?;
-    let target_db_dir = options.target_db_dir.canonicalize().map_err(|e| CliError::Validation {
-        reason: format!(
-            "failed to resolve target database for rule `{}` at `{}`: {}",
-            rule.id,
-            options.target_db_dir.display(),
-            e
-        ),
-    })?;
-
-    let hierarchy = load_locked_hierarchy(&target_db_dir)?;
-    let manager = DatabaseManager::open_with_registry(&target_db_dir, hierarchy)?;
-    let cursor = manager.get_sync_cursor(
-        &source_db_dir.display().to_string(),
-        &rule.source_layer,
-        &target_db_dir.display().to_string(),
-        &rule.target_layer,
-    )?;
+    let request = rule.sync_request()?;
+    let cursor = lookup_sync_cursor(&request.source, &rule.source_layer, &request.target, &rule.target_layer)?;
 
     let Some(cursor) = cursor else {
         return Ok(true);
@@ -481,14 +475,13 @@ fn sync_rule_is_due(rule: &SyncRule, now_ms: i64) -> CliResult<bool> {
     Ok(elapsed_ms >= rule.schedule.interval().as_millis() as u64)
 }
 
-fn load_locked_hierarchy(db_dir: &Path) -> CliResult<TierHierarchy> {
-    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
-    let (hierarchy, _) = registry
-        .load_hierarchy()?
-        .ok_or_else(|| CliError::UninitializedDatabase {
-            path: db_dir.display().to_string(),
-        })?;
-    Ok(hierarchy)
+fn cmd_serve(db_dir: &Path, bind: &str) -> CliResult<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
+        reason: e.to_string(),
+    })?;
+    runtime
+        .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string()))
+        .map_err(|reason| CliError::Server { reason })
 }
 
 fn now_millis() -> i64 {

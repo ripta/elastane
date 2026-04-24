@@ -4,11 +4,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use grafeo::Value;
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
 /// Unique identifier for a layer. Also serves as the Grafeo named-graph name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LayerId(String);
 
 impl LayerId {
@@ -66,7 +67,7 @@ impl fmt::Display for Priority {
 
 /// A tier name within a hierarchy. Restricted to lowercase ASCII alphanumeric,
 /// hyphens, and underscores.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TierName(String);
 
 impl TierName {
@@ -265,7 +266,7 @@ impl TierConfigMap {
 }
 
 /// Metadata for a registered layer, as stored in the layer registry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerRegistration {
     /// The unique layer identifier.
     pub layer_id: LayerId,
@@ -284,7 +285,7 @@ pub struct LayerRegistration {
 }
 
 /// Persisted high-water mark for a one-way sync rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncCursor {
     /// Canonicalized source database directory path.
     pub source_db_dir: String,
@@ -303,7 +304,7 @@ pub struct SyncCursor {
 }
 
 /// Tracks the origin and transfer history of an entity across layers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Provenance {
     /// The layer this entity was originally created in.
     pub origin_layer: LayerId,
@@ -409,7 +410,7 @@ impl Hash for ConflictPolicy {
 }
 
 /// A single outgoing edge within a [`Subgraph`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubgraphEdge {
     /// The canonical ID of the target node.
     pub target_canonical_id: String,
@@ -421,7 +422,7 @@ pub struct SubgraphEdge {
 
 /// A portable representation of a node, its properties, and its immediate
 /// outgoing edges. Used as the transfer unit for promotion and demotion.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Subgraph {
     /// The canonical ID of the node.
     pub canonical_id: String,

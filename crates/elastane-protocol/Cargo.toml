@@ -1,0 +1,11 @@
+[package]
+name = "elastane-protocol"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+elastane-core = { path = "../elastane-core" }
+elastane-timeline = { path = "../elastane-timeline" }
+serde.workspace = true

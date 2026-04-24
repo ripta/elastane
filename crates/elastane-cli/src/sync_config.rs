@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use elastane_core::LayerId;
-use elastane_engine::{SyncConflictStrategy, SyncMode, SyncOptions};
+use elastane_engine::{SyncConflictStrategy, SyncEndpoint, SyncMode, SyncRequest};
 
 use crate::{CliError, CliResult};
 
@@ -79,11 +79,11 @@ impl SyncSchedule {
 }
 
 impl SyncRule {
-    pub(crate) fn sync_options(&self) -> CliResult<SyncOptions> {
-        Ok(SyncOptions {
-            source_db_dir: resolve_instance_uri(&self.source_instance)?,
+    pub(crate) fn sync_request(&self) -> CliResult<SyncRequest> {
+        Ok(SyncRequest {
+            source: resolve_instance_uri(&self.source_instance)?,
             source_layer: self.source_layer.clone(),
-            target_db_dir: resolve_instance_uri(&self.target_instance)?,
+            target: resolve_instance_uri(&self.target_instance)?,
             target_layer: self.target_layer.clone(),
             conflict: self.conflict,
             mode: SyncMode::Incremental,
@@ -174,9 +174,13 @@ fn validate_instance_uri(path: &Path, rule_num: usize, value: &str) -> CliResult
         return Ok(value.to_string());
     }
 
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return Ok(value.to_string());
+    }
+
     Err(CliError::Validation {
         reason: format!(
-            "sync config `{}` rule {} uses unsupported instance URI `{}`; this phase only supports local://...",
+            "sync config `{}` rule {} uses unsupported instance URI `{}`; use local://..., http://..., or https://...",
             path.display(),
             rule_num,
             value
@@ -217,13 +221,21 @@ fn parse_every_schedule(value: &str) -> Option<SyncSchedule> {
     Some(SyncSchedule::Every(Duration::from_secs(seconds)))
 }
 
-pub(crate) fn resolve_instance_uri(instance: &str) -> CliResult<PathBuf> {
+pub(crate) fn resolve_instance_uri(instance: &str) -> CliResult<SyncEndpoint> {
     if let Some(slug) = instance.strip_prefix("local://") {
-        return Ok(expand_tilde(DEFAULT_LOCAL_DB_BASE_DIR).join(slug));
+        return Ok(SyncEndpoint::Local {
+            db_dir: expand_tilde(DEFAULT_LOCAL_DB_BASE_DIR).join(slug),
+        });
+    }
+
+    if instance.starts_with("http://") || instance.starts_with("https://") {
+        return Ok(SyncEndpoint::Remote {
+            base_url: instance.to_string(),
+        });
     }
 
     Err(CliError::Validation {
-        reason: format!("unsupported instance URI `{instance}`; only local://... is supported in this phase"),
+        reason: format!("unsupported instance URI `{instance}`; use local://..., http://..., or https://..."),
     })
 }
 
@@ -286,6 +298,17 @@ to = { instance = "local://work", layer = "user:ripta" }
     #[test]
     fn resolves_local_instance_uri() {
         let resolved = resolve_instance_uri("local://team-db").unwrap();
-        assert!(resolved.ends_with("elastane/dbs/team-db"));
+        assert!(matches!(resolved, SyncEndpoint::Local { db_dir } if db_dir.ends_with("elastane/dbs/team-db")));
+    }
+
+    #[test]
+    fn resolves_remote_instance_uri() {
+        let resolved = resolve_instance_uri("https://team.example.com").unwrap();
+        assert_eq!(
+            resolved,
+            SyncEndpoint::Remote {
+                base_url: "https://team.example.com".to_string(),
+            }
+        );
     }
 }

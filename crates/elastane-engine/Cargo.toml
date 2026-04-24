@@ -8,11 +8,14 @@ rust-version.workspace = true
 [dependencies]
 elastane-core = { path = "../elastane-core" }
 elastane-layer = { path = "../elastane-layer" }
+elastane-protocol = { path = "../elastane-protocol" }
 elastane-timeline = { path = "../elastane-timeline" }
 fs2 = "0.4"
 grafeo.workspace = true
 grafeo-core.workspace = true
 rayon = "1"
+reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
@@ -21,6 +24,8 @@ criterion.workspace = true
 grafeo.workspace = true
 libc = "0.2"
 tempfile = "3"
+tokio.workspace = true
+axum.workspace = true
 
 [[bench]]
 name = "engine_benchmarks"

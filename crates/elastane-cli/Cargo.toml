@@ -6,12 +6,17 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+axum.workspace = true
 clap = { version = "4", features = ["derive"] }
 elastane-core = { path = "../elastane-core" }
 elastane-engine = { path = "../elastane-engine" }
+elastane-protocol = { path = "../elastane-protocol" }
+elastane-timeline = { path = "../elastane-timeline" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+tokio.workspace = true
 toml = "0.8"
 
 [dev-dependencies]
+grafeo.workspace = true
 tempfile = "3"

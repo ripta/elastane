@@ -3,11 +3,12 @@ use std::str::FromStr;
 use std::time::SystemTime;
 
 use elastane_core::LayerId;
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
 /// The kind of mutation recorded in a changelog entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeAction {
     /// A new entity was created.
     Create,
@@ -37,7 +38,7 @@ impl fmt::Display for ChangeAction {
 }
 
 /// Whether the mutated entity is a node or an edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EntityKind {
     Node,
     Edge,
@@ -68,7 +69,7 @@ impl FromStr for EntityKind {
 ///
 /// Records a mutation with application-level context: who performed it, which
 /// layer it affected, what kind of action it was, and before/after snapshots.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChangelogEntry {
     /// Monotonically increasing sequence number.
     pub id: u64,
