@@ -367,6 +367,7 @@ fn cmd_sync(
         source_layer: LayerId::new(source_layer)?,
         target_db_dir: target_db_dir.to_path_buf(),
         target_layer: LayerId::new(target_layer)?,
+        rule_id: None,
         conflict,
         mode,
     };
@@ -476,9 +477,7 @@ fn sync_rule_is_due(rule: &SyncRule, now_ms: i64) -> CliResult<bool> {
 }
 
 fn cmd_serve(db_dir: &Path, bind: &str) -> CliResult<()> {
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
-        reason: e.to_string(),
-    })?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
     runtime
         .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string()))
         .map_err(|reason| CliError::Server { reason })

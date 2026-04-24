@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use elastane_core::{Layer, LayerId, PerLayerFusion, Priority, Provenance, Subgraph, SubgraphEdge};
+use elastane_core::{ImportMetadata, Layer, LayerId, PerLayerFusion, Priority, Provenance, Subgraph, SubgraphEdge};
 use elastane_layer::SeparateDbLayer;
 
 fn layer(name: &str, priority: i32) -> SeparateDbLayer {
@@ -374,7 +374,15 @@ fn import_subgraph_inserts_node_with_provenance() {
     prov.promoted_by = Some("alice".to_string());
     prov.transferred_at = Some(2_000_000);
 
-    let result = l.import_subgraph(&sg, &prov).unwrap();
+    let result = l
+        .import_subgraph(
+            &sg,
+            &ImportMetadata {
+                provenance: Some(prov),
+                sync: None,
+            },
+        )
+        .unwrap();
     assert_eq!(result.canonical_id, "imp-1");
     assert_eq!(result.edges_imported, 0);
     assert!(result.dropped_edges.is_empty());
@@ -400,6 +408,86 @@ fn import_subgraph_inserts_node_with_provenance() {
 }
 
 #[test]
+fn import_subgraph_preserves_exported_provenance_when_not_overridden() {
+    let l = layer("import_preserve_prov", 0);
+
+    let sg = Subgraph {
+        canonical_id: "imp-preserve".to_string(),
+        label: "Concept".to_string(),
+        properties: {
+            let mut m = HashMap::new();
+            m.insert(
+                "_provenance_origin_layer".to_owned(),
+                grafeo::Value::String("shared".into()),
+            );
+            m.insert(
+                "_provenance_created_by".to_owned(),
+                grafeo::Value::String("system".into()),
+            );
+            m.insert("_provenance_created_at".to_owned(), grafeo::Value::Int64(123));
+            m
+        },
+        edges: vec![],
+    };
+
+    l.import_subgraph(&sg, &ImportMetadata::empty()).unwrap();
+
+    let qr = l
+        .execute_query(
+            "MATCH (n {canonical_id: 'imp-preserve'}) \
+             RETURN n._provenance_origin_layer, n._provenance_created_by, n._provenance_created_at",
+        )
+        .unwrap();
+    let row = &qr.rows()[0];
+    assert_eq!(row[0], grafeo::Value::String("shared".into()));
+    assert_eq!(row[1], grafeo::Value::String("system".into()));
+    assert_eq!(row[2], grafeo::Value::Int64(123));
+}
+
+#[test]
+fn import_subgraph_adds_sync_metadata_without_inventing_derivation_provenance() {
+    let l = layer("import_sync_only", 0);
+
+    let sg = Subgraph {
+        canonical_id: "imp-sync".to_string(),
+        label: "Concept".to_string(),
+        properties: HashMap::new(),
+        edges: vec![],
+    };
+
+    l.import_subgraph(
+        &sg,
+        &ImportMetadata {
+            provenance: None,
+            sync: Some(elastane_core::SyncMetadata {
+                source_instance: "local://personal".to_string(),
+                source_layer: LayerId::new("alice").unwrap(),
+                rule_id: Some("personal-to-shared".to_string()),
+                imported_at: 999,
+            }),
+        },
+    )
+    .unwrap();
+
+    let qr = l
+        .execute_query(
+            "MATCH (n {canonical_id: 'imp-sync'}) \
+             RETURN n._provenance_origin_layer, n._provenance_created_by, n._provenance_created_at, \
+                    n._provenance_sync_source_instance, n._provenance_sync_source_layer, \
+                    n._provenance_sync_rule_id, n._provenance_sync_imported_at",
+        )
+        .unwrap();
+    let row = &qr.rows()[0];
+    assert_eq!(row[0], grafeo::Value::Null);
+    assert_eq!(row[1], grafeo::Value::Null);
+    assert_eq!(row[2], grafeo::Value::Null);
+    assert_eq!(row[3], grafeo::Value::String("local://personal".into()));
+    assert_eq!(row[4], grafeo::Value::String("alice".into()));
+    assert_eq!(row[5], grafeo::Value::String("personal-to-shared".into()));
+    assert_eq!(row[6], grafeo::Value::Int64(999));
+}
+
+#[test]
 fn import_subgraph_copies_edges_to_existing_targets() {
     let l = layer("import_edges", 0);
 
@@ -418,7 +506,15 @@ fn import_subgraph_copies_edges_to_existing_targets() {
     };
 
     let prov = Provenance::new(LayerId::new("origin").unwrap(), "bob", 100);
-    let result = l.import_subgraph(&sg, &prov).unwrap();
+    let result = l
+        .import_subgraph(
+            &sg,
+            &ImportMetadata {
+                provenance: Some(prov),
+                sync: None,
+            },
+        )
+        .unwrap();
 
     assert_eq!(result.edges_imported, 1);
     assert!(result.dropped_edges.is_empty());
@@ -454,7 +550,15 @@ fn import_subgraph_drops_edges_to_missing_targets() {
     };
 
     let prov = Provenance::new(LayerId::new("origin").unwrap(), "carol", 200);
-    let result = l.import_subgraph(&sg, &prov).unwrap();
+    let result = l
+        .import_subgraph(
+            &sg,
+            &ImportMetadata {
+                provenance: Some(prov),
+                sync: None,
+            },
+        )
+        .unwrap();
 
     assert_eq!(result.edges_imported, 1);
     assert_eq!(result.dropped_edges, vec![("missing".to_string(), "REFS".to_string())]);
@@ -483,7 +587,15 @@ fn export_then_import_roundtrip() {
     prov.promoted_by = Some("system".to_string());
     prov.transferred_at = Some(600);
 
-    let result = dst.import_subgraph(&sg, &prov).unwrap();
+    let result = dst
+        .import_subgraph(
+            &sg,
+            &ImportMetadata {
+                provenance: Some(prov),
+                sync: None,
+            },
+        )
+        .unwrap();
     assert_eq!(result.edges_imported, 1);
     assert!(result.dropped_edges.is_empty());
 

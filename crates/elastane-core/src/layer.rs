@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use grafeo::{QueryResult, Value};
 
-use crate::{ImportResult, LayerId, PerLayerFusion, Priority, Provenance, Result, SearchHit, Subgraph};
+use crate::{ImportMetadata, ImportResult, LayerId, PerLayerFusion, Priority, Result, SearchHit, Subgraph};
 
 /// A knowledge layer backed by a Grafeo named graph.
 ///
@@ -76,13 +76,13 @@ pub trait Layer: Send + Sync {
     /// types and properties. Excludes soft-deleted nodes.
     fn export_subgraph(&self, canonical_id: &str) -> Result<Subgraph>;
 
-    /// Imports a [`Subgraph`] into this layer with provenance metadata.
+    /// Imports a [`Subgraph`] into this layer with import metadata.
     ///
     /// The node is inserted with all its properties plus provenance fields
     /// (prefixed with `_provenance_`). Only edges whose target nodes already
     /// exist in this layer (matched by `canonical_id`) are imported. Edges
     /// to missing targets are dropped and reported in the [`ImportResult`].
-    fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> Result<ImportResult>;
+    fn import_subgraph(&self, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<ImportResult>;
 
     /// Searches for the k nearest neighbors of a query vector.
     ///

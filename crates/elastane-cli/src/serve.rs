@@ -51,8 +51,13 @@ pub(crate) fn router(db_dir: PathBuf) -> Router {
         .with_state(state)
 }
 
-async fn layer_exists(State(state): State<AppState>, Json(request): Json<LayerRequest>) -> ApiResult<LayerExistsResponse> {
-    let exists = with_stack(&state.db_dir, |stack| Ok(stack.get_layer(request.layer_id.as_str()).is_some()))?;
+async fn layer_exists(
+    State(state): State<AppState>,
+    Json(request): Json<LayerRequest>,
+) -> ApiResult<LayerExistsResponse> {
+    let exists = with_stack(&state.db_dir, |stack| {
+        Ok(stack.get_layer(request.layer_id.as_str()).is_some())
+    })?;
     Ok(Json(LayerExistsResponse { exists }))
 }
 
@@ -60,7 +65,11 @@ async fn list_canonical_ids(
     State(state): State<AppState>,
     Json(request): Json<LayerRequest>,
 ) -> ApiResult<CanonicalIdsResponse> {
-    let canonical_ids = with_layer(&state.db_dir, &request.layer_id, |layer| Ok(layer.list_canonical_ids()?))?;
+    let canonical_ids = with_layer(
+        &state.db_dir,
+        &request.layer_id,
+        |layer| Ok(layer.list_canonical_ids()?),
+    )?;
     Ok(Json(CanonicalIdsResponse { canonical_ids }))
 }
 
@@ -104,7 +113,7 @@ async fn import_subgraph(
     Json(request): Json<LayerImportRequest>,
 ) -> ApiResult<AckResponse> {
     with_layer(&state.db_dir, &request.layer_id, |layer| {
-        layer.import_subgraph(&request.subgraph, &request.provenance)?;
+        layer.import_subgraph(&request.subgraph, &request.metadata)?;
         Ok(())
     })?;
     Ok(Json(AckResponse { ok: true }))
@@ -127,7 +136,9 @@ async fn remove_node(
     State(state): State<AppState>,
     Json(request): Json<LayerNodeRequest>,
 ) -> ApiResult<RemovedNodeResponse> {
-    let removed = with_layer(&state.db_dir, &request.layer_id, |layer| Ok(layer.remove_node(&request.canonical_id)?))?;
+    let removed = with_layer(&state.db_dir, &request.layer_id, |layer| {
+        Ok(layer.remove_node(&request.canonical_id)?)
+    })?;
     Ok(Json(RemovedNodeResponse { removed }))
 }
 
@@ -146,7 +157,10 @@ async fn get_cursor(
     Ok(Json(SyncCursorResponse { cursor }))
 }
 
-async fn upsert_cursor(State(state): State<AppState>, Json(cursor): Json<elastane_core::SyncCursor>) -> ApiResult<AckResponse> {
+async fn upsert_cursor(
+    State(state): State<AppState>,
+    Json(cursor): Json<elastane_core::SyncCursor>,
+) -> ApiResult<AckResponse> {
     with_manager(&state.db_dir, |manager| {
         manager.upsert_sync_cursor(&cursor)?;
         Ok(())
@@ -180,22 +194,22 @@ where
     let hierarchy = load_locked_hierarchy(db_dir).map_err(map_error)?;
     let manager = DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(map_error)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
-    let layer = stack
-        .get_layer(layer_id.as_str())
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("layer `{}` not found in stack", layer_id.as_str()),
-            )
-        })?;
+    let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found in stack", layer_id.as_str()),
+        )
+    })?;
     f(layer).map_err(map_error)
 }
 
 fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy, elastane_engine::Error> {
     let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
-    let (hierarchy, _) = registry.load_hierarchy()?.ok_or_else(|| elastane_engine::Error::UninitializedDatabase {
-        path: db_dir.display().to_string(),
-    })?;
+    let (hierarchy, _) = registry
+        .load_hierarchy()?
+        .ok_or_else(|| elastane_engine::Error::UninitializedDatabase {
+            path: db_dir.display().to_string(),
+        })?;
     Ok(hierarchy)
 }
 
@@ -341,6 +355,7 @@ mod tests {
                 db_dir: target.path().to_path_buf(),
             },
             target_layer: LayerId::new("shared").unwrap(),
+            rule_id: None,
             conflict: SyncConflictStrategy::SourceWins,
             mode: SyncMode::Full,
         })
@@ -372,6 +387,7 @@ mod tests {
                 base_url: server.base_url.clone(),
             },
             target_layer: LayerId::new("shared").unwrap(),
+            rule_id: None,
             conflict: SyncConflictStrategy::SourceWins,
             mode: SyncMode::Incremental,
         };
@@ -422,6 +438,7 @@ mod tests {
                 base_url: target_server.base_url.clone(),
             },
             target_layer: LayerId::new("shared").unwrap(),
+            rule_id: None,
             conflict: SyncConflictStrategy::SourceWins,
             mode: SyncMode::Full,
         })

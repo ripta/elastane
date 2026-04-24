@@ -9,7 +9,7 @@ use reqwest::blocking::Client;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use elastane_core::{Layer, LayerId, LayerRegistry, Provenance, Subgraph, SyncCursor, TierHierarchy};
+use elastane_core::{ImportMetadata, Layer, LayerId, LayerRegistry, Subgraph, SyncCursor, SyncMetadata, TierHierarchy};
 use elastane_protocol::{
     AckResponse, CanonicalIdsResponse, InsertEdgeRequest, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
     LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, OptionalSubgraphResponse, RemovedNodeResponse,
@@ -53,6 +53,7 @@ pub struct SyncRequest {
     pub source_layer: LayerId,
     pub target: SyncEndpoint,
     pub target_layer: LayerId,
+    pub rule_id: Option<String>,
     pub conflict: SyncConflictStrategy,
     pub mode: SyncMode,
 }
@@ -64,6 +65,7 @@ pub struct SyncOptions {
     pub source_layer: LayerId,
     pub target_db_dir: PathBuf,
     pub target_layer: LayerId,
+    pub rule_id: Option<String>,
     pub conflict: SyncConflictStrategy,
     pub mode: SyncMode,
 }
@@ -93,7 +95,7 @@ trait SyncPeer {
     fn export_optional_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Option<Subgraph>>;
     fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>>;
     fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>>;
-    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, provenance: &Provenance) -> Result<()>;
+    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()>;
     fn insert_edge(&mut self, layer: &LayerId, canonical_id: &str, edge: &elastane_core::SubgraphEdge) -> Result<()>;
     fn remove_node(&mut self, layer: &LayerId, canonical_id: &str) -> Result<bool>;
     fn get_sync_cursor(
@@ -170,8 +172,8 @@ impl SyncPeer for LocalSyncPeer {
         Ok(timeline.query_layer_after_entry_id(layer, after_entry_id)?)
     }
 
-    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, provenance: &Provenance) -> Result<()> {
-        self.layer(layer)?.import_subgraph(subgraph, provenance)?;
+    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()> {
+        self.layer(layer)?.import_subgraph(subgraph, metadata)?;
         Ok(())
     }
 
@@ -230,13 +232,10 @@ impl RemoteSyncPeer {
         Req: Serialize + ?Sized,
         Res: DeserializeOwned,
     {
-        let url = self
-            .base_url
-            .join(path)
-            .map_err(|e| Error::InvalidRemoteEndpoint {
-                endpoint: self.base_url.to_string(),
-                reason: e.to_string(),
-            })?;
+        let url = self.base_url.join(path).map_err(|e| Error::InvalidRemoteEndpoint {
+            endpoint: self.base_url.to_string(),
+            reason: e.to_string(),
+        })?;
         let response = self.client.post(url.clone()).json(body).send()?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -258,8 +257,12 @@ impl SyncPeer for RemoteSyncPeer {
     }
 
     fn ensure_layer_exists(&mut self, layer: &LayerId) -> Result<()> {
-        let response: LayerExistsResponse =
-            self.post("sync/layer-exists", &LayerRequest { layer_id: layer.clone() })?;
+        let response: LayerExistsResponse = self.post(
+            "sync/layer-exists",
+            &LayerRequest {
+                layer_id: layer.clone(),
+            },
+        )?;
         if response.exists {
             Ok(())
         } else {
@@ -270,8 +273,12 @@ impl SyncPeer for RemoteSyncPeer {
     }
 
     fn list_canonical_ids(&mut self, layer: &LayerId) -> Result<Vec<String>> {
-        let response: CanonicalIdsResponse =
-            self.post("sync/list-canonical-ids", &LayerRequest { layer_id: layer.clone() })?;
+        let response: CanonicalIdsResponse = self.post(
+            "sync/list-canonical-ids",
+            &LayerRequest {
+                layer_id: layer.clone(),
+            },
+        )?;
         Ok(response.canonical_ids)
     }
 
@@ -295,8 +302,12 @@ impl SyncPeer for RemoteSyncPeer {
     }
 
     fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>> {
-        let response: LatestEntryResponse =
-            self.post("sync/latest-entry-id", &LayerRequest { layer_id: layer.clone() })?;
+        let response: LatestEntryResponse = self.post(
+            "sync/latest-entry-id",
+            &LayerRequest {
+                layer_id: layer.clone(),
+            },
+        )?;
         Ok(response.latest_entry_id)
     }
 
@@ -311,13 +322,13 @@ impl SyncPeer for RemoteSyncPeer {
         Ok(response.entries)
     }
 
-    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, provenance: &Provenance) -> Result<()> {
+    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()> {
         let _: AckResponse = self.post(
             "sync/import-subgraph",
             &LayerImportRequest {
                 layer_id: layer.clone(),
                 subgraph: subgraph.clone(),
-                provenance: provenance.clone(),
+                metadata: metadata.clone(),
             },
         )?;
         Ok(())
@@ -385,6 +396,7 @@ pub fn sync_layers(request: &SyncRequest) -> Result<SyncReport> {
             &request.source_layer,
             target.as_mut(),
             &request.target_layer,
+            request.rule_id.clone(),
             request.conflict,
         ),
         SyncMode::Incremental => sync_incremental(source.as_mut(), target.as_mut(), request),
@@ -415,14 +427,11 @@ pub fn sync_local_layers(options: &SyncOptions) -> Result<SyncReport> {
     )?;
 
     sync_layers(&SyncRequest {
-        source: SyncEndpoint::Local {
-            db_dir: source_db_dir,
-        },
+        source: SyncEndpoint::Local { db_dir: source_db_dir },
         source_layer: options.source_layer.clone(),
-        target: SyncEndpoint::Local {
-            db_dir: target_db_dir,
-        },
+        target: SyncEndpoint::Local { db_dir: target_db_dir },
         target_layer: options.target_layer.clone(),
+        rule_id: options.rule_id.clone(),
         conflict: options.conflict,
         mode: options.mode,
     })
@@ -440,6 +449,7 @@ fn sync_full(
     source_layer: &LayerId,
     target: &mut dyn SyncPeer,
     target_layer: &LayerId,
+    rule_id: Option<String>,
     conflict: SyncConflictStrategy,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
@@ -461,8 +471,8 @@ fn sync_full(
         }
     }
 
-    let mut provenance = sync_provenance(source_layer.clone());
-    import_candidates(target, target_layer, &mut provenance, candidates, &mut report)?;
+    let metadata = sync_import_metadata(source.instance_id(), source_layer.clone(), rule_id);
+    import_candidates(target, target_layer, &metadata, candidates, &mut report)?;
     Ok(report)
 }
 
@@ -494,6 +504,7 @@ fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, reques
             &request.source_layer,
             target,
             &request.target_layer,
+            request.rule_id.clone(),
             request.conflict,
         )?;
         persist_sync_cursor(
@@ -517,7 +528,11 @@ fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, reques
     let collapsed = collapse_entries(entries)?;
     let mut report = SyncReport::default();
     let mut candidates = Vec::new();
-    let mut provenance = sync_provenance(request.source_layer.clone());
+    let metadata = sync_import_metadata(
+        source.instance_id(),
+        request.source_layer.clone(),
+        request.rule_id.clone(),
+    );
 
     for entry in collapsed {
         report.scanned += 1;
@@ -557,7 +572,7 @@ fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, reques
         }
     }
 
-    import_candidates(target, &request.target_layer, &mut provenance, candidates, &mut report)?;
+    import_candidates(target, &request.target_layer, &metadata, candidates, &mut report)?;
     persist_sync_cursor(
         target,
         &source_instance,
@@ -605,7 +620,7 @@ fn apply_delete_entry(
 fn import_candidates(
     target: &mut dyn SyncPeer,
     target_layer: &LayerId,
-    provenance: &mut Provenance,
+    metadata: &ImportMetadata,
     candidates: Vec<SyncCandidate>,
     report: &mut SyncReport,
 ) -> Result<()> {
@@ -617,7 +632,7 @@ fn import_candidates(
 
         let mut node_only = candidate.subgraph.clone();
         node_only.edges.clear();
-        target.import_subgraph(target_layer, &node_only, provenance)?;
+        target.import_subgraph(target_layer, &node_only, metadata)?;
         report.imported += 1;
     }
 
@@ -660,11 +675,16 @@ fn persist_sync_cursor(
     })
 }
 
-fn sync_provenance(source_layer: LayerId) -> Provenance {
-    let now_millis = now_millis();
-    let mut provenance = Provenance::new(source_layer, "elastane-sync", now_millis);
-    provenance.transferred_at = Some(now_millis);
-    provenance
+fn sync_import_metadata(source_instance: &str, source_layer: LayerId, rule_id: Option<String>) -> ImportMetadata {
+    ImportMetadata {
+        provenance: None,
+        sync: Some(SyncMetadata {
+            source_instance: source_instance.to_owned(),
+            source_layer,
+            rule_id,
+            imported_at: now_millis(),
+        }),
+    }
 }
 
 fn collapsed_last_entry_id(source: &mut dyn SyncPeer, layer: &LayerId, default: u64) -> Result<u64> {

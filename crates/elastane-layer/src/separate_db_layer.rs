@@ -9,7 +9,7 @@ use grafeo_common::types::PropertyKey;
 use grafeo_core::index::text::FusionMethod;
 
 use elastane_core::{
-    ImportResult, Layer, LayerId, PerLayerFusion, Priority, Provenance, SearchHit, Subgraph, SubgraphEdge,
+    ImportMetadata, ImportResult, Layer, LayerId, PerLayerFusion, Priority, SearchHit, Subgraph, SubgraphEdge,
 };
 
 use crate::Error;
@@ -397,60 +397,83 @@ impl Layer for SeparateDbLayer {
         Ok(())
     }
 
-    fn import_subgraph(&self, subgraph: &Subgraph, provenance: &Provenance) -> elastane_core::Result<ImportResult> {
+    fn import_subgraph(&self, subgraph: &Subgraph, metadata: &ImportMetadata) -> elastane_core::Result<ImportResult> {
         let mut props = subgraph.properties.clone();
         props.insert(
             "canonical_id".to_owned(),
             Value::String(subgraph.canonical_id.clone().into()),
         );
 
-        props.insert(
-            "_provenance_origin_layer".to_owned(),
-            Value::String(provenance.origin_layer.as_str().into()),
-        );
-        props.insert(
-            "_provenance_created_by".to_owned(),
-            Value::String(provenance.created_by.clone().into()),
-        );
-        props.insert("_provenance_created_at".to_owned(), Value::Int64(provenance.created_at));
-        if let Some(ref layer_id) = provenance.promoted_from {
+        if let Some(provenance) = &metadata.provenance {
             props.insert(
-                "_provenance_promoted_from".to_owned(),
-                Value::String(layer_id.as_str().into()),
+                "_provenance_origin_layer".to_owned(),
+                Value::String(provenance.origin_layer.as_str().into()),
             );
-        }
-        if let Some(ref by) = provenance.promoted_by {
-            props.insert("_provenance_promoted_by".to_owned(), Value::String(by.clone().into()));
-        }
-        if let Some(ref layer_id) = provenance.demoted_from {
             props.insert(
-                "_provenance_demoted_from".to_owned(),
-                Value::String(layer_id.as_str().into()),
+                "_provenance_created_by".to_owned(),
+                Value::String(provenance.created_by.clone().into()),
             );
+            props.insert("_provenance_created_at".to_owned(), Value::Int64(provenance.created_at));
+            if let Some(ref layer_id) = provenance.promoted_from {
+                props.insert(
+                    "_provenance_promoted_from".to_owned(),
+                    Value::String(layer_id.as_str().into()),
+                );
+            }
+            if let Some(ref by) = provenance.promoted_by {
+                props.insert("_provenance_promoted_by".to_owned(), Value::String(by.clone().into()));
+            }
+            if let Some(ref layer_id) = provenance.demoted_from {
+                props.insert(
+                    "_provenance_demoted_from".to_owned(),
+                    Value::String(layer_id.as_str().into()),
+                );
+            }
+            if let Some(ref by) = provenance.demoted_by {
+                props.insert("_provenance_demoted_by".to_owned(), Value::String(by.clone().into()));
+            }
+            if let Some(at) = provenance.transferred_at {
+                props.insert("_provenance_transferred_at".to_owned(), Value::Int64(at));
+            }
+            if !provenance.agreeing_layers.is_empty() {
+                let val = provenance
+                    .agreeing_layers
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                props.insert("_provenance_agreeing_layers".to_owned(), Value::String(val.into()));
+            }
+            if !provenance.dissenting_layers.is_empty() {
+                let val = provenance
+                    .dissenting_layers
+                    .iter()
+                    .map(|id| id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                props.insert("_provenance_dissenting_layers".to_owned(), Value::String(val.into()));
+            }
         }
-        if let Some(ref by) = provenance.demoted_by {
-            props.insert("_provenance_demoted_by".to_owned(), Value::String(by.clone().into()));
-        }
-        if let Some(at) = provenance.transferred_at {
-            props.insert("_provenance_transferred_at".to_owned(), Value::Int64(at));
-        }
-        if !provenance.agreeing_layers.is_empty() {
-            let val = provenance
-                .agreeing_layers
-                .iter()
-                .map(|id| id.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            props.insert("_provenance_agreeing_layers".to_owned(), Value::String(val.into()));
-        }
-        if !provenance.dissenting_layers.is_empty() {
-            let val = provenance
-                .dissenting_layers
-                .iter()
-                .map(|id| id.as_str())
-                .collect::<Vec<_>>()
-                .join(",");
-            props.insert("_provenance_dissenting_layers".to_owned(), Value::String(val.into()));
+
+        if let Some(sync) = &metadata.sync {
+            props.insert(
+                "_provenance_sync_source_instance".to_owned(),
+                Value::String(sync.source_instance.clone().into()),
+            );
+            props.insert(
+                "_provenance_sync_source_layer".to_owned(),
+                Value::String(sync.source_layer.as_str().into()),
+            );
+            if let Some(rule_id) = &sync.rule_id {
+                props.insert(
+                    "_provenance_sync_rule_id".to_owned(),
+                    Value::String(rule_id.clone().into()),
+                );
+            }
+            props.insert(
+                "_provenance_sync_imported_at".to_owned(),
+                Value::Int64(sync.imported_at),
+            );
         }
 
         self.insert_node(&subgraph.label, props)?;

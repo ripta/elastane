@@ -346,6 +346,38 @@ impl Provenance {
     }
 }
 
+/// Sync-specific provenance envelope for cross-database imports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncMetadata {
+    /// Source instance identifier or URI used for the sync import.
+    pub source_instance: String,
+    /// Source layer that exported the entity.
+    pub source_layer: LayerId,
+    /// Config rule identifier when the import came from a persisted sync rule.
+    pub rule_id: Option<String>,
+    /// When the sync import occurred (UTC milliseconds since Unix epoch).
+    pub imported_at: i64,
+}
+
+/// Metadata applied when importing a subgraph into a layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportMetadata {
+    /// Derivation provenance to apply to the imported entity, if any.
+    pub provenance: Option<Provenance>,
+    /// Sync provenance envelope to apply to the imported entity, if any.
+    pub sync: Option<SyncMetadata>,
+}
+
+impl ImportMetadata {
+    /// Creates import metadata with no provenance overlays.
+    pub fn empty() -> Self {
+        Self {
+            provenance: None,
+            sync: None,
+        }
+    }
+}
+
 /// A user-provided conflict resolution function.
 pub type ConflictResolver = Arc<dyn Fn(&[LayeredEntity]) -> LayeredEntity + Send + Sync>;
 

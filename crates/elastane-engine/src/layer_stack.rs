@@ -8,8 +8,8 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, PerLayerFusion, Priority,
-    Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, TierConfigMap, TierName,
+    ConsensusDecision, ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, PerLayerFusion,
+    Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, TierConfigMap, TierName,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -421,7 +421,13 @@ impl LayerStack {
         provenance.agreeing_layers = decision.agreeing_layers.clone();
         provenance.dissenting_layers = decision.dissenting_layers.clone();
 
-        let result = target.import_subgraph(&subgraph, &provenance)?;
+        let result = target.import_subgraph(
+            &subgraph,
+            &ImportMetadata {
+                provenance: Some(provenance),
+                sync: None,
+            },
+        )?;
 
         if let Some(ref timeline) = self.timeline {
             let before = serde_json::to_value(&subgraph.properties).ok();
@@ -964,7 +970,13 @@ impl LayerStack {
             }
         }
 
-        let result = target.import_subgraph(&subgraph, &provenance)?;
+        let result = target.import_subgraph(
+            &subgraph,
+            &ImportMetadata {
+                provenance: Some(provenance),
+                sync: None,
+            },
+        )?;
 
         if let Some(ref timeline) = self.timeline {
             let before = serde_json::to_value(&subgraph.properties).ok();

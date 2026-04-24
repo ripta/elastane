@@ -1,4 +1,4 @@
-use elastane_core::{LayerId, Provenance, Subgraph, SubgraphEdge, SyncCursor};
+use elastane_core::{ImportMetadata, LayerId, Subgraph, SubgraphEdge, SyncCursor};
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +27,7 @@ pub struct LayerTimelineAfterRequest {
 pub struct LayerImportRequest {
     pub layer_id: LayerId,
     pub subgraph: Subgraph,
-    pub provenance: Provenance,
+    pub metadata: ImportMetadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

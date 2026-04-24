@@ -20,6 +20,7 @@ struct SyncConfigFile {
 
 #[derive(Debug, Deserialize)]
 struct SyncRuleFile {
+    id: Option<String>,
     from: SyncEndpointFile,
     to: SyncEndpointFile,
     conflict: Option<SyncConflictArgFile>,
@@ -85,6 +86,7 @@ impl SyncRule {
             source_layer: self.source_layer.clone(),
             target: resolve_instance_uri(&self.target_instance)?,
             target_layer: self.target_layer.clone(),
+            rule_id: Some(self.id.clone()),
             conflict: self.conflict,
             mode: SyncMode::Incremental,
         })
@@ -115,11 +117,14 @@ pub(crate) fn load_sync_rules(path: &Path) -> CliResult<Vec<SyncRule>> {
         });
     }
 
-    raw.rules
+    let rules: Vec<_> = raw
+        .rules
         .into_iter()
         .enumerate()
         .map(|(index, rule)| parse_rule(path, index, rule))
-        .collect()
+        .collect::<CliResult<_>>()?;
+    validate_unique_rule_ids(path, &rules)?;
+    Ok(rules)
 }
 
 fn parse_rule(path: &Path, index: usize, rule: SyncRuleFile) -> CliResult<SyncRule> {
@@ -146,9 +151,18 @@ fn parse_rule(path: &Path, index: usize, rule: SyncRuleFile) -> CliResult<SyncRu
             e
         ),
     })?;
+    let id = match rule.id {
+        Some(id) if id.trim().is_empty() => {
+            return Err(CliError::Validation {
+                reason: format!("sync config `{}` rule {} has empty `id`", path.display(), rule_num),
+            });
+        }
+        Some(id) => id,
+        None => format!("sync-{}", rule_num),
+    };
 
     Ok(SyncRule {
-        id: format!("sync-{}", rule_num),
+        id,
         source_instance: validate_instance_uri(path, rule_num, &rule.from.instance)?,
         source_layer,
         target_instance: validate_instance_uri(path, rule_num, &rule.to.instance)?,
@@ -156,6 +170,22 @@ fn parse_rule(path: &Path, index: usize, rule: SyncRuleFile) -> CliResult<SyncRu
         conflict: rule.conflict.unwrap_or(SyncConflictArgFile::SourceWins).into(),
         schedule: parse_schedule(path, rule_num, &schedule)?,
     })
+}
+
+fn validate_unique_rule_ids(path: &Path, rules: &[SyncRule]) -> CliResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for rule in rules {
+        if !seen.insert(rule.id.clone()) {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "sync config `{}` contains duplicate rule id `{}`",
+                    path.display(),
+                    rule.id
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_instance_uri(path: &Path, rule_num: usize, value: &str) -> CliResult<String> {
@@ -287,6 +317,56 @@ schedule = "every:15m"
 [[sync]]
 from = { instance = "local://personal", layer = "language:golang" }
 to = { instance = "local://work", layer = "user:ripta" }
+"#,
+        )
+        .unwrap();
+
+        let err = load_sync_rules(&path).unwrap_err();
+        assert!(matches!(err, CliError::Validation { .. }));
+    }
+
+    #[test]
+    fn parses_explicit_sync_rule_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.toml");
+        fs::write(
+            &path,
+            r#"
+[[sync]]
+id = "personal-to-work"
+from = { instance = "local://personal", layer = "language:golang" }
+to = { instance = "local://work", layer = "user:ripta" }
+schedule = "daily"
+"#,
+        )
+        .unwrap();
+
+        let rules = load_sync_rules(&path).unwrap();
+        assert_eq!(rules[0].id, "personal-to-work");
+        assert_eq!(
+            rules[0].sync_request().unwrap().rule_id,
+            Some("personal-to-work".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_sync_rule_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sync.toml");
+        fs::write(
+            &path,
+            r#"
+[[sync]]
+id = "dup"
+from = { instance = "local://personal", layer = "language:golang" }
+to = { instance = "local://work", layer = "user:ripta" }
+schedule = "daily"
+
+[[sync]]
+id = "dup"
+from = { instance = "local://team", layer = "shared:golang" }
+to = { instance = "local://work", layer = "shared:ripta" }
+schedule = "daily"
 "#,
         )
         .unwrap();

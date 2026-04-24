@@ -20,7 +20,7 @@ pub use registry::LayerRegistry;
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult, PerLayerFusion,
-    Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor,
-    TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
+    ConsensusDecision, ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
+    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, Subgraph, SubgraphEdge,
+    SyncCursor, SyncMetadata, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
 };
