@@ -49,4 +49,12 @@ pub enum Error {
     /// A registry-dependent method was called without a loaded registry.
     #[error("registry not loaded; use open_with_registry()")]
     RegistryNotLoaded,
+
+    /// A sync operation was requested with invalid source/target endpoints.
+    #[error("invalid sync endpoints: {reason}")]
+    InvalidSyncEndpoints { reason: String },
+
+    /// A database directory has no locked tier hierarchy.
+    #[error("database `{path}` has no locked tier hierarchy")]
+    UninitializedDatabase { path: String },
 }

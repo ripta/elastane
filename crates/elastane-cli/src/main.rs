@@ -5,14 +5,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use thiserror::Error;
 
 use elastane_core::{
     LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
 };
-use elastane_engine::DatabaseManager;
+use elastane_engine::{DatabaseManager, SyncConflictStrategy, SyncOptions, sync_local_layers};
 
 #[derive(Parser)]
 #[command(name = "elastane", about = "Layered knowledge management")]
@@ -48,6 +48,49 @@ enum Command {
         #[arg(long)]
         apply: bool,
     },
+
+    /// Perform a one-time full sync between two local database layers.
+    Sync {
+        /// Source database directory.
+        #[arg(long)]
+        source_db_dir: PathBuf,
+
+        /// Source layer ID.
+        #[arg(long)]
+        source_layer: String,
+
+        /// Target database directory.
+        #[arg(long)]
+        target_db_dir: PathBuf,
+
+        /// Target layer ID.
+        #[arg(long)]
+        target_layer: String,
+
+        /// Conflict strategy when the target already has the same canonical_id.
+        #[arg(long, value_enum, default_value_t = SyncConflictArg::SourceWins)]
+        conflict: SyncConflictArg,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SyncConflictArg {
+    #[value(name = "source-wins")]
+    SourceWins,
+    #[value(name = "target-wins")]
+    TargetWins,
+    #[value(name = "newest-wins")]
+    NewestWins,
+}
+
+impl From<SyncConflictArg> for SyncConflictStrategy {
+    fn from(value: SyncConflictArg) -> Self {
+        match value {
+            SyncConflictArg::SourceWins => SyncConflictStrategy::SourceWins,
+            SyncConflictArg::TargetWins => SyncConflictStrategy::TargetWins,
+            SyncConflictArg::NewestWins => SyncConflictStrategy::NewestWins,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -173,6 +216,19 @@ fn run(cli: Cli) -> CliResult<()> {
     match cli.command {
         Command::Init { template, db_dir } => cmd_init(&template, &db_dir),
         Command::MigrateTier { db_dir, plan, apply } => cmd_migrate_tier(&db_dir, &plan, apply),
+        Command::Sync {
+            source_db_dir,
+            source_layer,
+            target_db_dir,
+            target_layer,
+            conflict,
+        } => cmd_sync(
+            &source_db_dir,
+            &source_layer,
+            &target_db_dir,
+            &target_layer,
+            conflict.into(),
+        ),
     }
 }
 
@@ -232,6 +288,43 @@ fn cmd_migrate_tier(db_dir: &Path, plan_path: &Path, apply: bool) -> CliResult<(
     delete_layer_files(db_dir, &deleted_files)?;
 
     println!("Migration applied successfully.");
+    Ok(())
+}
+
+fn cmd_sync(
+    source_db_dir: &Path,
+    source_layer: &str,
+    target_db_dir: &Path,
+    target_layer: &str,
+    conflict: SyncConflictStrategy,
+) -> CliResult<()> {
+    let options = SyncOptions {
+        source_db_dir: source_db_dir.to_path_buf(),
+        source_layer: LayerId::new(source_layer)?,
+        target_db_dir: target_db_dir.to_path_buf(),
+        target_layer: LayerId::new(target_layer)?,
+        conflict,
+    };
+
+    let report = sync_local_layers(&options)?;
+
+    println!(
+        "Synced layer `{}` from {} to layer `{}` in {}",
+        source_layer,
+        source_db_dir.display(),
+        target_layer,
+        target_db_dir.display()
+    );
+    println!(
+        "Scanned: {}, imported: {}, skipped: {}, overwritten: {}, edges imported: {}, dropped edges: {}",
+        report.scanned,
+        report.imported,
+        report.skipped,
+        report.overwritten,
+        report.edges_imported,
+        report.dropped_edges.len()
+    );
+
     Ok(())
 }
 
@@ -619,6 +712,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    use clap::Parser;
+
     fn hierarchy(names: &[&str]) -> TierHierarchy {
         TierHierarchy::new(names.iter().map(|name| TierName::new(*name).unwrap()).collect()).unwrap()
     }
@@ -654,6 +749,62 @@ mod tests {
                 assert!(apply);
             }
             other => panic!("expected migrate-tier command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_sync_command() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "sync",
+            "--source-db-dir",
+            "/tmp/source",
+            "--source-layer",
+            "language:golang",
+            "--target-db-dir",
+            "/tmp/target",
+            "--target-layer",
+            "user:ripta",
+            "--conflict",
+            "newest-wins",
+        ]);
+
+        match cli.command {
+            Command::Sync {
+                source_db_dir,
+                source_layer,
+                target_db_dir,
+                target_layer,
+                conflict,
+            } => {
+                assert_eq!(source_db_dir, PathBuf::from("/tmp/source"));
+                assert_eq!(source_layer, "language:golang");
+                assert_eq!(target_db_dir, PathBuf::from("/tmp/target"));
+                assert_eq!(target_layer, "user:ripta");
+                assert_eq!(conflict, SyncConflictArg::NewestWins);
+            }
+            other => panic!("expected sync command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_defaults_sync_conflict_to_source_wins() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "sync",
+            "--source-db-dir",
+            "/tmp/source",
+            "--source-layer",
+            "src",
+            "--target-db-dir",
+            "/tmp/target",
+            "--target-layer",
+            "dst",
+        ]);
+
+        match cli.command {
+            Command::Sync { conflict, .. } => assert_eq!(conflict, SyncConflictArg::SourceWins),
+            other => panic!("expected sync command, got {other:?}"),
         }
     }
 
