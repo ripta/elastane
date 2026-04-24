@@ -21,9 +21,11 @@ pub use layer::{ContentSynthesizer, Layer};
 pub use registry::LayerRegistry;
 pub use templates::StarterTemplate;
 pub use types::{
-    AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
-    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, SearchHit, SearchRequest, Subgraph, SubgraphEdge,
-    SyncCursor, SyncMetadata, TextQuery, MaterializationStrategy, TierConfig, TierConfigMap, TierHierarchy, TierName,
+    AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,
+    ConsensusCandidate, ConsensusConfig, ConsensusDecision, ImportMetadata, ImportResult, LayerId,
+    LayerRegistration, LayeredEntity, LayeredQueryResult,
+    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
+    Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery, MaterializationStrategy, TierConfig, TierConfigMap,
+    TierHierarchy, TierName,
     VectorQuery,
 };

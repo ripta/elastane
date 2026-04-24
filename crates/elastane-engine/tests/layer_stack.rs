@@ -5073,3 +5073,407 @@ fn materialize_no_quorum_returns_none() {
 
     assert!(result.is_none(), "should return None when quorum not met");
 }
+
+// ---------------------------------------------------------------------------
+// Cascading materialization tests
+// ---------------------------------------------------------------------------
+
+/// Builds a stack with context tree that supports cascading:
+///
+/// ```text
+/// global (priority=0, tier=global)
+/// ├── team-foo (priority=5, tier=team)
+/// │   ├── alice (priority=10, tier=user)
+/// │   └── bob (priority=20, tier=user)
+/// └── team-bar (priority=5, tier=team)
+///     ├── charlie (priority=15, tier=user)
+///     └── dave (priority=25, tier=user)
+/// ```
+fn build_cascade_context_stack() -> LayerStack {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer("global", 0)));
+    stack.add_layer(Box::new(layer("team-foo", 5)));
+    stack.add_layer(Box::new(layer("team-bar", 5)));
+    stack.add_layer(Box::new(layer("alice", 10)));
+    stack.add_layer(Box::new(layer("bob", 20)));
+    stack.add_layer(Box::new(layer("charlie", 15)));
+    stack.add_layer(Box::new(layer("dave", 25)));
+
+    let hierarchy = TierHierarchy::new(vec![tier("global"), tier("team"), tier("user")]).unwrap();
+    let registrations = vec![
+        reg("global", "global", None),
+        reg("team-foo", "team", Some("global")),
+        reg("team-bar", "team", Some("global")),
+        reg("alice", "user", Some("team-foo")),
+        reg("bob", "user", Some("team-foo")),
+        reg("charlie", "user", Some("team-bar")),
+        reg("dave", "user", Some("team-bar")),
+    ];
+    let tree = ContextTree::build(&registrations, &hierarchy).unwrap();
+    stack.set_context_tree(tree);
+
+    let mut configs = TierConfigMap::new();
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(tier("team"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    stack.set_tier_configs(configs);
+
+    stack
+}
+
+#[test]
+fn cascade_materializes_through_two_tiers() {
+    let stack = build_cascade_context_stack();
+
+    // Insert directly into team-foo and team-bar (simulating prior user-tier
+    // materialization) to test team-tier cascading in isolation.
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    insert_node(team_foo, "casc-1", "Concept");
+    let team_bar = stack.get_layer("team-bar").unwrap();
+    insert_node(team_bar, "casc-1", "Concept");
+
+    let result = stack
+        .materialize_by_consensus("casc-1", "team-foo", "test-actor", None)
+        .unwrap();
+
+    assert!(result.is_some(), "cascade should succeed");
+    let cascade = result.unwrap();
+    assert_eq!(cascade.tiers.len(), 1, "one tier materialized (team → global)");
+
+    // Entity exists in global.
+    let global = stack.get_layer("global").unwrap();
+    assert!(global.node_by_canonical_id("casc-1").unwrap().is_some());
+}
+
+#[test]
+fn cascade_full_three_level() {
+    let stack = build_cascade_context_stack();
+
+    // All four user layers agree.
+    for id in ["alice", "bob", "charlie", "dave"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node(l, "casc-2", "Concept");
+    }
+
+    // Trigger from alice — should cascade: user→team-foo, then team→global.
+    let result = stack
+        .materialize_by_consensus("casc-2", "alice", "test-actor", None)
+        .unwrap();
+
+    assert!(result.is_some());
+    let cascade = result.unwrap();
+
+    // First tier: user-tier materialization into team-foo.
+    assert!(cascade.tiers.len() >= 1);
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(
+        team_foo.node_by_canonical_id("casc-2").unwrap().is_some(),
+        "team-foo should have materialized entity"
+    );
+
+    // For the cascade to reach global, team-bar must also have the entity.
+    // charlie+dave agree → materialize into team-bar.
+    let _bar_result = stack
+        .materialize_by_consensus("casc-2", "charlie", "test-actor", None)
+        .unwrap();
+
+    // Now team-foo AND team-bar have it. Trigger team-tier cascade.
+    let result2 = stack
+        .materialize_by_consensus("casc-2", "team-foo", "test-actor", None)
+        .unwrap();
+
+    assert!(result2.is_some());
+    let global = stack.get_layer("global").unwrap();
+    assert!(
+        global.node_by_canonical_id("casc-2").unwrap().is_some(),
+        "global should have cascaded entity"
+    );
+}
+
+#[test]
+fn cascade_stops_when_parent_quorum_not_met() {
+    let stack = build_cascade_context_stack();
+
+    // Only alice and bob agree — team-bar has nothing.
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "casc-3", "Concept");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node(bob, "casc-3", "Concept");
+
+    let result = stack
+        .materialize_by_consensus("casc-3", "alice", "test-actor", None)
+        .unwrap();
+
+    assert!(result.is_some());
+    let cascade = result.unwrap();
+    assert_eq!(cascade.tiers.len(), 1, "only user tier should materialize");
+
+    // team-foo has the entity but global does not (team-tier quorum not met).
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(team_foo.node_by_canonical_id("casc-3").unwrap().is_some());
+    let global = stack.get_layer("global").unwrap();
+    assert!(
+        global.node_by_canonical_id("casc-3").unwrap().is_none(),
+        "global should not have entity (team-tier quorum not met)"
+    );
+}
+
+#[test]
+fn cascade_stops_at_root() {
+    // Two-tier hierarchy: global and user (no intermediate team tier).
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer("root", 0)));
+    stack.add_layer(Box::new(layer("u1", 10)));
+    stack.add_layer(Box::new(layer("u2", 20)));
+
+    let hierarchy = TierHierarchy::new(vec![tier("root"), tier("user")]).unwrap();
+    let registrations = vec![
+        reg("root", "root", None),
+        reg("u1", "user", Some("root")),
+        reg("u2", "user", Some("root")),
+    ];
+    let tree = ContextTree::build(&registrations, &hierarchy).unwrap();
+    stack.set_context_tree(tree);
+
+    let mut configs = TierConfigMap::new();
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    stack.set_tier_configs(configs);
+
+    let u1 = stack.get_layer("u1").unwrap();
+    insert_node(u1, "casc-4", "Concept");
+    let u2 = stack.get_layer("u2").unwrap();
+    insert_node(u2, "casc-4", "Concept");
+
+    let result = stack
+        .materialize_by_consensus("casc-4", "u1", "test-actor", None)
+        .unwrap();
+
+    assert!(result.is_some());
+    let cascade = result.unwrap();
+    assert_eq!(cascade.tiers.len(), 1, "only user tier materializes (root has no parent)");
+
+    let root = stack.get_layer("root").unwrap();
+    assert!(root.node_by_canonical_id("casc-4").unwrap().is_some());
+}
+
+#[test]
+fn cascade_different_strategies_per_tier() {
+    let mut stack = build_cascade_context_stack();
+
+    // user tier: CopyWinner (default), team tier: LlmSynthesis.
+    let mut configs = TierConfigMap::new();
+    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(
+        tier("team"),
+        TierConfig {
+            consensus_threshold: 2,
+            materialization_strategy: MaterializationStrategy::LlmSynthesis,
+        },
+    );
+    stack.set_tier_configs(configs);
+
+    // Insert in team-foo and team-bar with differing updated_at.
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    insert_node_with_properties(
+        team_foo,
+        "casc-5",
+        "Concept",
+        &[("name", Value::String("shared".into())), ("updated_at", Value::Int64(100))],
+    );
+    let team_bar = stack.get_layer("team-bar").unwrap();
+    insert_node_with_properties(
+        team_bar,
+        "casc-5",
+        "Concept",
+        &[("name", Value::String("shared".into())), ("updated_at", Value::Int64(200))],
+    );
+
+    let synth = MockSynthesizer;
+    let result = stack
+        .materialize_by_consensus("casc-5", "team-foo", "test-actor", Some(&synth))
+        .unwrap();
+
+    assert!(result.is_some());
+
+    let global = stack.get_layer("global").unwrap();
+    let sg = global.export_subgraph("casc-5").unwrap();
+
+    // Team tier uses LlmSynthesis — MockSynthesizer sums updated_at: 100+200=300.
+    assert_eq!(sg.properties.get("synthesized"), Some(&Value::Int64(300)));
+}
+
+#[test]
+fn cascade_guard_prevents_same_tier_reentry() {
+    let stack = build_cascade_context_stack();
+
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    insert_node(team_foo, "casc-6", "Concept");
+    let team_bar = stack.get_layer("team-bar").unwrap();
+    insert_node(team_bar, "casc-6", "Concept");
+
+    // Externally hold the guard for (casc-6, team).
+    {
+        let mut guards = stack.materialization_guards().lock().unwrap();
+        guards.insert(("casc-6".to_owned(), "team".to_owned()));
+    }
+
+    let result = stack
+        .materialize_by_consensus("casc-6", "team-foo", "test-actor", None)
+        .unwrap();
+
+    // Guard blocks at team tier — returns None (quorum evaluated but guard held).
+    assert!(result.is_none(), "should return None when guard is held");
+
+    // Clean up the guard.
+    {
+        let mut guards = stack.materialization_guards().lock().unwrap();
+        guards.remove(&("casc-6".to_owned(), "team".to_owned()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Re-materialization tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rematerialize_updates_content_when_consensus_holds() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node_with_properties(
+        alice,
+        "remat-1",
+        "Concept",
+        &[("name", Value::String("v1".into()))],
+    );
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node_with_properties(
+        bob,
+        "remat-1",
+        "Concept",
+        &[("name", Value::String("v1".into()))],
+    );
+
+    // Initial materialization.
+    stack
+        .materialize_by_consensus("remat-1", "alice", "test-actor", None)
+        .unwrap();
+
+    // Update alice's entity — consensus should still hold (alice and bob both
+    // have "name" but we update a system field that's excluded from consensus).
+    alice.remove_node("remat-1").unwrap();
+    insert_node_with_properties(
+        alice,
+        "remat-1",
+        "Concept",
+        &[
+            ("name", Value::String("v1".into())),
+            ("updated_at", Value::Int64(999)),
+        ],
+    );
+
+    let outcome = stack
+        .rematerialize_on_update("remat-1", "alice", "test-actor", None)
+        .unwrap();
+
+    match outcome {
+        elastane_core::RematerializationOutcome::Updated(cascade) => {
+            assert!(!cascade.tiers.is_empty());
+        }
+        other => panic!("expected Updated, got: {other:?}"),
+    }
+
+    // Verify team-foo entity was refreshed (has updated_at from alice since
+    // she's highest priority via copy-winner).
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let sg = team_foo.export_subgraph("remat-1").unwrap();
+    assert_eq!(sg.properties.get("updated_at"), Some(&Value::Int64(999)));
+}
+
+#[test]
+fn rematerialize_retires_when_consensus_breaks() {
+    let stack = build_context_stack();
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "remat-2", "Concept");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node(bob, "remat-2", "Concept");
+
+    // Initial materialization.
+    stack
+        .materialize_by_consensus("remat-2", "alice", "test-actor", None)
+        .unwrap();
+
+    // Verify entity exists in team-foo.
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(team_foo.node_by_canonical_id("remat-2").unwrap().is_some());
+
+    // Remove bob's entity — breaks consensus.
+    bob.remove_node("remat-2").unwrap();
+
+    let outcome = stack
+        .rematerialize_on_update("remat-2", "alice", "test-actor", None)
+        .unwrap();
+
+    match outcome {
+        elastane_core::RematerializationOutcome::Retired(layers) => {
+            assert_eq!(layers.len(), 1);
+            assert_eq!(layers[0].as_str(), "team-foo");
+        }
+        other => panic!("expected Retired, got: {other:?}"),
+    }
+
+    // team-foo entity is soft-deleted (excluded from reads).
+    assert!(team_foo.node_by_canonical_id("remat-2").unwrap().is_none());
+}
+
+#[test]
+fn retirement_cascades_upward() {
+    let stack = build_cascade_context_stack();
+
+    // Build materialization at two tiers:
+    // 1. User tier: alice+bob → team-foo, charlie+dave → team-bar.
+    for id in ["alice", "bob", "charlie", "dave"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node(l, "remat-3", "Concept");
+    }
+    stack
+        .materialize_by_consensus("remat-3", "alice", "test-actor", None)
+        .unwrap();
+    stack
+        .materialize_by_consensus("remat-3", "charlie", "test-actor", None)
+        .unwrap();
+
+    // 2. Team tier: team-foo+team-bar → global.
+    let result = stack
+        .materialize_by_consensus("remat-3", "team-foo", "test-actor", None)
+        .unwrap();
+    assert!(result.is_some(), "team-tier materialization should succeed");
+
+    let global = stack.get_layer("global").unwrap();
+    assert!(global.node_by_canonical_id("remat-3").unwrap().is_some());
+
+    // Break consensus at user tier under team-foo: remove bob's entity.
+    let bob = stack.get_layer("bob").unwrap();
+    bob.remove_node("remat-3").unwrap();
+
+    let outcome = stack
+        .rematerialize_on_update("remat-3", "alice", "test-actor", None)
+        .unwrap();
+
+    match outcome {
+        elastane_core::RematerializationOutcome::Retired(layers) => {
+            // team-foo retired (user-tier consensus broke), global retired
+            // (team-tier consensus broke because team-foo no longer has entity).
+            assert!(layers.len() >= 2, "expected at least 2 retirements, got {}", layers.len());
+            let layer_strs: Vec<&str> = layers.iter().map(|l| l.as_str()).collect();
+            assert!(layer_strs.contains(&"team-foo"));
+            assert!(layer_strs.contains(&"global"));
+        }
+        other => panic!("expected Retired, got: {other:?}"),
+    }
+
+    // Both team-foo and global entities are soft-deleted.
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(team_foo.node_by_canonical_id("remat-3").unwrap().is_none());
+    assert!(global.node_by_canonical_id("remat-3").unwrap().is_none());
+}

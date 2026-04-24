@@ -837,6 +837,26 @@ pub struct ConflictReport {
     pub decision: ConsensusDecision,
 }
 
+/// Results from a cascading materialization. Contains one entry per tier
+/// where materialization occurred, ordered from lowest (most-specific)
+/// tier to highest (most-general).
+#[derive(Debug, Clone)]
+pub struct CascadeMaterializationResult {
+    /// One `(decision, import_result)` per tier that materialized.
+    pub tiers: Vec<(ConsensusDecision, ImportResult)>,
+}
+
+/// Outcome of re-evaluating consensus after a source entity update.
+#[derive(Debug, Clone)]
+pub enum RematerializationOutcome {
+    /// Consensus still holds; materialized entity updated. May cascade.
+    Updated(CascadeMaterializationResult),
+    /// Consensus broke; materialized entity retired at each listed layer.
+    Retired(Vec<LayerId>),
+    /// No prior materialized entity existed for this canonical_id.
+    NoChange,
+}
+
 /// The result of a federated query across multiple layers.
 #[derive(Debug, Clone)]
 pub struct LayeredQueryResult {

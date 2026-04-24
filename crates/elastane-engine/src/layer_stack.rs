@@ -7,10 +7,10 @@ use grafeo_core::index::text::{FusionMethod, fuse_results};
 use rayon::prelude::*;
 
 use elastane_core::{
-    AgreementGroup, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, ContentSynthesizer, ContextTree, ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity,
-    LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy,
-    SearchHit, SearchRequest, TierConfigMap, TierName,
+    AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,
+    ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, ImportMetadata,
+    ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority,
+    Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -120,6 +120,11 @@ impl LayerStack {
     /// Returns a reference to the layer with the given ID, if present.
     pub fn get_layer(&self, id: &str) -> Option<&dyn Layer> {
         self.layers.get(id).map(|b| b.as_ref())
+    }
+
+    /// Returns a reference to the re-entrancy guard set for testing.
+    pub fn materialization_guards(&self) -> &Mutex<HashSet<(String, String)>> {
+        &self.materialization_guards
     }
 
     /// Inserts a new node and records a changelog entry when a timeline is configured.
@@ -806,6 +811,11 @@ impl LayerStack {
     /// layers, resolves the nearest shared ancestor as the target, and creates
     /// a new entity with materialization provenance.
     ///
+    /// After the initial materialization, cascades upward through the tier
+    /// hierarchy: the target layer becomes a trigger for consensus detection
+    /// among its own siblings at the next tier up. Cascading continues until
+    /// quorum is not met, the root is reached, or a re-entrancy guard blocks.
+    ///
     /// Uses the tier's configured [`MaterializationStrategy`] to determine
     /// content: `CopyWinner` takes the highest-priority agreeing layer's
     /// version, `LlmSynthesis` calls the provided `synthesizer`.
@@ -820,7 +830,7 @@ impl LayerStack {
         trigger_layer_id: &str,
         actor: &str,
         synthesizer: Option<&dyn ContentSynthesizer>,
-    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+    ) -> Result<Option<CascadeMaterializationResult>> {
         let tree = self.require_context_tree()?;
         let trigger_lid = LayerId::new(trigger_layer_id)?;
         let tier = tree.tier_of(&trigger_lid)?;
@@ -855,7 +865,70 @@ impl LayerStack {
             guards.remove(&guard_key);
         }
 
-        result
+        let (first_decision, first_import) = match result? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+
+        let mut tiers = vec![(first_decision.clone(), first_import)];
+        let mut current_trigger =
+            self.resolve_materialization_target(canonical_id, &first_decision.agreeing_layers)?;
+
+        // Cascade upward: the target of the previous materialization becomes
+        // the trigger for consensus detection at the next tier up.
+        loop {
+            // Stop if current_trigger is a root (no parent → nowhere to cascade).
+            if tree.parent_of(&current_trigger)?.is_none() {
+                break;
+            }
+
+            let cascade_tier = tree.tier_of(&current_trigger)?;
+            let cascade_tier_config = self.tier_configs.get(cascade_tier);
+            let cascade_config = cascade_tier_config.to_consensus_config();
+
+            let cascade_decision = self.evaluate_consensus_in_context(
+                canonical_id,
+                current_trigger.as_str(),
+                cascade_config,
+            )?;
+            if !cascade_decision.quorum_met {
+                break;
+            }
+
+            // Acquire tier-aware re-entrancy guard for this cascade tier.
+            let cascade_guard_key = (canonical_id.to_owned(), cascade_tier.as_str().to_owned());
+            {
+                let mut guards = self.materialization_guards.lock().unwrap();
+                if !guards.insert(cascade_guard_key.clone()) {
+                    break;
+                }
+            }
+
+            let cascade_result = self.do_materialize(
+                canonical_id,
+                &cascade_decision,
+                cascade_tier_config.materialization_strategy,
+                synthesizer,
+                actor,
+            );
+
+            {
+                let mut guards = self.materialization_guards.lock().unwrap();
+                guards.remove(&cascade_guard_key);
+            }
+
+            match cascade_result? {
+                Some((dec, imp)) => {
+                    let next_target =
+                        self.resolve_materialization_target(canonical_id, &dec.agreeing_layers)?;
+                    tiers.push((dec, imp));
+                    current_trigger = next_target;
+                }
+                None => break,
+            }
+        }
+
+        Ok(Some(CascadeMaterializationResult { tiers }))
     }
 
     /// Internal helper that performs the actual materialization after consensus
@@ -968,6 +1041,181 @@ impl LayerStack {
         }
 
         Ok(Some((decision.clone(), import_result)))
+    }
+
+    /// Re-evaluates consensus after a source entity has been updated.
+    ///
+    /// When a source entity is modified, this method checks whether consensus
+    /// still holds among the source layer's siblings:
+    ///
+    /// - **Agreement holds**: the materialized entity in the parent layer is
+    ///   replaced with fresh content (using the configured content strategy)
+    ///   and cascading re-materialization propagates upward.
+    /// - **Agreement breaks**: the materialized entity is retired (soft delete
+    ///   via `retired_at`) and retirement cascades upward through any parent
+    ///   tiers where quorum is now broken.
+    ///
+    /// Returns [`RematerializationOutcome::NoChange`] if no materialized entity
+    /// existed for this `canonical_id` in the parent layer.
+    pub fn rematerialize_on_update(
+        &self,
+        canonical_id: &str,
+        updated_layer_id: &str,
+        actor: &str,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+    ) -> Result<RematerializationOutcome> {
+        let tree = self.require_context_tree()?;
+        let updated_lid = LayerId::new(updated_layer_id)?;
+
+        // Walk upward from the updated layer, checking each parent for a
+        // materialized entity that may need updating or retiring.
+        let mut current_lid = updated_lid;
+        let mut retired_layers = Vec::new();
+
+        loop {
+            let parent = match tree.parent_of(&current_lid)? {
+                Some(p) => p.clone(),
+                None => break, // reached root
+            };
+
+            let parent_layer = match self.layers.get(parent.as_str()) {
+                Some(l) => l,
+                None => break,
+            };
+
+            // Check if a materialized entity exists in the parent.
+            if parent_layer.node_by_canonical_id(canonical_id)?.is_none() {
+                break; // no materialized entity at this level
+            }
+
+            // Re-evaluate consensus among the updated layer's tier siblings.
+            let tier = tree.tier_of(&current_lid)?;
+            let tier_config = self.tier_configs.get(tier);
+            let config = tier_config.to_consensus_config();
+
+            let decision =
+                self.evaluate_consensus_in_context(canonical_id, current_lid.as_str(), config)?;
+
+            if decision.quorum_met {
+                // Consensus still holds — replace the materialized entity with
+                // fresh content and cascade upward.
+                parent_layer.remove_node(canonical_id)?;
+
+                let guard_key = (canonical_id.to_owned(), tier.as_str().to_owned());
+                {
+                    let mut guards = self.materialization_guards.lock().unwrap();
+                    if !guards.insert(guard_key.clone()) {
+                        return Ok(RematerializationOutcome::NoChange);
+                    }
+                }
+
+                let result = self.do_materialize(
+                    canonical_id,
+                    &decision,
+                    tier_config.materialization_strategy,
+                    synthesizer,
+                    actor,
+                );
+
+                {
+                    let mut guards = self.materialization_guards.lock().unwrap();
+                    guards.remove(&guard_key);
+                }
+
+                let (first_decision, first_import) = match result? {
+                    Some(pair) => pair,
+                    None => return Ok(RematerializationOutcome::NoChange),
+                };
+
+                let mut tiers = vec![(first_decision.clone(), first_import)];
+                let mut cascade_trigger = self.resolve_materialization_target(
+                    canonical_id,
+                    &first_decision.agreeing_layers,
+                )?;
+
+                // Cascade upward through parent tiers.
+                loop {
+                    if tree.parent_of(&cascade_trigger)?.is_none() {
+                        break;
+                    }
+
+                    let cascade_tier = tree.tier_of(&cascade_trigger)?;
+
+                    // Check if parent has an existing materialized entity.
+                    let cascade_parent = match tree.parent_of(&cascade_trigger)? {
+                        Some(p) => p.clone(),
+                        None => break,
+                    };
+                    if let Some(pl) = self.layers.get(cascade_parent.as_str()) {
+                        if pl.node_by_canonical_id(canonical_id)?.is_some() {
+                            pl.remove_node(canonical_id)?;
+                        }
+                    }
+
+                    let cascade_tier_config = self.tier_configs.get(cascade_tier);
+                    let cascade_config = cascade_tier_config.to_consensus_config();
+
+                    let cascade_decision = self.evaluate_consensus_in_context(
+                        canonical_id,
+                        cascade_trigger.as_str(),
+                        cascade_config,
+                    )?;
+                    if !cascade_decision.quorum_met {
+                        break;
+                    }
+
+                    let cascade_guard_key =
+                        (canonical_id.to_owned(), cascade_tier.as_str().to_owned());
+                    {
+                        let mut guards = self.materialization_guards.lock().unwrap();
+                        if !guards.insert(cascade_guard_key.clone()) {
+                            break;
+                        }
+                    }
+
+                    let cascade_result = self.do_materialize(
+                        canonical_id,
+                        &cascade_decision,
+                        cascade_tier_config.materialization_strategy,
+                        synthesizer,
+                        actor,
+                    );
+
+                    {
+                        let mut guards = self.materialization_guards.lock().unwrap();
+                        guards.remove(&cascade_guard_key);
+                    }
+
+                    match cascade_result? {
+                        Some((dec, imp)) => {
+                            let next_target = self.resolve_materialization_target(
+                                canonical_id,
+                                &dec.agreeing_layers,
+                            )?;
+                            tiers.push((dec, imp));
+                            cascade_trigger = next_target;
+                        }
+                        None => break,
+                    }
+                }
+
+                return Ok(RematerializationOutcome::Updated(
+                    CascadeMaterializationResult { tiers },
+                ));
+            } else {
+                // Consensus broke — retire the materialized entity and continue
+                // checking upward (retirement may cascade).
+                parent_layer.remove_node(canonical_id)?;
+                retired_layers.push(parent.clone());
+                current_lid = parent;
+            }
+        }
+
+        if retired_layers.is_empty() {
+            Ok(RematerializationOutcome::NoChange)
+        } else {
+            Ok(RematerializationOutcome::Retired(retired_layers))
+        }
     }
 
     /// Fans out a GQL query to all layers and returns results merged according
