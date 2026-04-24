@@ -72,6 +72,16 @@ pub enum Error {
     #[error("activation topology inconsistency: {reason}")]
     ActivationTopologyInconsistent { reason: String },
 
+    /// A layer in the context tree references a parent not in the active set.
+    #[error(
+        "context tree orphan: layer `{layer_id}` references parent `{parent_id}` which is not in the active layer set"
+    )]
+    ContextTreeOrphan { layer_id: String, parent_id: String },
+
+    /// A layer ID was not found in the context tree.
+    #[error("layer `{id}` is not in the context tree")]
+    LayerNotInContextTree { id: String },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
@@ -208,6 +218,26 @@ mod tests {
             err.to_string(),
             "activation topology inconsistency: layer `alice` references missing parent `shared`"
         );
+    }
+
+    #[test]
+    fn context_tree_orphan_display() {
+        let err = Error::ContextTreeOrphan {
+            layer_id: "bob".to_string(),
+            parent_id: "team-foo".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "context tree orphan: layer `bob` references parent `team-foo` which is not in the active layer set"
+        );
+    }
+
+    #[test]
+    fn layer_not_in_context_tree_display() {
+        let err = Error::LayerNotInContextTree {
+            id: "unknown".to_string(),
+        };
+        assert_eq!(err.to_string(), "layer `unknown` is not in the context tree");
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! resolution policy, and the read-only [`Layer`] trait.
 
 mod activation;
+mod context;
 mod error;
 mod layer;
 mod registry;
@@ -14,6 +15,7 @@ mod types;
 pub use activation::{
     ActivationContext, PathLanguageContext, ProjectActivationConfig, ResolvedActivation, resolve_activation,
 };
+pub use context::{ContextPath, ContextTree};
 pub use error::{Error, Result};
 pub use layer::Layer;
 pub use registry::LayerRegistry;
