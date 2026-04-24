@@ -512,6 +512,17 @@ pub struct SearchHit {
     pub properties: HashMap<String, Value>,
 }
 
+impl SearchHit {
+    /// Returns `true` if this hit represents a materialized entity (one created
+    /// by consensus materialization rather than direct user input).
+    pub fn is_materialized(&self) -> bool {
+        matches!(
+            self.properties.get("_provenance_materialization_type"),
+            Some(Value::String(_))
+        )
+    }
+}
+
 /// Parameters for a vector similarity search.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorQuery {
@@ -709,6 +720,17 @@ pub struct RankedHit {
     pub source_layer: LayerId,
     /// The priority of the source layer.
     pub source_priority: Priority,
+}
+
+impl RankedHit {
+    /// Returns `true` if this hit represents a materialized entity (one created
+    /// by consensus materialization rather than direct user input).
+    pub fn is_materialized(&self) -> bool {
+        matches!(
+            self.properties.get("_provenance_materialization_type"),
+            Some(Value::String(_))
+        )
+    }
 }
 
 /// Result of importing a [`Subgraph`] into a layer.

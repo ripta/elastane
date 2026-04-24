@@ -1966,6 +1966,10 @@ fn search_return_all(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Vec<SearchHit> {
 /// `MostRecentWins` for search hits: for each `canonical_id`, keep the hit
 /// with the largest `updated_at` property value. Ties broken by layer
 /// priority (lower priority value wins).
+///
+/// Materialized entities (from consensus materialization) always win over
+/// their source entities regardless of timestamp, since the materialized
+/// version is the authoritative representative of the provenance chain.
 fn search_most_recent_wins(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Vec<SearchHit> {
     let mut groups: HashMap<String, (i32, SearchHit)> = HashMap::new();
     let mut no_cid = Vec::new();
@@ -1975,16 +1979,25 @@ fn search_most_recent_wins(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Vec<SearchHit
             match &hit.canonical_id {
                 Some(cid) => {
                     let ts = extract_updated_at_from_properties(&hit.properties);
+                    let is_mat = hit.is_materialized();
                     match groups.entry(cid.clone()) {
                         std::collections::hash_map::Entry::Vacant(e) => {
                             e.insert((priority, hit));
                         }
                         std::collections::hash_map::Entry::Occupied(mut e) => {
                             let (existing_priority, existing_hit) = e.get();
+                            let existing_mat = existing_hit.is_materialized();
                             let existing_ts = extract_updated_at_from_properties(&existing_hit.properties);
-                            let cmp = ts
-                                .unwrap_or(i64::MIN)
-                                .cmp(&existing_ts.unwrap_or(i64::MIN))
+
+                            // Materialized entities take precedence over non-materialized
+                            // sources in the same provenance chain. Between two materialized
+                            // entities (multi-tier cascading), prefer higher authority.
+                            let cmp = is_mat
+                                .cmp(&existing_mat)
+                                .then_with(|| {
+                                    ts.unwrap_or(i64::MIN)
+                                        .cmp(&existing_ts.unwrap_or(i64::MIN))
+                                })
                                 .then_with(|| existing_priority.cmp(&priority));
                             if cmp == std::cmp::Ordering::Greater {
                                 e.insert((priority, hit));
@@ -2047,6 +2060,12 @@ fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingPolic
 /// `canonical_id` before fusion. This ensures the same entity gets the same
 /// identity key across layers. Hits without a `canonical_id` each get a
 /// unique synthetic ID to prevent false merging.
+///
+/// This also resolves provenance chains from consensus materialization: a
+/// materialized entity and its source entities share the same `canonical_id`,
+/// so they map to the same synthetic ID. The `best_hit` tracking keeps the
+/// highest-priority (most-authoritative) version, which is the materialized
+/// entity in the ancestor layer.
 fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod, k: usize) -> Vec<RankedHit> {
     // Map canonical_id → synthetic NodeId so fuse_results can merge the
     // same entity across layers. Hits without canonical_id get unique IDs.
@@ -2220,7 +2239,13 @@ fn priority_weights(layers: &[LayerSearchResult], base_weight: f64) -> Vec<f64> 
     weights
 }
 
-/// Deduplicates [`RankedHit`] results by `canonical_id`, keeping the version with the highest fused score.
+/// Deduplicates [`RankedHit`] results by `canonical_id`, keeping the
+/// highest-authority (lowest priority value) version. When two hits share the
+/// same authority level, the one with the higher fused score wins.
+///
+/// This resolves provenance chains from consensus materialization: a materialized
+/// entity in a higher-authority layer and its source entities in child layers all
+/// share the same `canonical_id`, so dedup collapses them to the materialized version.
 ///
 /// Hits without a `canonical_id` are never deduplicated.
 fn dedup_by_canonical_id(hits: Vec<RankedHit>) -> Vec<RankedHit> {
@@ -2234,7 +2259,10 @@ fn dedup_by_canonical_id(hits: Vec<RankedHit>) -> Vec<RankedHit> {
                     e.insert(hit);
                 }
                 std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if hit.score > e.get().score {
+                    let dominated = hit.source_priority < e.get().source_priority
+                        || (hit.source_priority == e.get().source_priority
+                            && hit.score > e.get().score);
+                    if dominated {
                         e.insert(hit);
                     }
                 }
@@ -2763,5 +2791,215 @@ mod tests {
         assert!((weights[0] - 0.99).abs() < f64::EPSILON);
         let sum: f64 = weights.iter().sum();
         assert!((sum - 1.0).abs() < 1e-10);
+    }
+
+    // Provenance-chain resolution tests
+
+    /// Creates a SearchHit with materialization provenance properties.
+    fn materialized_hit(cid: &str, node_id: u64, score: f64, source_layers: &[&str]) -> SearchHit {
+        let mut properties = HashMap::new();
+        properties.insert(
+            "_provenance_materialization_type".to_owned(),
+            Value::String("consensus".into()),
+        );
+        properties.insert(
+            "_provenance_materialized_from".to_owned(),
+            Value::String(source_layers.join(",").into()),
+        );
+        SearchHit {
+            canonical_id: Some(cid.to_owned()),
+            node_id: grafeo::NodeId::new(node_id),
+            score,
+            label: "Doc".to_owned(),
+            properties,
+        }
+    }
+
+    /// Creates a RankedHit with materialization provenance properties.
+    fn materialized_ranked_hit(cid: &str, score: f64, layer: &str, priority: i32) -> RankedHit {
+        let mut properties = HashMap::new();
+        properties.insert(
+            "_provenance_materialization_type".to_owned(),
+            Value::String("consensus".into()),
+        );
+        RankedHit {
+            canonical_id: Some(cid.to_owned()),
+            node_id: grafeo::NodeId::new(score as u64),
+            score,
+            label: "Doc".to_owned(),
+            properties,
+            source_layer: LayerId::new(layer).unwrap(),
+            source_priority: Priority::new(priority),
+        }
+    }
+
+    #[test]
+    fn provenance_dedup_rrf_collapses_to_materialized() {
+        // team-foo (priority 0) has a materialized entity; alice (10) and bob (20)
+        // are source entities with the same canonical_id.
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.9)]),
+            layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.85)]),
+        ];
+
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10);
+
+        assert_eq!(ranked.len(), 1, "should collapse to single hit");
+        assert_eq!(ranked[0].source_layer, LayerId::new("team-foo").unwrap());
+    }
+
+    #[test]
+    fn provenance_dedup_priority_weighted_collapses_to_materialized() {
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.7, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.95)]),
+            layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.9)]),
+        ];
+
+        let ranked = fuse_cross_layer(
+            layer_results,
+            &RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            10,
+        );
+
+        assert_eq!(ranked.len(), 1, "should collapse to single hit");
+        assert_eq!(ranked[0].source_layer, LayerId::new("team-foo").unwrap());
+    }
+
+    #[test]
+    fn provenance_dedup_conflict_higher_priority_wins() {
+        use elastane_core::ConflictPolicy;
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.95)]),
+        ];
+
+        let ranked = fuse_cross_layer(
+            layer_results,
+            &RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+            10,
+        );
+
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].source_layer, LayerId::new("team-foo").unwrap());
+    }
+
+    #[test]
+    fn provenance_dedup_conflict_most_recent_prefers_materialized() {
+        use elastane_core::ConflictPolicy;
+        // Source entity has a more recent updated_at, but the materialized
+        // entity should still win because it is the authoritative version.
+        let mut source_hit = search_hit(Some("fact-1"), 2, 0.9);
+        source_hit.properties.insert("updated_at".to_owned(), Value::Int64(2000));
+
+        let mut mat_hit = materialized_hit("fact-1", 1, 0.8, &["alice"]);
+        mat_hit.properties.insert("updated_at".to_owned(), Value::Int64(1000));
+
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![mat_hit]),
+            layer_result("alice", 10, vec![source_hit]),
+        ];
+
+        let ranked = fuse_cross_layer(
+            layer_results,
+            &RankingPolicy::ConflictPolicy(ConflictPolicy::MostRecentWins),
+            10,
+        );
+
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].source_layer, LayerId::new("team-foo").unwrap());
+    }
+
+    #[test]
+    fn provenance_dedup_conflict_return_all_preserves_all() {
+        use elastane_core::ConflictPolicy;
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.9)]),
+        ];
+
+        let ranked = fuse_cross_layer(
+            layer_results,
+            &RankingPolicy::ConflictPolicy(ConflictPolicy::ReturnAll),
+            10,
+        );
+
+        assert_eq!(ranked.len(), 2, "ReturnAll should not collapse");
+    }
+
+    #[test]
+    fn provenance_dedup_no_false_collapse_different_canonical_ids() {
+        // Two entities in parent-child layers with different canonical_ids
+        // should NOT be collapsed.
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-2"), 2, 0.9)]),
+        ];
+
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10);
+
+        assert_eq!(ranked.len(), 2, "different canonical_ids must not collapse");
+    }
+
+    #[test]
+    fn provenance_dedup_multi_tier_cascade_keeps_highest_authority() {
+        // org (priority 0) has a materialized entity from cascading,
+        // team-foo (priority 5) has an intermediate materialized entity,
+        // alice (priority 10) has the original source.
+        let layer_results = vec![
+            layer_result("org", 0, vec![materialized_hit("fact-1", 1, 0.7, &["team-foo"])]),
+            layer_result("team-foo", 5, vec![materialized_hit("fact-1", 2, 0.8, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 3, 0.9)]),
+        ];
+
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10);
+
+        assert_eq!(ranked.len(), 1, "should collapse to single highest-authority hit");
+        assert_eq!(ranked[0].source_layer, LayerId::new("org").unwrap());
+    }
+
+    #[test]
+    fn dedup_by_canonical_id_prefers_authority_over_score() {
+        let hits = vec![
+            ranked_hit(Some("a"), 0.95, "alice", 10),
+            materialized_ranked_hit("a", 0.7, "team-foo", 0),
+        ];
+
+        let result = dedup_by_canonical_id(hits);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].source_layer, LayerId::new("team-foo").unwrap());
+    }
+
+    #[test]
+    fn dedup_by_canonical_id_uses_score_tiebreaker_at_same_priority() {
+        let hits = vec![
+            ranked_hit(Some("a"), 0.8, "layer-1", 5),
+            ranked_hit(Some("a"), 0.9, "layer-2", 5),
+        ];
+
+        let result = dedup_by_canonical_id(hits);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].score, 0.9);
+    }
+
+    #[test]
+    fn most_recent_wins_prefers_materialized_over_newer_source() {
+        let source = hit(Some("a"), 0.9, &[("updated_at", Value::Int64(2000))]);
+        let mut mat = hit(Some("a"), 0.8, &[("updated_at", Value::Int64(1000))]);
+        mat.properties.insert(
+            "_provenance_materialization_type".to_owned(),
+            Value::String("consensus".into()),
+        );
+
+        // Source at priority 10 (lower authority), materialized at priority 0
+        let fan_out = vec![(0, vec![mat]), (10, vec![source])];
+
+        let result = search_most_recent_wins(fan_out);
+
+        assert_eq!(result.len(), 1);
+        assert!(result[0].is_materialized());
     }
 }
