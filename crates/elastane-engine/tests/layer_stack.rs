@@ -4717,3 +4717,109 @@ fn promote_in_context_for_tier_works() {
     let node = team_foo.node_by_canonical_id("ctx-12").unwrap();
     assert!(node.is_some());
 }
+
+// --- Ancestry-based target resolution (18.3) ---
+
+#[test]
+fn resolve_target_returns_parent_for_siblings() {
+    let stack = build_context_stack();
+    let alice = LayerId::new("alice").unwrap();
+    let bob = LayerId::new("bob").unwrap();
+
+    let target = stack
+        .resolve_materialization_target("anc-1", &[alice, bob])
+        .unwrap();
+    assert_eq!(target.as_str(), "team-foo");
+}
+
+#[test]
+fn resolve_target_returns_grandparent_for_cross_team() {
+    let stack = build_context_stack();
+    let team_foo = LayerId::new("team-foo").unwrap();
+    let team_bar = LayerId::new("team-bar").unwrap();
+
+    let target = stack
+        .resolve_materialization_target("anc-2", &[team_foo, team_bar])
+        .unwrap();
+    assert_eq!(target.as_str(), "global");
+}
+
+#[test]
+fn resolve_target_errors_for_root_layers() {
+    let stack = build_context_stack();
+    let global = LayerId::new("global").unwrap();
+    let team_foo = LayerId::new("team-foo").unwrap();
+
+    // global is the ancestor, but it's also one of the agreeing layers
+    let err = stack
+        .resolve_materialization_target("anc-3", &[global, team_foo])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("no parent"), "got: {msg}");
+}
+
+#[test]
+fn resolve_target_errors_without_context_tree() {
+    let stack = build_stack();
+    let alice = LayerId::new("alice").unwrap();
+    let bob = LayerId::new("bob").unwrap();
+
+    let err = stack
+        .resolve_materialization_target("anc-4", &[alice, bob])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("context tree not configured"), "got: {msg}");
+}
+
+#[test]
+fn resolve_target_errors_for_no_shared_ancestor() {
+    // Build a forest with two independent roots.
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer("root-a", 0)));
+    stack.add_layer(Box::new(layer("root-b", 0)));
+    stack.add_layer(Box::new(layer("child-a", 10)));
+    stack.add_layer(Box::new(layer("child-b", 10)));
+
+    let hierarchy = TierHierarchy::new(vec![tier("root"), tier("leaf")]).unwrap();
+    let registrations = vec![
+        reg("root-a", "root", None),
+        reg("root-b", "root", None),
+        reg("child-a", "leaf", Some("root-a")),
+        reg("child-b", "leaf", Some("root-b")),
+    ];
+    let tree = ContextTree::build(&registrations, &hierarchy).unwrap();
+    stack.set_context_tree(tree);
+
+    let child_a = LayerId::new("child-a").unwrap();
+    let child_b = LayerId::new("child-b").unwrap();
+
+    let err = stack
+        .resolve_materialization_target("anc-5", &[child_a, child_b])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("no shared ancestor"), "got: {msg}");
+}
+
+#[test]
+fn promote_in_context_uses_ancestry_target() {
+    let stack = build_context_stack();
+
+    // Insert the same fact in team-foo and team-bar (team-tier layers).
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    insert_node(team_foo, "anc-6", "Concept");
+    let team_bar = stack.get_layer("team-bar").unwrap();
+    insert_node(team_bar, "anc-6", "Concept");
+
+    // Use team-foo as the trigger; the two team layers are siblings under global.
+    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let result = stack
+        .promote_by_consensus_in_context("anc-6", "team-foo", config, "test-actor")
+        .unwrap();
+
+    assert!(result.is_some());
+
+    // The nearest common ancestor of team-foo and team-bar is global.
+    let global = stack.get_layer("global").unwrap();
+    let node = global.node_by_canonical_id("anc-6").unwrap();
+    assert!(node.is_some(), "node should exist in global (nearest common ancestor)");
+}

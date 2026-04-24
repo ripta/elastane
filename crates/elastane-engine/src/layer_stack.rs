@@ -653,11 +653,47 @@ impl LayerStack {
         self.report_conflicts_in_context(canonical_id, trigger_layer_id, config)
     }
 
-    /// Evaluates context-scoped consensus and, if quorum is met, promotes
-    /// the winning version to the parent layer in the context tree.
+    /// Resolves the materialization target for a set of agreeing layers.
     ///
-    /// The target layer is determined by `context_tree.parent_of(trigger_layer_id)`.
-    /// Returns an error if the trigger layer is a root (no parent).
+    /// The target is the nearest common ancestor of all agreeing layers in the
+    /// context tree. Returns the ancestor [`LayerId`], or an error if the
+    /// layers have no shared ancestor (different roots in a forest) or if the
+    /// ancestor is one of the agreeing layers themselves.
+    pub fn resolve_materialization_target(
+        &self,
+        canonical_id: &str,
+        agreeing_layers: &[LayerId],
+    ) -> Result<LayerId> {
+        let tree = self.require_context_tree()?;
+        let refs: Vec<&LayerId> = agreeing_layers.iter().collect();
+        let ancestor = tree
+            .nearest_common_ancestor(&refs)?
+            .ok_or_else(|| Error::NoSharedAncestor {
+                canonical_id: canonical_id.to_owned(),
+            })?;
+
+        if agreeing_layers.iter().any(|l| l == &ancestor) {
+            return Err(Error::NoParentLayer {
+                id: ancestor.as_str().to_owned(),
+            });
+        }
+
+        if !self.layers.contains_key(ancestor.as_str()) {
+            return Err(Error::LayerNotFound {
+                id: ancestor.as_str().to_owned(),
+            });
+        }
+
+        Ok(ancestor)
+    }
+
+    /// Evaluates context-scoped consensus and, if quorum is met, promotes
+    /// the winning version to the nearest shared ancestor of the agreeing
+    /// layers in the context tree.
+    ///
+    /// The target layer is determined by
+    /// [`resolve_materialization_target`](Self::resolve_materialization_target).
+    /// Returns an error if the agreeing layers have no shared ancestor.
     pub fn promote_by_consensus_in_context(
         &self,
         canonical_id: &str,
@@ -665,20 +701,12 @@ impl LayerStack {
         config: ConsensusConfig,
         actor: &str,
     ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
-        let tree = self.require_context_tree()?;
-        let trigger_lid = LayerId::new(trigger_layer_id)?;
-
-        let parent_lid = tree
-            .parent_of(&trigger_lid)
-            ?
-            .ok_or_else(|| Error::NoParentLayer {
-                id: trigger_layer_id.to_owned(),
-            })?;
-
         let decision = self.evaluate_consensus_in_context(canonical_id, trigger_layer_id, config)?;
         if !decision.quorum_met {
             return Ok(None);
         }
+
+        let target_lid = self.resolve_materialization_target(canonical_id, &decision.agreeing_layers)?;
 
         let source_layer_id = decision
             .agreeing_layers
@@ -693,9 +721,9 @@ impl LayerStack {
             })?;
         let target = self
             .layers
-            .get(parent_lid.as_str())
+            .get(target_lid.as_str())
             .ok_or_else(|| Error::LayerNotFound {
-                id: parent_lid.as_str().to_owned(),
+                id: target_lid.as_str().to_owned(),
             })?;
 
         let subgraph = source.export_subgraph(canonical_id).map_err(|e| match e {

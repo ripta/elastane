@@ -85,4 +85,8 @@ pub enum Error {
     /// The trigger layer has no parent in the context tree (root layer).
     #[error("layer `{id}` has no parent in the context tree")]
     NoParentLayer { id: String },
+
+    /// The agreeing layers have no shared ancestor in the context tree.
+    #[error("no shared ancestor for agreeing layers on canonical_id={canonical_id}")]
+    NoSharedAncestor { canonical_id: String },
 }
