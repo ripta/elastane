@@ -341,6 +341,14 @@ pub struct Provenance {
     pub demoted_from: Option<LayerId>,
     /// If demoted, who performed the demotion.
     pub demoted_by: Option<String>,
+    /// If internalized, the canonical ID of the source entity that was copied.
+    pub internalized_from_entity: Option<String>,
+    /// If internalized, the layer the source entity lives in.
+    pub internalized_from_layer: Option<LayerId>,
+    /// When the internalization occurred (UTC milliseconds since Unix epoch).
+    pub internalized_at: Option<i64>,
+    /// Who performed the internalization.
+    pub internalized_by: Option<String>,
     /// When the transfer (promotion or demotion) occurred.
     pub transferred_at: Option<i64>,
     /// Layers that agreed during consensus-driven promotion.
@@ -364,12 +372,51 @@ impl Provenance {
             promoted_by: None,
             demoted_from: None,
             demoted_by: None,
+            internalized_from_entity: None,
+            internalized_from_layer: None,
+            internalized_at: None,
+            internalized_by: None,
             transferred_at: None,
             agreeing_layers: Vec::new(),
             dissenting_layers: Vec::new(),
             materialized_from: Vec::new(),
             materialization_type: None,
         }
+    }
+
+    /// Creates a provenance record for an internalized (derived) entity.
+    pub fn internalized(
+        origin_layer: LayerId,
+        created_by: impl Into<String>,
+        created_at: i64,
+        source_entity: impl Into<String>,
+        source_layer: LayerId,
+        actor: impl Into<String>,
+        internalized_at: i64,
+    ) -> Self {
+        Self {
+            origin_layer,
+            created_by: created_by.into(),
+            created_at,
+            promoted_from: None,
+            promoted_by: None,
+            demoted_from: None,
+            demoted_by: None,
+            internalized_from_entity: Some(source_entity.into()),
+            internalized_from_layer: Some(source_layer),
+            internalized_at: Some(internalized_at),
+            internalized_by: Some(actor.into()),
+            transferred_at: None,
+            agreeing_layers: Vec::new(),
+            dissenting_layers: Vec::new(),
+            materialized_from: Vec::new(),
+            materialization_type: None,
+        }
+    }
+
+    /// Returns `true` if this provenance represents an internalized entity.
+    pub fn is_internalized(&self) -> bool {
+        self.internalized_from_entity.is_some()
     }
 }
 
@@ -518,6 +565,15 @@ impl SearchHit {
     pub fn is_materialized(&self) -> bool {
         matches!(
             self.properties.get("_provenance_materialization_type"),
+            Some(Value::String(_))
+        )
+    }
+
+    /// Returns `true` if this hit represents an internalized entity (a
+    /// user-initiated derived copy from a higher-authority layer).
+    pub fn is_internalized(&self) -> bool {
+        matches!(
+            self.properties.get("_provenance_internalized_from_entity"),
             Some(Value::String(_))
         )
     }
@@ -761,6 +817,15 @@ impl RankedHit {
     pub fn is_materialized(&self) -> bool {
         matches!(
             self.properties.get("_provenance_materialization_type"),
+            Some(Value::String(_))
+        )
+    }
+
+    /// Returns `true` if this hit represents an internalized entity (a
+    /// user-initiated derived copy from a higher-authority layer).
+    pub fn is_internalized(&self) -> bool {
+        matches!(
+            self.properties.get("_provenance_internalized_from_entity"),
             Some(Value::String(_))
         )
     }
@@ -1357,5 +1422,137 @@ mod tests {
         assert!(prov.transferred_at.is_none());
         assert!(prov.agreeing_layers.is_empty());
         assert!(prov.dissenting_layers.is_empty());
+    }
+
+    #[test]
+    fn provenance_new_has_no_internalization_history() {
+        let layer = LayerId::new("alice").unwrap();
+        let prov = Provenance::new(layer, "alice", 1_000_000);
+        assert!(prov.internalized_from_entity.is_none());
+        assert!(prov.internalized_from_layer.is_none());
+        assert!(prov.internalized_at.is_none());
+        assert!(prov.internalized_by.is_none());
+        assert!(!prov.is_internalized());
+    }
+
+    #[test]
+    fn provenance_internalized_constructor() {
+        let origin = LayerId::new("user-alice").unwrap();
+        let source = LayerId::new("team-shared").unwrap();
+        let prov = Provenance::internalized(
+            origin.clone(),
+            "alice",
+            2_000_000,
+            "fact-123",
+            source.clone(),
+            "alice",
+            2_000_100,
+        );
+        assert_eq!(prov.origin_layer, origin);
+        assert_eq!(prov.created_by, "alice");
+        assert_eq!(prov.created_at, 2_000_000);
+        assert_eq!(prov.internalized_from_entity.as_deref(), Some("fact-123"));
+        assert_eq!(prov.internalized_from_layer, Some(source));
+        assert_eq!(prov.internalized_at, Some(2_000_100));
+        assert_eq!(prov.internalized_by.as_deref(), Some("alice"));
+        assert!(prov.is_internalized());
+        // Promotion, demotion, and materialization fields remain unset.
+        assert!(prov.promoted_from.is_none());
+        assert!(prov.promoted_by.is_none());
+        assert!(prov.demoted_from.is_none());
+        assert!(prov.demoted_by.is_none());
+        assert!(prov.transferred_at.is_none());
+        assert!(prov.materialized_from.is_empty());
+        assert!(prov.materialization_type.is_none());
+    }
+
+    #[test]
+    fn provenance_is_internalized_false_for_plain() {
+        let layer = LayerId::new("alice").unwrap();
+        let prov = Provenance::new(layer, "alice", 1_000_000);
+        assert!(!prov.is_internalized());
+    }
+
+    #[test]
+    fn search_hit_is_internalized() {
+        let mut props = HashMap::new();
+        props.insert(
+            "_provenance_internalized_from_entity".to_owned(),
+            Value::String("fact-123".into()),
+        );
+        let hit = SearchHit {
+            canonical_id: Some("c1".to_owned()),
+            node_id: grafeo::NodeId(1),
+            score: 1.0,
+            label: "Memory".to_owned(),
+            properties: props,
+        };
+        assert!(hit.is_internalized());
+        assert!(!hit.is_materialized());
+
+        let plain = SearchHit {
+            canonical_id: Some("c2".to_owned()),
+            node_id: grafeo::NodeId(2),
+            score: 1.0,
+            label: "Memory".to_owned(),
+            properties: HashMap::new(),
+        };
+        assert!(!plain.is_internalized());
+    }
+
+    #[test]
+    fn ranked_hit_is_internalized() {
+        let mut props = HashMap::new();
+        props.insert(
+            "_provenance_internalized_from_entity".to_owned(),
+            Value::String("fact-456".into()),
+        );
+        let hit = RankedHit {
+            canonical_id: Some("c1".to_owned()),
+            node_id: grafeo::NodeId(1),
+            score: 1.0,
+            label: "Memory".to_owned(),
+            properties: props,
+            source_layer: LayerId::new("alice").unwrap(),
+            source_priority: Priority(0),
+        };
+        assert!(hit.is_internalized());
+        assert!(!hit.is_materialized());
+
+        let plain = RankedHit {
+            canonical_id: Some("c2".to_owned()),
+            node_id: grafeo::NodeId(2),
+            score: 1.0,
+            label: "Memory".to_owned(),
+            properties: HashMap::new(),
+            source_layer: LayerId::new("alice").unwrap(),
+            source_priority: Priority(0),
+        };
+        assert!(!plain.is_internalized());
+    }
+
+    #[test]
+    fn internalized_and_materialized_are_mutually_exclusive() {
+        let origin = LayerId::new("user-alice").unwrap();
+        let source = LayerId::new("team-shared").unwrap();
+        let internalized = Provenance::internalized(
+            origin,
+            "alice",
+            2_000_000,
+            "fact-123",
+            source,
+            "alice",
+            2_000_100,
+        );
+        assert!(internalized.is_internalized());
+        assert!(internalized.materialization_type.is_none());
+
+        let mut materialized = Provenance::new(
+            LayerId::new("team-shared").unwrap(),
+            "system",
+            3_000_000,
+        );
+        materialized.materialization_type = Some("consensus".to_owned());
+        assert!(!materialized.is_internalized());
     }
 }
