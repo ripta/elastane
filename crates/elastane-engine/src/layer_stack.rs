@@ -43,10 +43,11 @@ enum TransferDirection {
 /// Per-layer search results collected during stage-1 fan-out.
 ///
 /// Carries the layer metadata needed for stage-2 cross-layer fusion.
-struct LayerSearchResult {
-    layer_id: LayerId,
-    priority: Priority,
-    hits: Vec<SearchHit>,
+#[doc(hidden)]
+pub struct LayerSearchResult {
+    pub layer_id: LayerId,
+    pub priority: Priority,
+    pub hits: Vec<SearchHit>,
 }
 
 impl Default for LayerStack {
@@ -2031,7 +2032,8 @@ fn extract_updated_at_from_properties(properties: &HashMap<String, Value>) -> Op
 /// This is the stage-2 (cross-layer) fusion step. Each layer's hits are
 /// treated as a separate source. Scores are fused via Grafeo's
 /// [`fuse_results`], then deduplicated by `canonical_id`.
-fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingPolicy, k: usize, include_derivations: bool) -> Vec<RankedHit> {
+#[doc(hidden)]
+pub fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingPolicy, k: usize, include_derivations: bool) -> Vec<RankedHit> {
     if layer_results.is_empty() {
         return Vec::new();
     }

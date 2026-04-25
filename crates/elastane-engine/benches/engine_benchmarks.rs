@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use grafeo::Value;
 
-use elastane_core::{ConflictPolicy, LayerId, Priority};
-use elastane_engine::{DatabaseManager, LayerStack};
+use elastane_core::{ConflictPolicy, LayerId, Priority, RankingPolicy, SearchHit};
+use elastane_engine::{DatabaseManager, LayerSearchResult, LayerStack, fuse_cross_layer};
 use elastane_layer::SeparateDbLayer;
 
 fn layer(name: &str, priority: i32) -> SeparateDbLayer {
@@ -272,6 +274,164 @@ fn resident_memory_kb() -> u64 {
     }
 }
 
+// ── Provenance dedup helpers ─────────────────────────────────
+
+/// Builds a `SearchHit` with no materialization provenance.
+fn plain_hit(cid: &str, node_id: u64, score: f64) -> SearchHit {
+    SearchHit {
+        canonical_id: Some(cid.to_owned()),
+        node_id: grafeo::NodeId::new(node_id),
+        score,
+        label: "Doc".to_owned(),
+        properties: HashMap::new(),
+    }
+}
+
+/// Builds a `SearchHit` with materialization provenance properties.
+fn materialized_bench_hit(cid: &str, node_id: u64, score: f64, source_layers: &[&str]) -> SearchHit {
+    let mut properties = HashMap::new();
+    properties.insert(
+        "_provenance_materialization_type".to_owned(),
+        Value::String("consensus".into()),
+    );
+    properties.insert(
+        "_provenance_materialized_from".to_owned(),
+        Value::String(source_layers.join(",").into()),
+    );
+    SearchHit {
+        canonical_id: Some(cid.to_owned()),
+        node_id: grafeo::NodeId::new(node_id),
+        score,
+        label: "Doc".to_owned(),
+        properties,
+    }
+}
+
+/// Builds `LayerSearchResult` vectors simulating a 3-tier provenance scenario.
+///
+/// - 1 ancestor layer (priority 0) with `shared_count` materialized hits
+/// - 2 child layers (priority 10, 20) each with `shared_count` source hits
+///   (same canonical_ids) + `unique_count` unique hits
+fn build_provenance_layer_results(nodes_per_layer: usize, materialization_density: f64) -> Vec<LayerSearchResult> {
+    let shared_count = (nodes_per_layer as f64 * materialization_density) as usize;
+    let unique_count = nodes_per_layer - shared_count;
+
+    let mut next_id: u64 = 1;
+
+    // Ancestor layer: only materialized hits.
+    let ancestor_hits: Vec<SearchHit> = (0..shared_count)
+        .map(|i| {
+            let id = next_id;
+            next_id += 1;
+            materialized_bench_hit(&format!("shared-{i}"), id, 0.8 - (i as f64 * 0.001), &["child-a", "child-b"])
+        })
+        .collect();
+
+    // Child A: shared (source) + unique hits.
+    let mut child_a_hits: Vec<SearchHit> = (0..shared_count)
+        .map(|i| {
+            let id = next_id;
+            next_id += 1;
+            plain_hit(&format!("shared-{i}"), id, 0.9 - (i as f64 * 0.001))
+        })
+        .collect();
+    child_a_hits.extend((0..unique_count).map(|i| {
+        let id = next_id;
+        next_id += 1;
+        plain_hit(&format!("unique-a-{i}"), id, 0.7 - (i as f64 * 0.001))
+    }));
+
+    // Child B: shared (source) + unique hits.
+    let mut child_b_hits: Vec<SearchHit> = (0..shared_count)
+        .map(|i| {
+            let id = next_id;
+            next_id += 1;
+            plain_hit(&format!("shared-{i}"), id, 0.85 - (i as f64 * 0.001))
+        })
+        .collect();
+    child_b_hits.extend((0..unique_count).map(|i| {
+        let id = next_id;
+        next_id += 1;
+        plain_hit(&format!("unique-b-{i}"), id, 0.65 - (i as f64 * 0.001))
+    }));
+
+    vec![
+        LayerSearchResult {
+            layer_id: LayerId::new("ancestor").unwrap(),
+            priority: Priority::new(0),
+            hits: ancestor_hits,
+        },
+        LayerSearchResult {
+            layer_id: LayerId::new("child-a").unwrap(),
+            priority: Priority::new(10),
+            hits: child_a_hits,
+        },
+        LayerSearchResult {
+            layer_id: LayerId::new("child-b").unwrap(),
+            priority: Priority::new(20),
+            hits: child_b_hits,
+        },
+    ]
+}
+
+// ── Provenance dedup overhead: density sweep ─────────────────
+
+fn bench_provenance_dedup_density(c: &mut Criterion) {
+    let mut group = c.benchmark_group("provenance_dedup_density");
+    let nodes_per_layer = 100;
+    let policy = RankingPolicy::Rrf { k: 60 };
+
+    for (label, density) in [
+        ("0pct", 0.0),
+        ("25pct", 0.25),
+        ("50pct", 0.5),
+        ("75pct", 0.75),
+        ("100pct", 1.0),
+    ] {
+        group.bench_function(&format!("{label}_dedup_on"), |b| {
+            b.iter_with_setup(
+                || build_provenance_layer_results(nodes_per_layer, density),
+                |data| black_box(fuse_cross_layer(data, &policy, nodes_per_layer, false)),
+            );
+        });
+
+        group.bench_function(&format!("{label}_dedup_off"), |b| {
+            b.iter_with_setup(
+                || build_provenance_layer_results(nodes_per_layer, density),
+                |data| black_box(fuse_cross_layer(data, &policy, nodes_per_layer, true)),
+            );
+        });
+    }
+
+    group.finish();
+}
+
+// ── Provenance dedup overhead: scale sweep ───────────────────
+
+fn bench_provenance_dedup_scale(c: &mut Criterion) {
+    let mut group = c.benchmark_group("provenance_dedup_scale");
+    let density = 0.5;
+    let policy = RankingPolicy::Rrf { k: 60 };
+
+    for nodes_per_layer in [50, 200, 500] {
+        group.bench_function(&format!("{nodes_per_layer}_nodes_dedup_on"), |b| {
+            b.iter_with_setup(
+                || build_provenance_layer_results(nodes_per_layer, density),
+                |data| black_box(fuse_cross_layer(data, &policy, nodes_per_layer, false)),
+            );
+        });
+
+        group.bench_function(&format!("{nodes_per_layer}_nodes_dedup_off"), |b| {
+            b.iter_with_setup(
+                || build_provenance_layer_results(nodes_per_layer, density),
+                |data| black_box(fuse_cross_layer(data, &policy, nodes_per_layer, true)),
+            );
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_fan_out_by_layer_count,
@@ -281,5 +441,7 @@ criterion_group!(
     bench_disk_db_open,
     bench_disk_db_query,
     bench_disk_db_overhead_report,
+    bench_provenance_dedup_density,
+    bench_provenance_dedup_scale,
 );
 criterion_main!(benches);
