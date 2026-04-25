@@ -1373,6 +1373,7 @@ impl LayerStack {
     /// them internally via RRF.
     fn search_fan_out_for_request(&self, request: &SearchRequest) -> Result<Vec<LayerSearchResult>> {
         let layers = self.layers_by_priority();
+        let effective_k = effective_k_for_request(request);
 
         let results: Vec<Result<_>> = layers
             .par_iter()
@@ -1384,18 +1385,18 @@ impl LayerStack {
                         &v.property,
                         &t.query_text,
                         &v.query_vector,
-                        request.k,
+                        effective_k,
                         request.per_layer_fusion.as_ref(),
                     )?,
                     (Some(v), None) => layer.vector_search(
                         &request.label,
                         &v.property,
                         &v.query_vector,
-                        request.k,
+                        effective_k,
                         v.ef,
                         v.filters.as_ref(),
                     )?,
-                    (None, Some(t)) => layer.text_search(&request.label, &t.property, &t.query_text, request.k)?,
+                    (None, Some(t)) => layer.text_search(&request.label, &t.property, &t.query_text, effective_k)?,
                     (None, None) => {
                         return Ok(LayerSearchResult {
                             layer_id: layer.id().clone(),
@@ -2151,6 +2152,18 @@ fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod
     ranked
 }
 
+/// Returns the number of candidates each layer should fetch for a search request.
+///
+/// When diversity reranking is enabled, layers fetch more candidates (`fetch_k`)
+/// so the fused pool is large enough for MMR to trade relevance for diversity.
+/// Defaults to `k * 4` when `DiversityPolicy::fetch_k` is `None`.
+fn effective_k_for_request(request: &SearchRequest) -> usize {
+    match &request.diversity {
+        Some(div) => div.fetch_k.unwrap_or(request.k * 4),
+        None => request.k,
+    }
+}
+
 /// Reranks fused results using Maximal Marginal Relevance to balance relevance
 /// with diversity.
 ///
@@ -2363,10 +2376,11 @@ mod tests {
     use grafeo::Value;
 
     use super::{
-        LayerSearchResult, consensus_properties, dedup_by_canonical_id, fuse_cross_layer, priority_weights,
-        rerank_mmr, search_higher_priority_wins, search_most_recent_wins, search_return_all,
+        LayerSearchResult, consensus_properties, dedup_by_canonical_id, effective_k_for_request,
+        fuse_cross_layer, priority_weights, rerank_mmr, search_higher_priority_wins,
+        search_most_recent_wins, search_return_all,
     };
-    use elastane_core::{DiversityPolicy, LayerId, Priority, RankedHit, RankingPolicy, SearchHit};
+    use elastane_core::{DiversityPolicy, LayerId, Priority, RankedHit, RankingPolicy, SearchHit, SearchRequest};
 
     #[test]
     fn consensus_properties_filters_system_fields() {
@@ -3316,5 +3330,43 @@ mod tests {
         // "a" is most relevant; "c" is most diverse relative to "a".
         assert_eq!(result[0].canonical_id.as_deref(), Some("a"));
         assert_eq!(result[1].canonical_id.as_deref(), Some("c"));
+    }
+
+    // effective_k_for_request tests
+
+    fn minimal_search_request(k: usize, diversity: Option<DiversityPolicy>) -> SearchRequest {
+        SearchRequest {
+            label: "Test".to_string(),
+            vector: Some(elastane_core::VectorQuery {
+                property: "emb".to_string(),
+                query_vector: vec![1.0, 0.0],
+                ef: None,
+                filters: None,
+            }),
+            text: None,
+            k,
+            ranking: RankingPolicy::default(),
+            per_layer_fusion: None,
+            include_derivations: false,
+            diversity,
+        }
+    }
+
+    #[test]
+    fn effective_k_no_diversity_uses_k() {
+        let req = minimal_search_request(5, None);
+        assert_eq!(effective_k_for_request(&req), 5);
+    }
+
+    #[test]
+    fn effective_k_diversity_defaults_to_k_times_4() {
+        let req = minimal_search_request(5, Some(DiversityPolicy { lambda: 0.5, fetch_k: None }));
+        assert_eq!(effective_k_for_request(&req), 20);
+    }
+
+    #[test]
+    fn effective_k_diversity_uses_explicit_fetch_k() {
+        let req = minimal_search_request(5, Some(DiversityPolicy { lambda: 0.5, fetch_k: Some(30) }));
+        assert_eq!(effective_k_for_request(&req), 30);
     }
 }
