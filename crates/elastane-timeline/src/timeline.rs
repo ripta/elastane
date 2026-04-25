@@ -167,7 +167,8 @@ impl Timeline {
         match &action {
             ChangeAction::Promote { from, to }
             | ChangeAction::Demote { from, to }
-            | ChangeAction::ConsensusPromote { from, to } => {
+            | ChangeAction::ConsensusPromote { from, to }
+            | ChangeAction::Internalize { from, to } => {
                 add_param(
                     &mut prop_parts,
                     &mut params,
@@ -404,6 +405,11 @@ fn parse_change_action(action: &str, from_layer: Option<&str>, to_layer: Option<
             let from = LayerId::new(from_layer.unwrap_or_default())?;
             let to = LayerId::new(to_layer.unwrap_or_default())?;
             Ok(ChangeAction::ConsensusPromote { from, to })
+        }
+        "Internalize" => {
+            let from = LayerId::new(from_layer.unwrap_or_default())?;
+            let to = LayerId::new(to_layer.unwrap_or_default())?;
+            Ok(ChangeAction::Internalize { from, to })
         }
         _ => Err(Error::InvalidAction(action.to_string())),
     }

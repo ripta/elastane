@@ -24,6 +24,8 @@ pub enum ChangeAction {
     ConsensusPromote { from: LayerId, to: LayerId },
     /// An entity was materialized from consensus across multiple source layers.
     Materialize { sources: Vec<LayerId>, target: LayerId },
+    /// An entity was internalized (derived copy) from one layer to another.
+    Internalize { from: LayerId, to: LayerId },
 }
 
 impl fmt::Display for ChangeAction {
@@ -36,6 +38,7 @@ impl fmt::Display for ChangeAction {
             Self::Demote { .. } => write!(f, "Demote"),
             Self::ConsensusPromote { .. } => write!(f, "ConsensusPromote"),
             Self::Materialize { .. } => write!(f, "Materialize"),
+            Self::Internalize { .. } => write!(f, "Internalize"),
         }
     }
 }

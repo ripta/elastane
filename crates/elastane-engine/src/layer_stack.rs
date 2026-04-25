@@ -1744,6 +1744,94 @@ impl LayerStack {
 
         Ok(result)
     }
+
+    /// Internalizes a node from one layer into another by creating a derived
+    /// copy with internalization provenance.
+    ///
+    /// Unlike promotion or demotion, internalization has no priority-direction
+    /// constraint — the user explicitly chooses the source and target layers.
+    /// The source entity is not modified. An optional `text_override` replaces
+    /// the `name` property on the derived copy, allowing the user to refine
+    /// content during internalization.
+    pub fn internalize(
+        &self,
+        canonical_id: &str,
+        source_layer_id: &str,
+        target_layer_id: &str,
+        actor: &str,
+        text_override: Option<&str>,
+    ) -> Result<ImportResult> {
+        let source = self.layers.get(source_layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: source_layer_id.to_owned(),
+        })?;
+        let target = self.layers.get(target_layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: target_layer_id.to_owned(),
+        })?;
+
+        let mut subgraph = source.export_subgraph(canonical_id).map_err(|e| match e {
+            elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: source_layer_id.to_owned(),
+            },
+            other => Error::Core(other),
+        })?;
+
+        if let Some(override_text) = text_override {
+            subgraph
+                .properties
+                .insert("name".to_owned(), Value::String(override_text.into()));
+        }
+
+        let now_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+
+        let provenance = Provenance::internalized(
+            target.id().clone(),
+            actor,
+            now_millis,
+            canonical_id,
+            source.id().clone(),
+            actor,
+            now_millis,
+        );
+
+        let result = target.import_subgraph(
+            &subgraph,
+            &ImportMetadata {
+                provenance: Some(provenance),
+                sync: None,
+            },
+        )?;
+
+        if let Some(ref timeline) = self.timeline {
+            let before = serde_json::to_value(&subgraph.properties).ok();
+            let after = target
+                .export_subgraph(canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+
+            let action = ChangeAction::Internalize {
+                from: source.id().clone(),
+                to: target.id().clone(),
+            };
+
+            if let Err(e) = timeline.record(
+                actor,
+                target.id(),
+                action,
+                EntityKind::Node,
+                canonical_id,
+                before,
+                after,
+            ) {
+                eprintln!("warning: failed to record changelog entry: {e}");
+            }
+        }
+
+        Ok(result)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

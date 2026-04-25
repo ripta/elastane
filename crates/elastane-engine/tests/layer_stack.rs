@@ -5545,3 +5545,164 @@ fn retirement_cascades_upward() {
     assert!(team_foo.node_by_canonical_id("remat-3").unwrap().is_none());
     assert!(global.node_by_canonical_id("remat-3").unwrap().is_none());
 }
+
+// ── Internalization tests ─────────────────────────────────────
+
+#[test]
+fn internalize_copies_node_to_target() {
+    let stack = build_stack();
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "int-1", "Concept", "shared fact");
+
+    let result = stack.internalize("int-1", "shared", "private", "alice", None).unwrap();
+    assert_eq!(result.canonical_id, "int-1");
+
+    // Node exists in target.
+    let private = stack.get_layer("private").unwrap();
+    assert!(private.node_by_canonical_id("int-1").unwrap().is_some());
+}
+
+#[test]
+fn internalize_does_not_modify_source() {
+    let stack = build_stack();
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "int-2", "Concept", "original text");
+
+    stack.internalize("int-2", "shared", "private", "alice", None).unwrap();
+
+    // Source entity is unchanged.
+    let source_sg = shared.export_subgraph("int-2").unwrap();
+    assert_eq!(
+        source_sg.properties.get("name"),
+        Some(&Value::String("original text".into()))
+    );
+    // Source has no internalization provenance.
+    assert!(!source_sg.properties.contains_key("_provenance_internalized_from_entity"));
+}
+
+#[test]
+fn internalize_sets_provenance_fields() {
+    let stack = build_stack();
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_node(shared, "int-3", "Concept");
+
+    stack.internalize("int-3", "shared", "private", "bob", None).unwrap();
+
+    let private = stack.get_layer("private").unwrap();
+    let subgraph = private.export_subgraph("int-3").unwrap();
+    let props = &subgraph.properties;
+
+    assert_eq!(
+        props.get("_provenance_internalized_from_entity"),
+        Some(&Value::String("int-3".into()))
+    );
+    assert_eq!(
+        props.get("_provenance_internalized_from_layer"),
+        Some(&Value::String("shared".into()))
+    );
+    assert_eq!(
+        props.get("_provenance_internalized_by"),
+        Some(&Value::String("bob".into()))
+    );
+    assert!(props.contains_key("_provenance_internalized_at"));
+    assert_eq!(
+        props.get("_provenance_origin_layer"),
+        Some(&Value::String("private".into()))
+    );
+    // Promotion/demotion fields should not be present.
+    assert!(!props.contains_key("_provenance_promoted_from"));
+    assert!(!props.contains_key("_provenance_demoted_from"));
+}
+
+#[test]
+fn internalize_with_text_override() {
+    let stack = build_stack();
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_named_node(shared, "int-4", "Concept", "original");
+
+    stack
+        .internalize("int-4", "shared", "private", "alice", Some("refined version"))
+        .unwrap();
+
+    // Target has overridden text.
+    let private = stack.get_layer("private").unwrap();
+    let target_sg = private.export_subgraph("int-4").unwrap();
+    assert_eq!(
+        target_sg.properties.get("name"),
+        Some(&Value::String("refined version".into()))
+    );
+
+    // Source retains original text.
+    let source_sg = shared.export_subgraph("int-4").unwrap();
+    assert_eq!(
+        source_sg.properties.get("name"),
+        Some(&Value::String("original".into()))
+    );
+}
+
+#[test]
+fn internalize_nonexistent_source_layer_errors() {
+    let stack = build_stack();
+
+    let err = stack
+        .internalize("int-5", "nonexistent", "private", "alice", None)
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("layer not found in stack"), "got: {msg}");
+}
+
+#[test]
+fn internalize_nonexistent_target_layer_errors() {
+    let stack = build_stack();
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_node(shared, "int-6", "Concept");
+
+    let err = stack
+        .internalize("int-6", "shared", "nonexistent", "alice", None)
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("layer not found in stack"), "got: {msg}");
+}
+
+#[test]
+fn internalize_nonexistent_node_errors() {
+    let stack = build_stack();
+
+    let err = stack
+        .internalize("no-such-node", "shared", "private", "alice", None)
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("node not found"), "got: {msg}");
+}
+
+#[test]
+fn internalize_records_changelog_entry() {
+    let (stack, timeline) = build_stack_with_timeline();
+
+    let shared = stack.get_layer("shared").unwrap();
+    insert_node(shared, "int-tl1", "Concept");
+
+    stack.internalize("int-tl1", "shared", "private", "carol", None).unwrap();
+
+    let entries = timeline.query_entity("int-tl1").unwrap();
+    assert_eq!(entries.len(), 1);
+
+    let entry = &entries[0];
+    assert_eq!(entry.actor, "carol");
+    assert_eq!(entry.entity_id, "int-tl1");
+    assert_eq!(entry.entity_kind, EntityKind::Node);
+    assert_eq!(
+        entry.action,
+        ChangeAction::Internalize {
+            from: LayerId::new("shared").unwrap(),
+            to: LayerId::new("private").unwrap(),
+        }
+    );
+    assert!(entry.before.is_some());
+    assert!(entry.after.is_some());
+}

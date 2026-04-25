@@ -432,6 +432,24 @@ impl Layer for SeparateDbLayer {
             if let Some(ref by) = provenance.demoted_by {
                 props.insert("_provenance_demoted_by".to_owned(), Value::String(by.clone().into()));
             }
+            if let Some(ref entity_id) = provenance.internalized_from_entity {
+                props.insert(
+                    "_provenance_internalized_from_entity".to_owned(),
+                    Value::String(entity_id.clone().into()),
+                );
+            }
+            if let Some(ref layer_id) = provenance.internalized_from_layer {
+                props.insert(
+                    "_provenance_internalized_from_layer".to_owned(),
+                    Value::String(layer_id.as_str().into()),
+                );
+            }
+            if let Some(at) = provenance.internalized_at {
+                props.insert("_provenance_internalized_at".to_owned(), Value::Int64(at));
+            }
+            if let Some(ref by) = provenance.internalized_by {
+                props.insert("_provenance_internalized_by".to_owned(), Value::String(by.clone().into()));
+            }
             if let Some(at) = provenance.transferred_at {
                 props.insert("_provenance_transferred_at".to_owned(), Value::Int64(at));
             }
