@@ -93,4 +93,8 @@ pub enum Error {
     /// LLM synthesis was requested but no ContentSynthesizer was provided.
     #[error("LLM synthesis strategy requires a ContentSynthesizer but none was provided")]
     SynthesizerRequired,
+
+    /// Diversity reranking was requested without a vector query.
+    #[error("diversity reranking requires a vector query")]
+    DiversityRequiresVector,
 }

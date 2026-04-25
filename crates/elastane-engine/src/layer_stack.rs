@@ -1311,6 +1311,10 @@ impl LayerStack {
     /// The returned [`RankedHit`] values carry fused scores that are
     /// comparable across all hits in the result set.
     pub fn search(&self, request: &SearchRequest) -> Result<Vec<RankedHit>> {
+        if request.diversity.is_some() && request.vector.is_none() {
+            return Err(Error::DiversityRequiresVector);
+        }
+
         let layer_results = self.search_fan_out_for_request(request)?;
         let mut fused = fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations);
 
@@ -3368,5 +3372,39 @@ mod tests {
     fn effective_k_diversity_uses_explicit_fetch_k() {
         let req = minimal_search_request(5, Some(DiversityPolicy { lambda: 0.5, fetch_k: Some(30) }));
         assert_eq!(effective_k_for_request(&req), 30);
+    }
+
+    // diversity-without-vector validation tests
+
+    #[test]
+    fn search_diversity_without_vector_returns_error() {
+        let req = SearchRequest {
+            label: "Test".to_string(),
+            vector: None,
+            text: Some(elastane_core::TextQuery {
+                query_text: "hello".to_string(),
+                property: "content".to_string(),
+            }),
+            k: 5,
+            ranking: RankingPolicy::default(),
+            per_layer_fusion: None,
+            include_derivations: false,
+            diversity: Some(DiversityPolicy::default()),
+        };
+
+        let mut stack = super::LayerStack::new();
+        let layer = elastane_layer::SeparateDbLayer::new_in_memory(
+            elastane_core::LayerId::new("test").unwrap(),
+            elastane_core::Priority::new(0),
+        );
+        stack.add_layer(Box::new(layer));
+
+        let result = stack.search(&req);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("diversity reranking requires a vector query"),
+            "unexpected error: {err}",
+        );
     }
 }
