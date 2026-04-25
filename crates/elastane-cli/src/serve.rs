@@ -9,9 +9,9 @@ use axum::{Json, Router};
 use elastane_core::{LayerId, LayerRegistry, TierHierarchy};
 use elastane_engine::DatabaseManager;
 use elastane_protocol::{
-    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
-    LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, OptionalSubgraphResponse, RemovedNodeResponse,
-    SyncCursorLookupRequest, SyncCursorResponse, TimelineEntriesResponse,
+    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
+    LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest,
+    OptionalSubgraphResponse, RemovedNodeResponse, SyncCursorLookupRequest, SyncCursorResponse, TimelineEntriesResponse,
 };
 use elastane_timeline::Timeline;
 
@@ -48,6 +48,7 @@ pub(crate) fn router(db_dir: PathBuf) -> Router {
         .route("/sync/remove-node", post(remove_node))
         .route("/sync/get-cursor", post(get_cursor))
         .route("/sync/upsert-cursor", post(upsert_cursor))
+        .route("/internalize", post(internalize))
         .with_state(state)
 }
 
@@ -168,6 +169,26 @@ async fn upsert_cursor(
     Ok(Json(AckResponse { ok: true }))
 }
 
+async fn internalize(
+    State(state): State<AppState>,
+    Json(request): Json<InternalizeRequest>,
+) -> ApiResult<InternalizeResponse> {
+    let result = with_stack_timeline(&state.db_dir, |stack| {
+        stack.internalize(
+            &request.canonical_id,
+            request.source_layer_id.as_str(),
+            request.target_layer_id.as_str(),
+            &request.actor,
+            request.text_override.as_deref(),
+        )
+    })?;
+    Ok(Json(InternalizeResponse {
+        canonical_id: result.canonical_id,
+        edges_imported: result.edges_imported,
+        dropped_edges: result.dropped_edges,
+    }))
+}
+
 fn with_manager<T, F>(db_dir: &Path, f: F) -> HandlerResult<T>
 where
     F: FnOnce(&mut DatabaseManager) -> Result<T, elastane_engine::Error>,
@@ -184,6 +205,20 @@ where
     let hierarchy = load_locked_hierarchy(db_dir).map_err(map_error)?;
     let manager = DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(map_error)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
+    f(&stack).map_err(map_error)
+}
+
+fn with_stack_timeline<T, F>(db_dir: &Path, f: F) -> HandlerResult<T>
+where
+    F: FnOnce(&elastane_engine::LayerStack) -> Result<T, elastane_engine::Error>,
+{
+    let hierarchy = load_locked_hierarchy(db_dir).map_err(map_error)?;
+    let mut manager = DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(map_error)?;
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let mut stack = manager.build_layer_stack().map_err(map_error)?;
+    stack.set_timeline(Arc::new(timeline));
     f(&stack).map_err(map_error)
 }
 
@@ -415,6 +450,140 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cursor.last_entry_id, 2);
+    }
+
+    fn init_two_layer_db(dir: &Path) {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let shared_id = LayerId::new("shared").unwrap();
+        manager
+            .create_layer(&shared_id, "shared", &TierName::new("shared").unwrap(), None, &BTreeMap::new())
+            .unwrap();
+        let alice_id = LayerId::new("alice").unwrap();
+        manager
+            .create_layer(&alice_id, "alice", &TierName::new("user").unwrap(), None, &BTreeMap::new())
+            .unwrap();
+    }
+
+    #[test]
+    fn internalize_via_http_copies_node() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_node(layer, "fact-1", "gRPC for service communication", None);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/internalize", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": "fact-1",
+                "source_layer_id": "shared",
+                "target_layer_id": "alice",
+                "actor": "alice",
+                "text_override": null
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["canonical_id"], "fact-1");
+
+        // Verify node exists in target layer
+        with_layer(dir.path(), "alice", |layer| {
+            let node = layer.node_by_canonical_id("fact-1").unwrap();
+            assert!(node.is_some());
+        });
+
+        // Verify source is untouched
+        with_layer(dir.path(), "shared", |layer| {
+            let node = layer.node_by_canonical_id("fact-1").unwrap();
+            assert!(node.is_some());
+        });
+    }
+
+    #[test]
+    fn internalize_via_http_with_text_override() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_node(layer, "fact-2", "use structured logging", None);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/internalize", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": "fact-2",
+                "source_layer_id": "shared",
+                "target_layer_id": "alice",
+                "actor": "alice",
+                "text_override": "use structured logging with tracing crate"
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+
+        // Verify target has overridden text
+        with_layer(dir.path(), "alice", |layer| {
+            let sg = layer.export_subgraph("fact-2").unwrap();
+            let name = sg.properties.get("name").unwrap();
+            assert_eq!(name, &Value::String("use structured logging with tracing crate".into()));
+        });
+
+        // Verify source retains original text
+        with_layer(dir.path(), "shared", |layer| {
+            let sg = layer.export_subgraph("fact-2").unwrap();
+            let name = sg.properties.get("name").unwrap();
+            assert_eq!(name, &Value::String("use structured logging".into()));
+        });
+    }
+
+    #[test]
+    fn internalize_via_http_missing_source_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/internalize", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": "fact-1",
+                "source_layer_id": "nonexistent",
+                "target_layer_id": "alice",
+                "actor": "alice",
+                "text_override": null
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[test]
+    fn internalize_via_http_missing_entity() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/internalize", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": "nonexistent",
+                "source_layer_id": "shared",
+                "target_layer_id": "alice",
+                "actor": "alice",
+                "text_override": null
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404);
     }
 
     #[test]

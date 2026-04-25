@@ -91,6 +91,24 @@ pub struct SyncCursorResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct InternalizeRequest {
+    pub canonical_id: String,
+    pub source_layer_id: LayerId,
+    pub target_layer_id: LayerId,
+    pub actor: String,
+    pub text_override: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalizeResponse {
+    pub canonical_id: String,
+    pub edges_imported: usize,
+    pub dropped_edges: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AckResponse {
     pub ok: bool,
 }

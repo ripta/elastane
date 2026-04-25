@@ -19,4 +19,6 @@ toml = "0.8"
 
 [dev-dependencies]
 grafeo.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 tempfile = "3"
