@@ -22,7 +22,7 @@ pub use registry::LayerRegistry;
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,
-    ConsensusCandidate, ConsensusConfig, ConsensusDecision, ImportMetadata, ImportResult, LayerId,
+    ConsensusCandidate, ConsensusConfig, ConsensusDecision, DiversityPolicy, ImportMetadata, ImportResult, LayerId,
     LayerRegistration, LayeredEntity, LayeredQueryResult,
     PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
     Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery, MaterializationStrategy, TierConfig, TierConfigMap,

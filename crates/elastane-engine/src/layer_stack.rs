@@ -4,11 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use grafeo::{NodeId, QueryResult, Value};
 use grafeo_core::index::text::{FusionMethod, fuse_results};
+use grafeo_core::index::vector::{DistanceMetric, compute_distance, mmr_select};
 use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,
-    ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, ImportMetadata,
+    ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, DiversityPolicy,
+    ImportMetadata,
     ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority,
     Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
 };
@@ -1310,7 +1312,13 @@ impl LayerStack {
     /// comparable across all hits in the result set.
     pub fn search(&self, request: &SearchRequest) -> Result<Vec<RankedHit>> {
         let layer_results = self.search_fan_out_for_request(request)?;
-        Ok(fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations))
+        let mut fused = fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations);
+
+        if let (Some(div), Some(vq)) = (&request.diversity, &request.vector) {
+            fused = rerank_mmr(fused, div, &vq.property, &vq.query_vector, request.k);
+        }
+
+        Ok(fused)
     }
 
     /// Fans out a search to all layers in parallel, then deduplicates hits by
@@ -2143,6 +2151,60 @@ fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod
     ranked
 }
 
+/// Reranks fused results using Maximal Marginal Relevance to balance relevance
+/// with diversity.
+///
+/// Extracts embedding vectors from each [`RankedHit`]'s properties using
+/// `vector_property` as the key. Candidates without a vector are excluded from
+/// reranking. Delegates to Grafeo's [`mmr_select`] for the greedy MMR selection.
+fn rerank_mmr(
+    candidates: Vec<RankedHit>,
+    policy: &DiversityPolicy,
+    vector_property: &str,
+    query_vector: &[f32],
+    k: usize,
+) -> Vec<RankedHit> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // Build (NodeId, query_distance, &[f32]) triples for mmr_select.
+    // Use the candidate's index as a synthetic NodeId so we can map back.
+    let query_f32: Vec<f32> = query_vector.to_vec();
+    let mut indexed_candidates: Vec<(usize, f32, &[f32])> = Vec::new();
+
+    for (i, hit) in candidates.iter().enumerate() {
+        if let Some(vec) = hit.properties.get(vector_property).and_then(|v| v.as_vector()) {
+            let dist = compute_distance(&query_f32, vec, DistanceMetric::Cosine);
+            indexed_candidates.push((i, dist, vec));
+        }
+    }
+
+    if indexed_candidates.is_empty() {
+        return candidates;
+    }
+
+    // Convert to the (NodeId, f32, &[f32]) format mmr_select expects.
+    let mmr_input: Vec<(NodeId, f32, &[f32])> = indexed_candidates
+        .iter()
+        .map(|(idx, dist, vec)| (NodeId::new(*idx as u64), *dist, *vec))
+        .collect();
+
+    let selected = mmr_select(&query_f32, &mmr_input, k, policy.lambda as f32, DistanceMetric::Cosine);
+
+    // Map selected NodeIds (which encode original indices) back to RankedHit.
+    // We need to move out of candidates by index, so collect into an indexed vec.
+    let mut candidates_by_idx: HashMap<usize, RankedHit> = candidates
+        .into_iter()
+        .enumerate()
+        .collect();
+
+    selected
+        .into_iter()
+        .filter_map(|(node_id, _dist)| candidates_by_idx.remove(&(node_id.as_u64() as usize)))
+        .collect()
+}
+
 /// Falls back to the existing conflict-policy dedup semantics then wraps results as [`RankedHit`].
 ///
 /// NodeIds can collide across separate-database layers, so hits are remapped
@@ -2302,9 +2364,9 @@ mod tests {
 
     use super::{
         LayerSearchResult, consensus_properties, dedup_by_canonical_id, fuse_cross_layer, priority_weights,
-        search_higher_priority_wins, search_most_recent_wins, search_return_all,
+        rerank_mmr, search_higher_priority_wins, search_most_recent_wins, search_return_all,
     };
-    use elastane_core::{LayerId, Priority, RankedHit, RankingPolicy, SearchHit};
+    use elastane_core::{DiversityPolicy, LayerId, Priority, RankedHit, RankingPolicy, SearchHit};
 
     #[test]
     fn consensus_properties_filters_system_fields() {
@@ -3098,5 +3160,161 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert!(result[0].is_materialized());
+    }
+
+    // rerank_mmr tests
+
+    fn search_hit_with_vector(cid: Option<&str>, node_id: u64, score: f64, vec_prop: &str, vec: Vec<f32>) -> SearchHit {
+        let mut props = HashMap::new();
+        props.insert(vec_prop.to_owned(), Value::from(vec.as_slice()));
+        SearchHit {
+            canonical_id: cid.map(|s| s.to_owned()),
+            node_id: grafeo::NodeId::new(node_id),
+            score,
+            label: "Doc".to_owned(),
+            properties: props,
+        }
+    }
+
+    fn ranked_hit_with_vector(cid: Option<&str>, score: f64, layer: &str, priority: i32, vec_prop: &str, vec: Vec<f32>) -> RankedHit {
+        let mut props = HashMap::new();
+        props.insert(vec_prop.to_owned(), Value::from(vec.as_slice()));
+        RankedHit {
+            canonical_id: cid.map(|s| s.to_owned()),
+            node_id: grafeo::NodeId::new(1),
+            score,
+            label: "Doc".to_owned(),
+            properties: props,
+            source_layer: LayerId::new(layer).unwrap(),
+            source_priority: Priority::new(priority),
+        }
+    }
+
+    #[test]
+    fn mmr_rerank_empty_candidates() {
+        let policy = DiversityPolicy::default();
+        let result = rerank_mmr(Vec::new(), &policy, "embedding", &[1.0, 0.0, 0.0], 5);
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn mmr_rerank_reduces_redundancy() {
+        // Two candidates very similar to query, one distinct.
+        // Pure relevance would rank a > b > c. MMR should promote c (the diverse one).
+        let candidates = vec![
+            ranked_hit_with_vector(Some("a"), 0.95, "l1", 0, "emb", vec![1.0, 0.0, 0.0]),
+            ranked_hit_with_vector(Some("b"), 0.90, "l1", 0, "emb", vec![0.99, 0.1, 0.0]),
+            ranked_hit_with_vector(Some("c"), 0.85, "l1", 0, "emb", vec![0.0, 1.0, 0.0]),
+        ];
+
+        let query = vec![1.0, 0.0, 0.0];
+        let policy = DiversityPolicy { lambda: 0.5, fetch_k: None };
+        let result = rerank_mmr(candidates, &policy, "emb", &query, 3);
+
+        assert_eq!(result.len(), 3);
+        // First pick is "a" (highest relevance).
+        assert_eq!(result[0].canonical_id.as_deref(), Some("a"));
+        // Second pick should be "c" (diverse), not "b" (redundant with "a").
+        assert_eq!(result[1].canonical_id.as_deref(), Some("c"));
+        assert_eq!(result[2].canonical_id.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn mmr_rerank_lambda_one_preserves_relevance_order() {
+        let candidates = vec![
+            ranked_hit_with_vector(Some("a"), 0.9, "l1", 0, "emb", vec![1.0, 0.0, 0.0]),
+            ranked_hit_with_vector(Some("b"), 0.8, "l1", 0, "emb", vec![0.99, 0.1, 0.0]),
+            ranked_hit_with_vector(Some("c"), 0.7, "l1", 0, "emb", vec![0.0, 1.0, 0.0]),
+        ];
+
+        let query = vec![1.0, 0.0, 0.0];
+        let policy = DiversityPolicy { lambda: 1.0, fetch_k: None };
+        let result = rerank_mmr(candidates, &policy, "emb", &query, 3);
+
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].canonical_id.as_deref(), Some("a"));
+        assert_eq!(result[1].canonical_id.as_deref(), Some("b"));
+        assert_eq!(result[2].canonical_id.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn mmr_rerank_skips_hits_without_vectors() {
+        let no_vec = RankedHit {
+            canonical_id: Some("no-vec".to_owned()),
+            node_id: grafeo::NodeId::new(99),
+            score: 0.99,
+            label: "Doc".to_owned(),
+            properties: HashMap::new(),
+            source_layer: LayerId::new("l1").unwrap(),
+            source_priority: Priority::new(0),
+        };
+        let with_vec = ranked_hit_with_vector(Some("has-vec"), 0.5, "l1", 0, "emb", vec![1.0, 0.0, 0.0]);
+
+        let candidates = vec![no_vec, with_vec];
+        let query = vec![1.0, 0.0, 0.0];
+        let policy = DiversityPolicy::default();
+        let result = rerank_mmr(candidates, &policy, "emb", &query, 5);
+
+        // Only the candidate with a vector participates in MMR.
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].canonical_id.as_deref(), Some("has-vec"));
+    }
+
+    #[test]
+    fn mmr_rerank_all_missing_vectors_returns_original() {
+        let candidates = vec![
+            ranked_hit(Some("a"), 0.9, "l1", 0),
+            ranked_hit(Some("b"), 0.8, "l1", 0),
+        ];
+
+        let query = vec![1.0, 0.0, 0.0];
+        let policy = DiversityPolicy::default();
+        let result = rerank_mmr(candidates, &policy, "emb", &query, 5);
+
+        // No vectors means MMR can't run; return candidates unchanged.
+        assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn mmr_rerank_respects_k_limit() {
+        let candidates = vec![
+            ranked_hit_with_vector(Some("a"), 0.9, "l1", 0, "emb", vec![1.0, 0.0, 0.0]),
+            ranked_hit_with_vector(Some("b"), 0.8, "l1", 0, "emb", vec![0.0, 1.0, 0.0]),
+            ranked_hit_with_vector(Some("c"), 0.7, "l1", 0, "emb", vec![0.0, 0.0, 1.0]),
+        ];
+
+        let query = vec![1.0, 0.0, 0.0];
+        let policy = DiversityPolicy::default();
+        let result = rerank_mmr(candidates, &policy, "emb", &query, 2);
+
+        assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn search_with_diversity_applies_mmr_through_fusion() {
+        // Integration: fuse_cross_layer + rerank_mmr pipeline.
+        let layers = vec![
+            LayerSearchResult {
+                layer_id: LayerId::new("shared").unwrap(),
+                priority: Priority::new(0),
+                hits: vec![
+                    search_hit_with_vector(Some("a"), 1, 0.9, "emb", vec![1.0, 0.0, 0.0]),
+                    search_hit_with_vector(Some("b"), 2, 0.85, "emb", vec![0.99, 0.1, 0.0]),
+                    search_hit_with_vector(Some("c"), 3, 0.8, "emb", vec![0.0, 1.0, 0.0]),
+                ],
+            },
+        ];
+
+        let fused = fuse_cross_layer(layers, &RankingPolicy::Rrf { k: 60 }, 10, false);
+        assert_eq!(fused.len(), 3);
+
+        let policy = DiversityPolicy { lambda: 0.5, fetch_k: None };
+        let query = vec![1.0, 0.0, 0.0];
+        let result = rerank_mmr(fused, &policy, "emb", &query, 3);
+
+        assert_eq!(result.len(), 3);
+        // "a" is most relevant; "c" is most diverse relative to "a".
+        assert_eq!(result[0].canonical_id.as_deref(), Some("a"));
+        assert_eq!(result[1].canonical_id.as_deref(), Some("c"));
     }
 }
