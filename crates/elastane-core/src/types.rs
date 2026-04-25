@@ -698,6 +698,10 @@ pub struct SearchRequest {
     /// How to fuse text and vector results within each layer (stage-1).
     /// `None` uses the default (RRF k=60). Silently ignored for non-hybrid searches.
     pub per_layer_fusion: Option<PerLayerFusion>,
+    /// When `true`, bypass provenance-chain dedup and return all authority
+    /// levels (materialized entities and their source entities) as independent
+    /// hits. Useful for audit and debugging. Default: `false`.
+    pub include_derivations: bool,
 }
 
 /// A single search result with cross-layer fused score and source layer info.
@@ -957,6 +961,7 @@ mod tests {
             k: 10,
             ranking: RankingPolicy::default(),
             per_layer_fusion: None,
+            include_derivations: false,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_some());
@@ -977,6 +982,7 @@ mod tests {
             k: 5,
             ranking: RankingPolicy::RelevanceOnly,
             per_layer_fusion: None,
+            include_derivations: false,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_none());
@@ -994,6 +1000,7 @@ mod tests {
             k: 20,
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
             per_layer_fusion: None,
+            include_derivations: false,
         };
         assert!(req.text.is_some());
         assert!(req.vector.is_none());
@@ -1071,6 +1078,7 @@ mod tests {
                 text_weight: 0.8,
                 vector_weight: 0.2,
             }),
+            include_derivations: false,
         };
         assert!(req.per_layer_fusion.is_some());
         assert_eq!(

@@ -1309,7 +1309,7 @@ impl LayerStack {
     /// comparable across all hits in the result set.
     pub fn search(&self, request: &SearchRequest) -> Result<Vec<RankedHit>> {
         let layer_results = self.search_fan_out_for_request(request)?;
-        Ok(fuse_cross_layer(layer_results, &request.ranking, request.k))
+        Ok(fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations))
     }
 
     /// Fans out a search to all layers in parallel, then deduplicates hits by
@@ -2031,24 +2031,24 @@ fn extract_updated_at_from_properties(properties: &HashMap<String, Value>) -> Op
 /// This is the stage-2 (cross-layer) fusion step. Each layer's hits are
 /// treated as a separate source. Scores are fused via Grafeo's
 /// [`fuse_results`], then deduplicated by `canonical_id`.
-fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingPolicy, k: usize) -> Vec<RankedHit> {
+fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingPolicy, k: usize, include_derivations: bool) -> Vec<RankedHit> {
     if layer_results.is_empty() {
         return Vec::new();
     }
 
     match policy {
-        RankingPolicy::Rrf { k: rrf_k } => fuse_with_method(layer_results, &FusionMethod::Rrf { k: *rrf_k }, k),
+        RankingPolicy::Rrf { k: rrf_k } => fuse_with_method(layer_results, &FusionMethod::Rrf { k: *rrf_k }, k, include_derivations),
         RankingPolicy::PriorityWeighted { base_weight } => {
             let weights = priority_weights(&layer_results, *base_weight);
-            fuse_with_method(layer_results, &FusionMethod::Weighted { weights }, k)
+            fuse_with_method(layer_results, &FusionMethod::Weighted { weights }, k, include_derivations)
         }
         RankingPolicy::RelevanceOnly => {
             let n = layer_results.len();
             let weight = 1.0 / n as f64;
             let weights = vec![weight; n];
-            fuse_with_method(layer_results, &FusionMethod::Weighted { weights }, k)
+            fuse_with_method(layer_results, &FusionMethod::Weighted { weights }, k, include_derivations)
         }
-        RankingPolicy::ConflictPolicy(cp) => fuse_with_conflict_policy(layer_results, cp, k),
+        RankingPolicy::ConflictPolicy(cp) => fuse_with_conflict_policy(layer_results, cp, k, include_derivations),
     }
 }
 
@@ -2066,9 +2066,11 @@ fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingPolic
 /// so they map to the same synthetic ID. The `best_hit` tracking keeps the
 /// highest-priority (most-authoritative) version, which is the materialized
 /// entity in the ancestor layer.
-fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod, k: usize) -> Vec<RankedHit> {
+fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod, k: usize, include_derivations: bool) -> Vec<RankedHit> {
     // Map canonical_id → synthetic NodeId so fuse_results can merge the
     // same entity across layers. Hits without canonical_id get unique IDs.
+    // When include_derivations is true, every hit gets a unique synthetic ID
+    // so provenance chains are not collapsed.
     let mut cid_to_synthetic: HashMap<String, NodeId> = HashMap::new();
     let mut next_id: u64 = 1;
 
@@ -2081,16 +2083,23 @@ fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod
     for lr in &layer_results {
         let mut source = Vec::with_capacity(lr.hits.len());
         for hit in &lr.hits {
-            let synthetic = match &hit.canonical_id {
-                Some(cid) => *cid_to_synthetic.entry(cid.clone()).or_insert_with(|| {
-                    let id = NodeId::new(next_id);
-                    next_id += 1;
-                    id
-                }),
-                None => {
-                    let id = NodeId::new(next_id);
-                    next_id += 1;
-                    id
+            let synthetic = if include_derivations {
+                // Every hit gets a unique ID — no merging by canonical_id.
+                let id = NodeId::new(next_id);
+                next_id += 1;
+                id
+            } else {
+                match &hit.canonical_id {
+                    Some(cid) => *cid_to_synthetic.entry(cid.clone()).or_insert_with(|| {
+                        let id = NodeId::new(next_id);
+                        next_id += 1;
+                        id
+                    }),
+                    None => {
+                        let id = NodeId::new(next_id);
+                        next_id += 1;
+                        id
+                    }
                 }
             };
 
@@ -2137,7 +2146,7 @@ fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod
 /// NodeIds can collide across separate-database layers, so hits are remapped
 /// to globally-unique synthetic IDs before dedup. A reverse map resolves
 /// each surviving hit back to its original (node_id, layer) pair.
-fn fuse_with_conflict_policy(layer_results: Vec<LayerSearchResult>, cp: &ConflictPolicy, k: usize) -> Vec<RankedHit> {
+fn fuse_with_conflict_policy(layer_results: Vec<LayerSearchResult>, cp: &ConflictPolicy, k: usize, include_derivations: bool) -> Vec<RankedHit> {
     // Build a map from priority to (LayerId, Priority) for resolution.
     let layer_meta: HashMap<i32, (&LayerId, Priority)> = layer_results
         .iter()
@@ -2174,10 +2183,14 @@ fn fuse_with_conflict_policy(layer_results: Vec<LayerSearchResult>, cp: &Conflic
         })
         .collect();
 
-    let mut hits = match cp {
-        ConflictPolicy::HigherPriorityWins | ConflictPolicy::Custom(_) => search_higher_priority_wins(fan_out),
-        ConflictPolicy::ReturnAll => search_return_all(fan_out),
-        ConflictPolicy::MostRecentWins => search_most_recent_wins(fan_out),
+    let mut hits = if include_derivations {
+        search_return_all(fan_out)
+    } else {
+        match cp {
+            ConflictPolicy::HigherPriorityWins | ConflictPolicy::Custom(_) => search_higher_priority_wins(fan_out),
+            ConflictPolicy::ReturnAll => search_return_all(fan_out),
+            ConflictPolicy::MostRecentWins => search_most_recent_wins(fan_out),
+        }
     };
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -2612,7 +2625,7 @@ mod tests {
             ),
         ];
 
-        let result = fuse_cross_layer(layers, &RankingPolicy::Rrf { k: 60 }, 10);
+        let result = fuse_cross_layer(layers, &RankingPolicy::Rrf { k: 60 }, 10, false);
 
         // "b" appears in both layers and should be boosted to the top
         assert!(!result.is_empty());
@@ -2637,7 +2650,7 @@ mod tests {
             ),
         ];
 
-        let result = fuse_cross_layer(layers, &RankingPolicy::RelevanceOnly, 10);
+        let result = fuse_cross_layer(layers, &RankingPolicy::RelevanceOnly, 10, false);
 
         // "b" normalizes to 1.0 in its layer (top score), "a" normalizes
         // to 1.0 in its layer too. But "b"'s layer has a wider score range
@@ -2649,7 +2662,7 @@ mod tests {
 
     #[test]
     fn fuse_cross_layer_empty_input() {
-        let result = fuse_cross_layer(Vec::new(), &RankingPolicy::default(), 10);
+        let result = fuse_cross_layer(Vec::new(), &RankingPolicy::default(), 10, false);
         assert!(result.is_empty());
     }
 
@@ -2665,7 +2678,7 @@ mod tests {
             ],
         )];
 
-        let result = fuse_cross_layer(layers, &RankingPolicy::default(), 2);
+        let result = fuse_cross_layer(layers, &RankingPolicy::default(), 2, false);
         assert_eq!(result.len(), 2);
     }
 
@@ -2676,7 +2689,7 @@ mod tests {
             layer_result("private", 10, vec![search_hit(Some("same"), 2, 0.9)]),
         ];
 
-        let result = fuse_cross_layer(layers, &RankingPolicy::Rrf { k: 60 }, 10);
+        let result = fuse_cross_layer(layers, &RankingPolicy::Rrf { k: 60 }, 10, false);
 
         // Only one hit for "same" should remain after dedup
         let same_hits: Vec<_> = result
@@ -2705,7 +2718,7 @@ mod tests {
             ),
         ];
 
-        let result = fuse_cross_layer(layers, &RankingPolicy::PriorityWeighted { base_weight: 0.6 }, 10);
+        let result = fuse_cross_layer(layers, &RankingPolicy::PriorityWeighted { base_weight: 0.6 }, 10, false);
 
         assert!(!result.is_empty());
         // "a" normalizes to 1.0 in shared (weight 0.6) → weighted 0.6
@@ -2736,7 +2749,7 @@ mod tests {
             ),
         ];
 
-        let result = fuse_cross_layer(layers, &RankingPolicy::PriorityWeighted { base_weight: 0.6 }, 10);
+        let result = fuse_cross_layer(layers, &RankingPolicy::PriorityWeighted { base_weight: 0.6 }, 10, false);
 
         // Both top hits normalize to 1.0 within their layer, so "weak" gets
         // 0.6 and "strong" gets 0.4. "weak" still ranks higher due to weight.
@@ -2764,7 +2777,7 @@ mod tests {
             ),
         ];
 
-        let result = fuse_cross_layer(layers, &RankingPolicy::PriorityWeighted { base_weight: 0.6 }, 10);
+        let result = fuse_cross_layer(layers, &RankingPolicy::PriorityWeighted { base_weight: 0.6 }, 10, false);
 
         let dup_hits: Vec<_> = result
             .iter()
@@ -2843,7 +2856,7 @@ mod tests {
             layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.85)]),
         ];
 
-        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10);
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10, false);
 
         assert_eq!(ranked.len(), 1, "should collapse to single hit");
         assert_eq!(ranked[0].source_layer, LayerId::new("team-foo").unwrap());
@@ -2861,6 +2874,7 @@ mod tests {
             layer_results,
             &RankingPolicy::PriorityWeighted { base_weight: 0.6 },
             10,
+            false,
         );
 
         assert_eq!(ranked.len(), 1, "should collapse to single hit");
@@ -2879,6 +2893,7 @@ mod tests {
             layer_results,
             &RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
             10,
+            false,
         );
 
         assert_eq!(ranked.len(), 1);
@@ -2905,6 +2920,7 @@ mod tests {
             layer_results,
             &RankingPolicy::ConflictPolicy(ConflictPolicy::MostRecentWins),
             10,
+            false,
         );
 
         assert_eq!(ranked.len(), 1);
@@ -2923,6 +2939,7 @@ mod tests {
             layer_results,
             &RankingPolicy::ConflictPolicy(ConflictPolicy::ReturnAll),
             10,
+            false,
         );
 
         assert_eq!(ranked.len(), 2, "ReturnAll should not collapse");
@@ -2937,7 +2954,7 @@ mod tests {
             layer_result("alice", 10, vec![search_hit(Some("fact-2"), 2, 0.9)]),
         ];
 
-        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10);
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10, false);
 
         assert_eq!(ranked.len(), 2, "different canonical_ids must not collapse");
     }
@@ -2953,10 +2970,88 @@ mod tests {
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 3, 0.9)]),
         ];
 
-        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10);
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10, false);
 
         assert_eq!(ranked.len(), 1, "should collapse to single highest-authority hit");
         assert_eq!(ranked[0].source_layer, LayerId::new("org").unwrap());
+    }
+
+    // include_derivations tests
+
+    #[test]
+    fn include_derivations_bypasses_rrf_dedup() {
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.9)]),
+            layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.85)]),
+        ];
+
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10, true);
+
+        assert_eq!(ranked.len(), 3, "include_derivations should return all hits");
+    }
+
+    #[test]
+    fn include_derivations_bypasses_priority_weighted_dedup() {
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.7, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.95)]),
+            layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.9)]),
+        ];
+
+        let ranked = fuse_cross_layer(
+            layer_results,
+            &RankingPolicy::PriorityWeighted { base_weight: 0.6 },
+            10,
+            true,
+        );
+
+        assert_eq!(ranked.len(), 3, "include_derivations should return all hits");
+    }
+
+    #[test]
+    fn include_derivations_bypasses_conflict_policy_dedup() {
+        use elastane_core::ConflictPolicy;
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.95)]),
+        ];
+
+        let ranked = fuse_cross_layer(
+            layer_results,
+            &RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
+            10,
+            true,
+        );
+
+        assert_eq!(ranked.len(), 2, "include_derivations should bypass conflict policy dedup");
+    }
+
+    #[test]
+    fn include_derivations_multi_tier_returns_all_levels() {
+        let layer_results = vec![
+            layer_result("org", 0, vec![materialized_hit("fact-1", 1, 0.7, &["team-foo"])]),
+            layer_result("team-foo", 5, vec![materialized_hit("fact-1", 2, 0.8, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 3, 0.9)]),
+        ];
+
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10, true);
+
+        assert_eq!(ranked.len(), 3, "include_derivations should return all authority levels");
+    }
+
+    #[test]
+    fn include_derivations_false_still_deduplicates() {
+        let layer_results = vec![
+            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.9)]),
+            layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.85)]),
+        ];
+
+        let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10, false);
+
+        assert_eq!(ranked.len(), 1, "include_derivations=false should still collapse");
+        assert_eq!(ranked[0].source_layer, LayerId::new("team-foo").unwrap());
     }
 
     #[test]
