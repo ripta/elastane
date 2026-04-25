@@ -678,6 +678,31 @@ impl PartialEq for PerLayerFusion {
     }
 }
 
+/// Policy for post-fusion diversity reranking using Maximal Marginal Relevance.
+///
+/// When set on a [`SearchRequest`], the fused result set is reranked to balance
+/// relevance with diversity. Requires a vector query — requests with diversity
+/// but no vector query are rejected.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiversityPolicy {
+    /// Balance between relevance (1.0) and diversity (0.0).
+    /// Default: 0.5.
+    pub lambda: f64,
+    /// Number of candidates to consider before MMR selection.
+    /// When set, each layer returns `fetch_k` candidates instead of `k`.
+    /// Default (when `None`): `k * 4`.
+    pub fetch_k: Option<usize>,
+}
+
+impl Default for DiversityPolicy {
+    fn default() -> Self {
+        Self {
+            lambda: 0.5,
+            fetch_k: None,
+        }
+    }
+}
+
 /// A composable search request specifying what to search and how to rank.
 ///
 /// At least one of `vector` or `text` must be set. When both are set, the
@@ -702,6 +727,10 @@ pub struct SearchRequest {
     /// levels (materialized entities and their source entities) as independent
     /// hits. Useful for audit and debugging. Default: `false`.
     pub include_derivations: bool,
+    /// Optional post-fusion diversity reranking. When set, the fused result set
+    /// is reranked using MMR to balance relevance with diversity. Runs after
+    /// stage-2 cross-layer fusion and provenance dedup.
+    pub diversity: Option<DiversityPolicy>,
 }
 
 /// A single search result with cross-layer fused score and source layer info.
@@ -962,6 +991,7 @@ mod tests {
             ranking: RankingPolicy::default(),
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_some());
@@ -983,6 +1013,7 @@ mod tests {
             ranking: RankingPolicy::RelevanceOnly,
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_none());
@@ -1001,6 +1032,7 @@ mod tests {
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         };
         assert!(req.text.is_some());
         assert!(req.vector.is_none());
@@ -1079,6 +1111,7 @@ mod tests {
                 vector_weight: 0.2,
             }),
             include_derivations: false,
+            diversity: None,
         };
         assert!(req.per_layer_fusion.is_some());
         assert_eq!(
@@ -1088,6 +1121,47 @@ mod tests {
                 vector_weight: 0.2,
             })
         );
+    }
+
+    // ── DiversityPolicy tests ────────────────────────────────────────
+
+    #[test]
+    fn diversity_policy_default() {
+        let dp = DiversityPolicy::default();
+        assert_eq!(dp.lambda, 0.5);
+        assert_eq!(dp.fetch_k, None);
+    }
+
+    #[test]
+    fn diversity_policy_clone_eq() {
+        let a = DiversityPolicy {
+            lambda: 0.7,
+            fetch_k: Some(40),
+        };
+        let b = a.clone();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn search_request_with_diversity() {
+        let req = SearchRequest {
+            label: "Memory".to_string(),
+            vector: Some(VectorQuery {
+                property: "embedding".to_string(),
+                query_vector: vec![0.1, 0.2],
+                ef: None,
+                filters: None,
+            }),
+            text: None,
+            k: 10,
+            ranking: RankingPolicy::default(),
+            per_layer_fusion: None,
+            include_derivations: false,
+            diversity: Some(DiversityPolicy::default()),
+        };
+        let cloned = req.clone();
+        assert_eq!(req, cloned);
+        assert_eq!(req.diversity.unwrap().lambda, 0.5);
     }
 
     // ── TierName tests ──────────────────────────────────────────────

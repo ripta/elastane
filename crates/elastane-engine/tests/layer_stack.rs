@@ -2327,6 +2327,7 @@ fn search_rrf_boosts_cross_layer_hits() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2374,6 +2375,7 @@ fn search_rrf_deduplicates_by_canonical_id() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2413,6 +2415,7 @@ fn search_rrf_vector_only() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2456,6 +2459,7 @@ fn search_rrf_text_only() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2500,6 +2504,7 @@ fn search_rrf_hybrid() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2551,6 +2556,7 @@ fn search_relevance_only_ignores_layer_priority() {
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.8 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2586,6 +2592,7 @@ fn search_relevance_only_ignores_layer_priority() {
             ranking: RankingPolicy::RelevanceOnly,
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2640,6 +2647,7 @@ fn search_relevance_only_deduplicates_by_canonical_id() {
             ranking: RankingPolicy::RelevanceOnly,
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2705,6 +2713,7 @@ fn search_priority_weighted_favors_higher_priority() {
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2775,6 +2784,7 @@ fn search_priority_weighted_high_relevance_overcomes_low_priority() {
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2828,6 +2838,7 @@ fn search_priority_weighted_deduplicates_by_canonical_id() {
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2881,6 +2892,7 @@ fn search_priority_weighted_hybrid() {
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.6 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2918,6 +2930,7 @@ fn search_empty_request_returns_empty() {
             ranking: RankingPolicy::default(),
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -2957,6 +2970,7 @@ fn search_respects_k_limit() {
             ranking: RankingPolicy::default(),
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3002,6 +3016,7 @@ fn search_conflict_policy_higher_priority_wins_dedup() {
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3053,6 +3068,7 @@ fn search_conflict_policy_return_all() {
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::ReturnAll),
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3103,6 +3119,7 @@ fn search_conflict_policy_most_recent_wins() {
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::MostRecentWins),
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3153,6 +3170,7 @@ fn search_conflict_policy_no_cid_never_deduped() {
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3206,6 +3224,7 @@ fn search_conflict_policy_results_sorted_by_score() {
             ranking: RankingPolicy::ConflictPolicy(ConflictPolicy::HigherPriorityWins),
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3304,6 +3323,7 @@ fn integration_request(ranking: RankingPolicy) -> SearchRequest {
         ranking,
         per_layer_fusion: None,
         include_derivations: false,
+        diversity: None,
     }
 }
 
@@ -3480,6 +3500,7 @@ fn integration_rrf_cross_layer_boost() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3573,6 +3594,7 @@ fn integration_priority_weighted_vs_relevance_only_ordering() {
             ranking: RankingPolicy::PriorityWeighted { base_weight: 0.8 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3607,6 +3629,7 @@ fn integration_priority_weighted_vs_relevance_only_ordering() {
             ranking: RankingPolicy::RelevanceOnly,
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3686,6 +3709,7 @@ fn integration_soft_delete_filtered_before_fusion() {
                 ranking: policy.clone(),
                 per_layer_fusion: None,
                 include_derivations: false,
+                diversity: None,
             })
             .unwrap();
 
@@ -3763,6 +3787,7 @@ fn integration_no_canonical_id_never_deduped() {
                 ranking: policy.clone(),
                 per_layer_fusion: None,
                 include_derivations: false,
+                diversity: None,
             })
             .unwrap();
 
@@ -3862,6 +3887,7 @@ fn search_per_layer_fusion_rrf_custom_k() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: Some(PerLayerFusion::Rrf { k: 1 }),
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -3914,6 +3940,7 @@ fn search_per_layer_fusion_weighted() {
                 vector_weight: 0.1,
             }),
         include_derivations: false,
+        diversity: None,
         })
         .unwrap();
 
@@ -3967,6 +3994,7 @@ fn search_per_layer_fusion_none_uses_default() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: None,
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -4007,6 +4035,7 @@ fn search_per_layer_fusion_ignored_for_vector_only() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: Some(PerLayerFusion::Rrf { k: 1 }),
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -4044,6 +4073,7 @@ fn search_per_layer_fusion_ignored_for_text_only() {
                 vector_weight: 0.2,
             }),
         include_derivations: false,
+        diversity: None,
         })
         .unwrap();
 
@@ -4091,6 +4121,7 @@ fn search_per_layer_fusion_rrf_across_layers() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: Some(PerLayerFusion::Rrf { k: 1 }),
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -4147,6 +4178,7 @@ fn search_per_layer_fusion_weighted_across_layers() {
                 vector_weight: 0.1,
             }),
         include_derivations: false,
+        diversity: None,
         })
         .unwrap();
 
@@ -4209,6 +4241,7 @@ fn search_per_layer_fusion_with_cross_layer_dedup() {
             ranking: RankingPolicy::Rrf { k: 60 },
             per_layer_fusion: Some(PerLayerFusion::Rrf { k: 1 }),
             include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -4263,6 +4296,7 @@ fn search_per_layer_fusion_weighted_with_priority_weighted_ranking() {
                 vector_weight: 0.5,
             }),
         include_derivations: false,
+        diversity: None,
         })
         .unwrap();
 
