@@ -19,10 +19,12 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use elastane_core::{
-    LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
+    ContextTree, LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap,
+    TierHierarchy, TierName,
 };
 use elastane_engine::{
-    DatabaseManager, SyncConflictStrategy, SyncMode, SyncOptions, lookup_sync_cursor, sync_layers, sync_local_layers,
+    DatabaseManager, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, lookup_sync_cursor,
+    sync_layers, sync_local_layers,
 };
 use sync_config::{SyncRule, default_sync_config_path, load_sync_rules};
 
@@ -225,6 +227,53 @@ enum DbAction {
         #[arg(long)]
         tier: Option<String>,
     },
+
+    /// Inspect or trigger consensus materialization.
+    Materialize {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        #[command(subcommand)]
+        action: MaterializeAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MaterializeAction {
+    /// Show consensus status and conflict report for a canonical entity.
+    Status {
+        /// The canonical ID to inspect.
+        canonical_id: String,
+
+        /// The trigger layer ID that scopes the context (determines sibling set).
+        #[arg(long)]
+        trigger_layer: String,
+    },
+
+    /// Show what materialization would do without writing.
+    DryRun {
+        /// The canonical ID to evaluate.
+        canonical_id: String,
+
+        /// The trigger layer ID that scopes the context.
+        #[arg(long)]
+        trigger_layer: String,
+    },
+
+    /// Manually trigger materialization (copy-winner only).
+    Trigger {
+        /// The canonical ID to materialize.
+        canonical_id: String,
+
+        /// The trigger layer ID that scopes the context.
+        #[arg(long)]
+        trigger_layer: String,
+
+        /// Actor name recorded in the timeline entry.
+        #[arg(long, default_value = "cli")]
+        actor: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -293,6 +342,9 @@ enum CliError {
 
     #[error("failed to run server: {reason}")]
     Server { reason: String },
+
+    #[error("materialization failed: {reason}")]
+    Materialize { reason: String },
 
     #[error(transparent)]
     Core(#[from] elastane_core::Error),
@@ -491,6 +543,17 @@ fn run(cli: Cli) -> CliResult<()> {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
             DbAction::Info { name } => cmd_db_info(&name),
             DbAction::Layers { name, tier } => cmd_db_layers(&name, tier.as_deref()),
+            DbAction::Materialize { name, action } => match action {
+                MaterializeAction::Status { canonical_id, trigger_layer } => {
+                    cmd_materialize_status(&name, &canonical_id, &trigger_layer)
+                }
+                MaterializeAction::DryRun { canonical_id, trigger_layer } => {
+                    cmd_materialize_dry_run(&name, &canonical_id, &trigger_layer)
+                }
+                MaterializeAction::Trigger { canonical_id, trigger_layer, actor } => {
+                    cmd_materialize_trigger(&name, &canonical_id, &trigger_layer, &actor)
+                }
+            },
         },
     }
 }
@@ -672,6 +735,168 @@ fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
     }
 
     Ok(())
+}
+
+fn open_db_with_context(name: &str) -> CliResult<(LayerStack, RegistryState)> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let state = load_registry_state(&db_dir)?;
+    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let mut stack = manager.build_layer_stack()?;
+    let tree = ContextTree::build(&state.layers, &state.hierarchy)?;
+    stack.set_context_tree(tree);
+    Ok((stack, state))
+}
+
+fn cmd_materialize_status(name: &str, canonical_id: &str, trigger_layer: &str) -> CliResult<()> {
+    let (stack, _state) = open_db_with_context(name)?;
+    let report = stack.report_conflicts_in_context_for_tier(canonical_id, trigger_layer)?;
+
+    let tree = stack.context_tree().ok_or_else(|| CliError::Materialize {
+        reason: "context tree not configured".to_owned(),
+    })?;
+    let trigger_lid = elastane_core::LayerId::new(trigger_layer)?;
+    let tier = tree.tier_of(&trigger_lid)?;
+
+    println!("Canonical ID:  {}", report.canonical_id);
+    println!("Trigger layer: {}", trigger_layer);
+    println!("Tier:          {}", tier);
+    println!(
+        "Quorum config: k={}, min_layers={}",
+        report.config.quorum_k, report.config.min_layers,
+    );
+    println!("Candidates:    {}", report.total_layers);
+
+    if report.groups.is_empty() {
+        println!("\nNo candidates found.");
+        return Ok(());
+    }
+
+    println!("\nAgreement groups:");
+    for group in &report.groups {
+        let layers_str: Vec<&str> = group.layers.iter().map(|l| l.as_str()).collect();
+        let winner_tag = if group.is_winner { " [WINNER]" } else { "" };
+        let quorum_tag = if group.is_winner && report.quorum_met {
+            " -- quorum MET"
+        } else {
+            ""
+        };
+        println!(
+            "  \"{}\"{} ({} layer{}): {}{}",
+            group.label,
+            winner_tag,
+            group.layer_count,
+            if group.layer_count == 1 { "" } else { "s" },
+            layers_str.join(", "),
+            quorum_tag,
+        );
+    }
+
+    if report.quorum_met {
+        match stack.resolve_materialization_target(canonical_id, &report.decision.agreeing_layers) {
+            Ok(target) => println!("\nTarget layer:  {}", target),
+            Err(e) => println!("\nTarget layer:  (cannot resolve: {})", e),
+        }
+    } else {
+        println!("\nQuorum not met. No materialization target.");
+    }
+
+    Ok(())
+}
+
+fn cmd_materialize_dry_run(name: &str, canonical_id: &str, trigger_layer: &str) -> CliResult<()> {
+    let (stack, state) = open_db_with_context(name)?;
+    let decision = stack.evaluate_consensus_in_context_for_tier(canonical_id, trigger_layer)?;
+
+    let tree = stack.context_tree().ok_or_else(|| CliError::Materialize {
+        reason: "context tree not configured".to_owned(),
+    })?;
+    let trigger_lid = elastane_core::LayerId::new(trigger_layer)?;
+    let tier = tree.tier_of(&trigger_lid)?;
+    let tier_config = state.tier_configs.get(tier);
+
+    println!("Canonical ID:  {}", decision.canonical_id);
+    println!("Trigger layer: {}", trigger_layer);
+    println!("Tier:          {}", tier);
+
+    if decision.quorum_met {
+        println!("Quorum:        MET ({}/{} agree, k={})",
+            decision.agreeing_layers.len(),
+            decision.total_layers,
+            decision.quorum_k,
+        );
+    } else {
+        println!("Quorum:        NOT MET ({}/{} agree, k={})",
+            decision.agreeing_layers.len(),
+            decision.total_layers,
+            decision.quorum_k,
+        );
+    }
+
+    if !decision.agreeing_layers.is_empty() {
+        let layers: Vec<&str> = decision.agreeing_layers.iter().map(|l| l.as_str()).collect();
+        println!("Agreeing:      {}", layers.join(", "));
+    }
+    if !decision.dissenting_layers.is_empty() {
+        let layers: Vec<&str> = decision.dissenting_layers.iter().map(|l| l.as_str()).collect();
+        println!("Dissenting:    {}", layers.join(", "));
+    }
+
+    if decision.quorum_met {
+        match stack.resolve_materialization_target(canonical_id, &decision.agreeing_layers) {
+            Ok(target) => {
+                let strategy = match tier_config.materialization_strategy {
+                    elastane_core::MaterializationStrategy::CopyWinner => "copy-winner",
+                    elastane_core::MaterializationStrategy::LlmSynthesis => "llm-synthesis",
+                };
+                println!("Would materialize to: {} ({})", target, strategy);
+            }
+            Err(e) => println!("Cannot resolve target: {}", e),
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_materialize_trigger(
+    name: &str,
+    canonical_id: &str,
+    trigger_layer: &str,
+    actor: &str,
+) -> CliResult<()> {
+    let (stack, _state) = open_db_with_context(name)?;
+
+    match stack.materialize_by_consensus(canonical_id, trigger_layer, actor, None) {
+        Ok(Some(result)) => {
+            println!("Materialized {}", canonical_id);
+            for (i, (decision, import)) in result.tiers.iter().enumerate() {
+                let target = stack
+                    .resolve_materialization_target(canonical_id, &decision.agreeing_layers)
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|_| "(unknown)".to_owned());
+                println!(
+                    "  Tier {}: {} (imported 1 node, {} edge{})",
+                    i + 1,
+                    target,
+                    import.edges_imported,
+                    if import.edges_imported == 1 { "" } else { "s" },
+                );
+            }
+            Ok(())
+        }
+        Ok(None) => {
+            println!("Quorum not met for {} in context of layer {}. No materialization performed.",
+                canonical_id, trigger_layer);
+            Ok(())
+        }
+        Err(elastane_engine::Error::SynthesizerRequired) => {
+            Err(CliError::Materialize {
+                reason: "tier is configured for LLM synthesis, which requires a running server. \
+                         Reconfigure the tier to use copy-winner or use the server API."
+                    .to_owned(),
+            })
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool) -> CliResult<()> {
@@ -2311,5 +2536,265 @@ new_parent_layer_id = "shared"
         assert_eq!(user_layers.len(), 1);
         assert_eq!(user_layers[0].layer_id.as_str(), "alice");
         assert_eq!(user_layers[0].selectors.get("user"), Some(&"alice".to_string()));
+    }
+
+    #[test]
+    fn clap_parses_db_materialize_status() {
+        let cli = Cli::parse_from([
+            "elastane", "db", "materialize", "my-db", "status",
+            "mem::setup-guide", "--trigger-layer", "alice",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Materialize { name, action: MaterializeAction::Status { canonical_id, trigger_layer } },
+            } => {
+                assert_eq!(name, "my-db");
+                assert_eq!(canonical_id, "mem::setup-guide");
+                assert_eq!(trigger_layer, "alice");
+            }
+            other => panic!("expected db materialize status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_materialize_dry_run() {
+        let cli = Cli::parse_from([
+            "elastane", "db", "materialize", "default", "dry-run",
+            "mem::setup-guide", "--trigger-layer", "bob",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Materialize { name, action: MaterializeAction::DryRun { canonical_id, trigger_layer } },
+            } => {
+                assert_eq!(name, "default");
+                assert_eq!(canonical_id, "mem::setup-guide");
+                assert_eq!(trigger_layer, "bob");
+            }
+            other => panic!("expected db materialize dry-run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_materialize_trigger_default_actor() {
+        let cli = Cli::parse_from([
+            "elastane", "db", "materialize", "default", "trigger",
+            "mem::setup-guide", "--trigger-layer", "alice",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Materialize { name, action: MaterializeAction::Trigger { canonical_id, trigger_layer, actor } },
+            } => {
+                assert_eq!(name, "default");
+                assert_eq!(canonical_id, "mem::setup-guide");
+                assert_eq!(trigger_layer, "alice");
+                assert_eq!(actor, "cli");
+            }
+            other => panic!("expected db materialize trigger, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_materialize_trigger_custom_actor() {
+        let cli = Cli::parse_from([
+            "elastane", "db", "materialize", "default", "trigger",
+            "mem::setup-guide", "--trigger-layer", "alice", "--actor", "ops-team",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Materialize { name, action: MaterializeAction::Trigger { canonical_id, trigger_layer, actor } },
+            } => {
+                assert_eq!(name, "default");
+                assert_eq!(canonical_id, "mem::setup-guide");
+                assert_eq!(trigger_layer, "alice");
+                assert_eq!(actor, "ops-team");
+            }
+            other => panic!("expected db materialize trigger, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn materialize_status_detects_consensus() {
+        use elastane_core::{ContextTree, ImportMetadata, Layer, Priority, Subgraph};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let h = hierarchy(&["shared", "user"]);
+        let mut configs = TierConfigMap::new();
+        configs.insert(
+            TierName::new("user").unwrap(),
+            elastane_core::TierConfig {
+                consensus_threshold: 2,
+                materialization_strategy: elastane_core::MaterializationStrategy::CopyWinner,
+            },
+        );
+
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+        manager.registry().unwrap().store_hierarchy(&h, &configs).unwrap();
+
+        manager
+            .create_layer(
+                &LayerId::new("shared").unwrap(),
+                "Shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let mut alice_sel = BTreeMap::new();
+        alice_sel.insert("user".to_string(), "alice".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("alice").unwrap(),
+                "Alice",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &alice_sel,
+            )
+            .unwrap();
+        let mut bob_sel = BTreeMap::new();
+        bob_sel.insert("user".to_string(), "bob".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("bob").unwrap(),
+                "Bob",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &bob_sel,
+            )
+            .unwrap();
+
+        // Insert matching facts into alice and bob layers.
+        let subgraph = Subgraph {
+            canonical_id: "mem::setup-guide".to_string(),
+            label: "Concept".to_string(),
+            properties: {
+                let mut m = HashMap::new();
+                m.insert("content".to_string(), grafeo::Value::String("guide".into()));
+                m
+            },
+            edges: vec![],
+        };
+        let meta = ImportMetadata { provenance: None, sync: None };
+
+        let alice_db = manager.get_or_open_layer(&LayerId::new("alice").unwrap()).unwrap();
+        let alice_layer = elastane_layer::SeparateDbLayer::from_db(alice_db, LayerId::new("alice").unwrap(), Priority::new(20));
+        alice_layer.import_subgraph(&subgraph, &meta).unwrap();
+
+        let bob_db = manager.get_or_open_layer(&LayerId::new("bob").unwrap()).unwrap();
+        let bob_layer = elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
+        bob_layer.import_subgraph(&subgraph, &meta).unwrap();
+
+        drop(manager);
+
+        // Build a layer stack with context tree and evaluate consensus.
+        let state = load_registry_state(db_dir).unwrap();
+        let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone()).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let tree = ContextTree::build(&state.layers, &state.hierarchy).unwrap();
+        stack.set_context_tree(tree);
+
+        let report = stack.report_conflicts_in_context_for_tier("mem::setup-guide", "alice").unwrap();
+        assert!(report.quorum_met);
+        assert_eq!(report.groups.len(), 1);
+        assert_eq!(report.groups[0].layer_count, 2);
+        assert!(report.groups[0].is_winner);
+    }
+
+    #[test]
+    fn materialize_trigger_creates_entity_in_target() {
+        use elastane_core::{ContextTree, ImportMetadata, Layer, Priority, Subgraph};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let h = hierarchy(&["shared", "user"]);
+        let mut configs = TierConfigMap::new();
+        configs.insert(
+            TierName::new("user").unwrap(),
+            elastane_core::TierConfig {
+                consensus_threshold: 2,
+                materialization_strategy: elastane_core::MaterializationStrategy::CopyWinner,
+            },
+        );
+
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+        manager.registry().unwrap().store_hierarchy(&h, &configs).unwrap();
+
+        manager
+            .create_layer(
+                &LayerId::new("shared").unwrap(),
+                "Shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let mut alice_sel = BTreeMap::new();
+        alice_sel.insert("user".to_string(), "alice".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("alice").unwrap(),
+                "Alice",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &alice_sel,
+            )
+            .unwrap();
+        let mut bob_sel = BTreeMap::new();
+        bob_sel.insert("user".to_string(), "bob".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("bob").unwrap(),
+                "Bob",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &bob_sel,
+            )
+            .unwrap();
+
+        let subgraph = Subgraph {
+            canonical_id: "mem::setup-guide".to_string(),
+            label: "Concept".to_string(),
+            properties: {
+                let mut m = HashMap::new();
+                m.insert("content".to_string(), grafeo::Value::String("guide".into()));
+                m
+            },
+            edges: vec![],
+        };
+        let meta = ImportMetadata { provenance: None, sync: None };
+
+        let alice_db = manager.get_or_open_layer(&LayerId::new("alice").unwrap()).unwrap();
+        let alice_layer = elastane_layer::SeparateDbLayer::from_db(alice_db, LayerId::new("alice").unwrap(), Priority::new(20));
+        alice_layer.import_subgraph(&subgraph, &meta).unwrap();
+
+        let bob_db = manager.get_or_open_layer(&LayerId::new("bob").unwrap()).unwrap();
+        let bob_layer = elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
+        bob_layer.import_subgraph(&subgraph, &meta).unwrap();
+
+        drop(manager);
+
+        // Build stack and trigger materialization.
+        let state = load_registry_state(db_dir).unwrap();
+        let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone()).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let tree = ContextTree::build(&state.layers, &state.hierarchy).unwrap();
+        stack.set_context_tree(tree);
+
+        let result = stack.materialize_by_consensus("mem::setup-guide", "alice", "test", None).unwrap();
+        assert!(result.is_some());
+        let cascade = result.unwrap();
+        assert_eq!(cascade.tiers.len(), 1);
+
+        // Verify the entity exists in the shared layer.
+        let shared_db = manager.get_layer(&LayerId::new("shared").unwrap()).unwrap();
+        let shared_layer = elastane_layer::SeparateDbLayer::from_db(shared_db, LayerId::new("shared").unwrap(), Priority::new(10));
+        let node = shared_layer.node_by_canonical_id("mem::setup-guide").unwrap();
+        assert!(node.is_some());
     }
 }

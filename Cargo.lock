@@ -955,6 +955,7 @@ dependencies = [
  "clap",
  "elastane-core",
  "elastane-engine",
+ "elastane-layer",
  "elastane-protocol",
  "elastane-timeline",
  "glob",

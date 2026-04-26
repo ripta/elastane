@@ -31,5 +31,6 @@ tower.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+elastane-layer = { path = "../elastane-layer" }
 reqwest.workspace = true
 tempfile = "3"
