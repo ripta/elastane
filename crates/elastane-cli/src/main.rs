@@ -207,6 +207,24 @@ enum DbAction {
         #[arg(long, default_value = "personal", conflicts_with = "tiers")]
         template: String,
     },
+
+    /// Show the tier hierarchy and summary for a database.
+    Info {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+    },
+
+    /// List all registered layers in a database.
+    Layers {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Filter layers to a specific tier.
+        #[arg(long)]
+        tier: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -471,6 +489,8 @@ fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Db { action } => match action {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
+            DbAction::Info { name } => cmd_db_info(&name),
+            DbAction::Layers { name, tier } => cmd_db_layers(&name, tier.as_deref()),
         },
     }
 }
@@ -565,6 +585,90 @@ fn cmd_db_create(name: &str, custom_tiers: Option<&str>, template_name: &str) ->
             ""
         };
         println!("  {}. {}{}", i + 1, tier, authority);
+    }
+
+    Ok(())
+}
+
+fn cmd_db_info(name: &str) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let state = load_registry_state(&db_dir)?;
+
+    println!("Database: {}", db_dir.display());
+    println!(
+        "Hierarchy: {}",
+        tier_names(&state.hierarchy).join(" > ")
+    );
+
+    println!("\nTiers:");
+    for tier in state.hierarchy.iter() {
+        let config = state.tier_configs.get(tier);
+        let count = state.layers.iter().filter(|l| l.tier == *tier).count();
+        let layer_word = if count == 1 { "layer" } else { "layers" };
+        println!(
+            "  {:<16} (consensus_threshold: {})  {} {}",
+            tier.as_str(),
+            config.consensus_threshold,
+            count,
+            layer_word,
+        );
+    }
+
+    Ok(())
+}
+
+fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let state = load_registry_state(&db_dir)?;
+
+    let tier_filter = tier_filter.map(TierName::new).transpose()?;
+    if let Some(ref t) = tier_filter {
+        if !state.hierarchy.contains(t) {
+            return Err(CliError::Validation {
+                reason: format!("tier `{}` is not in the hierarchy", t),
+            });
+        }
+    }
+
+    let layers: Vec<&LayerRegistration> = state
+        .layers
+        .iter()
+        .filter(|l| tier_filter.as_ref().map_or(true, |t| l.tier == *t))
+        .collect();
+
+    if layers.is_empty() {
+        println!("No layers registered.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<20} {:<16} {:<12} {:<20} {}",
+        "Layer ID", "Name", "Tier", "Parent", "Selectors"
+    );
+    for layer in &layers {
+        let parent = layer
+            .parent_layer_id
+            .as_ref()
+            .map(|id| id.as_str())
+            .unwrap_or("-");
+        let selectors = if layer.selectors.is_empty() {
+            "-".to_string()
+        } else {
+            layer
+                .selectors
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "{:<20} {:<16} {:<12} {:<20} {}",
+            layer.layer_id.as_str(),
+            layer.name,
+            layer.tier.as_str(),
+            parent,
+            selectors,
+        );
     }
 
     Ok(())
@@ -2063,5 +2167,149 @@ new_parent_layer_id = "shared"
 
         let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
         assert!(err.to_string().contains("does not contain a `legacy` tier"));
+    }
+
+    #[test]
+    fn clap_parses_db_info_default() {
+        let cli = Cli::parse_from(["elastane", "db", "info"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Info { name },
+            } => {
+                assert_eq!(name, "default");
+            }
+            other => panic!("expected db info command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_info_with_name() {
+        let cli = Cli::parse_from(["elastane", "db", "info", "my-db"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Info { name },
+            } => {
+                assert_eq!(name, "my-db");
+            }
+            other => panic!("expected db info command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_layers_default() {
+        let cli = Cli::parse_from(["elastane", "db", "layers"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Layers { name, tier },
+            } => {
+                assert_eq!(name, "default");
+                assert_eq!(tier, None);
+            }
+            other => panic!("expected db layers command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_layers_with_tier_filter() {
+        let cli = Cli::parse_from(["elastane", "db", "layers", "my-db", "--tier", "user"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Layers { name, tier },
+            } => {
+                assert_eq!(name, "my-db");
+                assert_eq!(tier.as_deref(), Some("user"));
+            }
+            other => panic!("expected db layers command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn db_info_shows_hierarchy_and_layer_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let h = hierarchy(&["shared", "language", "user"]);
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+
+        let configs = TierConfigMap::new();
+        manager.registry().unwrap().store_hierarchy(&h, &configs).unwrap();
+
+        manager
+            .create_layer(
+                &LayerId::new("shared").unwrap(),
+                "Shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("alice").unwrap(),
+                "Alice",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        drop(manager);
+
+        let state = load_registry_state(db_dir).unwrap();
+        assert_eq!(tier_names(&state.hierarchy), vec!["shared", "language", "user"]);
+
+        let shared_count = state.layers.iter().filter(|l| l.tier.as_str() == "shared").count();
+        let language_count = state.layers.iter().filter(|l| l.tier.as_str() == "language").count();
+        let user_count = state.layers.iter().filter(|l| l.tier.as_str() == "user").count();
+        assert_eq!(shared_count, 1);
+        assert_eq!(language_count, 0);
+        assert_eq!(user_count, 1);
+    }
+
+    #[test]
+    fn db_layers_lists_registered_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let h = hierarchy(&["shared", "user"]);
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+
+        let configs = TierConfigMap::new();
+        manager.registry().unwrap().store_hierarchy(&h, &configs).unwrap();
+
+        let mut selectors = BTreeMap::new();
+        selectors.insert("user".to_string(), "alice".to_string());
+
+        manager
+            .create_layer(
+                &LayerId::new("shared").unwrap(),
+                "Shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("alice").unwrap(),
+                "Alice",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &selectors,
+            )
+            .unwrap();
+        drop(manager);
+
+        let state = load_registry_state(db_dir).unwrap();
+        assert_eq!(state.layers.len(), 2);
+
+        // Filter by tier
+        let user_layers: Vec<_> = state.layers.iter().filter(|l| l.tier.as_str() == "user").collect();
+        assert_eq!(user_layers.len(), 1);
+        assert_eq!(user_layers[0].layer_id.as_str(), "alice");
+        assert_eq!(user_layers[0].selectors.get("user"), Some(&"alice".to_string()));
     }
 }
