@@ -324,6 +324,11 @@ impl DatabaseManager {
         &self.tier_configs
     }
 
+    /// Returns the tier hierarchy, or `None` if opened without a registry.
+    pub fn hierarchy(&self) -> Option<&TierHierarchy> {
+        self.hierarchy.as_ref()
+    }
+
     // ── Private helpers ───────────────────────────────────────────────
 
     /// Creates the project directory and acquires the advisory file lock.

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -11,8 +12,9 @@ use elastane_engine::DatabaseManager;
 use elastane_protocol::{
     AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
     LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest,
-    MemorySearchRequest, MemorySearchResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse,
-    SyncCursorLookupRequest, SyncCursorResponse, TimelineEntriesResponse,
+    MemoryAddRequest, MemoryAddResponse, MemoryExtractRequest, MemoryExtractResponse, MemorySearchRequest,
+    MemorySearchResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SyncCursorLookupRequest,
+    SyncCursorResponse, TimelineEntriesResponse,
 };
 use elastane_timeline::Timeline;
 
@@ -67,6 +69,8 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/sync/get-cursor", post(get_cursor))
         .route("/sync/upsert-cursor", post(upsert_cursor))
         .route("/internalize", post(internalize))
+        .route("/memory/add", post(memory_add))
+        .route("/memory/extract", post(memory_extract))
         .route("/search", post(memory_search))
         .with_state(state))
 }
@@ -251,6 +255,105 @@ async fn memory_search(
     Ok(Json(MemorySearchResponse { hits: dto_hits }))
 }
 
+async fn memory_add(
+    State(state): State<AppState>,
+    Json(request): Json<MemoryAddRequest>,
+) -> ApiResult<MemoryAddResponse> {
+    let mut manager = lock_manager(&state)?;
+
+    // Resolve target layer: explicit or least-authoritative.
+    let layer_id = match request.layer_id {
+        Some(id) => id,
+        None => {
+            let hierarchy = manager.hierarchy().ok_or_else(|| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+            })?;
+            let registry = manager.registry().ok_or_else(|| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+            })?;
+            let layers = registry.list_layers().map_err(map_core_error)?;
+            // Find the layer with the highest priority value (least authoritative).
+            layers
+                .into_iter()
+                .filter_map(|reg| {
+                    hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p))
+                })
+                .max_by_key(|(_, p)| p.value())
+                .map(|(id, _)| id)
+                .ok_or_else(|| {
+                    (StatusCode::BAD_REQUEST, "no writable layer available".to_string())
+                })?
+        }
+    };
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let mut stack = manager.build_layer_stack().map_err(map_error)?;
+    stack.set_timeline(Arc::new(timeline));
+
+    let canonical_id = uuid::Uuid::new_v4().to_string();
+
+    let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+    properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.clone().into()));
+    properties.insert("body".to_owned(), grafeo::Value::String(request.content.into()));
+    if let Some(ref mt) = request.memory_type {
+        properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
+    }
+    if let Some(metadata) = request.metadata {
+        for (k, v) in metadata {
+            if let Some(s) = v.as_str() {
+                properties.insert(k, grafeo::Value::String(s.to_owned().into()));
+            }
+        }
+    }
+
+    stack
+        .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
+        .map_err(map_error)?;
+
+    Ok(Json(MemoryAddResponse { canonical_id, layer_id }))
+}
+
+async fn memory_extract(
+    State(state): State<AppState>,
+    Json(request): Json<MemoryExtractRequest>,
+) -> ApiResult<MemoryExtractResponse> {
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+
+    // Search all layers by priority (most authoritative first) for the entity.
+    for layer_id in manager.layer_ids() {
+        let layer = stack.get_layer(layer_id).ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+        })?;
+        if let Some(_qr) = layer.node_by_canonical_id(&request.canonical_id).map_err(map_core_error)? {
+            let subgraph = layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?;
+            let content = subgraph
+                .properties
+                .get("body")
+                .and_then(|v| match v {
+                    grafeo::Value::String(s) => Some(s.to_string()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let properties: HashMap<String, serde_json::Value> = subgraph
+                .properties
+                .into_iter()
+                .filter_map(|(k, v)| serde_json::to_value(&v).ok().map(|jv| (k, jv)))
+                .collect();
+            return Ok(Json(MemoryExtractResponse {
+                canonical_id: request.canonical_id,
+                content,
+                source_layer: layer.id().clone(),
+                properties,
+            }));
+        }
+    }
+
+    Err((StatusCode::NOT_FOUND, format!("memory not found: {}", request.canonical_id)))
+}
+
 fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy, elastane_engine::Error> {
     let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
     let (hierarchy, _) = registry
@@ -395,6 +498,8 @@ mod tests {
                     .route("/sync/get-cursor", post(get_cursor))
                     .route("/sync/upsert-cursor", post(upsert_cursor))
                     .route("/internalize", post(internalize))
+                    .route("/memory/add", post(memory_add))
+                    .route("/memory/extract", post(memory_extract))
                     .route("/search", post(memory_search))
                     .with_state(state);
                 axum::serve(listener, app)
@@ -839,5 +944,194 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), 400);
+    }
+
+    // ── memory_add / memory_extract tests ────────────────────────────
+
+    #[test]
+    fn memory_add_stores_and_extract_retrieves() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Add a memory.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "Rust is great for systems programming",
+                "actor": "alice",
+                "memory_type": "semantic"
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(status, 200, "add failed: {body}");
+        let canonical_id = body["canonical_id"].as_str().unwrap();
+        assert!(!canonical_id.is_empty());
+        assert!(body["layer_id"].as_str().is_some());
+
+        // Extract the same memory.
+        let resp = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": canonical_id }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(status, 200, "extract failed: {body}");
+        assert_eq!(body["canonical_id"].as_str().unwrap(), canonical_id);
+        assert_eq!(body["content"].as_str().unwrap(), "Rust is great for systems programming");
+        // grafeo::Value::String serializes as {"String": "value"}.
+        assert_eq!(body["properties"]["memory_type"]["String"], "semantic");
+    }
+
+    #[test]
+    fn memory_add_defaults_to_least_authoritative_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "test note",
+                "actor": "bob"
+            }))
+            .send()
+            .unwrap();
+
+        let body: serde_json::Value = resp.json().unwrap();
+        // "alice" is in the "user" tier (index 1), "shared" is in "shared" tier (index 0).
+        // Least authoritative = highest priority value = "user" tier = "alice" layer.
+        assert_eq!(body["layer_id"].as_str().unwrap(), "alice");
+    }
+
+    #[test]
+    fn memory_add_with_explicit_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "shared knowledge",
+                "actor": "admin",
+                "layer_id": "shared"
+            }))
+            .send()
+            .unwrap();
+
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["layer_id"].as_str().unwrap(), "shared");
+    }
+
+    #[test]
+    fn memory_add_rejects_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "test",
+                "actor": "alice",
+                "unknown_field": true
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 422);
+    }
+
+    #[test]
+    fn memory_extract_not_found_returns_404() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": "nonexistent-id" }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[test]
+    fn memory_extract_finds_across_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Add to the shared layer explicitly.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "shared fact",
+                "actor": "admin",
+                "layer_id": "shared"
+            }))
+            .send()
+            .unwrap();
+
+        let shared_id = resp.json::<serde_json::Value>().unwrap()["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Add to the user layer (default).
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "personal note",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+
+        let user_id = resp.json::<serde_json::Value>().unwrap()["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Extract from shared layer.
+        let resp = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": shared_id }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["source_layer"].as_str().unwrap(), "shared");
+
+        // Extract from user layer.
+        let resp = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": user_id }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["source_layer"].as_str().unwrap(), "alice");
     }
 }

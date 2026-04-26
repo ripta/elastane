@@ -119,6 +119,45 @@ pub struct AckResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Memory add / extract protocol DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryAddRequest {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<HashMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryAddResponse {
+    pub canonical_id: String,
+    pub layer_id: LayerId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryExtractRequest {
+    pub canonical_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryExtractResponse {
+    pub canonical_id: String,
+    pub content: String,
+    pub source_layer: LayerId,
+    pub properties: HashMap<String, serde_json::Value>,
+}
+
+// ---------------------------------------------------------------------------
 // Search protocol DTOs
 // ---------------------------------------------------------------------------
 

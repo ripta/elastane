@@ -9,6 +9,7 @@ rust-version.workspace = true
 axum.workspace = true
 clap = { version = "4", features = ["derive"] }
 elastane-core = { path = "../elastane-core" }
+grafeo.workspace = true
 elastane-engine = { path = "../elastane-engine" }
 elastane-protocol = { path = "../elastane-protocol" }
 elastane-timeline = { path = "../elastane-timeline" }
@@ -22,8 +23,8 @@ thiserror = "2"
 tokio.workspace = true
 toml = "0.8"
 tower.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-grafeo.workspace = true
 reqwest.workspace = true
 tempfile = "3"

@@ -14,7 +14,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::Service;
 
 use elastane_core::StarterTemplate;
-use elastane_protocol::{MemorySearchRequest, MemorySearchResponse, RankedHitDto, TextQueryDto};
+use elastane_protocol::{
+    MemoryAddRequest, MemoryAddResponse, MemoryExtractRequest, MemoryExtractResponse, MemorySearchRequest,
+    MemorySearchResponse, RankedHitDto, TextQueryDto,
+};
 
 use crate::instance;
 use crate::project_config;
@@ -248,6 +251,45 @@ fn memory_search_tool_definition() -> serde_json::Value {
     })
 }
 
+fn memory_add_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_add",
+        "description": "Store a new memory. Content is stored as-is in the user's writable layer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "Text content to store as a memory"
+                },
+                "memory_type": {
+                    "type": "string",
+                    "enum": ["semantic", "procedural", "episodic"],
+                    "description": "Classification of the memory content"
+                }
+            },
+            "required": ["content"]
+        }
+    })
+}
+
+fn memory_extract_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_extract",
+        "description": "Retrieve a single memory by its ID. Returns the full content and metadata.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "memory_id": {
+                    "type": "string",
+                    "description": "The canonical ID of the memory to retrieve"
+                }
+            },
+            "required": ["memory_id"]
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // HTTP request helpers
 // ---------------------------------------------------------------------------
@@ -356,6 +398,85 @@ async fn handle_memory_search(
     Ok(serde_json::json!({ "content": content }))
 }
 
+async fn handle_memory_add(
+    client: &HttpClient,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let content = arguments
+        .get("content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `content`".to_string(),
+        })?;
+
+    let memory_type = arguments.get("memory_type").and_then(|v| v.as_str()).map(String::from);
+
+    let add_request = MemoryAddRequest {
+        content: content.to_string(),
+        layer_id: None,
+        actor: "agent".to_string(),
+        memory_type,
+        metadata: None,
+    };
+
+    let response_bytes = post_json(client, "/memory/add", &add_request)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let add_response: MemoryAddResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse add response: {e}"),
+        })?;
+
+    Ok(serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": format!("Stored memory {} in layer {}", add_response.canonical_id, add_response.layer_id.as_str())
+        }]
+    }))
+}
+
+async fn handle_memory_extract(
+    client: &HttpClient,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let memory_id = arguments
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `memory_id`".to_string(),
+        })?;
+
+    let extract_request = MemoryExtractRequest {
+        canonical_id: memory_id.to_string(),
+    };
+
+    let response_bytes = post_json(client, "/memory/extract", &extract_request)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let extract_response: MemoryExtractResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse extract response: {e}"),
+        })?;
+
+    Ok(serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": format!(
+                "[{}] (layer: {}) {}",
+                extract_response.canonical_id,
+                extract_response.source_layer.as_str(),
+                extract_response.content,
+            )
+        }]
+    }))
+}
+
 async fn handle_tools_call(
     client: &HttpClient,
     params: &serde_json::Value,
@@ -370,6 +491,8 @@ async fn handle_tools_call(
 
     match tool_name {
         "memory_search" => handle_memory_search(client, arguments).await,
+        "memory_add" => handle_memory_add(client, arguments).await,
+        "memory_extract" => handle_memory_extract(client, arguments).await,
         _ => Err(JsonRpcError {
             code: -32602,
             message: format!("unknown tool: `{tool_name}`"),
@@ -404,7 +527,11 @@ async fn dispatch(client: &HttpClient, request: &JsonRpcRequest) -> JsonRpcRespo
         "tools/list" => JsonRpcResponse::success(
             id,
             serde_json::json!({
-                "tools": [memory_search_tool_definition()]
+                "tools": [
+                    memory_search_tool_definition(),
+                    memory_add_tool_definition(),
+                    memory_extract_tool_definition(),
+                ]
             }),
         ),
 
@@ -585,8 +712,11 @@ instance = "local://from-config"
         let response = rt.block_on(dispatch(&client, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], "memory_search");
+        assert_eq!(tools.len(), 3);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"memory_search"));
+        assert!(names.contains(&"memory_add"));
+        assert!(names.contains(&"memory_extract"));
     }
 
     #[test]
