@@ -1,5 +1,6 @@
 mod connect;
 mod ingest_commits;
+mod ingest_docs;
 mod init;
 mod instance;
 mod project_config;
@@ -121,6 +122,25 @@ enum Command {
         project: Option<PathBuf>,
     },
 
+    /// Ingest markdown documents into the knowledge base.
+    IngestDocs {
+        /// Ingest all documents (full scan).
+        #[arg(long, conflicts_with = "catch_up", required_unless_present = "catch_up")]
+        bulk: bool,
+
+        /// Ingest only documents changed since the last ingestion.
+        #[arg(long, conflicts_with = "bulk", required_unless_present = "bulk")]
+        catch_up: bool,
+
+        /// Root directory containing documents (default: current directory).
+        #[arg(long, default_value = ".")]
+        directory: PathBuf,
+
+        /// Process documents but skip memory storage.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Ingest git commit history into the knowledge base.
     IngestCommits {
         /// Ingest all commits from the beginning of history.
@@ -227,6 +247,9 @@ enum CliError {
 
     #[error("init aborted by user")]
     InitAborted,
+
+    #[error("ingest-docs failed: {reason}")]
+    IngestDocs { reason: String },
 
     #[error("ingest-commits failed: {reason}")]
     IngestCommits { reason: String },
@@ -365,6 +388,19 @@ fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Serve { db_dir, bind, socket } => cmd_serve(&db_dir, &bind, socket),
         Command::Connect { project } => cmd_connect(project.as_deref()),
+        Command::IngestDocs {
+            bulk: _,
+            catch_up,
+            directory,
+            dry_run,
+        } => {
+            let mode = if catch_up {
+                ingest_docs::IngestMode::CatchUp
+            } else {
+                ingest_docs::IngestMode::Bulk
+            };
+            ingest_docs::run(&directory, mode, dry_run)
+        }
         Command::IngestCommits {
             bulk: _,
             catch_up,
