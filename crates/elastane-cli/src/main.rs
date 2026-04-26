@@ -1,4 +1,5 @@
 mod connect;
+mod ingest_commits;
 mod init;
 mod instance;
 mod project_config;
@@ -120,6 +121,29 @@ enum Command {
         project: Option<PathBuf>,
     },
 
+    /// Ingest git commit history into the knowledge base.
+    IngestCommits {
+        /// Ingest all commits from the beginning of history.
+        #[arg(long, conflicts_with = "catch_up", required_unless_present = "catch_up")]
+        bulk: bool,
+
+        /// Ingest only commits since the last ingestion.
+        #[arg(long, conflicts_with = "bulk", required_unless_present = "bulk")]
+        catch_up: bool,
+
+        /// Path to the git repository (default: current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+
+        /// Disable trivial commit filtering.
+        #[arg(long)]
+        no_filter: bool,
+
+        /// Process commits but skip memory storage.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Database management commands.
     Db {
         #[command(subcommand)]
@@ -195,11 +219,17 @@ enum CliError {
     #[error("database already exists at `{path}`")]
     DatabaseAlreadyExists { path: String },
 
+    #[error("git command failed: {reason}")]
+    GitCommand { reason: String },
+
     #[error("init failed: {reason}")]
     Init { reason: String },
 
     #[error("init aborted by user")]
     InitAborted,
+
+    #[error("ingest-commits failed: {reason}")]
+    IngestCommits { reason: String },
 
     #[error("failed to run server: {reason}")]
     Server { reason: String },
@@ -256,8 +286,8 @@ struct MigrateTierAction {
 }
 
 #[derive(Debug)]
-struct RegistryState {
-    hierarchy: TierHierarchy,
+pub(crate) struct RegistryState {
+    pub(crate) hierarchy: TierHierarchy,
     tier_configs: TierConfigMap,
     layers: Vec<LayerRegistration>,
 }
@@ -335,6 +365,20 @@ fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Serve { db_dir, bind, socket } => cmd_serve(&db_dir, &bind, socket),
         Command::Connect { project } => cmd_connect(project.as_deref()),
+        Command::IngestCommits {
+            bulk: _,
+            catch_up,
+            repo,
+            no_filter,
+            dry_run,
+        } => {
+            let mode = if catch_up {
+                ingest_commits::IngestMode::CatchUp
+            } else {
+                ingest_commits::IngestMode::Bulk
+            };
+            ingest_commits::run(&repo, mode, no_filter, dry_run)
+        }
         Command::Db { action } => match action {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
         },
@@ -675,7 +719,7 @@ fn parse_tier_hierarchy(names: &[String]) -> CliResult<TierHierarchy> {
     Ok(TierHierarchy::new(tiers)?)
 }
 
-fn load_registry_state(db_dir: &Path) -> CliResult<RegistryState> {
+pub(crate) fn load_registry_state(db_dir: &Path) -> CliResult<RegistryState> {
     let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
     let (hierarchy, tier_configs) = registry
         .load_hierarchy()?
