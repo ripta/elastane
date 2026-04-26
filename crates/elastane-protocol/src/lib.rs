@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
-    DiversityPolicy, ImportMetadata, LayerId, PerLayerFusion, RankedHit, RankingPolicy, SearchRequest, Subgraph,
-    SubgraphEdge, SyncCursor, TextQuery, VectorQuery,
+    ActivationContext, DiversityPolicy, ImportMetadata, LayerId, PathLanguageContext, PerLayerFusion,
+    ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
+    VectorQuery,
 };
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
@@ -243,6 +244,103 @@ pub struct RankedHitDto {
 #[serde(deny_unknown_fields)]
 pub struct MemorySearchResponse {
     pub hits: Vec<RankedHitDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Session protocol DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCreateRequest {
+    #[serde(default)]
+    pub selectors: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub project: ProjectActivationDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectActivationDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_languages: Option<Vec<String>>,
+    #[serde(default)]
+    pub contexts: Vec<PathLanguageContextDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathLanguageContextDto {
+    pub path_prefix: String,
+    pub languages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCreateResponse {
+    pub session_id: String,
+    pub active_layer_ids: Vec<LayerId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writable_layer_id: Option<LayerId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionDestroyRequest {
+    pub session_id: String,
+}
+
+// ---------------------------------------------------------------------------
+// Conversions: session DTOs ↔ core types
+// ---------------------------------------------------------------------------
+
+impl From<ProjectActivationDto> for ProjectActivationConfig {
+    fn from(dto: ProjectActivationDto) -> Self {
+        Self {
+            default_languages: dto.default_languages,
+            contexts: dto.contexts.into_iter().map(PathLanguageContext::from).collect(),
+        }
+    }
+}
+
+impl From<ProjectActivationConfig> for ProjectActivationDto {
+    fn from(config: ProjectActivationConfig) -> Self {
+        Self {
+            default_languages: config.default_languages,
+            contexts: config.contexts.into_iter().map(PathLanguageContextDto::from).collect(),
+        }
+    }
+}
+
+impl From<PathLanguageContextDto> for PathLanguageContext {
+    fn from(dto: PathLanguageContextDto) -> Self {
+        Self {
+            path_prefix: dto.path_prefix,
+            languages: dto.languages,
+        }
+    }
+}
+
+impl From<PathLanguageContext> for PathLanguageContextDto {
+    fn from(ctx: PathLanguageContext) -> Self {
+        Self {
+            path_prefix: ctx.path_prefix,
+            languages: ctx.languages,
+        }
+    }
+}
+
+impl SessionCreateRequest {
+    pub fn into_activation(self) -> (ActivationContext, ProjectActivationConfig, Option<String>) {
+        let activation = ActivationContext {
+            selectors: self.selectors,
+            file_path: None,
+        };
+        let project = ProjectActivationConfig::from(self.project);
+        (activation, project, self.identity)
+    }
 }
 
 // ---------------------------------------------------------------------------

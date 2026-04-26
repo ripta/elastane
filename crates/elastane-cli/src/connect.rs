@@ -16,7 +16,8 @@ use tower::Service;
 use elastane_core::StarterTemplate;
 use elastane_protocol::{
     MemoryAddRequest, MemoryAddResponse, MemoryExtractRequest, MemoryExtractResponse, MemorySearchRequest,
-    MemorySearchResponse, RankedHitDto, TextQueryDto,
+    MemorySearchResponse, ProjectActivationDto, RankedHitDto, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, TextQueryDto,
 };
 
 use crate::instance;
@@ -294,13 +295,24 @@ fn memory_extract_tool_definition() -> serde_json::Value {
 // HTTP request helpers
 // ---------------------------------------------------------------------------
 
-async fn post_json(client: &HttpClient, path: &str, body: &impl Serialize) -> Result<Bytes, String> {
+async fn post_json(
+    client: &HttpClient,
+    path: &str,
+    body: &impl Serialize,
+    session_id: Option<&str>,
+) -> Result<Bytes, String> {
     let body_bytes = serde_json::to_vec(body).map_err(|e| format!("serialize request: {e}"))?;
 
-    let request = http::Request::builder()
+    let mut builder = http::Request::builder()
         .method(http::Method::POST)
         .uri(format!("http://localhost{path}"))
-        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CONTENT_TYPE, "application/json");
+
+    if let Some(sid) = session_id {
+        builder = builder.header("x-elastane-session", sid);
+    }
+
+    let request = builder
         .body(Full::new(Bytes::from(body_bytes)))
         .map_err(|e| format!("build request: {e}"))?;
 
@@ -345,6 +357,7 @@ fn format_hit(hit: &RankedHitDto) -> String {
 
 async fn handle_memory_search(
     client: &HttpClient,
+    session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
     let query = arguments
@@ -374,7 +387,7 @@ async fn handle_memory_search(
         diversity: None,
     };
 
-    let response_bytes = post_json(client, "/search", &search_request)
+    let response_bytes = post_json(client, "/search", &search_request, session_id)
         .await
         .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
 
@@ -400,6 +413,7 @@ async fn handle_memory_search(
 
 async fn handle_memory_add(
     client: &HttpClient,
+    session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
     let content = arguments
@@ -420,7 +434,7 @@ async fn handle_memory_add(
         metadata: None,
     };
 
-    let response_bytes = post_json(client, "/memory/add", &add_request)
+    let response_bytes = post_json(client, "/memory/add", &add_request, session_id)
         .await
         .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
 
@@ -440,6 +454,7 @@ async fn handle_memory_add(
 
 async fn handle_memory_extract(
     client: &HttpClient,
+    session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
     let memory_id = arguments
@@ -454,7 +469,7 @@ async fn handle_memory_extract(
         canonical_id: memory_id.to_string(),
     };
 
-    let response_bytes = post_json(client, "/memory/extract", &extract_request)
+    let response_bytes = post_json(client, "/memory/extract", &extract_request, session_id)
         .await
         .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
 
@@ -479,6 +494,7 @@ async fn handle_memory_extract(
 
 async fn handle_tools_call(
     client: &HttpClient,
+    session_id: Option<&str>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
     let tool_name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| JsonRpcError {
@@ -490,9 +506,9 @@ async fn handle_tools_call(
     let arguments = params.get("arguments").unwrap_or(&empty);
 
     match tool_name {
-        "memory_search" => handle_memory_search(client, arguments).await,
-        "memory_add" => handle_memory_add(client, arguments).await,
-        "memory_extract" => handle_memory_extract(client, arguments).await,
+        "memory_search" => handle_memory_search(client, session_id, arguments).await,
+        "memory_add" => handle_memory_add(client, session_id, arguments).await,
+        "memory_extract" => handle_memory_extract(client, session_id, arguments).await,
         _ => Err(JsonRpcError {
             code: -32602,
             message: format!("unknown tool: `{tool_name}`"),
@@ -504,7 +520,7 @@ async fn handle_tools_call(
 // MCP method dispatch
 // ---------------------------------------------------------------------------
 
-async fn dispatch(client: &HttpClient, request: &JsonRpcRequest) -> JsonRpcResponse {
+async fn dispatch(client: &HttpClient, session_id: Option<&str>, request: &JsonRpcRequest) -> JsonRpcResponse {
     let id = request.id.clone().unwrap_or(serde_json::Value::Null);
 
     match request.method.as_str() {
@@ -535,13 +551,81 @@ async fn dispatch(client: &HttpClient, request: &JsonRpcRequest) -> JsonRpcRespo
             }),
         ),
 
-        "tools/call" => match handle_tools_call(client, &request.params).await {
+        "tools/call" => match handle_tools_call(client, session_id, &request.params).await {
             Ok(result) => JsonRpcResponse::success(id, result),
             Err(err) => JsonRpcResponse::error(id, err.code, err.message),
         },
 
         _ => JsonRpcResponse::error(id, -32601, format!("method not found: `{}`", request.method)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle
+// ---------------------------------------------------------------------------
+
+fn resolve_user_identity() -> Option<String> {
+    if let Ok(val) = std::env::var("ELASTANE_USER") {
+        if !val.is_empty() {
+            return Some(val);
+        }
+    }
+    // Fall back to OS username.
+    #[cfg(unix)]
+    {
+        std::env::var("USER").ok().filter(|s| !s.is_empty())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+async fn create_session(client: &HttpClient, project_config_path: Option<&Path>) -> CliResult<Option<String>> {
+    let (selectors, project_config, identity) = match project_config_path {
+        Some(path) if path.exists() => {
+            let (sel, cfg) = project_config::load_full_project_config(path)?;
+            (sel, cfg, resolve_user_identity())
+        }
+        _ => {
+            (Default::default(), Default::default(), resolve_user_identity())
+        }
+    };
+
+    // Merge user identity into selectors if present and not already set.
+    let mut merged_selectors = selectors;
+    if let Some(ref user) = identity {
+        merged_selectors
+            .entry("user".to_string())
+            .or_default()
+            .insert(user.clone());
+    }
+
+    let request = SessionCreateRequest {
+        selectors: merged_selectors,
+        project: ProjectActivationDto::from(project_config),
+        identity: identity.clone(),
+    };
+
+    let response_bytes = post_json(client, "/session/create", &request, None)
+        .await
+        .map_err(|msg| CliError::Server {
+            reason: format!("failed to create session: {msg}"),
+        })?;
+
+    let response: SessionCreateResponse = serde_json::from_slice(&response_bytes).map_err(|e| {
+        CliError::Server {
+            reason: format!("failed to parse session response: {e}"),
+        }
+    })?;
+
+    eprintln!(
+        "elastane: session {} ({} active layers)",
+        response.session_id,
+        response.active_layer_ids.len()
+    );
+
+    Ok(Some(response.session_id))
 }
 
 // ---------------------------------------------------------------------------
@@ -561,6 +645,10 @@ pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult
     }
 
     let client = build_http_client(&sock_path);
+
+    // Create a session with the project's activation context.
+    let session_id = create_session(&client, project_config_path).await?;
+
     let stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
     let mut lines = stdin.lines();
@@ -591,7 +679,7 @@ pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult
             continue;
         }
 
-        let response = dispatch(&client, &request).await;
+        let response = dispatch(&client, session_id.as_deref(), &request).await;
         let out = serde_json::to_string(&response).expect("serialize response");
         stdout.write_all(out.as_bytes()).await.map_err(|e| CliError::Server {
             reason: format!("write to stdout: {e}"),
@@ -602,6 +690,14 @@ pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult
         stdout.flush().await.map_err(|e| CliError::Server {
             reason: format!("flush stdout: {e}"),
         })?;
+    }
+
+    // Clean up the session when the MCP client disconnects.
+    if let Some(sid) = &session_id {
+        let destroy_request = SessionDestroyRequest {
+            session_id: sid.clone(),
+        };
+        let _ = post_json(&client, "/session/destroy", &destroy_request, None).await;
     }
 
     Ok(())
@@ -691,7 +787,7 @@ instance = "local://from-config"
             params: serde_json::json!({}),
         };
 
-        let response = rt.block_on(dispatch(&client, &request));
+        let response = rt.block_on(dispatch(&client, None, &request));
         let result = response.result.unwrap();
         assert_eq!(result["protocolVersion"], "2024-11-05");
         assert!(result["capabilities"]["tools"].is_object());
@@ -709,7 +805,7 @@ instance = "local://from-config"
             params: serde_json::json!({}),
         };
 
-        let response = rt.block_on(dispatch(&client, &request));
+        let response = rt.block_on(dispatch(&client, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 3);
@@ -730,7 +826,7 @@ instance = "local://from-config"
             params: serde_json::json!({}),
         };
 
-        let response = rt.block_on(dispatch(&client, &request));
+        let response = rt.block_on(dispatch(&client, None, &request));
         let result = response.result.unwrap();
         assert_eq!(result, serde_json::json!({}));
     }
@@ -746,7 +842,7 @@ instance = "local://from-config"
             params: serde_json::json!({}),
         };
 
-        let response = rt.block_on(dispatch(&client, &request));
+        let response = rt.block_on(dispatch(&client, None, &request));
         assert!(response.error.is_some());
         assert_eq!(response.error.unwrap().code, -32601);
     }

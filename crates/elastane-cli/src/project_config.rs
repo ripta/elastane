@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -24,7 +25,16 @@ struct DefaultsSection {
 struct ProjectSection {
     default_languages: Option<Vec<String>>,
     #[serde(default)]
+    selectors: std::collections::HashMap<String, SelectorValue>,
+    #[serde(default)]
     contexts: Vec<ProjectContextFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SelectorValue {
+    Single(String),
+    Multiple(Vec<String>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +105,69 @@ pub(crate) fn load_project_activation_config(path: &Path) -> CliResult<ProjectAc
     };
     config.validate()?;
     Ok(config)
+}
+
+pub(crate) fn load_full_project_config(
+    path: &Path,
+) -> CliResult<(BTreeMap<String, BTreeSet<String>>, ProjectActivationConfig)> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: ProjectConfigFile = toml::from_str(&text).map_err(|e| CliError::ConfigParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let selectors: BTreeMap<String, BTreeSet<String>> = raw
+        .project
+        .selectors
+        .into_iter()
+        .map(|(k, v)| {
+            let values = match v {
+                SelectorValue::Single(s) => BTreeSet::from([s]),
+                SelectorValue::Multiple(vs) => vs.into_iter().collect(),
+            };
+            (k, values)
+        })
+        .collect();
+
+    let mut contexts = Vec::with_capacity(raw.project.contexts.len());
+    for context in raw.project.contexts {
+        let languages = match (context.language, context.languages) {
+            (Some(language), None) => vec![language],
+            (None, Some(languages)) => languages,
+            (Some(_), Some(_)) => {
+                return Err(CliError::Validation {
+                    reason: format!(
+                        "path context `{}` must not set both `language` and `languages`",
+                        context.path
+                    ),
+                });
+            }
+            (None, None) => {
+                return Err(CliError::Validation {
+                    reason: format!(
+                        "path context `{}` must set either `language` or `languages`",
+                        context.path
+                    ),
+                });
+            }
+        };
+
+        contexts.push(PathLanguageContext {
+            path_prefix: context.path,
+            languages,
+        });
+    }
+
+    let config = ProjectActivationConfig {
+        default_languages: raw.project.default_languages,
+        contexts,
+    };
+    config.validate()?;
+    Ok((selectors, config))
 }
 
 #[cfg(test)]
@@ -220,5 +293,76 @@ instance = "local://my-team-db"
 
         let instance = load_project_defaults(&path).unwrap();
         assert_eq!(instance, None);
+    }
+
+    #[test]
+    fn load_full_config_parses_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[project]
+
+[project.selectors]
+project = "payments-api"
+language = "golang"
+
+[[project.contexts]]
+path = "backend/"
+language = "golang"
+"#,
+        )
+        .unwrap();
+
+        let (selectors, config) = load_full_project_config(&path).unwrap();
+        assert_eq!(
+            selectors.get("project").unwrap(),
+            &BTreeSet::from(["payments-api".to_string()])
+        );
+        assert_eq!(
+            selectors.get("language").unwrap(),
+            &BTreeSet::from(["golang".to_string()])
+        );
+        assert_eq!(config.contexts.len(), 1);
+    }
+
+    #[test]
+    fn load_full_config_parses_multi_value_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[project]
+
+[project.selectors]
+language = ["golang", "typescript"]
+"#,
+        )
+        .unwrap();
+
+        let (selectors, _) = load_full_project_config(&path).unwrap();
+        assert_eq!(
+            selectors.get("language").unwrap(),
+            &BTreeSet::from(["golang".to_string(), "typescript".to_string()])
+        );
+    }
+
+    #[test]
+    fn load_full_config_empty_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[project]
+"#,
+        )
+        .unwrap();
+
+        let (selectors, config) = load_full_project_config(&path).unwrap();
+        assert!(selectors.is_empty());
+        assert!(config.contexts.is_empty());
     }
 }

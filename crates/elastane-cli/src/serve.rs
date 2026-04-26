@@ -1,29 +1,42 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{LayerRegistry, TierHierarchy};
+use elastane_core::{ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy};
 use elastane_engine::DatabaseManager;
 use elastane_protocol::{
     AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
     LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest,
     MemoryAddRequest, MemoryAddResponse, MemoryExtractRequest, MemoryExtractResponse, MemorySearchRequest,
-    MemorySearchResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SyncCursorLookupRequest,
-    SyncCursorResponse, TimelineEntriesResponse,
+    MemorySearchResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
+    TimelineEntriesResponse,
 };
 use elastane_timeline::Timeline;
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
 
+const SESSION_HEADER: &str = "x-elastane-session";
+
+struct SessionState {
+    active_layer_ids: Vec<LayerId>,
+    writable_layer_id: Option<LayerId>,
+    activation: ActivationContext,
+    project: ProjectActivationConfig,
+    #[allow(dead_code)]
+    identity: Option<String>,
+}
+
 #[derive(Clone)]
 struct AppState {
     manager: Arc<Mutex<DatabaseManager>>,
+    sessions: Arc<RwLock<HashMap<String, SessionState>>>,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -55,9 +68,12 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
     let manager = open_manager(&db_dir)?;
     let state = AppState {
         manager: Arc::new(Mutex::new(manager)),
+        sessions: Arc::new(RwLock::new(HashMap::new())),
     };
 
     Ok(Router::new()
+        .route("/session/create", post(session_create))
+        .route("/session/destroy", post(session_destroy))
         .route("/sync/layer-exists", post(layer_exists))
         .route("/sync/list-canonical-ids", post(list_canonical_ids))
         .route("/sync/export-subgraph", post(export_subgraph))
@@ -81,6 +97,100 @@ fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, Dat
         .lock()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("lock poisoned: {e}")))
 }
+
+fn extract_session_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+}
+
+fn lookup_session<'a>(
+    sessions: &'a std::sync::RwLockReadGuard<'_, HashMap<String, SessionState>>,
+    session_id: &str,
+) -> HandlerResult<&'a SessionState> {
+    sessions.get(session_id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, format!("session not found: {session_id}"))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Session endpoints
+// ---------------------------------------------------------------------------
+
+async fn session_create(
+    State(state): State<AppState>,
+    Json(request): Json<SessionCreateRequest>,
+) -> ApiResult<SessionCreateResponse> {
+    let (activation, project, identity) = request.into_activation();
+
+    let (active_layer_ids, writable_layer_id) = {
+        let manager = lock_manager(&state)?;
+        let hierarchy = manager.hierarchy().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+        })?;
+        let resolved = manager
+            .resolve_active_layers(&activation, &project)
+            .map_err(map_error)?;
+
+        let active_ids: Vec<LayerId> = resolved.active_layers.iter().map(|r| r.layer_id.clone()).collect();
+
+        // Writable target: least-authoritative (highest priority value) from active set.
+        let writable = resolved
+            .active_layers
+            .iter()
+            .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
+            .max_by_key(|(_, p)| p.value())
+            .map(|(id, _)| id);
+
+        (active_ids, writable)
+    };
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let response = SessionCreateResponse {
+        session_id: session_id.clone(),
+        active_layer_ids: active_layer_ids.clone(),
+        writable_layer_id: writable_layer_id.clone(),
+    };
+
+    let session_state = SessionState {
+        active_layer_ids,
+        writable_layer_id,
+        activation,
+        project,
+        identity,
+    };
+
+    state
+        .sessions
+        .write()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?
+        .insert(session_id, session_state);
+
+    Ok(Json(response))
+}
+
+async fn session_destroy(
+    State(state): State<AppState>,
+    Json(request): Json<SessionDestroyRequest>,
+) -> ApiResult<AckResponse> {
+    let removed = state
+        .sessions
+        .write()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?
+        .remove(&request.session_id)
+        .is_some();
+
+    if !removed {
+        return Err((StatusCode::NOT_FOUND, format!("session not found: {}", request.session_id)));
+    }
+
+    Ok(Json(AckResponse { ok: true }))
+}
+
+// ---------------------------------------------------------------------------
+// Sync endpoints
+// ---------------------------------------------------------------------------
 
 async fn layer_exists(
     State(state): State<AppState>,
@@ -219,13 +329,46 @@ async fn upsert_cursor(
 
 async fn internalize(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<InternalizeRequest>,
 ) -> ApiResult<InternalizeResponse> {
     let mut manager = lock_manager(&state)?;
+
+    // Validate source and target layers are in session's active set if session present.
+    if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        if !session.active_layer_ids.contains(&request.source_layer_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("source layer `{}` is not active in this session", request.source_layer_id.as_str()),
+            ));
+        }
+        if !session.active_layer_ids.contains(&request.target_layer_id) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("target layer `{}` is not active in this session", request.target_layer_id.as_str()),
+            ));
+        }
+    }
+
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline =
         Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    let mut stack = manager.build_layer_stack().map_err(map_error)?;
+
+    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?
+    } else {
+        manager.build_layer_stack().map_err(map_error)?
+    };
     stack.set_timeline(Arc::new(timeline));
     let result = stack
         .internalize(
@@ -245,11 +388,24 @@ async fn internalize(
 
 async fn memory_search(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<MemorySearchRequest>,
 ) -> ApiResult<MemorySearchResponse> {
     let engine_request = request.into_engine_request();
     let manager = lock_manager(&state)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
+
+    let stack = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?
+    } else {
+        manager.build_layer_stack().map_err(map_error)?
+    };
+
     let hits = stack.search(&engine_request).map_err(map_error)?;
     let dto_hits: Vec<RankedHitDto> = hits.into_iter().map(RankedHitDto::from).collect();
     Ok(Json(MemorySearchResponse { hits: dto_hits }))
@@ -257,39 +413,70 @@ async fn memory_search(
 
 async fn memory_add(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<MemoryAddRequest>,
 ) -> ApiResult<MemoryAddResponse> {
     let mut manager = lock_manager(&state)?;
 
-    // Resolve target layer: explicit or least-authoritative.
-    let layer_id = match request.layer_id {
-        Some(id) => id,
-        None => {
-            let hierarchy = manager.hierarchy().ok_or_else(|| {
-                (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+    // Resolve target layer from session or fallback to global least-authoritative.
+    let layer_id = if let Some(explicit) = request.layer_id {
+        // Validate explicit layer is in session's active set if session present.
+        if let Some(sid) = extract_session_id(&headers) {
+            let sessions = state.sessions.read().map_err(|e| {
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
             })?;
-            let registry = manager.registry().ok_or_else(|| {
-                (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-            })?;
-            let layers = registry.list_layers().map_err(map_core_error)?;
-            // Find the layer with the highest priority value (least authoritative).
-            layers
-                .into_iter()
-                .filter_map(|reg| {
-                    hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p))
-                })
-                .max_by_key(|(_, p)| p.value())
-                .map(|(id, _)| id)
-                .ok_or_else(|| {
-                    (StatusCode::BAD_REQUEST, "no writable layer available".to_string())
-                })?
+            let session = lookup_session(&sessions, &sid)?;
+            if !session.active_layer_ids.contains(&explicit) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("layer `{}` is not active in this session", explicit.as_str()),
+                ));
+            }
         }
+        explicit
+    } else if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        session.writable_layer_id.clone().ok_or_else(|| {
+            (StatusCode::BAD_REQUEST, "no writable layer in session".to_string())
+        })?
+    } else {
+        let hierarchy = manager.hierarchy().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+        })?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        let layers = registry.list_layers().map_err(map_core_error)?;
+        layers
+            .into_iter()
+            .filter_map(|reg| {
+                hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p))
+            })
+            .max_by_key(|(_, p)| p.value())
+            .map(|(id, _)| id)
+            .ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, "no writable layer available".to_string())
+            })?
     };
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline =
         Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    let mut stack = manager.build_layer_stack().map_err(map_error)?;
+
+    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?
+    } else {
+        manager.build_layer_stack().map_err(map_error)?
+    };
     stack.set_timeline(Arc::new(timeline));
 
     let canonical_id = uuid::Uuid::new_v4().to_string();
@@ -317,13 +504,29 @@ async fn memory_add(
 
 async fn memory_extract(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<MemoryExtractRequest>,
 ) -> ApiResult<MemoryExtractResponse> {
     let manager = lock_manager(&state)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
 
-    // Search all layers by priority (most authoritative first) for the entity.
-    for layer_id in manager.layer_ids() {
+    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    // Search layers by priority (most authoritative first) for the entity.
+    for layer_id in &search_layer_ids {
         let layer = stack.get_layer(layer_id).ok_or_else(|| {
             (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
         })?;
@@ -485,8 +688,11 @@ mod tests {
                 setup(&manager);
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
+                    sessions: Arc::new(RwLock::new(HashMap::new())),
                 };
                 let app = Router::new()
+                    .route("/session/create", post(session_create))
+                    .route("/session/destroy", post(session_destroy))
                     .route("/sync/layer-exists", post(layer_exists))
                     .route("/sync/list-canonical-ids", post(list_canonical_ids))
                     .route("/sync/export-subgraph", post(export_subgraph))
@@ -1133,5 +1339,417 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().unwrap();
         assert_eq!(body["source_layer"].as_str().unwrap(), "alice");
+    }
+
+    // ── session tests ───────────────────────────────────────────────────
+
+    fn with_layer_4t<F>(dir: &Path, layer_id: &str, f: F)
+    where
+        F: FnOnce(&dyn Layer),
+    {
+        let manager = DatabaseManager::open_with_registry(dir, four_tier_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(layer_id).unwrap();
+        f(layer);
+    }
+
+    fn four_tier_hierarchy() -> TierHierarchy {
+        TierHierarchy::new(
+            ["shared", "language", "project", "user"]
+                .into_iter()
+                .map(|name| TierName::new(name).unwrap())
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    /// Creates a database with:
+    ///   shared (no selectors)
+    ///   ├── golang (language=golang)
+    ///   │   └── backend (project=backend)
+    ///   │       └── bob (user=bob)
+    ///   └── typescript (language=typescript)
+    ///       └── frontend (project=frontend)
+    fn init_session_db(dir: &Path) {
+        let mut manager = DatabaseManager::open_with_registry(dir, four_tier_hierarchy()).unwrap();
+
+        // shared (root, no selectors)
+        manager
+            .create_layer(
+                &LayerId::new("shared").unwrap(),
+                "shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        // golang (language=golang, parent=shared)
+        let mut golang_sel = BTreeMap::new();
+        golang_sel.insert("language".to_string(), "golang".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("golang").unwrap(),
+                "golang",
+                &TierName::new("language").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &golang_sel,
+            )
+            .unwrap();
+
+        // typescript (language=typescript, parent=shared)
+        let mut ts_sel = BTreeMap::new();
+        ts_sel.insert("language".to_string(), "typescript".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("typescript").unwrap(),
+                "typescript",
+                &TierName::new("language").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &ts_sel,
+            )
+            .unwrap();
+
+        // backend (project=backend, parent=golang)
+        let mut backend_sel = BTreeMap::new();
+        backend_sel.insert("project".to_string(), "backend".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("backend").unwrap(),
+                "backend",
+                &TierName::new("project").unwrap(),
+                Some(&LayerId::new("golang").unwrap()),
+                &backend_sel,
+            )
+            .unwrap();
+
+        // frontend (project=frontend, parent=typescript)
+        let mut frontend_sel = BTreeMap::new();
+        frontend_sel.insert("project".to_string(), "frontend".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("frontend").unwrap(),
+                "frontend",
+                &TierName::new("project").unwrap(),
+                Some(&LayerId::new("typescript").unwrap()),
+                &frontend_sel,
+            )
+            .unwrap();
+
+        // bob (user=bob, parent=backend)
+        let mut bob_sel = BTreeMap::new();
+        bob_sel.insert("user".to_string(), "bob".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("bob").unwrap(),
+                "bob",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("backend").unwrap()),
+                &bob_sel,
+            )
+            .unwrap();
+
+    }
+
+    #[test]
+    fn session_create_returns_filtered_active_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_session_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({
+                "selectors": {
+                    "language": ["golang"],
+                    "project": ["backend"],
+                    "user": ["bob"]
+                }
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let session_id = body["session_id"].as_str().unwrap();
+        assert!(!session_id.is_empty());
+
+        let active: Vec<&str> = body["active_layer_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+
+        // Should include shared, golang, backend, bob — not typescript or frontend.
+        assert!(active.contains(&"shared"));
+        assert!(active.contains(&"golang"));
+        assert!(active.contains(&"backend"));
+        assert!(active.contains(&"bob"));
+        assert!(!active.contains(&"typescript"));
+        assert!(!active.contains(&"frontend"));
+
+        // Writable layer should be bob (least authoritative in active set).
+        assert_eq!(body["writable_layer_id"].as_str().unwrap(), "bob");
+    }
+
+    #[test]
+    fn session_scoped_search() {
+        let dir = tempfile::tempdir().unwrap();
+        init_session_db(dir.path());
+
+        // Insert searchable nodes into shared, golang, and typescript layers.
+        with_layer_4t(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "mem-shared", "the quick brown fox");
+        });
+        with_layer_4t(dir.path(), "golang", |layer| {
+            insert_searchable_node(layer, "mem-golang", "the fox in golang");
+        });
+        with_layer_4t(dir.path(), "typescript", |layer| {
+            insert_searchable_node(layer, "mem-ts", "the fox in typescript");
+        });
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "golang", "typescript", "backend", "frontend", "bob"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+
+        // Create session for golang branch.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({
+                "selectors": { "language": ["golang"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let session: serde_json::Value = resp.json().unwrap();
+        let session_id = session["session_id"].as_str().unwrap();
+
+        // Search with session — should find shared and golang hits, not typescript.
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "fox" },
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let hit_layers: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["source_layer"].as_str().unwrap())
+            .collect();
+
+        assert!(hit_layers.contains(&"shared") || hit_layers.contains(&"golang"));
+        assert!(!hit_layers.contains(&"typescript"));
+    }
+
+    #[test]
+    fn session_scoped_memory_add() {
+        let dir = tempfile::tempdir().unwrap();
+        init_session_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Create session for the golang/backend/bob branch.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({
+                "selectors": {
+                    "language": ["golang"],
+                    "project": ["backend"],
+                    "user": ["bob"]
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let session: serde_json::Value = resp.json().unwrap();
+        let session_id = session["session_id"].as_str().unwrap();
+
+        // memory_add without explicit layer should use session's writable (bob).
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "content": "session-scoped note",
+                "actor": "bob"
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["layer_id"].as_str().unwrap(), "bob");
+    }
+
+    #[test]
+    fn request_without_session_uses_all_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_session_db(dir.path());
+
+        // Insert nodes in shared and typescript layers.
+        with_layer_4t(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "mem-s", "the quick brown fox");
+        });
+        with_layer_4t(dir.path(), "typescript", |layer| {
+            insert_searchable_node(layer, "mem-t", "the fox in typescript");
+        });
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "golang", "typescript", "backend", "frontend", "bob"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+
+        // Search WITHOUT session header — should see all layers.
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "fox" },
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "search failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let hits = body["hits"].as_array().unwrap();
+        let hit_layers: Vec<&str> = hits
+            .iter()
+            .map(|h| h["source_layer"].as_str().unwrap())
+            .collect();
+
+        // Without a session, search covers all layers. Both inserted nodes
+        // should be reachable.
+        assert!(
+            hit_layers.contains(&"shared"),
+            "expected 'shared' in {hit_layers:?}"
+        );
+        assert!(
+            hit_layers.contains(&"typescript"),
+            "expected 'typescript' in {hit_layers:?}, hits: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn session_destroy_invalidates_session() {
+        let dir = tempfile::tempdir().unwrap();
+        init_session_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Create session.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({ "selectors": {} }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let session: serde_json::Value = resp.json().unwrap();
+        let session_id = session["session_id"].as_str().unwrap();
+
+        // Destroy session.
+        let resp = client
+            .post(format!("{}/session/destroy", server.base_url))
+            .json(&serde_json::json!({ "session_id": session_id }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Using destroyed session should fail with 404.
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "test" },
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 404);
+    }
+
+    #[test]
+    fn concurrent_sessions_are_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        init_session_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Session 1: golang branch.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({
+                "selectors": { "language": ["golang"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let s1: serde_json::Value = resp.json().unwrap();
+        let s1_layers: Vec<&str> = s1["active_layer_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+
+        // Session 2: typescript branch.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({
+                "selectors": { "language": ["typescript"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let s2: serde_json::Value = resp.json().unwrap();
+        let s2_layers: Vec<&str> = s2["active_layer_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+
+        // Session 1 should see golang but not typescript.
+        assert!(s1_layers.contains(&"golang"));
+        assert!(!s1_layers.contains(&"typescript"));
+
+        // Session 2 should see typescript but not golang.
+        assert!(s2_layers.contains(&"typescript"));
+        assert!(!s2_layers.contains(&"golang"));
+
+        // Both see shared.
+        assert!(s1_layers.contains(&"shared"));
+        assert!(s2_layers.contains(&"shared"));
     }
 }
