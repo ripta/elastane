@@ -1,105 +1,227 @@
-# Elastane Runbook
+# Getting Started
 
-Elastane configures [grafeo-memory](https://grafeo.dev) as an MCP server for
-your coding agent. Running `elastane init` generates project config, user
-defaults, and the MCP JSON fragment you paste into your agent's settings.
+This guide walks you through setting up Elastane for a project from scratch.
 
-## Directory layout
+## Prerequisites
 
-| Path | Purpose | Commit? |
-|------|---------|---------|
-| `.elastane.toml` | Project config: slug, LLM model, embedding settings | Yes |
-| `~/.config/elastane/config.toml` | User defaults shared across projects | No (user-specific) |
-| `~/.local/share/elastane/dbs/{slug}.db` | Per-project SQLite database | No (local data) |
+- **Rust 1.85+** (for building from source) or a prebuilt `elastane` binary
+- **An OpenAI API key** (default embedding provider) — see
+  [docs/llm-providers.md](llm-providers.md) for alternatives
+- **A coding agent** that supports MCP: Claude Code or Cursor
 
-`.elastane.toml` contains no secrets (API keys come from environment
-variables), so it is safe to commit.
+## Step 1: Install
 
-User config and database files live under `~/.config` and `~/.local/share`,
-outside the repository — no `.gitignore` entry needed.
+Build and install from source:
 
-## Commands
+```sh
+cargo install --path crates/elastane-cli
+```
 
-### `elastane init`
+Verify the installation:
 
-Interactive setup wizard. Prompts for:
+```sh
+elastane --help
+```
 
-- **Project slug** — defaults to the current directory name
-- **LLM model** — `provider:model` format (default: `openai:gpt-4o-mini`)
-- **Embedding provider** — default: `openai`
-- **Embedding model** — default: `text-embedding-3-small`
-- **Database directory** — default: `~/.local/share/elastane/dbs`
-- **User ID** — default: `default`
+## Step 2: Configure your API key
 
-Press Enter at any prompt to accept the default.
+Elastane uses environment variables for provider credentials. For the default
+OpenAI provider:
 
-### Flags
+```sh
+export OPENAI_API_KEY="sk-..."
+```
 
-| Flag | Description |
-|------|-------------|
-| `--agent claude-code\|cursor` | Skip agent auto-detection and use the specified agent |
-| `--non-interactive` | Fail instead of prompting (for CI; requires all values via flags, not yet supported) |
+Add this to your shell profile (`~/.zshrc`, `~/.bashrc`, etc.) so it persists
+across sessions. The server process inherits the environment of the `elastane
+connect` command, so the key must be available when your agent starts.
 
-### Output
+## Step 3: Initialize in your project
+
+From your project root:
+
+```sh
+elastane init
+```
+
+The wizard prompts for:
+
+1. **Project slug** — defaults to the current directory name. Used as the
+   database identifier.
+2. **Instance** — defaults to `local://<slug>`. Use this default for
+   single-machine setups. For shared team servers, provide an
+   `https://host:port` URL instead.
 
 After prompts, the wizard:
 
-1. Writes `.elastane.toml` in the project directory
-2. Writes `~/.config/elastane/config.toml` if it does not already exist
-3. Prints the MCP JSON fragment to stdout for you to paste into your agent config
+1. Writes `.elastane.toml` in the project directory (safe to commit — contains
+   no secrets)
+2. Prints an MCP JSON fragment to stdout
 
-## Troubleshooting
+### Agent auto-detection
 
-### Missing API key warning
+The wizard detects your coding agent automatically:
 
-```
-Warning: OPENAI_API_KEY is not set — grafeo-memory will need it at runtime.
-```
+- **Claude Code**: looks for `~/.claude.json` or `~/.claude/mcp.json`
+- **Cursor**: looks for `.cursor/mcp.json` in the project directory
 
-The wizard checks that required environment variables are set for your chosen
-providers. Export the variable before running `elastane init`, or set it in
-your shell profile so grafeo-memory can use it at runtime.
+If neither is found, it defaults to Claude Code. Override with `--agent cursor`
+or `--agent claude-code`.
 
-Supported providers and their environment variables:
+## Step 4: Add MCP config to your agent
 
-| Provider | Variable |
-|----------|----------|
-| openai | `OPENAI_API_KEY` |
-| anthropic | `ANTHROPIC_API_KEY` |
-| mistral | `MISTRAL_API_KEY` |
-| cohere | `CO_API_KEY` |
-| google | `GOOGLE_API_KEY` |
-| voyageai | `VOYAGE_API_KEY` |
+Copy the JSON fragment printed by `elastane init` into your agent's MCP
+configuration file.
 
-### Embedding model locked
+**Claude Code** (`~/.claude/mcp.json` or project-level `.mcp.json`):
 
-```
-Warning: Database uses embedding model "text-embedding-ada-002" but config
-specifies "text-embedding-3-small".
+```json
+{
+  "mcpServers": {
+    "elastane": {
+      "command": "elastane",
+      "args": ["connect", "--project", "/path/to/your-project/.elastane.toml"]
+    }
+  }
+}
 ```
 
-Once a database contains vectors, the embedding model is locked. Changing the
-model would silently corrupt similarity search. To resolve:
+**Cursor** (`.cursor/mcp.json` in the project directory):
 
-- **Revert** the embedding model in your config to match the database, or
-- **Delete** the database file (`~/.local/share/elastane/dbs/{slug}.db`) to start
-  fresh with the new model.
-
-### Agent not detected
-
+```json
+{
+  "mcpServers": {
+    "elastane": {
+      "command": "elastane",
+      "args": ["connect", "--project", "/path/to/your-project/.elastane.toml"]
+    }
+  }
+}
 ```
-Warning: No coding agent detected. Defaulting to claude-code.
+
+## Step 5: Verify
+
+Once configured, start your coding agent. The first time `elastane connect`
+runs for a project:
+
+1. It creates the database directory at `~/.local/share/elastane/dbs/<slug>/`
+2. It initializes the tier hierarchy using the "personal" template
+   (`shared > language > project > user`)
+3. It launches a background server process (Unix socket)
+4. It bridges MCP stdio to the server
+
+You should see `elastane: created database at ...` and
+`elastane: launched server for ...` in the agent's stderr output on the first
+connection.
+
+Your agent now has three MCP tools available:
+
+- `memory_search` — search across memory layers
+- `memory_add` — store a new memory
+- `memory_extract` — retrieve a memory by ID
+
+## Step 6: Ingest existing knowledge
+
+Optionally, seed the knowledge base with your project's existing documentation
+and history.
+
+### Ingest markdown documents
+
+```sh
+elastane ingest-docs --bulk --directory .
 ```
 
-Auto-detection looks for:
+This recursively finds markdown files, chunks them by heading boundaries, and
+stores each chunk as a memory entry.
 
-- **Claude Code**: `~/.claude.json` or `~/.claude/mcp.json`
-- **Cursor**: `.cursor/mcp.json` in the project directory
+### Ingest git history
 
-If neither is found, use `--agent claude-code` or `--agent cursor` to specify
-explicitly.
+```sh
+elastane ingest-commits --bulk --repo .
+```
 
-### Config already exists
+This walks the full commit history, filters trivial commits (merge commits,
+version bumps), and stores each meaningful commit as a memory entry.
 
-If `.elastane.toml` already exists, the wizard asks whether to overwrite. In
-`--non-interactive` mode, this is treated as an error.
+### Catch-up mode
+
+After the initial bulk ingestion, use `--catch-up` for incremental updates:
+
+```sh
+elastane ingest-docs --catch-up --directory .
+elastane ingest-commits --catch-up --repo .
+```
+
+## Step 7: Automate ongoing ingestion
+
+### Git hook
+
+Install a post-commit hook that automatically ingests new commits:
+
+```sh
+elastane install-hook --repo .
+```
+
+Remove it later with:
+
+```sh
+elastane uninstall-hook --repo .
+```
+
+### Cron job
+
+Schedule periodic catch-up ingestion (default: every 15 minutes):
+
+```sh
+elastane install-cron --repo .
+```
+
+Customize the interval:
+
+```sh
+elastane install-cron --repo . --interval 30
+```
+
+Remove it with:
+
+```sh
+elastane uninstall-cron --repo .
+```
+
+## Potential footguns
+
+### Embedding model lock
+
+Once a database contains vectors produced by a specific embedding model,
+changing the model silently corrupts similarity search (vectors from different
+models are incompatible). If you need to change models, delete the database
+and re-ingest:
+
+```sh
+rm -rf ~/.local/share/elastane/dbs/<slug>
+```
+
+The next `elastane connect` will auto-create a fresh database.
+
+### Instance URI is baked into .elastane.toml
+
+If you typo the instance URI during init, you'll need to manually edit
+`.elastane.toml` to fix it. There's currently no `elastane config` command to
+update individual settings after initialization.
+
+### Server process lifetime
+
+The background server launched by `elastane connect` lives as long as there's
+a client using the socket. If the server dies unexpectedly, the next
+`elastane connect` will relaunch it automatically. Stale socket files are
+cleaned up on startup.
+
+### Local-only by default
+
+The default `local://` instance stores everything on your machine. This means:
+- Knowledge doesn't sync across machines automatically
+- The database lives at `~/.local/share/elastane/dbs/<slug>/`
+- Back up this directory if the data matters to you
+
+Cross-machine sync is available via `elastane sync` and remote instances, but
+requires additional configuration (see [reference.md](reference.md)).

@@ -1,17 +1,70 @@
-# elastane
+# Elastane
 
-A Hybrid RAG system built on [grafeo-memory](https://grafeo.dev). Elastane
-provides a setup wizard and configuration layer for integrating grafeo-memory
-as an MCP server in your coding agent.
+Layered knowledge management for coding agents, built on
+[Grafeo](https://grafeo.dev).
+
+Elastane runs as an MCP server that your coding agent (Claude Code, Cursor)
+connects to for persistent, project-aware memory. Knowledge is organized into
+hierarchical layers with federated search, conflict resolution, and
+consensus-driven materialization.
+
+## Key capabilities
+
+- **Multi-layer memory** — isolate knowledge by scope (user, project, team,
+  shared) with automatic priority-based ranking
+- **Federated search** — text (BM25) and vector similarity across all active
+  layers, fused with RRF and optional MMR diversity reranking
+- **Consensus materialization** — promote agreed-upon facts from personal
+  layers into shared knowledge automatically
+- **Data ingestion** — bulk or incremental ingestion of markdown documents and
+  git commit history
+- **Auto-managed lifecycle** — `elastane connect` auto-creates the database and
+  launches the server on demand; no manual daemon management needed
 
 ## Quick start
 
 ```sh
-uvx elastane init
+# 1. Install
+cargo install --path crates/elastane-cli
+
+# 2. Set your embedding provider API key
+export OPENAI_API_KEY="sk-..."
+
+# 3. Initialize in your project
+cd your-project
+elastane init
+
+# 4. Add the MCP JSON fragment to your agent config
+#    (the init wizard prints it to stdout)
 ```
 
-The wizard walks through model selection, embedding configuration, and database
-setup, then outputs the MCP JSON fragment for your agent.
+See [docs/getting-started.md](docs/getting-started.md) for the full
+step-by-step onboarding guide.
 
-See [docs/getting-started.md](docs/getting-started.md) for directory layout,
-commands, and troubleshooting.
+## Documentation
+
+- [Getting Started](docs/getting-started.md) — prerequisites, installation,
+  first project setup
+- [CLI Reference](docs/reference.md) — all commands, configuration files,
+  troubleshooting
+- [LLM Providers](docs/llm-providers.md) — supported embedding and extraction
+  providers
+
+## Architecture
+
+Elastane is a Rust workspace with the following crates:
+
+| Crate | Purpose |
+|-------|---------|
+| `elastane-core` | Layer trait, type definitions, tier hierarchy, templates |
+| `elastane-layer` | Concrete `Layer` implementation backed by Grafeo |
+| `elastane-engine` | Multi-layer orchestration: federated search, sync, materialization |
+| `elastane-timeline` | Audit trail and change-data-capture |
+| `elastane-query` | Type-safe GQL query builder |
+| `elastane-protocol` | HTTP/JSON request-response DTOs |
+| `elastane-inference` | Async embedding and extraction provider backends |
+| `elastane-cli` | CLI binary and HTTP/MCP server |
+
+## License
+
+MIT
