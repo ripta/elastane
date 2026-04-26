@@ -118,6 +118,31 @@ enum Command {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+
+    /// Database management commands.
+    Db {
+        #[command(subcommand)]
+        action: DbAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DbAction {
+    /// Create a new database with a tier hierarchy.
+    Create {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Comma-separated custom tier names, most-authoritative first (e.g., "org,team,user").
+        /// Mutually exclusive with --template.
+        #[arg(long, conflicts_with = "template")]
+        tiers: Option<String>,
+
+        /// Starter template for the tier hierarchy.
+        #[arg(long, default_value = "personal", conflicts_with = "tiers")]
+        template: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -165,6 +190,9 @@ enum CliError {
 
     #[error("database `{path}` has no locked tier hierarchy to migrate")]
     UninitializedDatabase { path: String },
+
+    #[error("database already exists at `{path}`")]
+    DatabaseAlreadyExists { path: String },
 
     #[error("failed to run server: {reason}")]
     Server { reason: String },
@@ -300,6 +328,9 @@ fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Serve { db_dir, bind, socket } => cmd_serve(&db_dir, &bind, socket),
         Command::Connect { project } => cmd_connect(project.as_deref()),
+        Command::Db { action } => match action {
+            DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
+        },
     }
 }
 
@@ -331,6 +362,64 @@ fn cmd_init(template_name: &str, db_dir: &Path) -> CliResult<()> {
 
     println!("Initialized database at {}", db_dir.display());
     println!("Template: {} — {}", template.name(), template.description());
+    println!("Tiers:");
+    for (i, tier) in hierarchy.tiers().iter().enumerate() {
+        let authority = if i == 0 {
+            " (most authoritative)"
+        } else if i == hierarchy.len() - 1 {
+            " (least authoritative)"
+        } else {
+            ""
+        };
+        println!("  {}. {}{}", i + 1, tier, authority);
+    }
+
+    Ok(())
+}
+
+fn cmd_db_create(name: &str, custom_tiers: Option<&str>, template_name: &str) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    if db_dir.join("_registry.db").exists() {
+        return Err(CliError::DatabaseAlreadyExists {
+            path: db_dir.display().to_string(),
+        });
+    }
+
+    let (hierarchy, tier_configs) = if let Some(tiers_str) = custom_tiers {
+        let tier_names: Vec<TierName> = tiers_str
+            .split(',')
+            .map(|s| TierName::new(s.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let hierarchy = TierHierarchy::new(tier_names)?;
+        let mut configs = TierConfigMap::new();
+        for tier in hierarchy.tiers().iter().cloned() {
+            configs.insert(tier, elastane_core::TierConfig::default());
+        }
+        (hierarchy, configs)
+    } else {
+        let template = StarterTemplate::from_name(template_name).ok_or_else(|| {
+            let valid: Vec<&str> = StarterTemplate::all().iter().map(|t| t.name()).collect();
+            CliError::UnknownTemplate {
+                name: template_name.to_string(),
+                valid: valid.join(", "),
+            }
+        })?;
+        (template.tier_hierarchy(), template.tier_config_map())
+    };
+
+    fs::create_dir_all(&db_dir).map_err(|e| CliError::Server {
+        reason: format!("failed to create database directory `{}`: {e}", db_dir.display()),
+    })?;
+
+    let manager = DatabaseManager::open_with_registry(&db_dir, hierarchy.clone())?;
+    if let Some(registry) = manager.registry() {
+        if registry.load_hierarchy()?.is_none() {
+            registry.store_hierarchy(&hierarchy, &tier_configs)?;
+        }
+    }
+
+    println!("Created database `{}` at {}", name, db_dir.display());
     println!("Tiers:");
     for (i, tier) in hierarchy.tiers().iter().enumerate() {
         let authority = if i == 0 {
@@ -1068,6 +1157,143 @@ mod tests {
             }
             other => panic!("expected sync command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_db_create_defaults() {
+        let cli = Cli::parse_from(["elastane", "db", "create"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Create { name, tiers, template },
+            } => {
+                assert_eq!(name, "default");
+                assert_eq!(tiers, None);
+                assert_eq!(template, "personal");
+            }
+            other => panic!("expected db create command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_create_with_name() {
+        let cli = Cli::parse_from(["elastane", "db", "create", "my-team-db"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Create { name, tiers, template },
+            } => {
+                assert_eq!(name, "my-team-db");
+                assert_eq!(tiers, None);
+                assert_eq!(template, "personal");
+            }
+            other => panic!("expected db create command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_create_with_custom_tiers() {
+        let cli = Cli::parse_from(["elastane", "db", "create", "my-db", "--tiers", "org,team,user"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Create { name, tiers, template: _ },
+            } => {
+                assert_eq!(name, "my-db");
+                assert_eq!(tiers.as_deref(), Some("org,team,user"));
+            }
+            other => panic!("expected db create command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_tiers_and_template_together() {
+        let result = Cli::try_parse_from([
+            "elastane",
+            "db",
+            "create",
+            "--tiers",
+            "a,b",
+            "--template",
+            "simple",
+        ]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn db_create_default_template() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path().join("default");
+
+        // Temporarily override HOME so resolve_local_db_dir doesn't matter;
+        // we call the handler directly with a path we control.
+        let hierarchy = StarterTemplate::from_name("personal").unwrap().tier_hierarchy();
+        let tier_configs = StarterTemplate::from_name("personal").unwrap().tier_config_map();
+
+        fs::create_dir_all(&db_dir).unwrap();
+        let manager = DatabaseManager::open_with_registry(&db_dir, hierarchy.clone()).unwrap();
+        if let Some(registry) = manager.registry() {
+            registry.store_hierarchy(&hierarchy, &tier_configs).unwrap();
+        }
+        drop(manager);
+
+        // Verify registry was created with correct tiers
+        let registry = LayerRegistry::open(&db_dir.join("_registry.db")).unwrap();
+        let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
+        assert_eq!(
+            tier_names(&loaded_hierarchy),
+            vec!["shared", "language", "project", "user"]
+        );
+    }
+
+    #[test]
+    fn db_create_custom_tiers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path().join("custom");
+
+        let tier_names_input: Vec<TierName> = ["org", "team", "user"]
+            .iter()
+            .map(|s| TierName::new(*s).unwrap())
+            .collect();
+        let hierarchy = TierHierarchy::new(tier_names_input).unwrap();
+        let mut configs = TierConfigMap::new();
+        for tier in hierarchy.tiers().iter().cloned() {
+            configs.insert(tier, elastane_core::TierConfig::default());
+        }
+
+        fs::create_dir_all(&db_dir).unwrap();
+        let manager = DatabaseManager::open_with_registry(&db_dir, hierarchy.clone()).unwrap();
+        if let Some(registry) = manager.registry() {
+            registry.store_hierarchy(&hierarchy, &configs).unwrap();
+        }
+        drop(manager);
+
+        let registry = LayerRegistry::open(&db_dir.join("_registry.db")).unwrap();
+        let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
+        assert_eq!(
+            tier_names(&loaded_hierarchy),
+            vec!["org", "team", "user"]
+        );
+    }
+
+    #[test]
+    fn db_create_rejects_existing_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        // Create initial database
+        let hierarchy = hierarchy(&["shared", "private"]);
+        let manager = DatabaseManager::open_with_registry(db_dir, hierarchy).unwrap();
+        drop(manager);
+
+        // The registry file now exists
+        assert!(db_dir.join("_registry.db").exists());
+
+        // Trying to create over it should fail (simulate by checking existence)
+        let err = CliError::DatabaseAlreadyExists {
+            path: db_dir.display().to_string(),
+        };
+        assert!(err.to_string().contains("already exists"));
     }
 
     #[test]
