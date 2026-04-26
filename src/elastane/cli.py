@@ -11,8 +11,20 @@ from elastane.exceptions import ElastaneError, IngestionError
 from elastane.init import run_init, write_init_result
 
 
+def _deprecation_warning(command: str, rust_equivalent: str) -> None:
+    """Emit a legacy-CLI warning to stderr per ADR-0006."""
+    print(
+        f"Warning: 'elastane {command}' is legacy. "
+        f"Use the Rust CLI: elastane {rust_equivalent}",
+        file=sys.stderr,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="elastane", description="Elastane setup tool")
+    parser = argparse.ArgumentParser(
+        prog="elastane",
+        description="Elastane setup tool (legacy — use the Rust CLI instead)",
+    )
     sub = parser.add_subparsers(dest="command")
 
     init_parser = sub.add_parser("init", help="Initialize elastane for this project")
@@ -148,6 +160,7 @@ def _build_memory_manager(config: object) -> object:
 
 
 def cmd_init(args: argparse.Namespace) -> None:
+    _deprecation_warning("init", "init")
     result = run_init(
         agent_override=args.agent,
         non_interactive=args.non_interactive,
@@ -167,6 +180,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
 
 def cmd_ingest_docs(args: argparse.Namespace) -> None:
+    _deprecation_warning("ingest-docs", "ingest-docs")
     from elastane.config import load_config
     from elastane.ingest import IngestResult, ingest_documents
 
@@ -201,6 +215,7 @@ def cmd_ingest_docs(args: argparse.Namespace) -> None:
 
 
 def cmd_ingest_commits(args: argparse.Namespace) -> None:
+    _deprecation_warning("ingest-commits", "ingest-commits")
     from elastane.commit_ingest import (
         CommitIngestResult,
         ingest_commits,
@@ -246,6 +261,7 @@ def cmd_ingest_commits(args: argparse.Namespace) -> None:
 
 
 def cmd_install_hook(args: argparse.Namespace) -> None:
+    _deprecation_warning("install-hook", "install-hook")
     from elastane.hooks import install_hook
 
     repo_path = Path(args.repo).resolve()
@@ -254,6 +270,7 @@ def cmd_install_hook(args: argparse.Namespace) -> None:
 
 
 def cmd_uninstall_hook(args: argparse.Namespace) -> None:
+    _deprecation_warning("uninstall-hook", "uninstall-hook")
     from elastane.hooks import uninstall_hook
 
     repo_path = Path(args.repo).resolve()
@@ -265,6 +282,7 @@ def cmd_uninstall_hook(args: argparse.Namespace) -> None:
 
 
 def cmd_install_cron(args: argparse.Namespace) -> None:
+    _deprecation_warning("install-cron", "install-cron")
     from elastane.hooks import install_cron
 
     repo_path = Path(args.repo).resolve()
@@ -273,6 +291,7 @@ def cmd_install_cron(args: argparse.Namespace) -> None:
 
 
 def cmd_uninstall_cron(args: argparse.Namespace) -> None:
+    _deprecation_warning("uninstall-cron", "uninstall-cron")
     from elastane.hooks import uninstall_cron
 
     repo_path = Path(args.repo).resolve()

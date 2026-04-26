@@ -10,6 +10,111 @@ import pytest
 from elastane.cli import build_parser, main
 
 
+class TestDeprecationWarnings:
+    """Every Python CLI command must emit a legacy warning to stderr (ADR-0006)."""
+
+    def test_init_emits_deprecation_warning(self, capsys: object) -> None:
+        mock_result = MagicMock()
+        mock_result.project_toml_path = "/tmp/test/.elastane.toml"
+        mock_result.user_toml_path = None
+        mock_result.agent.value = "claude-code"
+        mock_result.mcp_json = "{}"
+        mock_result.warnings = []
+
+        with (
+            patch("sys.argv", ["elastane", "init"]),
+            patch("elastane.cli.run_init", return_value=mock_result),
+            patch("elastane.cli.write_init_result"),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "legacy" in captured.err
+        assert "elastane init" in captured.err
+
+    def test_ingest_docs_emits_deprecation_warning(self, tmp_path: Path, capsys: object) -> None:
+        from elastane.ingest import IngestResult
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        mock_result = IngestResult(files_processed=0, chunks_ingested=0, files_skipped=0)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-docs", str(docs)]),
+            patch("elastane.config.load_config", return_value=MagicMock()),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+            patch("elastane.ingest.ingest_documents", return_value=mock_result),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "legacy" in captured.err
+        assert "elastane ingest-docs" in captured.err
+
+    def test_ingest_commits_emits_deprecation_warning(self, tmp_path: Path, capsys: object) -> None:
+        from elastane.commit_ingest import CommitIngestResult
+
+        mock_result = CommitIngestResult(commits_processed=0, commits_skipped=0)
+
+        with (
+            patch("sys.argv", ["elastane", "ingest-commits", "--bulk", "--repo", str(tmp_path)]),
+            patch("elastane.config.load_config", return_value=MagicMock()),
+            patch("elastane.cli._build_memory_manager", return_value=MagicMock()),
+            patch("elastane.commit_ingest.ingest_commits", return_value=mock_result),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "legacy" in captured.err
+        assert "elastane ingest-commits" in captured.err
+
+    def test_install_hook_emits_deprecation_warning(self, tmp_path: Path, capsys: object) -> None:
+        hook_path = tmp_path / ".git" / "hooks" / "post-commit"
+
+        with (
+            patch("sys.argv", ["elastane", "install-hook", "--repo", str(tmp_path)]),
+            patch("elastane.hooks.install_hook", return_value=hook_path),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "legacy" in captured.err
+        assert "elastane install-hook" in captured.err
+
+    def test_uninstall_hook_emits_deprecation_warning(self, tmp_path: Path, capsys: object) -> None:
+        with (
+            patch("sys.argv", ["elastane", "uninstall-hook", "--repo", str(tmp_path)]),
+            patch("elastane.hooks.uninstall_hook", return_value=True),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "legacy" in captured.err
+        assert "elastane uninstall-hook" in captured.err
+
+    def test_install_cron_emits_deprecation_warning(self, tmp_path: Path, capsys: object) -> None:
+        with (
+            patch("sys.argv", ["elastane", "install-cron", "--repo", str(tmp_path)]),
+            patch("elastane.hooks.install_cron", return_value="*/15 * * * * ..."),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "legacy" in captured.err
+        assert "elastane install-cron" in captured.err
+
+    def test_uninstall_cron_emits_deprecation_warning(self, tmp_path: Path, capsys: object) -> None:
+        with (
+            patch("sys.argv", ["elastane", "uninstall-cron", "--repo", str(tmp_path)]),
+            patch("elastane.hooks.uninstall_cron", return_value=True),
+        ):
+            main()
+
+        captured = capsys.readouterr()  # type: ignore[union-attr]
+        assert "legacy" in captured.err
+        assert "elastane uninstall-cron" in captured.err
+
+
 class TestBuildParser:
     def test_no_command_exits(self) -> None:
         parser = build_parser()
