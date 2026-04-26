@@ -1,4 +1,5 @@
 mod connect;
+mod init;
 mod instance;
 mod project_config;
 mod serve;
@@ -32,15 +33,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Initialize a new database with a starter template.
+    /// Initialize elastane for a project (creates .elastane.toml and prints MCP config).
     Init {
-        /// Starter template name (personal, organizational, simple).
-        #[arg(long, default_value = "personal")]
-        template: String,
-
-        /// Database directory path.
+        /// Override the coding agent (claude-code, cursor).
         #[arg(long)]
-        db_dir: PathBuf,
+        agent: Option<String>,
+
+        /// Project directory (defaults to current directory).
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
     },
 
     /// Preview or apply a destructive tier-hierarchy migration.
@@ -194,6 +195,12 @@ enum CliError {
     #[error("database already exists at `{path}`")]
     DatabaseAlreadyExists { path: String },
 
+    #[error("init failed: {reason}")]
+    Init { reason: String },
+
+    #[error("init aborted by user")]
+    InitAborted,
+
     #[error("failed to run server: {reason}")]
     Server { reason: String },
 
@@ -292,7 +299,7 @@ fn main() {
 
 fn run(cli: Cli) -> CliResult<()> {
     match cli.command {
-        Command::Init { template, db_dir } => cmd_init(&template, &db_dir),
+        Command::Init { agent, project_dir } => cmd_init(agent.as_deref(), project_dir.as_deref()),
         Command::MigrateTier { db_dir, plan, apply } => cmd_migrate_tier(&db_dir, &plan, apply),
         Command::Sync {
             run_config,
@@ -340,39 +347,33 @@ fn require_sync_arg<T>(value: Option<T>, flag: &str) -> CliResult<T> {
     })
 }
 
-fn cmd_init(template_name: &str, db_dir: &Path) -> CliResult<()> {
-    let template = StarterTemplate::from_name(template_name).ok_or_else(|| {
-        let valid: Vec<&str> = StarterTemplate::all().iter().map(|t| t.name()).collect();
-        CliError::UnknownTemplate {
-            name: template_name.to_string(),
-            valid: valid.join(", "),
-        }
-    })?;
+fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>) -> CliResult<()> {
+    let project_dir = match project_dir {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| CliError::Init {
+            reason: format!("failed to determine current directory: {e}"),
+        })?,
+    };
 
-    let hierarchy = template.tier_hierarchy();
-    let tier_configs = template.tier_config_map();
+    let stdin = std::io::stdin();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut writer = std::io::stderr();
 
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
+    let result = init::run_init(&project_dir, agent_override, &mut reader, &mut writer)?;
 
-    if let Some(registry) = manager.registry() {
-        if registry.load_hierarchy()?.is_none() {
-            registry.store_hierarchy(&hierarchy, &tier_configs)?;
+    if let Some(ref slug) = result.db_slug {
+        let created = init::ensure_local_database(slug)?;
+        if created {
+            let db_dir = instance::resolve_local_db_dir(slug);
+            eprintln!("Created database `{}` at {}", slug, db_dir.display());
         }
     }
 
-    println!("Initialized database at {}", db_dir.display());
-    println!("Template: {} — {}", template.name(), template.description());
-    println!("Tiers:");
-    for (i, tier) in hierarchy.tiers().iter().enumerate() {
-        let authority = if i == 0 {
-            " (most authoritative)"
-        } else if i == hierarchy.len() - 1 {
-            " (least authoritative)"
-        } else {
-            ""
-        };
-        println!("  {}. {}{}", i + 1, tier, authority);
-    }
+    init::write_init_result(&result)?;
+    eprintln!("Wrote {}", result.project_toml_path.display());
+
+    eprintln!("\nAdd this to your {} MCP config:\n", result.agent);
+    println!("{}", result.mcp_json);
 
     Ok(())
 }
