@@ -46,6 +46,25 @@ enum Command {
         project_dir: Option<PathBuf>,
     },
 
+    /// Reclassify legacy layers into proper tiers.
+    Migrate {
+        /// Database directory path.
+        #[arg(long)]
+        db_dir: PathBuf,
+
+        /// Migration plan TOML file.
+        #[arg(long, conflicts_with = "list")]
+        plan: Option<PathBuf>,
+
+        /// Apply the migration after validation.
+        #[arg(long, requires = "plan")]
+        apply: bool,
+
+        /// List layers currently in the legacy tier.
+        #[arg(long, conflicts_with = "plan")]
+        list: bool,
+    },
+
     /// Preview or apply a destructive tier-hierarchy migration.
     MigrateTier {
         /// Database directory path.
@@ -308,6 +327,40 @@ struct MigrateTierAction {
     reason: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct MigratePlanFile {
+    #[serde(default)]
+    actions: Vec<MigrateActionFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrateActionFile {
+    layer_id: String,
+    new_tier: String,
+    new_parent_layer_id: Option<String>,
+}
+
+#[derive(Debug)]
+struct MigratePlan {
+    actions: Vec<MigrateAction>,
+}
+
+#[derive(Debug)]
+struct MigrateAction {
+    layer_id: LayerId,
+    new_tier: TierName,
+    new_parent_layer_id: Option<LayerId>,
+}
+
+#[derive(Debug)]
+struct ValidatedMigrateAction {
+    layer_id: LayerId,
+    layer_name: String,
+    current_tier: TierName,
+    new_tier: TierName,
+    new_parent_layer_id: Option<LayerId>,
+}
+
 #[derive(Debug)]
 pub(crate) struct RegistryState {
     pub(crate) hierarchy: TierHierarchy,
@@ -353,6 +406,7 @@ fn main() {
 fn run(cli: Cli) -> CliResult<()> {
     match cli.command {
         Command::Init { agent, project_dir } => cmd_init(agent.as_deref(), project_dir.as_deref()),
+        Command::Migrate { db_dir, plan, apply, list } => cmd_migrate(&db_dir, plan.as_deref(), apply, list),
         Command::MigrateTier { db_dir, plan, apply } => cmd_migrate_tier(&db_dir, &plan, apply),
         Command::Sync {
             run_config,
@@ -514,6 +568,248 @@ fn cmd_db_create(name: &str, custom_tiers: Option<&str>, template_name: &str) ->
     }
 
     Ok(())
+}
+
+fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool) -> CliResult<()> {
+    let state = load_registry_state(db_dir)?;
+
+    let legacy_tier = TierName::new("legacy").map_err(|e| CliError::Validation {
+        reason: e.to_string(),
+    })?;
+
+    let legacy_layers: Vec<&LayerRegistration> = state
+        .layers
+        .iter()
+        .filter(|layer| layer.tier == legacy_tier)
+        .collect();
+
+    if list {
+        if legacy_layers.is_empty() {
+            println!("No layers in the legacy tier.");
+        } else {
+            println!("Legacy layers ({}):", legacy_layers.len());
+            for layer in &legacy_layers {
+                println!("  {} (layer_id: {}, created: {})", layer.name, layer.layer_id, layer.created_at);
+            }
+        }
+        println!(
+            "\nCurrent hierarchy: {}",
+            tier_names(&state.hierarchy).join(" > ")
+        );
+        return Ok(());
+    }
+
+    let plan_path = plan_path.expect("plan is required when not using --list");
+    let plan = load_migrate_plan(plan_path)?;
+    let validated = validate_migrate_plan(&plan, &state, &legacy_tier)?;
+
+    print_migrate_report(&validated, &state.hierarchy, apply);
+    if !apply {
+        println!("Dry run only. Re-run with --apply to execute this migration.");
+        return Ok(());
+    }
+
+    let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
+    let registry = manager.registry().expect("manager opened with registry");
+
+    for action in &validated {
+        registry.update_layer_registration(&action.layer_id, &action.new_tier, action.new_parent_layer_id.as_ref())?;
+    }
+
+    // If no legacy layers remain, remove the legacy tier from the hierarchy.
+    let remaining_legacy: Vec<_> = state
+        .layers
+        .iter()
+        .filter(|layer| layer.tier == legacy_tier)
+        .filter(|layer| !validated.iter().any(|a| a.layer_id == layer.layer_id))
+        .collect();
+
+    if remaining_legacy.is_empty() && state.hierarchy.contains(&legacy_tier) {
+        let new_tiers: Vec<TierName> = state
+            .hierarchy
+            .iter()
+            .filter(|t| **t != legacy_tier)
+            .cloned()
+            .collect();
+        if !new_tiers.is_empty() {
+            let new_hierarchy = TierHierarchy::new(new_tiers)?;
+            let mut new_configs = TierConfigMap::new();
+            for tier in new_hierarchy.iter() {
+                new_configs.insert(tier.clone(), state.tier_configs.get(tier));
+            }
+            registry.replace_hierarchy(&new_hierarchy, &new_configs)?;
+            println!("Removed empty legacy tier from hierarchy.");
+        }
+    }
+
+    println!("Migration applied successfully. {} layer(s) reclassified.", validated.len());
+    Ok(())
+}
+
+fn load_migrate_plan(plan_path: &Path) -> CliResult<MigratePlan> {
+    let content = fs::read_to_string(plan_path).map_err(|e| CliError::PlanRead {
+        path: plan_path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: MigratePlanFile = toml::from_str(&content).map_err(|e| CliError::PlanParse {
+        path: plan_path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let mut actions = Vec::with_capacity(raw.actions.len());
+    for action in raw.actions {
+        let layer_id = LayerId::new(action.layer_id)?;
+        let new_tier = TierName::new(action.new_tier)?;
+        let new_parent_layer_id = action.new_parent_layer_id.map(LayerId::new).transpose()?;
+
+        actions.push(MigrateAction {
+            layer_id,
+            new_tier,
+            new_parent_layer_id,
+        });
+    }
+
+    Ok(MigratePlan { actions })
+}
+
+fn validate_migrate_plan(
+    plan: &MigratePlan,
+    state: &RegistryState,
+    legacy_tier: &TierName,
+) -> CliResult<Vec<ValidatedMigrateAction>> {
+    if !state.hierarchy.contains(legacy_tier) {
+        return Err(CliError::Validation {
+            reason: "database hierarchy does not contain a `legacy` tier".to_string(),
+        });
+    }
+
+    let layers_by_id: HashMap<&str, &LayerRegistration> = state
+        .layers
+        .iter()
+        .map(|layer| (layer.layer_id.as_str(), layer))
+        .collect();
+
+    let mut seen_ids = HashSet::new();
+    let mut validated = Vec::with_capacity(plan.actions.len());
+
+    for action in &plan.actions {
+        if !seen_ids.insert(action.layer_id.as_str().to_string()) {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "layer `{}` appears more than once in the migration plan",
+                    action.layer_id
+                ),
+            });
+        }
+
+        let layer = layers_by_id
+            .get(action.layer_id.as_str())
+            .ok_or_else(|| CliError::Validation {
+                reason: format!("layer `{}` is not registered in the registry", action.layer_id),
+            })?;
+
+        if layer.tier != *legacy_tier {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "layer `{}` is in tier `{}`, not `legacy` — use `migrate-tier` for non-legacy layers",
+                    action.layer_id, layer.tier
+                ),
+            });
+        }
+
+        if !state.hierarchy.contains(&action.new_tier) {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "target tier `{}` for layer `{}` is not in the hierarchy",
+                    action.new_tier, action.layer_id
+                ),
+            });
+        }
+
+        let target_priority = state.hierarchy.priority_of(&action.new_tier).unwrap();
+        if target_priority.value() == 0 {
+            if action.new_parent_layer_id.is_some() {
+                return Err(CliError::Validation {
+                    reason: format!(
+                        "layer `{}` targets root tier `{}` and must not specify a parent",
+                        action.layer_id, action.new_tier
+                    ),
+                });
+            }
+        } else {
+            let parent_id = action.new_parent_layer_id.as_ref().ok_or_else(|| CliError::Validation {
+                reason: format!(
+                    "layer `{}` targets non-root tier `{}` and must specify `new_parent_layer_id`",
+                    action.layer_id, action.new_tier
+                ),
+            })?;
+
+            let parent = layers_by_id
+                .get(parent_id.as_str())
+                .ok_or_else(|| CliError::Validation {
+                    reason: format!(
+                        "layer `{}` references parent `{}` which does not exist",
+                        action.layer_id, parent_id
+                    ),
+                })?;
+
+            let parent_priority = state.hierarchy.priority_of(&parent.tier).ok_or_else(|| {
+                CliError::Validation {
+                    reason: format!(
+                        "parent layer `{}` is in tier `{}` which is not in the hierarchy",
+                        parent_id, parent.tier
+                    ),
+                }
+            })?;
+
+            if parent_priority.value() != target_priority.value() - 1 {
+                return Err(CliError::Validation {
+                    reason: format!(
+                        "layer `{}` targets tier `{}` (priority {}) but parent `{}` is in tier `{}` (priority {}) — parent must be in the adjacent more-authoritative tier",
+                        action.layer_id, action.new_tier, target_priority.value(),
+                        parent_id, parent.tier, parent_priority.value()
+                    ),
+                });
+            }
+        }
+
+        validated.push(ValidatedMigrateAction {
+            layer_id: action.layer_id.clone(),
+            layer_name: layer.name.clone(),
+            current_tier: layer.tier.clone(),
+            new_tier: action.new_tier.clone(),
+            new_parent_layer_id: action.new_parent_layer_id.clone(),
+        });
+    }
+
+    Ok(validated)
+}
+
+fn print_migrate_report(actions: &[ValidatedMigrateAction], hierarchy: &TierHierarchy, apply: bool) {
+    println!(
+        "{} legacy migration plan:",
+        if apply { "Applying" } else { "Validated" }
+    );
+    println!("  Hierarchy: {}", tier_names(hierarchy).join(" > "));
+
+    if actions.is_empty() {
+        println!("  Actions: none");
+        return;
+    }
+
+    println!("  Actions:");
+    for action in actions {
+        let parent = action
+            .new_parent_layer_id
+            .as_ref()
+            .map(|id| id.as_str().to_string())
+            .unwrap_or_else(|| "<none>".to_string());
+        println!(
+            "    move {} ({}) from {} to {} with parent {}",
+            action.layer_name, action.layer_id, action.current_tier, action.new_tier, parent
+        );
+    }
 }
 
 fn cmd_migrate_tier(db_dir: &Path, plan_path: &Path, apply: bool) -> CliResult<()> {
@@ -1503,5 +1799,269 @@ new_parent_layer_id = "shared"
         let registry = LayerRegistry::open(&db_dir.join("_registry.db")).unwrap();
         assert!(registry.get_layer(&LayerId::new("rust").unwrap()).unwrap().is_none());
         assert!(!db_dir.join(rust_filename).exists());
+    }
+
+    #[test]
+    fn clap_parses_migrate_command_with_plan() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "migrate",
+            "--db-dir",
+            "/tmp/db",
+            "--plan",
+            "/tmp/plan.toml",
+            "--apply",
+        ]);
+
+        match cli.command {
+            Command::Migrate { db_dir, plan, apply, list } => {
+                assert_eq!(db_dir, PathBuf::from("/tmp/db"));
+                assert_eq!(plan, Some(PathBuf::from("/tmp/plan.toml")));
+                assert!(apply);
+                assert!(!list);
+            }
+            other => panic!("expected migrate command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_migrate_command_with_list() {
+        let cli = Cli::parse_from(["elastane", "migrate", "--db-dir", "/tmp/db", "--list"]);
+
+        match cli.command {
+            Command::Migrate { db_dir, plan, apply, list } => {
+                assert_eq!(db_dir, PathBuf::from("/tmp/db"));
+                assert_eq!(plan, None);
+                assert!(!apply);
+                assert!(list);
+            }
+            other => panic!("expected migrate command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn migrate_validates_layer_must_be_in_legacy_tier() {
+        let legacy_tier = TierName::new("legacy").unwrap();
+        let plan = MigratePlan {
+            actions: vec![MigrateAction {
+                layer_id: LayerId::new("shared").unwrap(),
+                new_tier: TierName::new("user").unwrap(),
+                new_parent_layer_id: None,
+            }],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "user", "legacy"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![
+                layer("shared", "Shared", "shared", None),
+            ],
+        };
+
+        let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
+        assert!(err.to_string().contains("not `legacy`"));
+    }
+
+    #[test]
+    fn migrate_validates_target_tier_exists() {
+        let legacy_tier = TierName::new("legacy").unwrap();
+        let plan = MigratePlan {
+            actions: vec![MigrateAction {
+                layer_id: LayerId::new("old-notes").unwrap(),
+                new_tier: TierName::new("nonexistent").unwrap(),
+                new_parent_layer_id: None,
+            }],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "user", "legacy"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![
+                layer("old-notes", "Old Notes", "legacy", None),
+            ],
+        };
+
+        let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
+        assert!(err.to_string().contains("not in the hierarchy"));
+    }
+
+    #[test]
+    fn migrate_validates_parent_required_for_non_root_tier() {
+        let legacy_tier = TierName::new("legacy").unwrap();
+        let plan = MigratePlan {
+            actions: vec![MigrateAction {
+                layer_id: LayerId::new("old-notes").unwrap(),
+                new_tier: TierName::new("user").unwrap(),
+                new_parent_layer_id: None,
+            }],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "user", "legacy"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![
+                layer("shared", "Shared", "shared", None),
+                layer("old-notes", "Old Notes", "legacy", None),
+            ],
+        };
+
+        let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
+        assert!(err.to_string().contains("must specify `new_parent_layer_id`"));
+    }
+
+    #[test]
+    fn migrate_validates_no_parent_for_root_tier() {
+        let legacy_tier = TierName::new("legacy").unwrap();
+        let plan = MigratePlan {
+            actions: vec![MigrateAction {
+                layer_id: LayerId::new("old-notes").unwrap(),
+                new_tier: TierName::new("shared").unwrap(),
+                new_parent_layer_id: Some(LayerId::new("shared").unwrap()),
+            }],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "user", "legacy"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![
+                layer("shared", "Shared", "shared", None),
+                layer("old-notes", "Old Notes", "legacy", None),
+            ],
+        };
+
+        let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
+        assert!(err.to_string().contains("must not specify a parent"));
+    }
+
+    #[test]
+    fn migrate_validates_duplicate_layer_ids() {
+        let legacy_tier = TierName::new("legacy").unwrap();
+        let plan = MigratePlan {
+            actions: vec![
+                MigrateAction {
+                    layer_id: LayerId::new("old-notes").unwrap(),
+                    new_tier: TierName::new("user").unwrap(),
+                    new_parent_layer_id: Some(LayerId::new("shared").unwrap()),
+                },
+                MigrateAction {
+                    layer_id: LayerId::new("old-notes").unwrap(),
+                    new_tier: TierName::new("user").unwrap(),
+                    new_parent_layer_id: Some(LayerId::new("shared").unwrap()),
+                },
+            ],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "user", "legacy"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![
+                layer("shared", "Shared", "shared", None),
+                layer("old-notes", "Old Notes", "legacy", None),
+            ],
+        };
+
+        let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
+        assert!(err.to_string().contains("appears more than once"));
+    }
+
+    #[test]
+    fn migrate_validates_happy_path() {
+        let legacy_tier = TierName::new("legacy").unwrap();
+        let plan = MigratePlan {
+            actions: vec![MigrateAction {
+                layer_id: LayerId::new("old-notes").unwrap(),
+                new_tier: TierName::new("user").unwrap(),
+                new_parent_layer_id: Some(LayerId::new("shared").unwrap()),
+            }],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "user", "legacy"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![
+                layer("shared", "Shared", "shared", None),
+                layer("old-notes", "Old Notes", "legacy", None),
+            ],
+        };
+
+        let validated = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap();
+        assert_eq!(validated.len(), 1);
+        assert_eq!(validated[0].layer_id.as_str(), "old-notes");
+        assert_eq!(validated[0].new_tier.as_str(), "user");
+        assert_eq!(
+            validated[0].new_parent_layer_id.as_ref().map(|id| id.as_str()),
+            Some("shared")
+        );
+    }
+
+    #[test]
+    fn migrate_apply_moves_layers_and_removes_empty_legacy_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let source = hierarchy(&["shared", "user", "legacy"]);
+        let mut manager = DatabaseManager::open_with_registry(db_dir, source.clone()).unwrap();
+
+        let shared = LayerId::new("shared").unwrap();
+        let old_notes = LayerId::new("old-notes").unwrap();
+
+        manager
+            .create_layer(
+                &shared,
+                "Shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .create_layer(
+                &old_notes,
+                "Old Notes",
+                &TierName::new("legacy").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        drop(manager);
+
+        let plan_path = db_dir.join("migrate.toml");
+        fs::write(
+            &plan_path,
+            r#"
+[[actions]]
+layer_id = "old-notes"
+new_tier = "user"
+new_parent_layer_id = "shared"
+"#,
+        )
+        .unwrap();
+
+        cmd_migrate(db_dir, Some(&plan_path), true, false).unwrap();
+
+        let state = load_registry_state(db_dir).unwrap();
+        // Legacy tier should be removed
+        assert_eq!(
+            tier_names(&state.hierarchy),
+            vec!["shared".to_string(), "user".to_string()]
+        );
+        // Layer moved to user tier
+        let notes = state
+            .layers
+            .iter()
+            .find(|layer| layer.layer_id.as_str() == "old-notes")
+            .unwrap();
+        assert_eq!(notes.tier.as_str(), "user");
+        assert_eq!(notes.parent_layer_id.as_ref().map(|id| id.as_str()), Some("shared"));
+    }
+
+    #[test]
+    fn migrate_rejects_database_without_legacy_tier() {
+        let legacy_tier = TierName::new("legacy").unwrap();
+        let plan = MigratePlan {
+            actions: vec![],
+        };
+        let state = RegistryState {
+            hierarchy: hierarchy(&["shared", "user"]),
+            tier_configs: TierConfigMap::new(),
+            layers: vec![],
+        };
+
+        let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
+        assert!(err.to_string().contains("does not contain a `legacy` tier"));
     }
 }
