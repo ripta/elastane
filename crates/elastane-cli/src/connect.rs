@@ -105,12 +105,17 @@ impl Service<Uri> for UnixConnector {
     }
 }
 
-type HttpClient = Client<UnixConnector, Full<Bytes>>;
+type UnixClient = Client<UnixConnector, Full<Bytes>>;
 
-fn build_http_client(sock_path: &Path) -> HttpClient {
+fn build_unix_client(sock_path: &Path) -> UnixClient {
     Client::builder(TokioExecutor::new()).build(UnixConnector {
         sock_path: sock_path.to_path_buf(),
     })
+}
+
+enum Transport {
+    Unix { client: UnixClient },
+    Remote { client: reqwest::Client, base_url: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -133,18 +138,35 @@ fn resolve_instance(project_config_path: Option<&Path>) -> CliResult<String> {
     Ok(DEFAULT_INSTANCE.to_string())
 }
 
-fn resolve_local_db_dir_from_instance(instance_str: &str) -> CliResult<PathBuf> {
-    let slug = instance_str.strip_prefix("local://").ok_or_else(|| CliError::Validation {
-        reason: format!("remote instances are not yet supported: `{instance_str}`"),
-    })?;
+#[derive(Debug)]
+enum ResolvedInstance {
+    Local { db_dir: PathBuf },
+    Remote { base_url: String },
+}
 
-    if slug.is_empty() {
-        return Err(CliError::Validation {
-            reason: format!("empty database slug in instance URI `{instance_str}`"),
+fn resolve_instance_target(instance_str: &str) -> CliResult<ResolvedInstance> {
+    if let Some(slug) = instance_str.strip_prefix("local://") {
+        if slug.is_empty() {
+            return Err(CliError::Validation {
+                reason: format!("empty database slug in instance URI `{instance_str}`"),
+            });
+        }
+        return Ok(ResolvedInstance::Local {
+            db_dir: instance::resolve_local_db_dir(slug),
         });
     }
 
-    Ok(instance::resolve_local_db_dir(slug))
+    if instance_str.starts_with("http://") || instance_str.starts_with("https://") {
+        let base_url = instance_str.trim_end_matches('/').to_string();
+        return Ok(ResolvedInstance::Remote { base_url });
+    }
+
+    Err(CliError::Validation {
+        reason: format!(
+            "unsupported instance URI scheme: `{instance_str}` \
+             (expected local://slug, http://host, or https://host)"
+        ),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -296,42 +318,73 @@ fn memory_extract_tool_definition() -> serde_json::Value {
 // ---------------------------------------------------------------------------
 
 async fn post_json(
-    client: &HttpClient,
+    transport: &Transport,
     path: &str,
     body: &impl Serialize,
     session_id: Option<&str>,
 ) -> Result<Bytes, String> {
-    let body_bytes = serde_json::to_vec(body).map_err(|e| format!("serialize request: {e}"))?;
+    match transport {
+        Transport::Unix { client } => {
+            let body_bytes = serde_json::to_vec(body).map_err(|e| format!("serialize request: {e}"))?;
 
-    let mut builder = http::Request::builder()
-        .method(http::Method::POST)
-        .uri(format!("http://localhost{path}"))
-        .header(http::header::CONTENT_TYPE, "application/json");
+            let mut builder = http::Request::builder()
+                .method(http::Method::POST)
+                .uri(format!("http://localhost{path}"))
+                .header(http::header::CONTENT_TYPE, "application/json");
 
-    if let Some(sid) = session_id {
-        builder = builder.header("x-elastane-session", sid);
+            if let Some(sid) = session_id {
+                builder = builder.header("x-elastane-session", sid);
+            }
+
+            let request = builder
+                .body(Full::new(Bytes::from(body_bytes)))
+                .map_err(|e| format!("build request: {e}"))?;
+
+            let response = client.request(request).await.map_err(|e| format!("request failed: {e}"))?;
+
+            let status = response.status();
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| format!("read response body: {e}"))?
+                .to_bytes();
+
+            if !status.is_success() {
+                let text = String::from_utf8_lossy(&body);
+                return Err(format!("server returned {status}: {text}"));
+            }
+
+            Ok(body)
+        }
+        Transport::Remote { client, base_url } => {
+            let url = format!("{base_url}{path}");
+
+            let mut request = client
+                .post(&url)
+                .header(http::header::CONTENT_TYPE, "application/json");
+
+            if let Some(sid) = session_id {
+                request = request.header("x-elastane-session", sid);
+            }
+
+            let response = request
+                .json(body)
+                .send()
+                .await
+                .map_err(|e| format!("request failed: {e}"))?;
+
+            let status = response.status();
+            let body = response.bytes().await.map_err(|e| format!("read response body: {e}"))?;
+
+            if !status.is_success() {
+                let text = String::from_utf8_lossy(&body);
+                return Err(format!("server returned {status}: {text}"));
+            }
+
+            Ok(body)
+        }
     }
-
-    let request = builder
-        .body(Full::new(Bytes::from(body_bytes)))
-        .map_err(|e| format!("build request: {e}"))?;
-
-    let response = client.request(request).await.map_err(|e| format!("request failed: {e}"))?;
-
-    let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| format!("read response body: {e}"))?
-        .to_bytes();
-
-    if !status.is_success() {
-        let text = String::from_utf8_lossy(&body);
-        return Err(format!("server returned {status}: {text}"));
-    }
-
-    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +409,7 @@ fn format_hit(hit: &RankedHitDto) -> String {
 }
 
 async fn handle_memory_search(
-    client: &HttpClient,
+    transport: &Transport,
     session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
@@ -387,7 +440,7 @@ async fn handle_memory_search(
         diversity: None,
     };
 
-    let response_bytes = post_json(client, "/search", &search_request, session_id)
+    let response_bytes = post_json(transport, "/search", &search_request, session_id)
         .await
         .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
 
@@ -412,7 +465,7 @@ async fn handle_memory_search(
 }
 
 async fn handle_memory_add(
-    client: &HttpClient,
+    transport: &Transport,
     session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
@@ -434,7 +487,7 @@ async fn handle_memory_add(
         metadata: None,
     };
 
-    let response_bytes = post_json(client, "/memory/add", &add_request, session_id)
+    let response_bytes = post_json(transport, "/memory/add", &add_request, session_id)
         .await
         .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
 
@@ -453,7 +506,7 @@ async fn handle_memory_add(
 }
 
 async fn handle_memory_extract(
-    client: &HttpClient,
+    transport: &Transport,
     session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
@@ -469,7 +522,7 @@ async fn handle_memory_extract(
         canonical_id: memory_id.to_string(),
     };
 
-    let response_bytes = post_json(client, "/memory/extract", &extract_request, session_id)
+    let response_bytes = post_json(transport, "/memory/extract", &extract_request, session_id)
         .await
         .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
 
@@ -493,7 +546,7 @@ async fn handle_memory_extract(
 }
 
 async fn handle_tools_call(
-    client: &HttpClient,
+    transport: &Transport,
     session_id: Option<&str>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
@@ -506,9 +559,9 @@ async fn handle_tools_call(
     let arguments = params.get("arguments").unwrap_or(&empty);
 
     match tool_name {
-        "memory_search" => handle_memory_search(client, session_id, arguments).await,
-        "memory_add" => handle_memory_add(client, session_id, arguments).await,
-        "memory_extract" => handle_memory_extract(client, session_id, arguments).await,
+        "memory_search" => handle_memory_search(transport, session_id, arguments).await,
+        "memory_add" => handle_memory_add(transport, session_id, arguments).await,
+        "memory_extract" => handle_memory_extract(transport, session_id, arguments).await,
         _ => Err(JsonRpcError {
             code: -32602,
             message: format!("unknown tool: `{tool_name}`"),
@@ -520,7 +573,7 @@ async fn handle_tools_call(
 // MCP method dispatch
 // ---------------------------------------------------------------------------
 
-async fn dispatch(client: &HttpClient, session_id: Option<&str>, request: &JsonRpcRequest) -> JsonRpcResponse {
+async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &JsonRpcRequest) -> JsonRpcResponse {
     let id = request.id.clone().unwrap_or(serde_json::Value::Null);
 
     match request.method.as_str() {
@@ -551,7 +604,7 @@ async fn dispatch(client: &HttpClient, session_id: Option<&str>, request: &JsonR
             }),
         ),
 
-        "tools/call" => match handle_tools_call(client, session_id, &request.params).await {
+        "tools/call" => match handle_tools_call(transport, session_id, &request.params).await {
             Ok(result) => JsonRpcResponse::success(id, result),
             Err(err) => JsonRpcResponse::error(id, err.code, err.message),
         },
@@ -581,7 +634,7 @@ fn resolve_user_identity() -> Option<String> {
     }
 }
 
-async fn create_session(client: &HttpClient, project_config_path: Option<&Path>) -> CliResult<Option<String>> {
+async fn create_session(transport: &Transport, project_config_path: Option<&Path>) -> CliResult<Option<String>> {
     let (selectors, project_config, identity) = match project_config_path {
         Some(path) if path.exists() => {
             let (sel, cfg) = project_config::load_full_project_config(path)?;
@@ -607,7 +660,7 @@ async fn create_session(client: &HttpClient, project_config_path: Option<&Path>)
         identity: identity.clone(),
     };
 
-    let response_bytes = post_json(client, "/session/create", &request, None)
+    let response_bytes = post_json(transport, "/session/create", &request, None)
         .await
         .map_err(|msg| CliError::Server {
             reason: format!("failed to create session: {msg}"),
@@ -634,20 +687,31 @@ async fn create_session(client: &HttpClient, project_config_path: Option<&Path>)
 
 pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult<()> {
     let instance_str = resolve_instance(project_config_path)?;
-    let db_dir = resolve_local_db_dir_from_instance(&instance_str)?;
+    let target = resolve_instance_target(&instance_str)?;
 
-    ensure_database_exists(&db_dir)?;
-
-    let sock_path = db_dir.join(".elastane.sock");
-    if !is_server_running(&sock_path).await {
-        launch_server(&db_dir)?;
-        wait_for_server(&sock_path).await?;
-    }
-
-    let client = build_http_client(&sock_path);
+    let transport = match target {
+        ResolvedInstance::Local { db_dir } => {
+            ensure_database_exists(&db_dir)?;
+            let sock_path = db_dir.join(".elastane.sock");
+            if !is_server_running(&sock_path).await {
+                launch_server(&db_dir)?;
+                wait_for_server(&sock_path).await?;
+            }
+            Transport::Unix {
+                client: build_unix_client(&sock_path),
+            }
+        }
+        ResolvedInstance::Remote { base_url } => {
+            eprintln!("elastane: connecting to remote instance {base_url}");
+            Transport::Remote {
+                client: reqwest::Client::new(),
+                base_url,
+            }
+        }
+    };
 
     // Create a session with the project's activation context.
-    let session_id = create_session(&client, project_config_path).await?;
+    let session_id = create_session(&transport, project_config_path).await?;
 
     let stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
@@ -679,7 +743,7 @@ pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult
             continue;
         }
 
-        let response = dispatch(&client, session_id.as_deref(), &request).await;
+        let response = dispatch(&transport, session_id.as_deref(), &request).await;
         let out = serde_json::to_string(&response).expect("serialize response");
         stdout.write_all(out.as_bytes()).await.map_err(|e| CliError::Server {
             reason: format!("write to stdout: {e}"),
@@ -697,7 +761,7 @@ pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult
         let destroy_request = SessionDestroyRequest {
             session_id: sid.clone(),
         };
-        let _ = post_json(&client, "/session/destroy", &destroy_request, None).await;
+        let _ = post_json(&transport, "/session/destroy", &destroy_request, None).await;
     }
 
     Ok(())
@@ -759,27 +823,71 @@ instance = "local://from-config"
     }
 
     #[test]
-    fn resolve_local_db_dir_from_instance_parses_local_uri() {
-        let result = resolve_local_db_dir_from_instance("local://my-db").unwrap();
-        assert!(result.ends_with("elastane/dbs/my-db"));
+    fn resolve_instance_target_parses_local_uri() {
+        let result = resolve_instance_target("local://my-db").unwrap();
+        match result {
+            ResolvedInstance::Local { db_dir } => {
+                assert!(db_dir.ends_with("elastane/dbs/my-db"));
+            }
+            _ => panic!("expected Local variant"),
+        }
     }
 
     #[test]
-    fn resolve_local_db_dir_from_instance_rejects_remote() {
-        let err = resolve_local_db_dir_from_instance("https://remote.example.com").unwrap_err();
-        assert!(err.to_string().contains("not yet supported"));
+    fn resolve_instance_target_parses_http_url() {
+        let result = resolve_instance_target("http://localhost:9090").unwrap();
+        match result {
+            ResolvedInstance::Remote { base_url } => {
+                assert_eq!(base_url, "http://localhost:9090");
+            }
+            _ => panic!("expected Remote variant"),
+        }
     }
 
     #[test]
-    fn resolve_local_db_dir_from_instance_rejects_empty_slug() {
-        let err = resolve_local_db_dir_from_instance("local://").unwrap_err();
+    fn resolve_instance_target_parses_https_url() {
+        let result = resolve_instance_target("https://elastane.corp.example.com").unwrap();
+        match result {
+            ResolvedInstance::Remote { base_url } => {
+                assert_eq!(base_url, "https://elastane.corp.example.com");
+            }
+            _ => panic!("expected Remote variant"),
+        }
+    }
+
+    #[test]
+    fn resolve_instance_target_strips_trailing_slash() {
+        let result = resolve_instance_target("https://elastane.corp.example.com/").unwrap();
+        match result {
+            ResolvedInstance::Remote { base_url } => {
+                assert_eq!(base_url, "https://elastane.corp.example.com");
+            }
+            _ => panic!("expected Remote variant"),
+        }
+    }
+
+    #[test]
+    fn resolve_instance_target_rejects_empty_slug() {
+        let err = resolve_instance_target("local://").unwrap_err();
         assert!(err.to_string().contains("empty database slug"));
+    }
+
+    #[test]
+    fn resolve_instance_target_rejects_unknown_scheme() {
+        let err = resolve_instance_target("ftp://example.com").unwrap_err();
+        assert!(err.to_string().contains("unsupported instance URI scheme"));
+    }
+
+    fn make_test_transport() -> Transport {
+        Transport::Unix {
+            client: build_unix_client(Path::new("/nonexistent")),
+        }
     }
 
     #[test]
     fn dispatch_initialize_returns_capabilities() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let client = build_http_client(Path::new("/nonexistent"));
+        let transport = make_test_transport();
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(1)),
@@ -787,7 +895,7 @@ instance = "local://from-config"
             params: serde_json::json!({}),
         };
 
-        let response = rt.block_on(dispatch(&client, None, &request));
+        let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         assert_eq!(result["protocolVersion"], "2024-11-05");
         assert!(result["capabilities"]["tools"].is_object());
@@ -797,7 +905,7 @@ instance = "local://from-config"
     #[test]
     fn dispatch_tools_list_returns_memory_search() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let client = build_http_client(Path::new("/nonexistent"));
+        let transport = make_test_transport();
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(2)),
@@ -805,7 +913,7 @@ instance = "local://from-config"
             params: serde_json::json!({}),
         };
 
-        let response = rt.block_on(dispatch(&client, None, &request));
+        let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 3);
@@ -818,7 +926,7 @@ instance = "local://from-config"
     #[test]
     fn dispatch_ping_returns_empty_result() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let client = build_http_client(Path::new("/nonexistent"));
+        let transport = make_test_transport();
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(3)),
@@ -826,7 +934,7 @@ instance = "local://from-config"
             params: serde_json::json!({}),
         };
 
-        let response = rt.block_on(dispatch(&client, None, &request));
+        let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         assert_eq!(result, serde_json::json!({}));
     }
@@ -834,7 +942,7 @@ instance = "local://from-config"
     #[test]
     fn dispatch_unknown_method_returns_error() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let client = build_http_client(Path::new("/nonexistent"));
+        let transport = make_test_transport();
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: Some(serde_json::json!(4)),
@@ -842,7 +950,7 @@ instance = "local://from-config"
             params: serde_json::json!({}),
         };
 
-        let response = rt.block_on(dispatch(&client, None, &request));
+        let response = rt.block_on(dispatch(&transport, None, &request));
         assert!(response.error.is_some());
         assert_eq!(response.error.unwrap().code, -32601);
     }
