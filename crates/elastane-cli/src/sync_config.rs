@@ -7,10 +7,10 @@ use serde::Deserialize;
 use elastane_core::LayerId;
 use elastane_engine::{SyncConflictStrategy, SyncEndpoint, SyncMode, SyncRequest};
 
+use crate::instance;
 use crate::{CliError, CliResult};
 
 const DEFAULT_SYNC_CONFIG_PATH: &str = "~/.config/elastane/sync.toml";
-const DEFAULT_LOCAL_DB_BASE_DIR: &str = "~/.local/share/elastane/dbs";
 
 #[derive(Debug, Deserialize)]
 struct SyncConfigFile {
@@ -94,7 +94,7 @@ impl SyncRule {
 }
 
 pub(crate) fn default_sync_config_path() -> PathBuf {
-    expand_tilde(DEFAULT_SYNC_CONFIG_PATH)
+    instance::expand_tilde(DEFAULT_SYNC_CONFIG_PATH)
 }
 
 pub(crate) fn load_sync_rules(path: &Path) -> CliResult<Vec<SyncRule>> {
@@ -254,7 +254,7 @@ fn parse_every_schedule(value: &str) -> Option<SyncSchedule> {
 pub(crate) fn resolve_instance_uri(instance: &str) -> CliResult<SyncEndpoint> {
     if let Some(slug) = instance.strip_prefix("local://") {
         return Ok(SyncEndpoint::Local {
-            db_dir: expand_tilde(DEFAULT_LOCAL_DB_BASE_DIR).join(slug),
+            db_dir: instance::resolve_local_db_dir(slug),
         });
     }
 
@@ -267,16 +267,6 @@ pub(crate) fn resolve_instance_uri(instance: &str) -> CliResult<SyncEndpoint> {
     Err(CliError::Validation {
         reason: format!("unsupported instance URI `{instance}`; use local://..., http://..., or https://..."),
     })
-}
-
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(suffix) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(suffix);
-        }
-    }
-
-    PathBuf::from(path)
 }
 
 #[cfg(test)]

@@ -12,13 +12,18 @@ elastane-core = { path = "../elastane-core" }
 elastane-engine = { path = "../elastane-engine" }
 elastane-protocol = { path = "../elastane-protocol" }
 elastane-timeline = { path = "../elastane-timeline" }
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
 thiserror = "2"
 tokio.workspace = true
 toml = "0.8"
+tower.workspace = true
 
 [dev-dependencies]
 grafeo.workspace = true
 reqwest.workspace = true
-serde_json.workspace = true
 tempfile = "3"

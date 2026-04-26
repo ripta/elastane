@@ -1,3 +1,5 @@
+mod connect;
+mod instance;
 mod project_config;
 mod serve;
 mod sync_config;
@@ -108,6 +110,13 @@ enum Command {
         /// Listen on a Unix domain socket at {db_dir}/.elastane.sock instead of TCP.
         #[arg(long, default_value_t = false)]
         socket: bool,
+    },
+
+    /// Bridge MCP stdio to an elastane server.
+    Connect {
+        /// Path to .elastane.toml for project activation context.
+        #[arg(long)]
+        project: Option<PathBuf>,
     },
 }
 
@@ -290,6 +299,7 @@ fn run(cli: Cli) -> CliResult<()> {
             }
         }
         Command::Serve { db_dir, bind, socket } => cmd_serve(&db_dir, &bind, socket),
+        Command::Connect { project } => cmd_connect(project.as_deref()),
     }
 }
 
@@ -478,6 +488,15 @@ fn sync_rule_is_due(rule: &SyncRule, now_ms: i64) -> CliResult<bool> {
 
     let elapsed_ms = now_ms.saturating_sub(cursor.updated_at_ms) as u64;
     Ok(elapsed_ms >= rule.schedule.interval().as_millis() as u64)
+}
+
+fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+    runtime
+        .block_on(connect::run_connect(project))
+        .map_err(|e| CliError::Server {
+            reason: e.to_string(),
+        })
 }
 
 fn cmd_serve(db_dir: &Path, bind: &str, socket: bool) -> CliResult<()> {

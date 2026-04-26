@@ -10,7 +10,14 @@ use crate::{CliError, CliResult};
 #[derive(Debug, Default, Deserialize)]
 struct ProjectConfigFile {
     #[serde(default)]
+    defaults: DefaultsSection,
+    #[serde(default)]
     project: ProjectSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DefaultsSection {
+    instance: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -25,6 +32,20 @@ struct ProjectContextFile {
     path: String,
     language: Option<String>,
     languages: Option<Vec<String>>,
+}
+
+pub(crate) fn load_project_defaults(path: &Path) -> CliResult<Option<String>> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: ProjectConfigFile = toml::from_str(&text).map_err(|e| CliError::ConfigParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    Ok(raw.defaults.instance)
 }
 
 #[allow(dead_code)]
@@ -166,5 +187,38 @@ path = "frontend/"
 
         let err = load_project_activation_config(&path).unwrap_err();
         assert!(matches!(err, CliError::Validation { .. }));
+    }
+
+    #[test]
+    fn parses_defaults_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[defaults]
+instance = "local://my-team-db"
+"#,
+        )
+        .unwrap();
+
+        let instance = load_project_defaults(&path).unwrap();
+        assert_eq!(instance, Some("local://my-team-db".to_string()));
+    }
+
+    #[test]
+    fn defaults_instance_is_none_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[project]
+"#,
+        )
+        .unwrap();
+
+        let instance = load_project_defaults(&path).unwrap();
+        assert_eq!(instance, None);
     }
 }

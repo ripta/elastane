@@ -1,0 +1,646 @@
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::Uri;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tower::Service;
+
+use elastane_core::StarterTemplate;
+use elastane_protocol::{MemorySearchRequest, MemorySearchResponse, RankedHitDto, TextQueryDto};
+
+use crate::instance;
+use crate::project_config;
+use crate::{CliError, CliResult};
+
+const DEFAULT_INSTANCE: &str = "local://default";
+const SERVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const SERVER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ---------------------------------------------------------------------------
+// JSON-RPC types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: String,
+    id: Option<serde_json::Value>,
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
+}
+
+impl JsonRpcResponse {
+    fn success(id: serde_json::Value, result: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn error(id: serde_json::Value, code: i64, message: String) -> Self {
+        Self {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(JsonRpcError { code, message }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unix socket HTTP connector
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct UnixConnector {
+    sock_path: PathBuf,
+}
+
+impl Service<Uri> for UnixConnector {
+    type Response = hyper_util::rt::TokioIo<tokio::net::UnixStream>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: Uri) -> Self::Future {
+        let path = self.sock_path.clone();
+        Box::pin(async move {
+            let stream = tokio::net::UnixStream::connect(path).await?;
+            Ok(hyper_util::rt::TokioIo::new(stream))
+        })
+    }
+}
+
+type HttpClient = Client<UnixConnector, Full<Bytes>>;
+
+fn build_http_client(sock_path: &Path) -> HttpClient {
+    Client::builder(TokioExecutor::new()).build(UnixConnector {
+        sock_path: sock_path.to_path_buf(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Instance resolution
+// ---------------------------------------------------------------------------
+
+fn resolve_instance(project_config_path: Option<&Path>) -> CliResult<String> {
+    if let Ok(val) = std::env::var("ELASTANE_INSTANCE") {
+        if !val.is_empty() {
+            return Ok(val);
+        }
+    }
+
+    if let Some(path) = project_config_path {
+        if let Some(inst) = project_config::load_project_defaults(path)? {
+            return Ok(inst);
+        }
+    }
+
+    Ok(DEFAULT_INSTANCE.to_string())
+}
+
+fn resolve_local_db_dir_from_instance(instance_str: &str) -> CliResult<PathBuf> {
+    let slug = instance_str.strip_prefix("local://").ok_or_else(|| CliError::Validation {
+        reason: format!("remote instances are not yet supported: `{instance_str}`"),
+    })?;
+
+    if slug.is_empty() {
+        return Err(CliError::Validation {
+            reason: format!("empty database slug in instance URI `{instance_str}`"),
+        });
+    }
+
+    Ok(instance::resolve_local_db_dir(slug))
+}
+
+// ---------------------------------------------------------------------------
+// Database auto-creation
+// ---------------------------------------------------------------------------
+
+fn ensure_database_exists(db_dir: &Path) -> CliResult<()> {
+    if db_dir.join("_registry.db").exists() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(db_dir).map_err(|e| CliError::Server {
+        reason: format!("failed to create database directory `{}`: {e}", db_dir.display()),
+    })?;
+
+    let template = StarterTemplate::from_name("personal").expect("personal template exists");
+    let hierarchy = template.tier_hierarchy();
+    let tier_configs = template.tier_config_map();
+
+    let manager = elastane_engine::DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
+    if let Some(registry) = manager.registry() {
+        if registry.load_hierarchy()?.is_none() {
+            registry.store_hierarchy(&hierarchy, &tier_configs)?;
+        }
+    }
+
+    eprintln!("elastane: created database at {}", db_dir.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Server detection and auto-launch
+// ---------------------------------------------------------------------------
+
+async fn is_server_running(sock_path: &Path) -> bool {
+    tokio::net::UnixStream::connect(sock_path).await.is_ok()
+}
+
+fn launch_server(db_dir: &Path) -> CliResult<()> {
+    let exe = std::env::current_exe().map_err(|e| CliError::Server {
+        reason: format!("failed to determine current executable path: {e}"),
+    })?;
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["serve", "--socket", "--db-dir"])
+        .arg(db_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    // Detach the server process into its own process group so SIGHUP from
+    // the MCP client session does not propagate.
+    cmd.process_group(0);
+
+    cmd.spawn().map_err(|e| CliError::Server {
+        reason: format!("failed to launch server: {e}"),
+    })?;
+
+    eprintln!("elastane: launched server for {}", db_dir.display());
+    Ok(())
+}
+
+async fn wait_for_server(sock_path: &Path) -> CliResult<()> {
+    let deadline = tokio::time::Instant::now() + SERVER_LAUNCH_TIMEOUT;
+    loop {
+        if is_server_running(sock_path).await {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliError::Server {
+                reason: format!(
+                    "server did not start within {}s (socket: {})",
+                    SERVER_LAUNCH_TIMEOUT.as_secs(),
+                    sock_path.display()
+                ),
+            });
+        }
+        tokio::time::sleep(SERVER_POLL_INTERVAL).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool definitions
+// ---------------------------------------------------------------------------
+
+fn memory_search_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_search",
+        "description": "Search across memory layers using text matching. Returns ranked results with provenance.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query text"
+                },
+                "k": {
+                    "type": "integer",
+                    "description": "Maximum number of results to return",
+                    "default": 10
+                }
+            },
+            "required": ["query"]
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HTTP request helpers
+// ---------------------------------------------------------------------------
+
+async fn post_json(client: &HttpClient, path: &str, body: &impl Serialize) -> Result<Bytes, String> {
+    let body_bytes = serde_json::to_vec(body).map_err(|e| format!("serialize request: {e}"))?;
+
+    let request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(format!("http://localhost{path}"))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body_bytes)))
+        .map_err(|e| format!("build request: {e}"))?;
+
+    let response = client.request(request).await.map_err(|e| format!("request failed: {e}"))?;
+
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| format!("read response body: {e}"))?
+        .to_bytes();
+
+    if !status.is_success() {
+        let text = String::from_utf8_lossy(&body);
+        return Err(format!("server returned {status}: {text}"));
+    }
+
+    Ok(body)
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool dispatch
+// ---------------------------------------------------------------------------
+
+fn format_hit(hit: &RankedHitDto) -> String {
+    let name = hit
+        .properties
+        .get("name")
+        .or_else(|| hit.properties.get("body"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("<unnamed>");
+
+    let canonical_id = hit.canonical_id.as_deref().unwrap_or("?");
+    format!(
+        "[{canonical_id}] (score: {:.3}, layer: {}, priority: {}) {name}",
+        hit.score,
+        hit.source_layer.as_str(),
+        hit.source_priority
+    )
+}
+
+async fn handle_memory_search(
+    client: &HttpClient,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let query = arguments
+        .get("query")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `query`".to_string(),
+        })?;
+
+    let k = arguments
+        .get("k")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10) as usize;
+
+    let search_request = MemorySearchRequest {
+        label: "Memory".to_string(),
+        text: Some(TextQueryDto {
+            property: "body".to_string(),
+            query_text: query.to_string(),
+        }),
+        vector: None,
+        k,
+        ranking: Default::default(),
+        per_layer_fusion: None,
+        include_derivations: false,
+        diversity: None,
+    };
+
+    let response_bytes = post_json(client, "/search", &search_request)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let search_response: MemorySearchResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse search response: {e}"),
+        })?;
+
+    let content: Vec<serde_json::Value> = search_response
+        .hits
+        .iter()
+        .map(|hit| {
+            serde_json::json!({
+                "type": "text",
+                "text": format_hit(hit)
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({ "content": content }))
+}
+
+async fn handle_tools_call(
+    client: &HttpClient,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let tool_name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| JsonRpcError {
+        code: -32602,
+        message: "missing `name` in tools/call params".to_string(),
+    })?;
+
+    let empty = serde_json::Value::Object(Default::default());
+    let arguments = params.get("arguments").unwrap_or(&empty);
+
+    match tool_name {
+        "memory_search" => handle_memory_search(client, arguments).await,
+        _ => Err(JsonRpcError {
+            code: -32602,
+            message: format!("unknown tool: `{tool_name}`"),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP method dispatch
+// ---------------------------------------------------------------------------
+
+async fn dispatch(client: &HttpClient, request: &JsonRpcRequest) -> JsonRpcResponse {
+    let id = request.id.clone().unwrap_or(serde_json::Value::Null);
+
+    match request.method.as_str() {
+        "initialize" => JsonRpcResponse::success(
+            id,
+            serde_json::json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": "elastane",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }),
+        ),
+
+        "ping" => JsonRpcResponse::success(id, serde_json::json!({})),
+
+        "tools/list" => JsonRpcResponse::success(
+            id,
+            serde_json::json!({
+                "tools": [memory_search_tool_definition()]
+            }),
+        ),
+
+        "tools/call" => match handle_tools_call(client, &request.params).await {
+            Ok(result) => JsonRpcResponse::success(id, result),
+            Err(err) => JsonRpcResponse::error(id, err.code, err.message),
+        },
+
+        _ => JsonRpcResponse::error(id, -32601, format!("method not found: `{}`", request.method)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult<()> {
+    let instance_str = resolve_instance(project_config_path)?;
+    let db_dir = resolve_local_db_dir_from_instance(&instance_str)?;
+
+    ensure_database_exists(&db_dir)?;
+
+    let sock_path = db_dir.join(".elastane.sock");
+    if !is_server_running(&sock_path).await {
+        launch_server(&db_dir)?;
+        wait_for_server(&sock_path).await?;
+    }
+
+    let client = build_http_client(&sock_path);
+    let stdin = BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
+    let mut lines = stdin.lines();
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let request: JsonRpcRequest = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let err_resp = JsonRpcResponse::error(
+                    serde_json::Value::Null,
+                    -32700,
+                    format!("parse error: {e}"),
+                );
+                let out = serde_json::to_string(&err_resp).expect("serialize error response");
+                let _ = stdout.write_all(out.as_bytes()).await;
+                let _ = stdout.write_all(b"\n").await;
+                let _ = stdout.flush().await;
+                continue;
+            }
+        };
+
+        // Notifications have no id — don't send a response.
+        if request.id.is_none() {
+            continue;
+        }
+
+        let response = dispatch(&client, &request).await;
+        let out = serde_json::to_string(&response).expect("serialize response");
+        stdout.write_all(out.as_bytes()).await.map_err(|e| CliError::Server {
+            reason: format!("write to stdout: {e}"),
+        })?;
+        stdout.write_all(b"\n").await.map_err(|e| CliError::Server {
+            reason: format!("write newline to stdout: {e}"),
+        })?;
+        stdout.flush().await.map_err(|e| CliError::Server {
+            reason: format!("flush stdout: {e}"),
+        })?;
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_instance_env_var_takes_precedence() {
+        let original = std::env::var("ELASTANE_INSTANCE").ok();
+        unsafe { std::env::set_var("ELASTANE_INSTANCE", "local://from-env") };
+        let result = resolve_instance(None).unwrap();
+        assert_eq!(result, "local://from-env");
+        match original {
+            Some(val) => unsafe { std::env::set_var("ELASTANE_INSTANCE", val) },
+            None => unsafe { std::env::remove_var("ELASTANE_INSTANCE") },
+        }
+    }
+
+    #[test]
+    fn resolve_instance_falls_back_to_default() {
+        let original = std::env::var("ELASTANE_INSTANCE").ok();
+        unsafe { std::env::remove_var("ELASTANE_INSTANCE") };
+        let result = resolve_instance(None).unwrap();
+        assert_eq!(result, "local://default");
+        if let Some(val) = original {
+            unsafe { std::env::set_var("ELASTANE_INSTANCE", val) };
+        }
+    }
+
+    #[test]
+    fn resolve_instance_reads_project_config() {
+        let original = std::env::var("ELASTANE_INSTANCE").ok();
+        unsafe { std::env::remove_var("ELASTANE_INSTANCE") };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(".elastane.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[defaults]
+instance = "local://from-config"
+"#,
+        )
+        .unwrap();
+
+        let result = resolve_instance(Some(&config_path)).unwrap();
+        assert_eq!(result, "local://from-config");
+
+        if let Some(val) = original {
+            unsafe { std::env::set_var("ELASTANE_INSTANCE", val) };
+        }
+    }
+
+    #[test]
+    fn resolve_local_db_dir_from_instance_parses_local_uri() {
+        let result = resolve_local_db_dir_from_instance("local://my-db").unwrap();
+        assert!(result.ends_with("elastane/dbs/my-db"));
+    }
+
+    #[test]
+    fn resolve_local_db_dir_from_instance_rejects_remote() {
+        let err = resolve_local_db_dir_from_instance("https://remote.example.com").unwrap_err();
+        assert!(err.to_string().contains("not yet supported"));
+    }
+
+    #[test]
+    fn resolve_local_db_dir_from_instance_rejects_empty_slug() {
+        let err = resolve_local_db_dir_from_instance("local://").unwrap_err();
+        assert!(err.to_string().contains("empty database slug"));
+    }
+
+    #[test]
+    fn dispatch_initialize_returns_capabilities() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = build_http_client(Path::new("/nonexistent"));
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "initialize".to_string(),
+            params: serde_json::json!({}),
+        };
+
+        let response = rt.block_on(dispatch(&client, &request));
+        let result = response.result.unwrap();
+        assert_eq!(result["protocolVersion"], "2024-11-05");
+        assert!(result["capabilities"]["tools"].is_object());
+        assert_eq!(result["serverInfo"]["name"], "elastane");
+    }
+
+    #[test]
+    fn dispatch_tools_list_returns_memory_search() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = build_http_client(Path::new("/nonexistent"));
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(2)),
+            method: "tools/list".to_string(),
+            params: serde_json::json!({}),
+        };
+
+        let response = rt.block_on(dispatch(&client, &request));
+        let result = response.result.unwrap();
+        let tools = result["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "memory_search");
+    }
+
+    #[test]
+    fn dispatch_ping_returns_empty_result() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = build_http_client(Path::new("/nonexistent"));
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(3)),
+            method: "ping".to_string(),
+            params: serde_json::json!({}),
+        };
+
+        let response = rt.block_on(dispatch(&client, &request));
+        let result = response.result.unwrap();
+        assert_eq!(result, serde_json::json!({}));
+    }
+
+    #[test]
+    fn dispatch_unknown_method_returns_error() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = build_http_client(Path::new("/nonexistent"));
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(4)),
+            method: "nonexistent/method".to_string(),
+            params: serde_json::json!({}),
+        };
+
+        let response = rt.block_on(dispatch(&client, &request));
+        assert!(response.error.is_some());
+        assert_eq!(response.error.unwrap().code, -32601);
+    }
+
+    #[test]
+    fn format_hit_includes_provenance() {
+        let hit = RankedHitDto {
+            canonical_id: Some("mem-1".to_string()),
+            node_id: 42,
+            score: 0.95,
+            label: "Memory".to_string(),
+            properties: {
+                let mut m = std::collections::HashMap::new();
+                m.insert("body".to_string(), serde_json::json!("the quick brown fox"));
+                m
+            },
+            source_layer: elastane_core::LayerId::new("alice").unwrap(),
+            source_priority: 1,
+        };
+
+        let formatted = format_hit(&hit);
+        assert!(formatted.contains("mem-1"));
+        assert!(formatted.contains("0.950"));
+        assert!(formatted.contains("alice"));
+        assert!(formatted.contains("the quick brown fox"));
+    }
+}

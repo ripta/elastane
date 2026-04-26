@@ -920,6 +920,10 @@ dependencies = [
  "elastane-protocol",
  "elastane-timeline",
  "grafeo",
+ "http 1.4.0",
+ "http-body-util",
+ "hyper 1.9.0",
+ "hyper-util",
  "reqwest",
  "serde",
  "serde_json",
@@ -927,6 +931,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tower",
 ]
 
 [[package]]
