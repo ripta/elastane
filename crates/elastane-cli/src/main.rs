@@ -1,4 +1,5 @@
 mod connect;
+mod hooks;
 mod ingest_commits;
 mod ingest_docs;
 mod init;
@@ -190,6 +191,38 @@ enum Command {
         #[command(subcommand)]
         action: DbAction,
     },
+
+    /// Install a post-commit git hook for automatic commit ingestion.
+    InstallHook {
+        /// Path to the git repository (default: current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+
+    /// Remove the elastane post-commit hook.
+    UninstallHook {
+        /// Path to the git repository (default: current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+
+    /// Install a cron job for periodic catch-up ingestion.
+    InstallCron {
+        /// Path to the git repository (default: current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+
+        /// Catch-up interval in minutes (1–1440, default: 15).
+        #[arg(long, default_value_t = hooks::DEFAULT_CRON_INTERVAL)]
+        interval: u32,
+    },
+
+    /// Remove the elastane cron job.
+    UninstallCron {
+        /// Path to the git repository (default: current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -345,6 +378,9 @@ enum CliError {
 
     #[error("materialization failed: {reason}")]
     Materialize { reason: String },
+
+    #[error("hook operation failed: {reason}")]
+    Hook { reason: String },
 
     #[error(transparent)]
     Core(#[from] elastane_core::Error),
@@ -555,6 +591,44 @@ fn run(cli: Cli) -> CliResult<()> {
                 }
             },
         },
+        Command::InstallHook { repo } => {
+            let repo = repo.canonicalize().map_err(|e| CliError::Hook {
+                reason: format!("failed to resolve repo path: {e}"),
+            })?;
+            let hook_path = hooks::install_hook(&repo)?;
+            println!("Installed post-commit hook: {}", hook_path.display());
+            Ok(())
+        }
+        Command::UninstallHook { repo } => {
+            let repo = repo.canonicalize().map_err(|e| CliError::Hook {
+                reason: format!("failed to resolve repo path: {e}"),
+            })?;
+            if hooks::uninstall_hook(&repo)? {
+                println!("Removed elastane post-commit hook.");
+            } else {
+                println!("No elastane hook found; nothing to remove.");
+            }
+            Ok(())
+        }
+        Command::InstallCron { repo, interval } => {
+            let repo = repo.canonicalize().map_err(|e| CliError::Hook {
+                reason: format!("failed to resolve repo path: {e}"),
+            })?;
+            let cron_line = hooks::install_cron(&repo, interval)?;
+            println!("Installed cron job: {cron_line}");
+            Ok(())
+        }
+        Command::UninstallCron { repo } => {
+            let repo = repo.canonicalize().map_err(|e| CliError::Hook {
+                reason: format!("failed to resolve repo path: {e}"),
+            })?;
+            if hooks::uninstall_cron(&repo)? {
+                println!("Removed elastane cron job.");
+            } else {
+                println!("No elastane cron job found; nothing to remove.");
+            }
+            Ok(())
+        }
     }
 }
 
