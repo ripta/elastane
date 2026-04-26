@@ -1,17 +1,18 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{LayerId, LayerRegistry, TierHierarchy};
+use elastane_core::{LayerRegistry, TierHierarchy};
 use elastane_engine::DatabaseManager;
 use elastane_protocol::{
     AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
     LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest,
-    OptionalSubgraphResponse, RemovedNodeResponse, SyncCursorLookupRequest, SyncCursorResponse, TimelineEntriesResponse,
+    MemorySearchRequest, MemorySearchResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse,
+    SyncCursorLookupRequest, SyncCursorResponse, TimelineEntriesResponse,
 };
 use elastane_timeline::Timeline;
 
@@ -20,24 +21,41 @@ type HandlerResult<T> = Result<T, (StatusCode, String)>;
 
 #[derive(Clone)]
 struct AppState {
-    db_dir: Arc<PathBuf>,
+    manager: Arc<Mutex<DatabaseManager>>,
+}
+
+fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
+    let hierarchy = load_locked_hierarchy(db_dir).map_err(|e| e.to_string())?;
+    DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(|e| e.to_string())
 }
 
 pub(crate) async fn run_server(db_dir: PathBuf, bind: String) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
-    axum::serve(listener, router(db_dir))
+    axum::serve(listener, router(db_dir)?)
         .await
         .map_err(|e| format!("server error: {e}"))
 }
 
-pub(crate) fn router(db_dir: PathBuf) -> Router {
+pub(crate) async fn run_server_unix(db_dir: PathBuf) -> Result<(), String> {
+    let sock_path = db_dir.join(".elastane.sock");
+    // Remove stale socket file if one exists from a previous run.
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = tokio::net::UnixListener::bind(&sock_path)
+        .map_err(|e| format!("failed to bind `{}`: {e}", sock_path.display()))?;
+    axum::serve(listener, router(db_dir)?.into_make_service())
+        .await
+        .map_err(|e| format!("server error: {e}"))
+}
+
+pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
+    let manager = open_manager(&db_dir)?;
     let state = AppState {
-        db_dir: Arc::new(db_dir),
+        manager: Arc::new(Mutex::new(manager)),
     };
 
-    Router::new()
+    Ok(Router::new()
         .route("/sync/layer-exists", post(layer_exists))
         .route("/sync/list-canonical-ids", post(list_canonical_ids))
         .route("/sync/export-subgraph", post(export_subgraph))
@@ -49,16 +67,24 @@ pub(crate) fn router(db_dir: PathBuf) -> Router {
         .route("/sync/get-cursor", post(get_cursor))
         .route("/sync/upsert-cursor", post(upsert_cursor))
         .route("/internalize", post(internalize))
-        .with_state(state)
+        .route("/search", post(memory_search))
+        .with_state(state))
+}
+
+fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, DatabaseManager>> {
+    state
+        .manager
+        .lock()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("lock poisoned: {e}")))
 }
 
 async fn layer_exists(
     State(state): State<AppState>,
     Json(request): Json<LayerRequest>,
 ) -> ApiResult<LayerExistsResponse> {
-    let exists = with_stack(&state.db_dir, |stack| {
-        Ok(stack.get_layer(request.layer_id.as_str()).is_some())
-    })?;
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let exists = stack.get_layer(request.layer_id.as_str()).is_some();
     Ok(Json(LayerExistsResponse { exists }))
 }
 
@@ -66,11 +92,12 @@ async fn list_canonical_ids(
     State(state): State<AppState>,
     Json(request): Json<LayerRequest>,
 ) -> ApiResult<CanonicalIdsResponse> {
-    let canonical_ids = with_layer(
-        &state.db_dir,
-        &request.layer_id,
-        |layer| Ok(layer.list_canonical_ids()?),
-    )?;
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
+    })?;
+    let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
     Ok(Json(CanonicalIdsResponse { canonical_ids }))
 }
 
@@ -78,12 +105,15 @@ async fn export_subgraph(
     State(state): State<AppState>,
     Json(request): Json<LayerNodeRequest>,
 ) -> ApiResult<OptionalSubgraphResponse> {
-    let subgraph = with_layer(&state.db_dir, &request.layer_id, |layer| {
-        Ok(match layer.node_by_canonical_id(&request.canonical_id)? {
-            Some(_) => Some(layer.export_subgraph(&request.canonical_id)?),
-            None => None,
-        })
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
     })?;
+    let subgraph = match layer.node_by_canonical_id(&request.canonical_id).map_err(map_core_error)? {
+        Some(_) => Some(layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?),
+        None => None,
+    };
     Ok(Json(OptionalSubgraphResponse { subgraph }))
 }
 
@@ -91,10 +121,12 @@ async fn latest_entry_id(
     State(state): State<AppState>,
     Json(request): Json<LayerRequest>,
 ) -> ApiResult<LatestEntryResponse> {
-    let latest_entry_id = with_manager(&state.db_dir, |manager| {
-        let timeline = Timeline::from_db(manager.open_timeline()?)?;
-        Ok(timeline.latest_layer_entry_id(&request.layer_id)?)
-    })?;
+    let mut manager = lock_manager(&state)?;
+    let timeline = Timeline::from_db(manager.open_timeline().map_err(map_error)?)
+        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let latest_entry_id = timeline
+        .latest_layer_entry_id(&request.layer_id)
+        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     Ok(Json(LatestEntryResponse { latest_entry_id }))
 }
 
@@ -102,10 +134,12 @@ async fn timeline_after(
     State(state): State<AppState>,
     Json(request): Json<LayerTimelineAfterRequest>,
 ) -> ApiResult<TimelineEntriesResponse> {
-    let entries = with_manager(&state.db_dir, |manager| {
-        let timeline = Timeline::from_db(manager.open_timeline()?)?;
-        Ok(timeline.query_layer_after_entry_id(&request.layer_id, request.after_entry_id)?)
-    })?;
+    let mut manager = lock_manager(&state)?;
+    let timeline = Timeline::from_db(manager.open_timeline().map_err(map_error)?)
+        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let entries = timeline
+        .query_layer_after_entry_id(&request.layer_id, request.after_entry_id)
+        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     Ok(Json(TimelineEntriesResponse { entries }))
 }
 
@@ -113,23 +147,31 @@ async fn import_subgraph(
     State(state): State<AppState>,
     Json(request): Json<LayerImportRequest>,
 ) -> ApiResult<AckResponse> {
-    with_layer(&state.db_dir, &request.layer_id, |layer| {
-        layer.import_subgraph(&request.subgraph, &request.metadata)?;
-        Ok(())
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
     })?;
+    layer
+        .import_subgraph(&request.subgraph, &request.metadata)
+        .map_err(map_core_error)?;
     Ok(Json(AckResponse { ok: true }))
 }
 
 async fn insert_edge(State(state): State<AppState>, Json(request): Json<InsertEdgeRequest>) -> ApiResult<AckResponse> {
-    with_layer(&state.db_dir, &request.layer_id, |layer| {
-        layer.insert_edge(
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
+    })?;
+    layer
+        .insert_edge(
             &request.canonical_id,
             &request.edge.target_canonical_id,
             &request.edge.edge_type,
             request.edge.properties.clone(),
-        )?;
-        Ok(())
-    })?;
+        )
+        .map_err(map_core_error)?;
     Ok(Json(AckResponse { ok: true }))
 }
 
@@ -137,9 +179,12 @@ async fn remove_node(
     State(state): State<AppState>,
     Json(request): Json<LayerNodeRequest>,
 ) -> ApiResult<RemovedNodeResponse> {
-    let removed = with_layer(&state.db_dir, &request.layer_id, |layer| {
-        Ok(layer.remove_node(&request.canonical_id)?)
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
     })?;
+    let removed = layer.remove_node(&request.canonical_id).map_err(map_core_error)?;
     Ok(Json(RemovedNodeResponse { removed }))
 }
 
@@ -147,14 +192,15 @@ async fn get_cursor(
     State(state): State<AppState>,
     Json(request): Json<SyncCursorLookupRequest>,
 ) -> ApiResult<SyncCursorResponse> {
-    let cursor = with_manager(&state.db_dir, |manager| {
-        Ok(manager.get_sync_cursor(
+    let manager = lock_manager(&state)?;
+    let cursor = manager
+        .get_sync_cursor(
             &request.source_instance,
             &request.source_layer,
             &request.target_instance,
             &request.target_layer,
-        )?)
-    })?;
+        )
+        .map_err(map_error)?;
     Ok(Json(SyncCursorResponse { cursor }))
 }
 
@@ -162,10 +208,8 @@ async fn upsert_cursor(
     State(state): State<AppState>,
     Json(cursor): Json<elastane_core::SyncCursor>,
 ) -> ApiResult<AckResponse> {
-    with_manager(&state.db_dir, |manager| {
-        manager.upsert_sync_cursor(&cursor)?;
-        Ok(())
-    })?;
+    let manager = lock_manager(&state)?;
+    manager.upsert_sync_cursor(&cursor).map_err(map_error)?;
     Ok(Json(AckResponse { ok: true }))
 }
 
@@ -173,15 +217,21 @@ async fn internalize(
     State(state): State<AppState>,
     Json(request): Json<InternalizeRequest>,
 ) -> ApiResult<InternalizeResponse> {
-    let result = with_stack_timeline(&state.db_dir, |stack| {
-        stack.internalize(
+    let mut manager = lock_manager(&state)?;
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let mut stack = manager.build_layer_stack().map_err(map_error)?;
+    stack.set_timeline(Arc::new(timeline));
+    let result = stack
+        .internalize(
             &request.canonical_id,
             request.source_layer_id.as_str(),
             request.target_layer_id.as_str(),
             &request.actor,
             request.text_override.as_deref(),
         )
-    })?;
+        .map_err(map_error)?;
     Ok(Json(InternalizeResponse {
         canonical_id: result.canonical_id,
         edges_imported: result.edges_imported,
@@ -189,53 +239,16 @@ async fn internalize(
     }))
 }
 
-fn with_manager<T, F>(db_dir: &Path, f: F) -> HandlerResult<T>
-where
-    F: FnOnce(&mut DatabaseManager) -> Result<T, elastane_engine::Error>,
-{
-    let hierarchy = load_locked_hierarchy(db_dir).map_err(map_error)?;
-    let mut manager = DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(map_error)?;
-    f(&mut manager).map_err(map_error)
-}
-
-fn with_stack<T, F>(db_dir: &Path, f: F) -> HandlerResult<T>
-where
-    F: FnOnce(&elastane_engine::LayerStack) -> Result<T, elastane_engine::Error>,
-{
-    let hierarchy = load_locked_hierarchy(db_dir).map_err(map_error)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(map_error)?;
+async fn memory_search(
+    State(state): State<AppState>,
+    Json(request): Json<MemorySearchRequest>,
+) -> ApiResult<MemorySearchResponse> {
+    let engine_request = request.into_engine_request();
+    let manager = lock_manager(&state)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
-    f(&stack).map_err(map_error)
-}
-
-fn with_stack_timeline<T, F>(db_dir: &Path, f: F) -> HandlerResult<T>
-where
-    F: FnOnce(&elastane_engine::LayerStack) -> Result<T, elastane_engine::Error>,
-{
-    let hierarchy = load_locked_hierarchy(db_dir).map_err(map_error)?;
-    let mut manager = DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(map_error)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    let mut stack = manager.build_layer_stack().map_err(map_error)?;
-    stack.set_timeline(Arc::new(timeline));
-    f(&stack).map_err(map_error)
-}
-
-fn with_layer<T, F>(db_dir: &Path, layer_id: &LayerId, f: F) -> HandlerResult<T>
-where
-    F: FnOnce(&dyn elastane_core::Layer) -> Result<T, elastane_engine::Error>,
-{
-    let hierarchy = load_locked_hierarchy(db_dir).map_err(map_error)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(map_error)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
-    let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            format!("layer `{}` not found in stack", layer_id.as_str()),
-        )
-    })?;
-    f(layer).map_err(map_error)
+    let hits = stack.search(&engine_request).map_err(map_error)?;
+    let dto_hits: Vec<RankedHitDto> = hits.into_iter().map(RankedHitDto::from).collect();
+    Ok(Json(MemorySearchResponse { hits: dto_hits }))
 }
 
 fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy, elastane_engine::Error> {
@@ -248,6 +261,10 @@ fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy, elastane_engine
     Ok(hierarchy)
 }
 
+fn map_core_error(error: elastane_core::Error) -> (StatusCode, String) {
+    map_error(elastane_engine::Error::Core(error))
+}
+
 fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
     let status = match error {
         elastane_engine::Error::LayerNotFound { .. } | elastane_engine::Error::NodeNotFound { .. } => {
@@ -256,6 +273,7 @@ fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
         elastane_engine::Error::InvalidSyncCursor { .. } | elastane_engine::Error::InvalidSyncEndpoints { .. } => {
             StatusCode::CONFLICT
         }
+        elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, error.to_string())
@@ -345,6 +363,13 @@ mod tests {
     }
 
     fn spawn_server(db_dir: PathBuf) -> TestServer {
+        spawn_server_with_setup(db_dir, |_| {})
+    }
+
+    fn spawn_server_with_setup<F>(db_dir: PathBuf, setup: F) -> TestServer
+    where
+        F: FnOnce(&DatabaseManager) + Send + 'static,
+    {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -353,7 +378,26 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                axum::serve(listener, router(db_dir))
+                let manager = open_manager(&db_dir).unwrap();
+                setup(&manager);
+                let state = AppState {
+                    manager: Arc::new(Mutex::new(manager)),
+                };
+                let app = Router::new()
+                    .route("/sync/layer-exists", post(layer_exists))
+                    .route("/sync/list-canonical-ids", post(list_canonical_ids))
+                    .route("/sync/export-subgraph", post(export_subgraph))
+                    .route("/sync/latest-entry-id", post(latest_entry_id))
+                    .route("/sync/timeline-after", post(timeline_after))
+                    .route("/sync/import-subgraph", post(import_subgraph))
+                    .route("/sync/insert-edge", post(insert_edge))
+                    .route("/sync/remove-node", post(remove_node))
+                    .route("/sync/get-cursor", post(get_cursor))
+                    .route("/sync/upsert-cursor", post(upsert_cursor))
+                    .route("/internalize", post(internalize))
+                    .route("/search", post(memory_search))
+                    .with_state(state);
+                axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
                         let _ = shutdown_rx.await;
                     })
@@ -434,6 +478,10 @@ mod tests {
         assert_eq!(second.scanned, 1);
         assert_eq!(second.imported, 1);
 
+        // Drop server to release the advisory lock before verifying via direct DB access.
+        let base_url = server.base_url.clone();
+        drop(server);
+
         with_layer(target.path(), "shared", |layer| {
             assert!(layer.node_by_canonical_id("go-1").unwrap().is_some());
             assert!(layer.node_by_canonical_id("rs-1").unwrap().is_some());
@@ -444,7 +492,7 @@ mod tests {
             .get_sync_cursor(
                 &source.path().canonicalize().unwrap().display().to_string(),
                 &LayerId::new("alice").unwrap(),
-                &server.base_url,
+                &base_url,
                 &LayerId::new("shared").unwrap(),
             )
             .unwrap()
@@ -490,6 +538,9 @@ mod tests {
         let body: serde_json::Value = resp.json().unwrap();
         assert_eq!(body["canonical_id"], "fact-1");
 
+        // Drop server to release the advisory lock before verifying via direct DB access.
+        drop(server);
+
         // Verify node exists in target layer
         with_layer(dir.path(), "alice", |layer| {
             let node = layer.node_by_canonical_id("fact-1").unwrap();
@@ -526,6 +577,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), 200);
+
+        // Drop server to release the advisory lock before verifying via direct DB access.
+        drop(server);
 
         // Verify target has overridden text
         with_layer(dir.path(), "alice", |layer| {
@@ -614,8 +668,176 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.imported, 1);
+
+        // Drop servers to release the advisory locks before verifying via direct DB access.
+        drop(source_server);
+        drop(target_server);
+
         with_layer(target.path(), "shared", |layer| {
             assert!(layer.node_by_canonical_id("zig-1").unwrap().is_some());
         });
+    }
+
+    fn insert_searchable_node(layer: &dyn Layer, canonical_id: &str, body: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    fn init_search_db(dir: &Path) {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let shared_id = LayerId::new("shared").unwrap();
+        manager
+            .create_layer(&shared_id, "shared", &TierName::new("shared").unwrap(), None, &BTreeMap::new())
+            .unwrap();
+        let user_id = LayerId::new("alice").unwrap();
+        manager
+            .create_layer(&user_id, "alice", &TierName::new("user").unwrap(), None, &BTreeMap::new())
+            .unwrap();
+    }
+
+    #[test]
+    fn memory_search_text_returns_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Insert nodes before the server starts (they persist in SQLite).
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "mem-1", "the quick brown fox jumps over the lazy dog");
+            insert_searchable_node(layer, "mem-2", "rust is a systems programming language");
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_searchable_node(layer, "mem-3", "foxes are clever animals");
+        });
+
+        // Create text indexes in the server's manager (in-memory indexes
+        // don't survive database re-open, so they must live in the same
+        // DatabaseManager that handles search requests).
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "fox" },
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "search failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let hits = body["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "should find at least one hit for 'fox'");
+
+        // Verify provenance fields are present.
+        let first = &hits[0];
+        assert!(first.get("source_layer").is_some());
+        assert!(first.get("source_priority").is_some());
+        assert!(first.get("score").is_some());
+        assert!(first.get("label").is_some());
+    }
+
+    #[test]
+    fn memory_search_empty_results() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "mem-1", "hello world");
+        });
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "zzzznonexistent" },
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let hits = body["hits"].as_array().unwrap();
+        assert!(hits.is_empty(), "should have no hits");
+    }
+
+    #[test]
+    fn memory_search_rejects_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "test" },
+                "k": 10,
+                "unknown_field": true
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 422);
+    }
+
+    #[test]
+    fn memory_search_diversity_without_vector_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "mem-1", "hello world");
+        });
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            stack
+                .get_layer("shared")
+                .unwrap()
+                .create_text_index("Memory", "body")
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "hello" },
+                "k": 10,
+                "diversity": { "lambda": 0.5 }
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 400);
     }
 }

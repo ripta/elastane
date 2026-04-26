@@ -998,6 +998,7 @@ dependencies = [
  "elastane-core",
  "elastane-timeline",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

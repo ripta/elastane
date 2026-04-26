@@ -104,6 +104,10 @@ enum Command {
         /// Address to bind, such as 127.0.0.1:9090.
         #[arg(long, default_value = "127.0.0.1:9090")]
         bind: String,
+
+        /// Listen on a Unix domain socket at {db_dir}/.elastane.sock instead of TCP.
+        #[arg(long, default_value_t = false)]
+        socket: bool,
     },
 }
 
@@ -285,7 +289,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 )
             }
         }
-        Command::Serve { db_dir, bind } => cmd_serve(&db_dir, &bind),
+        Command::Serve { db_dir, bind, socket } => cmd_serve(&db_dir, &bind, socket),
     }
 }
 
@@ -476,11 +480,17 @@ fn sync_rule_is_due(rule: &SyncRule, now_ms: i64) -> CliResult<bool> {
     Ok(elapsed_ms >= rule.schedule.interval().as_millis() as u64)
 }
 
-fn cmd_serve(db_dir: &Path, bind: &str) -> CliResult<()> {
+fn cmd_serve(db_dir: &Path, bind: &str, socket: bool) -> CliResult<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
-    runtime
-        .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string()))
-        .map_err(|reason| CliError::Server { reason })
+    if socket {
+        runtime
+            .block_on(serve::run_server_unix(db_dir.to_path_buf()))
+            .map_err(|reason| CliError::Server { reason })
+    } else {
+        runtime
+            .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string()))
+            .map_err(|reason| CliError::Server { reason })
+    }
 }
 
 fn now_millis() -> i64 {

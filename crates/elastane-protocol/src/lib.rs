@@ -1,4 +1,9 @@
-use elastane_core::{ImportMetadata, LayerId, Subgraph, SubgraphEdge, SyncCursor};
+use std::collections::HashMap;
+
+use elastane_core::{
+    DiversityPolicy, ImportMetadata, LayerId, PerLayerFusion, RankedHit, RankingPolicy, SearchRequest, Subgraph,
+    SubgraphEdge, SyncCursor, TextQuery, VectorQuery,
+};
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
 
@@ -111,4 +116,161 @@ pub struct InternalizeResponse {
 #[serde(deny_unknown_fields)]
 pub struct AckResponse {
     pub ok: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Search protocol DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VectorQueryDto {
+    pub property: String,
+    pub query_vector: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ef: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<HashMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextQueryDto {
+    pub property: String,
+    pub query_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+pub enum RankingPolicyDto {
+    Rrf { k: usize },
+    PriorityWeighted { base_weight: f64 },
+    RelevanceOnly,
+}
+
+impl Default for RankingPolicyDto {
+    fn default() -> Self {
+        Self::Rrf { k: 60 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+pub enum PerLayerFusionDto {
+    Rrf { k: usize },
+    Weighted { text_weight: f64, vector_weight: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiversityPolicyDto {
+    pub lambda: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_k: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySearchRequest {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector: Option<VectorQueryDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<TextQueryDto>,
+    pub k: usize,
+    #[serde(default)]
+    pub ranking: RankingPolicyDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_layer_fusion: Option<PerLayerFusionDto>,
+    #[serde(default)]
+    pub include_derivations: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diversity: Option<DiversityPolicyDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RankedHitDto {
+    pub canonical_id: Option<String>,
+    pub node_id: u64,
+    pub score: f64,
+    pub label: String,
+    pub properties: HashMap<String, serde_json::Value>,
+    pub source_layer: LayerId,
+    pub source_priority: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySearchResponse {
+    pub hits: Vec<RankedHitDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Conversions: protocol DTOs ↔ engine types
+// ---------------------------------------------------------------------------
+
+impl MemorySearchRequest {
+    pub fn into_engine_request(self) -> SearchRequest {
+        SearchRequest {
+            label: self.label,
+            vector: self.vector.map(|v| VectorQuery {
+                property: v.property,
+                query_vector: v.query_vector,
+                ef: v.ef,
+                filters: v.filters.map(|f| {
+                    f.into_iter()
+                        .filter_map(|(k, v)| {
+                            serde_json::from_value(v).ok().map(|gv| (k, gv))
+                        })
+                        .collect()
+                }),
+            }),
+            text: self.text.map(|t| TextQuery {
+                property: t.property,
+                query_text: t.query_text,
+            }),
+            k: self.k,
+            ranking: match self.ranking {
+                RankingPolicyDto::Rrf { k } => RankingPolicy::Rrf { k },
+                RankingPolicyDto::PriorityWeighted { base_weight } => {
+                    RankingPolicy::PriorityWeighted { base_weight }
+                }
+                RankingPolicyDto::RelevanceOnly => RankingPolicy::RelevanceOnly,
+            },
+            per_layer_fusion: self.per_layer_fusion.map(|p| match p {
+                PerLayerFusionDto::Rrf { k } => PerLayerFusion::Rrf { k },
+                PerLayerFusionDto::Weighted {
+                    text_weight,
+                    vector_weight,
+                } => PerLayerFusion::Weighted {
+                    text_weight,
+                    vector_weight,
+                },
+            }),
+            include_derivations: self.include_derivations,
+            diversity: self.diversity.map(|d| DiversityPolicy {
+                lambda: d.lambda,
+                fetch_k: d.fetch_k,
+            }),
+        }
+    }
+}
+
+impl From<RankedHit> for RankedHitDto {
+    fn from(hit: RankedHit) -> Self {
+        Self {
+            canonical_id: hit.canonical_id,
+            node_id: hit.node_id.0,
+            score: hit.score,
+            label: hit.label,
+            properties: hit
+                .properties
+                .into_iter()
+                .filter_map(|(k, v)| serde_json::to_value(&v).ok().map(|jv| (k, jv)))
+                .collect(),
+            source_layer: hit.source_layer,
+            source_priority: hit.source_priority.value(),
+        }
+    }
 }
