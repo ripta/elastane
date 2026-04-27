@@ -9,6 +9,19 @@ use crate::{
     Error, LayerId, LayerRegistration, Result, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName,
 };
 
+/// Embedding provider configuration stored in the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingConfig {
+    /// Backend provider name (e.g. "openai", "mistral", "voyage", "bedrock").
+    pub provider: String,
+    /// Model identifier (e.g. "text-embedding-3-small").
+    pub model: String,
+    /// Embedding vector dimensions.
+    pub dimensions: usize,
+    /// Name of the environment variable holding the API key.
+    pub api_key_env: String,
+}
+
 /// Manages the layer registry database (`_registry.db`).
 ///
 /// Stores tier hierarchy as `_TierEntry` nodes and layer metadata as
@@ -444,6 +457,60 @@ impl LayerRegistry {
         session.execute_with_params("MATCH (n:_LayerEntry WHERE n.layer_id = $p0) DELETE n", params)?;
 
         Ok(existing)
+    }
+
+    // ── Embedding configuration operations ─────────────────────────
+
+    /// Persists embedding provider configuration in the registry.
+    ///
+    /// Replaces any existing `_EmbeddingConfig` node. Only one embedding
+    /// configuration is stored per database instance.
+    pub fn store_embedding_config(&self, config: &EmbeddingConfig) -> Result<()> {
+        let session = self.db.session();
+
+        // Remove any existing config.
+        session.execute("MATCH (n:_EmbeddingConfig) DELETE n")?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(config.provider.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(config.model.as_str().into()));
+        params.insert("p2".to_owned(), Value::Int64(config.dimensions as i64));
+        params.insert("p3".to_owned(), Value::String(config.api_key_env.as_str().into()));
+
+        session.execute_with_params(
+            "INSERT (:_EmbeddingConfig {provider: $p0, model: $p1, dimensions: $p2, api_key_env: $p3})",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Loads the persisted embedding configuration, or `None` if not configured.
+    pub fn load_embedding_config(&self) -> Result<Option<EmbeddingConfig>> {
+        let session = self.db.session();
+        let result = session.execute(
+            "MATCH (n:_EmbeddingConfig) RETURN n.provider, n.model, n.dimensions, n.api_key_env",
+        )?;
+
+        if result.is_empty() {
+            return Ok(None);
+        }
+
+        let row = &result.rows()[0];
+        let provider = value_as_str(&row[0]).unwrap_or_default().to_string();
+        let model = value_as_str(&row[1]).unwrap_or_default().to_string();
+        let dimensions = match &row[2] {
+            Value::Int64(n) => *n as usize,
+            _ => 0,
+        };
+        let api_key_env = value_as_str(&row[3]).unwrap_or_default().to_string();
+
+        Ok(Some(EmbeddingConfig {
+            provider,
+            model,
+            dimensions,
+            api_key_env,
+        }))
     }
 
     // ── Sync cursor operations ─────────────────────────────────────
@@ -1208,5 +1275,53 @@ mod tests {
         let deleted = reg.delete_layer_registration(&alice).unwrap();
         assert_eq!(deleted.layer_id, alice);
         assert!(reg.get_layer(&layer_id("alice")).unwrap().is_none());
+    }
+
+    // ── Embedding config tests ──────────────���─────────────────────
+
+    #[test]
+    fn load_embedding_config_when_empty_returns_none() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(reg.load_embedding_config().unwrap().is_none());
+    }
+
+    #[test]
+    fn store_and_load_embedding_config_roundtrip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+
+        reg.store_embedding_config(&config).unwrap();
+
+        let loaded = reg.load_embedding_config().unwrap().unwrap();
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn store_embedding_config_replaces_existing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        let first = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        reg.store_embedding_config(&first).unwrap();
+
+        let second = EmbeddingConfig {
+            provider: "voyage".to_string(),
+            model: "voyage-3".to_string(),
+            dimensions: 1024,
+            api_key_env: "VOYAGE_API_KEY".to_string(),
+        };
+        reg.store_embedding_config(&second).unwrap();
+
+        let loaded = reg.load_embedding_config().unwrap().unwrap();
+        assert_eq!(loaded, second);
     }
 }

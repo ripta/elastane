@@ -18,7 +18,7 @@ pub use activation::{
 pub use context::{ContextPath, ContextTree};
 pub use error::{Error, Result};
 pub use layer::{ContentSynthesizer, Layer};
-pub use registry::LayerRegistry;
+pub use registry::{EmbeddingConfig, LayerRegistry};
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,

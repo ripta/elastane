@@ -9,13 +9,14 @@ use axum::{Json, Router};
 
 use elastane_core::{ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy};
 use elastane_engine::DatabaseManager;
+use elastane_inference::EmbeddingProvider;
 use elastane_protocol::{
     AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
     LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest,
     MemoryAddRequest, MemoryAddResponse, MemoryExtractRequest, MemoryExtractResponse, MemorySearchRequest,
     MemorySearchResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
     SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
-    TimelineEntriesResponse,
+    TimelineEntriesResponse, VectorQueryDto,
 };
 use elastane_timeline::Timeline;
 
@@ -37,6 +38,7 @@ struct SessionState {
 struct AppState {
     manager: Arc<Mutex<DatabaseManager>>,
     sessions: Arc<RwLock<HashMap<String, SessionState>>>,
+    embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -64,11 +66,80 @@ pub(crate) async fn run_server_unix(db_dir: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("server error: {e}"))
 }
 
+fn build_embedding_provider(
+    registry: &LayerRegistry,
+) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
+    let config = registry
+        .load_embedding_config()
+        .map_err(|e| format!("failed to load embedding config: {e}"))?;
+    let Some(config) = config else {
+        return Ok(None);
+    };
+
+    let api_key = std::env::var(&config.api_key_env).map_err(|_| {
+        format!(
+            "embedding API key env var `{}` not set",
+            config.api_key_env
+        )
+    })?;
+
+    let provider: Arc<dyn EmbeddingProvider> = match config.provider.as_str() {
+        "openai" => Arc::new(
+            elastane_inference::openai::OpenAiEmbeddingProvider::new(
+                api_key,
+                &config.model,
+                config.dimensions,
+            )
+            .map_err(|e| format!("failed to create OpenAI embedding provider: {e}"))?,
+        ),
+        "mistral" => Arc::new(
+            elastane_inference::mistral::MistralEmbeddingProvider::new(
+                api_key,
+                &config.model,
+                config.dimensions,
+            )
+            .map_err(|e| format!("failed to create Mistral embedding provider: {e}"))?,
+        ),
+        "voyage" => Arc::new(
+            elastane_inference::voyage::VoyageEmbeddingProvider::new(
+                api_key,
+                &config.model,
+                config.dimensions,
+            )
+            .map_err(|e| format!("failed to create Voyage embedding provider: {e}"))?,
+        ),
+        other => return Err(format!("unknown embedding provider: {other}")),
+    };
+
+    Ok(Some(provider))
+}
+
 pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
     let manager = open_manager(&db_dir)?;
+
+    // Attempt to build the embedding provider from registry config.
+    // Failures are logged but do not prevent the server from starting.
+    let embedding_provider = match manager.registry() {
+        Some(registry) => match build_embedding_provider(registry) {
+            Ok(provider) => provider,
+            Err(msg) => {
+                eprintln!("warning: embedding provider not available: {msg}");
+                None
+            }
+        },
+        None => None,
+    };
+
+    // Ensure text and vector indexes exist on all layers.
+    let embedding_dims = embedding_provider.as_ref().map(|p| p.dimensions());
+    if let Err(msg) = ensure_indexes(&manager, embedding_dims) {
+        eprintln!("warning: failed to create indexes: {msg}");
+    }
+
     let state = AppState {
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
+        embedding_provider,
     };
 
     Ok(Router::new()
@@ -89,6 +160,27 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/memory/extract", post(memory_extract))
         .route("/search", post(memory_search))
         .with_state(state))
+}
+
+/// Creates text and vector indexes on all layers for `Memory` nodes.
+///
+/// Idempotent — safe to call on every server startup.
+fn ensure_indexes(manager: &DatabaseManager, embedding_dims: Option<usize>) -> Result<(), String> {
+    let stack = manager.build_layer_stack().map_err(|e| e.to_string())?;
+    for id in manager.layer_ids() {
+        let layer = stack
+            .get_layer(id)
+            .ok_or_else(|| format!("layer not found: {id}"))?;
+        layer
+            .create_text_index("Memory", "body")
+            .map_err(|e| format!("text index on {id}: {e}"))?;
+        if let Some(dims) = embedding_dims {
+            layer
+                .create_vector_index("Memory", "embedding", Some(dims), Some("cosine"))
+                .map_err(|e| format!("vector index on {id}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, DatabaseManager>> {
@@ -389,8 +481,32 @@ async fn internalize(
 async fn memory_search(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<MemorySearchRequest>,
+    Json(mut request): Json<MemorySearchRequest>,
 ) -> ApiResult<MemorySearchResponse> {
+    // Auto-embed query text for hybrid search when an embedding provider is
+    // available and no explicit vector was supplied.
+    if let (Some(provider), Some(text), None) =
+        (&state.embedding_provider, &request.text, &request.vector)
+    {
+        let vectors = provider
+            .embed(&[text.query_text.as_str()], None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("query embedding failed: {e}"),
+                )
+            })?;
+        if let Some(vec) = vectors.into_iter().next() {
+            request.vector = Some(VectorQueryDto {
+                property: "embedding".to_string(),
+                query_vector: vec,
+                ef: None,
+                filters: None,
+            });
+        }
+    }
+
     let engine_request = request.into_engine_request();
     let manager = lock_manager(&state)?;
 
@@ -416,6 +532,23 @@ async fn memory_add(
     headers: HeaderMap,
     Json(request): Json<MemoryAddRequest>,
 ) -> ApiResult<MemoryAddResponse> {
+    // Embed content BEFORE acquiring the database lock to avoid holding a
+    // sync mutex across an async await point.
+    let content_embedding = if let Some(provider) = &state.embedding_provider {
+        let vectors = provider
+            .embed(&[request.content.as_str()], None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("content embedding failed: {e}"),
+                )
+            })?;
+        vectors.into_iter().next()
+    } else {
+        None
+    };
+
     let mut manager = lock_manager(&state)?;
 
     // Resolve target layer from session or fallback to global least-authoritative.
@@ -493,6 +626,9 @@ async fn memory_add(
                 properties.insert(k, grafeo::Value::String(s.to_owned().into()));
             }
         }
+    }
+    if let Some(vec) = content_embedding {
+        properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
     }
 
     stack
@@ -689,6 +825,7 @@ mod tests {
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
+                    embedding_provider: None,
                 };
                 let app = Router::new()
                     .route("/session/create", post(session_create))

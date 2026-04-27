@@ -20,8 +20,8 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use elastane_core::{
-    ContextTree, LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap,
-    TierHierarchy, TierName,
+    ContextTree, EmbeddingConfig, LayerId, LayerRegistration, LayerRegistry, StarterTemplate,
+    TierConfigMap, TierHierarchy, TierName,
 };
 use elastane_engine::{
     DatabaseManager, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, lookup_sync_cursor,
@@ -259,6 +259,29 @@ enum DbAction {
         /// Filter layers to a specific tier.
         #[arg(long)]
         tier: Option<String>,
+    },
+
+    /// Configure the embedding provider for a database.
+    Embedding {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Embedding provider backend (openai, mistral, voyage, bedrock).
+        #[arg(long)]
+        provider: String,
+
+        /// Model identifier (e.g. "text-embedding-3-small").
+        #[arg(long)]
+        model: String,
+
+        /// Embedding vector dimensions.
+        #[arg(long)]
+        dimensions: usize,
+
+        /// Name of the environment variable holding the API key.
+        #[arg(long)]
+        api_key_env: String,
     },
 
     /// Inspect or trigger consensus materialization.
@@ -579,6 +602,9 @@ fn run(cli: Cli) -> CliResult<()> {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
             DbAction::Info { name } => cmd_db_info(&name),
             DbAction::Layers { name, tier } => cmd_db_layers(&name, tier.as_deref()),
+            DbAction::Embedding { name, provider, model, dimensions, api_key_env } => {
+                cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env)
+            }
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status { canonical_id, trigger_layer } => {
                     cmd_materialize_status(&name, &canonical_id, &trigger_layer)
@@ -807,6 +833,46 @@ fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
             selectors,
         );
     }
+
+    Ok(())
+}
+
+fn cmd_db_embedding(
+    name: &str,
+    provider: &str,
+    model: &str,
+    dimensions: usize,
+    api_key_env: &str,
+) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
+
+    // Validate provider name.
+    match provider {
+        "openai" | "mistral" | "voyage" | "bedrock" => {}
+        _ => {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "unknown embedding provider `{provider}`; expected one of: openai, mistral, voyage, bedrock"
+                ),
+            });
+        }
+    }
+
+    let config = EmbeddingConfig {
+        provider: provider.to_string(),
+        model: model.to_string(),
+        dimensions,
+        api_key_env: api_key_env.to_string(),
+    };
+
+    registry.store_embedding_config(&config)?;
+
+    println!("Embedding configuration saved for database `{name}`:");
+    println!("  Provider:    {provider}");
+    println!("  Model:       {model}");
+    println!("  Dimensions:  {dimensions}");
+    println!("  API key env: {api_key_env}");
 
     Ok(())
 }
