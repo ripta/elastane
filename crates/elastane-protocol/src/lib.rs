@@ -279,6 +279,30 @@ pub struct LayerStatsDto {
 }
 
 // ---------------------------------------------------------------------------
+// Memory config protocol DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfigRequest {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfigResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_model: Option<String>,
+    pub active_layers: Vec<LayerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_layer: Option<LayerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Memory summarize protocol DTOs
 // ---------------------------------------------------------------------------
 
@@ -409,6 +433,10 @@ pub struct MemorySearchRequest {
     pub include_derivations: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diversity: Option<DiversityPolicyDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_names: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

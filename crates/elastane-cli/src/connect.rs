@@ -15,14 +15,14 @@ use tower::Service;
 
 use elastane_core::StarterTemplate;
 use elastane_protocol::{
-    InternalizeRequest, InternalizeResponse, ListLayersRequest, ListLayersResponse, ListTiersRequest,
-    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
-    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest,
-    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemorySummarizeRequest, MemorySummarizeResponse,
-    MemoryUpdateRequest, MemoryUpdateResponse, ProjectActivationDto, RankedHitDto, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, TextQueryDto,
+    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, ListLayersRequest, ListLayersResponse,
+    ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
+    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest,
+    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest, MemoryListResponse,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto, ProjectActivationDto,
+    RankedHitDto, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, TextQueryDto,
 };
 
 use crate::instance;
@@ -272,6 +272,33 @@ fn memory_search_tool_definition() -> serde_json::Value {
                     "type": "integer",
                     "description": "Maximum number of results to return",
                     "default": 10
+                },
+                "tier_names": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Filter search to specific tiers (e.g. [\"user\", \"project\"]). Discover available tiers via elastane_list_tiers."
+                },
+                "diversity": {
+                    "type": "object",
+                    "properties": {
+                        "lambda": {
+                            "type": "number",
+                            "description": "Balance between relevance (1.0) and diversity (0.0)"
+                        },
+                        "fetch_k": {
+                            "type": "integer",
+                            "description": "Number of candidates to consider before MMR reranking"
+                        }
+                    },
+                    "description": "MMR diversity reranking options. Requires hybrid search (embedding provider must be configured)."
+                },
+                "per_layer_fusion": {
+                    "type": "object",
+                    "description": "Stage-1 fusion method override. Either {\"type\": \"Rrf\", \"k\": 60} or {\"type\": \"Weighted\", \"text_weight\": 0.5, \"vector_weight\": 0.5}."
+                },
+                "min_score": {
+                    "type": "number",
+                    "description": "Minimum score threshold. Results below this score are excluded."
                 }
             },
             "required": ["query"]
@@ -633,6 +660,20 @@ async fn handle_memory_search(
         .and_then(|v| v.as_u64())
         .unwrap_or(10) as usize;
 
+    let tier_names: Option<Vec<String>> = arguments
+        .get("tier_names")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    let diversity: Option<DiversityPolicyDto> = arguments
+        .get("diversity")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    let per_layer_fusion: Option<PerLayerFusionDto> = arguments
+        .get("per_layer_fusion")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+    let min_score: Option<f64> = arguments.get("min_score").and_then(|v| v.as_f64());
+
     let search_request = MemorySearchRequest {
         label: "Memory".to_string(),
         text: Some(TextQueryDto {
@@ -642,9 +683,11 @@ async fn handle_memory_search(
         vector: None,
         k,
         ranking: Default::default(),
-        per_layer_fusion: None,
+        per_layer_fusion,
         include_derivations: false,
-        diversity: None,
+        diversity,
+        tier_names,
+        min_score,
     };
 
     let response_bytes = post_json(transport, "/search", &search_request, session_id)
@@ -1322,6 +1365,155 @@ async fn handle_tools_call(
 }
 
 // ---------------------------------------------------------------------------
+// MCP resource handlers
+// ---------------------------------------------------------------------------
+
+async fn handle_resources_read(
+    transport: &Transport,
+    session_id: Option<&str>,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let uri = params
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `uri`".to_string(),
+        })?;
+
+    match uri {
+        "memory://config" => {
+            let request = MemoryConfigRequest {};
+            let response_bytes = post_json(transport, "/memory/config", &request, session_id)
+                .await
+                .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+            let config: MemoryConfigResponse =
+                serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+                    code: -32603,
+                    message: format!("failed to parse config response: {e}"),
+                })?;
+
+            let mut text = String::new();
+            if let Some(ref path) = config.db_path {
+                text.push_str(&format!("Database path: {path}\n"));
+            }
+            text.push_str(&format!(
+                "Embedding model: {}\n",
+                config.embedding_model.as_deref().unwrap_or("not configured")
+            ));
+            text.push_str(&format!(
+                "Extraction model: {}\n",
+                config.extraction_model.as_deref().unwrap_or("not configured")
+            ));
+            let layer_strs: Vec<&str> = config.active_layers.iter().map(|l| l.as_str()).collect();
+            text.push_str(&format!("Active layers: {}\n", layer_strs.join(", ")));
+            if let Some(ref w) = config.writable_layer {
+                text.push_str(&format!("Writable layer: {}\n", w.as_str()));
+            }
+            if let Some(ref u) = config.user {
+                text.push_str(&format!("User: {u}\n"));
+            }
+
+            Ok(serde_json::json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/plain",
+                    "text": text
+                }]
+            }))
+        }
+        "memory://stats" => {
+            let request = MemoryStatsRequest {};
+            let response_bytes = post_json(transport, "/memory/stats", &request, session_id)
+                .await
+                .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+            let stats: MemoryStatsResponse =
+                serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+                    code: -32603,
+                    message: format!("failed to parse stats response: {e}"),
+                })?;
+
+            let mut text = format!("Total memories: {}\n\nPer layer:\n", stats.total_memories);
+            for layer in &stats.per_layer {
+                text.push_str(&format!("  {}: {}\n", layer.layer_id.as_str(), layer.count));
+            }
+
+            Ok(serde_json::json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/plain",
+                    "text": text
+                }]
+            }))
+        }
+        _ => Err(JsonRpcError {
+            code: -32602,
+            message: format!("unknown resource: `{uri}`"),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP prompt handlers
+// ---------------------------------------------------------------------------
+
+const MANAGE_MEMORIES_PROMPT: &str = "\
+You have access to a memory system that stores knowledge across layers. \
+Use the following tools to manage memories:\n\n\
+1. **Search**: Use `memory_search` to find relevant memories by query text.\n\
+2. **List**: Use `memory_list` to see all stored memories.\n\
+3. **Add**: Use `memory_add` to store new memories. Set `infer: true` to extract structured facts.\n\
+4. **Update**: Use `memory_update` to modify an existing memory by its ID.\n\
+5. **Delete**: Use `memory_delete` to remove a single memory, or `memory_delete_all` to clear all.\n\
+6. **Stats**: Use `memory_stats` to see memory counts per layer.\n\
+7. **History**: Use `memory_history` to view the change log for a specific memory.\n\n\
+Start by searching or listing to understand what's already stored, then add, update, or delete as needed.";
+
+const KNOWLEDGE_CAPTURE_PROMPT: &str = "\
+You are helping capture knowledge from text into structured memories. Follow this workflow:\n\n\
+1. **Identify** key facts, procedures, decisions, and relationships in the provided text.\n\
+2. **Classify** each piece as semantic (factual knowledge), procedural (how-to), or episodic (event-based).\n\
+3. **Store** each fact using `memory_add` with `infer: true` for automatic extraction, \
+or `infer: false` with a clear, concise summary for manual storage.\n\
+4. **Verify** storage by searching for the newly added memories with `memory_search`.\n\n\
+Tips:\n\
+- Break large documents into focused chunks before storing.\n\
+- Use `memory_add_batch` for multiple related facts.\n\
+- Prefer `infer: true` for unstructured text — the LLM will extract individual facts.\n\
+- Use `memory_summarize` to consolidate old memories when they become redundant.";
+
+fn handle_prompts_get(params: &serde_json::Value) -> Result<serde_json::Value, JsonRpcError> {
+    let name = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `name`".to_string(),
+        })?;
+
+    let text = match name {
+        "manage_memories" => MANAGE_MEMORIES_PROMPT,
+        "knowledge_capture" => KNOWLEDGE_CAPTURE_PROMPT,
+        _ => {
+            return Err(JsonRpcError {
+                code: -32602,
+                message: format!("unknown prompt: `{name}`"),
+            })
+        }
+    };
+
+    Ok(serde_json::json!({
+        "messages": [{
+            "role": "user",
+            "content": {
+                "type": "text",
+                "text": text
+            }
+        }]
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // MCP method dispatch
 // ---------------------------------------------------------------------------
 
@@ -1334,7 +1526,9 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
             serde_json::json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {
-                    "tools": {}
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {}
                 },
                 "serverInfo": {
                     "name": "elastane",
@@ -1368,6 +1562,52 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
         ),
 
         "tools/call" => match handle_tools_call(transport, session_id, &request.params).await {
+            Ok(result) => JsonRpcResponse::success(id, result),
+            Err(err) => JsonRpcResponse::error(id, err.code, err.message),
+        },
+
+        "resources/list" => JsonRpcResponse::success(
+            id,
+            serde_json::json!({
+                "resources": [
+                    {
+                        "uri": "memory://config",
+                        "name": "Memory Configuration",
+                        "description": "Current configuration: database path, models, active layers, user",
+                        "mimeType": "text/plain"
+                    },
+                    {
+                        "uri": "memory://stats",
+                        "name": "Memory Statistics",
+                        "description": "Node counts per layer and total",
+                        "mimeType": "text/plain"
+                    }
+                ]
+            }),
+        ),
+
+        "resources/read" => match handle_resources_read(transport, session_id, &request.params).await {
+            Ok(result) => JsonRpcResponse::success(id, result),
+            Err(err) => JsonRpcResponse::error(id, err.code, err.message),
+        },
+
+        "prompts/list" => JsonRpcResponse::success(
+            id,
+            serde_json::json!({
+                "prompts": [
+                    {
+                        "name": "manage_memories",
+                        "description": "Guide through memory management: listing, searching, updating, and deleting memories"
+                    },
+                    {
+                        "name": "knowledge_capture",
+                        "description": "Guide through extracting knowledge from text into structured memories"
+                    }
+                ]
+            }),
+        ),
+
+        "prompts/get" => match handle_prompts_get(&request.params) {
             Ok(result) => JsonRpcResponse::success(id, result),
             Err(err) => JsonRpcResponse::error(id, err.code, err.message),
         },

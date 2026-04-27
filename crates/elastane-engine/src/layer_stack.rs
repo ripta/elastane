@@ -125,6 +125,27 @@ impl LayerStack {
         self.layers.get(id).map(|b| b.as_ref())
     }
 
+    /// Removes layers whose tier is not in the given set.
+    ///
+    /// Layers without a recorded tier (not added via [`add_layer_with_tier`])
+    /// are also removed.
+    pub fn retain_tiers(&mut self, tiers: &HashSet<TierName>) {
+        let dominated: Vec<String> = self
+            .layers
+            .keys()
+            .filter(|id| {
+                self.layer_tier_map
+                    .get(*id)
+                    .map_or(true, |t| !tiers.contains(t))
+            })
+            .cloned()
+            .collect();
+        for id in dominated {
+            self.layers.remove(&id);
+            self.layer_tier_map.remove(&id);
+        }
+    }
+
     /// Returns a reference to the re-entrancy guard set for testing.
     pub fn materialization_guards(&self) -> &Mutex<HashSet<(String, String)>> {
         &self.materialization_guards

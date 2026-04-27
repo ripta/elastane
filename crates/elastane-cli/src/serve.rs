@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy};
+use elastane_core::{ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName};
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
@@ -17,6 +17,7 @@ use elastane_protocol::{
     MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryDeleteAllRequest,
     MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse,
     MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
+    MemoryConfigRequest, MemoryConfigResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
     MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
     MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
@@ -214,6 +215,7 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/memory/delete-all", post(memory_delete_all))
         .route("/memory/list", post(memory_list))
         .route("/memory/history", post(memory_history))
+        .route("/memory/config", post(memory_config))
         .route("/memory/stats", post(memory_stats))
         .route("/memory/summarize", post(memory_summarize))
         .route("/search", post(memory_search))
@@ -712,10 +714,13 @@ async fn memory_search(
         }
     }
 
+    let tier_names = request.tier_names.take();
+    let min_score = request.min_score.take();
+
     let engine_request = request.into_engine_request();
     let manager = lock_manager(&state)?;
 
-    let stack = if let Some(sid) = extract_session_id(&headers) {
+    let mut stack = if let Some(sid) = extract_session_id(&headers) {
         let sessions = state.sessions.read().map_err(|e| {
             (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
         })?;
@@ -727,8 +732,23 @@ async fn memory_search(
         manager.build_layer_stack().map_err(map_error)?
     };
 
+    if let Some(names) = tier_names {
+        let tiers: HashSet<TierName> = names
+            .into_iter()
+            .filter_map(|n| TierName::new(&n).ok())
+            .collect();
+        stack.retain_tiers(&tiers);
+    }
+
     let hits = stack.search(&engine_request).map_err(map_error)?;
-    let dto_hits: Vec<RankedHitDto> = hits.into_iter().map(RankedHitDto::from).collect();
+    let dto_hits: Vec<RankedHitDto> = if let Some(threshold) = min_score {
+        hits.into_iter()
+            .filter(|h| h.score >= threshold)
+            .map(RankedHitDto::from)
+            .collect()
+    } else {
+        hits.into_iter().map(RankedHitDto::from).collect()
+    };
     Ok(Json(MemorySearchResponse { hits: dto_hits }))
 }
 
@@ -1308,6 +1328,50 @@ async fn memory_history(
         .query_entity(&request.canonical_id)
         .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     Ok(Json(MemoryHistoryResponse { entries }))
+}
+
+async fn memory_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(_request): Json<MemoryConfigRequest>,
+) -> ApiResult<MemoryConfigResponse> {
+    let manager = lock_manager(&state)?;
+    let db_path = Some(manager.base_dir().display().to_string());
+
+    let embedding_model = state
+        .embedding_provider
+        .as_ref()
+        .map(|p| p.model_id().to_owned());
+
+    let extraction_model = state.extraction_provider.as_ref().map(|_| "configured".to_owned());
+
+    let (active_layers, writable_layer, user) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        (
+            session.active_layer_ids.clone(),
+            session.writable_layer_id.clone(),
+            session.identity.clone(),
+        )
+    } else {
+        let ids: Vec<LayerId> = manager
+            .layer_ids()
+            .into_iter()
+            .filter_map(|s| LayerId::new(s).ok())
+            .collect();
+        (ids, None, None)
+    };
+
+    Ok(Json(MemoryConfigResponse {
+        db_path,
+        embedding_model,
+        extraction_model,
+        active_layers,
+        writable_layer,
+        user,
+    }))
 }
 
 async fn memory_stats(
