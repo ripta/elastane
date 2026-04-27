@@ -9,6 +9,17 @@ use crate::{
     Error, LayerId, LayerRegistration, Result, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName,
 };
 
+/// Extraction (LLM) provider configuration stored in the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractionConfig {
+    /// Backend provider name (e.g. "openai").
+    pub provider: String,
+    /// Model identifier (e.g. "gpt-4o-mini").
+    pub model: String,
+    /// Name of the environment variable holding the API key.
+    pub api_key_env: String,
+}
+
 /// Embedding provider configuration stored in the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingConfig {
@@ -509,6 +520,54 @@ impl LayerRegistry {
             provider,
             model,
             dimensions,
+            api_key_env,
+        }))
+    }
+
+    // ── Extraction configuration operations ────────────────────────
+
+    /// Persists extraction provider configuration in the registry.
+    ///
+    /// Replaces any existing `_ExtractionConfig` node. Only one extraction
+    /// configuration is stored per database instance.
+    pub fn store_extraction_config(&self, config: &ExtractionConfig) -> Result<()> {
+        let session = self.db.session();
+
+        // Remove any existing config.
+        session.execute("MATCH (n:_ExtractionConfig) DELETE n")?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(config.provider.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(config.model.as_str().into()));
+        params.insert("p2".to_owned(), Value::String(config.api_key_env.as_str().into()));
+
+        session.execute_with_params(
+            "INSERT (:_ExtractionConfig {provider: $p0, model: $p1, api_key_env: $p2})",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Loads the persisted extraction configuration, or `None` if not configured.
+    pub fn load_extraction_config(&self) -> Result<Option<ExtractionConfig>> {
+        let session = self.db.session();
+        let result = session.execute(
+            "MATCH (n:_ExtractionConfig) RETURN n.provider, n.model, n.api_key_env",
+        )?;
+
+        if result.is_empty() {
+            return Ok(None);
+        }
+
+        let row = &result.rows()[0];
+        let provider = value_as_str(&row[0]).unwrap_or_default().to_string();
+        let model = value_as_str(&row[1]).unwrap_or_default().to_string();
+        let api_key_env = value_as_str(&row[2]).unwrap_or_default().to_string();
+
+        Ok(Some(ExtractionConfig {
+            provider,
+            model,
             api_key_env,
         }))
     }
@@ -1322,6 +1381,51 @@ mod tests {
         reg.store_embedding_config(&second).unwrap();
 
         let loaded = reg.load_embedding_config().unwrap().unwrap();
+        assert_eq!(loaded, second);
+    }
+
+    // ── Extraction config tests ──────────────────────────────────
+
+    #[test]
+    fn load_extraction_config_when_empty_returns_none() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(reg.load_extraction_config().unwrap().is_none());
+    }
+
+    #[test]
+    fn store_and_load_extraction_config_roundtrip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = ExtractionConfig {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+
+        reg.store_extraction_config(&config).unwrap();
+
+        let loaded = reg.load_extraction_config().unwrap().unwrap();
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn store_extraction_config_replaces_existing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        let first = ExtractionConfig {
+            provider: "openai".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        reg.store_extraction_config(&first).unwrap();
+
+        let second = ExtractionConfig {
+            provider: "openai".to_string(),
+            model: "gpt-4o".to_string(),
+            api_key_env: "OPENAI_API_KEY_V2".to_string(),
+        };
+        reg.store_extraction_config(&second).unwrap();
+
+        let loaded = reg.load_extraction_config().unwrap().unwrap();
         assert_eq!(loaded, second);
     }
 }

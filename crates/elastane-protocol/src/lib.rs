@@ -134,6 +134,8 @@ pub struct MemoryAddRequest {
     pub memory_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub infer: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +143,8 @@ pub struct MemoryAddRequest {
 pub struct MemoryAddResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_facts: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +276,25 @@ pub struct MemoryStatsResponse {
 pub struct LayerStatsDto {
     pub layer_id: LayerId,
     pub count: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Memory summarize protocol DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySummarizeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemorySummarizeResponse {
+    pub original_count: usize,
+    pub summarized_count: usize,
+    pub layer_id: LayerId,
 }
 
 // ---------------------------------------------------------------------------

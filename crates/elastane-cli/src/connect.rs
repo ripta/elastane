@@ -20,6 +20,7 @@ use elastane_protocol::{
     MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
     MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest,
     MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemorySummarizeRequest, MemorySummarizeResponse,
     MemoryUpdateRequest, MemoryUpdateResponse, ProjectActivationDto, RankedHitDto, SessionCreateRequest,
     SessionCreateResponse, SessionDestroyRequest, TextQueryDto,
 };
@@ -281,7 +282,7 @@ fn memory_search_tool_definition() -> serde_json::Value {
 fn memory_add_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_add",
-        "description": "Store a new memory. Content is stored as-is in the user's writable layer.",
+        "description": "Store a new memory. With infer: true, uses LLM extraction to break content into structured facts before storing. Without infer, content is stored as-is.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -293,6 +294,10 @@ fn memory_add_tool_definition() -> serde_json::Value {
                     "type": "string",
                     "enum": ["semantic", "procedural", "episodic"],
                     "description": "Classification of the memory content"
+                },
+                "infer": {
+                    "type": "boolean",
+                    "description": "When true, uses LLM to extract structured facts from content before storing. Each fact becomes a separate memory."
                 }
             },
             "required": ["content"]
@@ -448,6 +453,22 @@ fn memory_stats_tool_definition() -> serde_json::Value {
         "inputSchema": {
             "type": "object",
             "properties": {}
+        }
+    })
+}
+
+fn memory_summarize_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_summarize",
+        "description": "Consolidate memories within a single layer using LLM extraction. Reads all memories in the layer, extracts key facts, replaces originals with summarized versions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "layer_id": {
+                    "type": "string",
+                    "description": "Target layer to summarize. Defaults to the session's writable layer."
+                }
+            }
         }
     })
 }
@@ -665,12 +686,15 @@ async fn handle_memory_add(
 
     let memory_type = arguments.get("memory_type").and_then(|v| v.as_str()).map(String::from);
 
+    let infer = arguments.get("infer").and_then(|v| v.as_bool());
+
     let add_request = MemoryAddRequest {
         content: content.to_string(),
         layer_id: None,
         actor: "agent".to_string(),
         memory_type,
         metadata: None,
+        infer,
     };
 
     let response_bytes = post_json(transport, "/memory/add", &add_request, session_id)
@@ -683,10 +707,22 @@ async fn handle_memory_add(
             message: format!("failed to parse add response: {e}"),
         })?;
 
+    let msg = if let Some(ref facts) = add_response.extracted_facts {
+        format!(
+            "Extracted {} fact(s) from content and stored as memory {} in layer {}:\n{}",
+            facts.len(),
+            add_response.canonical_id,
+            add_response.layer_id.as_str(),
+            facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"),
+        )
+    } else {
+        format!("Stored memory {} in layer {}", add_response.canonical_id, add_response.layer_id.as_str())
+    };
+
     Ok(serde_json::json!({
         "content": [{
             "type": "text",
-            "text": format!("Stored memory {} in layer {}", add_response.canonical_id, add_response.layer_id.as_str())
+            "text": msg
         }]
     }))
 }
@@ -925,6 +961,7 @@ async fn handle_memory_add_batch(
                 actor: "agent".to_string(),
                 memory_type,
                 metadata: None,
+                infer: None,
             }
         })
         .collect();
@@ -1035,6 +1072,47 @@ async fn handle_memory_stats(
         "content": [{
             "type": "text",
             "text": lines.join("\n")
+        }]
+    }))
+}
+
+async fn handle_memory_summarize(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let layer_id = arguments
+        .get("layer_id")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            elastane_core::LayerId::new(s).map_err(|e| JsonRpcError {
+                code: -32602,
+                message: format!("invalid layer_id: {e}"),
+            })
+        })
+        .transpose()?;
+
+    let summarize_request = MemorySummarizeRequest { layer_id };
+
+    let response_bytes = post_json(transport, "/memory/summarize", &summarize_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: MemorySummarizeResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse summarize response: {e}"),
+        })?;
+
+    Ok(serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": format!(
+                "Summarized {} memories into {} in layer {}",
+                response.original_count,
+                response.summarized_count,
+                response.layer_id.as_str()
+            )
         }]
     }))
 }
@@ -1232,6 +1310,7 @@ async fn handle_tools_call(
         "memory_add_batch" => handle_memory_add_batch(transport, session_id, arguments).await,
         "memory_history" => handle_memory_history(transport, session_id, arguments).await,
         "memory_stats" => handle_memory_stats(transport, session_id, arguments).await,
+        "memory_summarize" => handle_memory_summarize(transport, session_id, arguments).await,
         "elastane_internalize" => handle_elastane_internalize(transport, session_id, arguments).await,
         "elastane_list_tiers" => handle_elastane_list_tiers(transport, session_id, arguments).await,
         "elastane_list_layers" => handle_elastane_list_layers(transport, session_id, arguments).await,
@@ -1280,6 +1359,7 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
                     memory_list_tool_definition(),
                     memory_history_tool_definition(),
                     memory_stats_tool_definition(),
+                    memory_summarize_tool_definition(),
                     elastane_internalize_tool_definition(),
                     elastane_list_tiers_tool_definition(),
                     elastane_list_layers_tool_definition(),
@@ -1599,7 +1679,7 @@ instance = "local://from-config"
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_add"));

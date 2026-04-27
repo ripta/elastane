@@ -9,7 +9,7 @@ use axum::{Json, Router};
 
 use elastane_core::{ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy};
 use elastane_engine::DatabaseManager;
-use elastane_inference::EmbeddingProvider;
+use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
     AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LayerInfoDto,
     LayerStatsDto, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest,
@@ -17,7 +17,8 @@ use elastane_protocol::{
     MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryDeleteAllRequest,
     MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse,
     MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
-    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemoryUpdateRequest,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
     MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
     SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
     TierInfoDto, TimelineEntriesResponse, VectorQueryDto,
@@ -43,6 +44,7 @@ struct AppState {
     manager: Arc<Mutex<DatabaseManager>>,
     sessions: Arc<RwLock<HashMap<String, SessionState>>>,
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
+    extraction_provider: Option<Arc<dyn ExtractionProvider>>,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -118,6 +120,34 @@ fn build_embedding_provider(
     Ok(Some(provider))
 }
 
+fn build_extraction_provider(
+    registry: &LayerRegistry,
+) -> Result<Option<Arc<dyn ExtractionProvider>>, String> {
+    let config = registry
+        .load_extraction_config()
+        .map_err(|e| format!("failed to load extraction config: {e}"))?;
+    let Some(config) = config else {
+        return Ok(None);
+    };
+
+    let api_key = std::env::var(&config.api_key_env).map_err(|_| {
+        format!(
+            "extraction API key env var `{}` not set",
+            config.api_key_env
+        )
+    })?;
+
+    let provider: Arc<dyn ExtractionProvider> = match config.provider.as_str() {
+        "openai" => Arc::new(
+            elastane_inference::openai::OpenAiExtractionProvider::new(api_key, &config.model)
+                .map_err(|e| format!("failed to create OpenAI extraction provider: {e}"))?,
+        ),
+        other => return Err(format!("unknown extraction provider: {other}")),
+    };
+
+    Ok(Some(provider))
+}
+
 pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
     let manager = open_manager(&db_dir)?;
 
@@ -134,6 +164,19 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         None => None,
     };
 
+    // Attempt to build the extraction provider from registry config.
+    // Failures are logged but do not prevent the server from starting.
+    let extraction_provider = match manager.registry() {
+        Some(registry) => match build_extraction_provider(registry) {
+            Ok(provider) => provider,
+            Err(msg) => {
+                eprintln!("warning: extraction provider not available: {msg}");
+                None
+            }
+        },
+        None => None,
+    };
+
     // Ensure text and vector indexes exist on all layers.
     let embedding_dims = embedding_provider.as_ref().map(|p| p.dimensions());
     if let Err(msg) = ensure_indexes(&manager, embedding_dims) {
@@ -144,6 +187,7 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
         embedding_provider,
+        extraction_provider,
     };
 
     Ok(Router::new()
@@ -171,6 +215,7 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/memory/list", post(memory_list))
         .route("/memory/history", post(memory_history))
         .route("/memory/stats", post(memory_stats))
+        .route("/memory/summarize", post(memory_summarize))
         .route("/search", post(memory_search))
         .with_state(state))
 }
@@ -217,6 +262,74 @@ fn lookup_session<'a>(
     sessions.get(session_id).ok_or_else(|| {
         (StatusCode::NOT_FOUND, format!("session not found: {session_id}"))
     })
+}
+
+/// Resolves the writable target layer from an explicit layer ID, session, or
+/// global fallback (least-authoritative writable layer).
+fn resolve_writable_layer(
+    headers: &HeaderMap,
+    manager: &mut DatabaseManager,
+    state: &AppState,
+    explicit: Option<LayerId>,
+) -> HandlerResult<LayerId> {
+    if let Some(explicit) = explicit {
+        if let Some(sid) = extract_session_id(headers) {
+            let sessions = state.sessions.read().map_err(|e| {
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+            })?;
+            let session = lookup_session(&sessions, &sid)?;
+            if !session.active_layer_ids.contains(&explicit) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("layer `{}` is not active in this session", explicit.as_str()),
+                ));
+            }
+        }
+        Ok(explicit)
+    } else if let Some(sid) = extract_session_id(headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        session.writable_layer_id.clone().ok_or_else(|| {
+            (StatusCode::BAD_REQUEST, "no writable layer in session".to_string())
+        })
+    } else {
+        let hierarchy = manager.hierarchy().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+        })?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        let layers = registry.list_layers().map_err(map_core_error)?;
+        layers
+            .into_iter()
+            .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
+            .max_by_key(|(_, p)| p.value())
+            .map(|(id, _)| id)
+            .ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, "no writable layer available".to_string())
+            })
+    }
+}
+
+/// Builds a layer stack scoped to the session (if present) or the full stack.
+fn build_stack_for_request(
+    headers: &HeaderMap,
+    state: &AppState,
+    manager: &DatabaseManager,
+) -> HandlerResult<elastane_engine::LayerStack> {
+    if let Some(sid) = extract_session_id(headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)
+    } else {
+        manager.build_layer_stack().map_err(map_error)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -619,115 +732,130 @@ async fn memory_search(
     Ok(Json(MemorySearchResponse { hits: dto_hits }))
 }
 
+/// Maps a string memory type to the inference enum, defaulting to Semantic.
+fn parse_memory_type(s: Option<&str>) -> MemoryType {
+    match s {
+        Some("procedural") => MemoryType::Procedural,
+        Some("episodic") => MemoryType::Episodic,
+        _ => MemoryType::Semantic,
+    }
+}
+
 async fn memory_add(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<MemoryAddRequest>,
 ) -> ApiResult<MemoryAddResponse> {
-    // Embed content BEFORE acquiring the database lock to avoid holding a
-    // sync mutex across an async await point.
-    let content_embedding = if let Some(provider) = &state.embedding_provider {
-        let vectors = provider
-            .embed(&[request.content.as_str()], None)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("content embedding failed: {e}"),
-                )
-            })?;
-        vectors.into_iter().next()
+    let use_infer = request.infer.unwrap_or(false);
+
+    // Run extraction and embedding BEFORE acquiring the database lock to
+    // avoid holding a sync mutex across async await points.
+    let extraction_result = if use_infer {
+        let provider = state.extraction_provider.as_ref().ok_or_else(|| {
+            (StatusCode::BAD_REQUEST, "extraction provider not configured; cannot use infer: true".to_string())
+        })?;
+        let memory_type = parse_memory_type(request.memory_type.as_deref());
+        let context = ExtractionContext::new(memory_type);
+        let result = provider.extract(&request.content, &context).await.map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("extraction failed: {e}"))
+        })?;
+        Some(result)
     } else {
         None
+    };
+
+    // Determine texts to embed: either extracted facts or the original content.
+    let texts_to_embed: Vec<&str> = if let Some(ref result) = extraction_result {
+        result.facts.iter().map(|f| f.text.as_str()).collect()
+    } else {
+        vec![request.content.as_str()]
+    };
+
+    let embeddings = if let Some(provider) = &state.embedding_provider {
+        provider
+            .embed(&texts_to_embed, None)
+            .await
+            .map_err(|e| {
+                (StatusCode::INTERNAL_SERVER_ERROR, format!("content embedding failed: {e}"))
+            })?
+    } else {
+        Vec::new()
     };
 
     let mut manager = lock_manager(&state)?;
 
     // Resolve target layer from session or fallback to global least-authoritative.
-    let layer_id = if let Some(explicit) = request.layer_id {
-        // Validate explicit layer is in session's active set if session present.
-        if let Some(sid) = extract_session_id(&headers) {
-            let sessions = state.sessions.read().map_err(|e| {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-            })?;
-            let session = lookup_session(&sessions, &sid)?;
-            if !session.active_layer_ids.contains(&explicit) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    format!("layer `{}` is not active in this session", explicit.as_str()),
-                ));
-            }
-        }
-        explicit
-    } else if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
-        let session = lookup_session(&sessions, &sid)?;
-        session.writable_layer_id.clone().ok_or_else(|| {
-            (StatusCode::BAD_REQUEST, "no writable layer in session".to_string())
-        })?
-    } else {
-        let hierarchy = manager.hierarchy().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-        })?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
-        let layers = registry.list_layers().map_err(map_core_error)?;
-        layers
-            .into_iter()
-            .filter_map(|reg| {
-                hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p))
-            })
-            .max_by_key(|(_, p)| p.value())
-            .map(|(id, _)| id)
-            .ok_or_else(|| {
-                (StatusCode::BAD_REQUEST, "no writable layer available".to_string())
-            })?
-    };
+    let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline =
         Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
-    let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
-        let session = lookup_session(&sessions, &sid)?;
-        manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?
-    } else {
-        manager.build_layer_stack().map_err(map_error)?
-    };
+    let mut stack = build_stack_for_request(&headers, &state, &manager)?;
     stack.set_timeline(Arc::new(timeline));
 
-    let canonical_id = uuid::Uuid::new_v4().to_string();
+    if let Some(ref result) = extraction_result {
+        // Store each extracted fact as a separate Memory node.
+        let group_id = uuid::Uuid::new_v4().to_string();
+        let fact_texts: Vec<String> = result.facts.iter().map(|f| f.text.clone()).collect();
 
-    let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-    properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.clone().into()));
-    properties.insert("body".to_owned(), grafeo::Value::String(request.content.into()));
-    if let Some(ref mt) = request.memory_type {
-        properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
-    }
-    if let Some(metadata) = request.metadata {
-        for (k, v) in metadata {
-            if let Some(s) = v.as_str() {
-                properties.insert(k, grafeo::Value::String(s.to_owned().into()));
+        for (i, fact) in result.facts.iter().enumerate() {
+            let canonical_id = uuid::Uuid::new_v4().to_string();
+            let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+            properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+            properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
+            properties.insert("extraction_group".to_owned(), grafeo::Value::String(group_id.clone().into()));
+            if let Some(ref mt) = request.memory_type {
+                properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
+            }
+            if let Some(ref metadata) = request.metadata {
+                for (k, v) in metadata {
+                    if let Some(s) = v.as_str() {
+                        properties.insert(k.clone(), grafeo::Value::String(s.to_owned().into()));
+                    }
+                }
+            }
+            if let Some(vec) = embeddings.get(i) {
+                properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
+            }
+
+            stack
+                .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
+                .map_err(map_error)?;
+        }
+
+        Ok(Json(MemoryAddResponse {
+            canonical_id: group_id,
+            layer_id,
+            extracted_facts: Some(fact_texts),
+        }))
+    } else {
+        // Store content as-is (original behavior).
+        let canonical_id = uuid::Uuid::new_v4().to_string();
+
+        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+        properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.clone().into()));
+        properties.insert("body".to_owned(), grafeo::Value::String(request.content.into()));
+        if let Some(ref mt) = request.memory_type {
+            properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
+        }
+        if let Some(metadata) = request.metadata {
+            for (k, v) in metadata {
+                if let Some(s) = v.as_str() {
+                    properties.insert(k, grafeo::Value::String(s.to_owned().into()));
+                }
             }
         }
-    }
-    if let Some(vec) = content_embedding {
-        properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
-    }
+        if let Some(vec) = embeddings.into_iter().next() {
+            properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
+        }
 
-    stack
-        .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
-        .map_err(map_error)?;
+        stack
+            .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
+            .map_err(map_error)?;
 
-    Ok(Json(MemoryAddResponse { canonical_id, layer_id }))
+        Ok(Json(MemoryAddResponse { canonical_id, layer_id, extracted_facts: None }))
+    }
 }
 
 async fn memory_extract(
@@ -1162,7 +1290,7 @@ async fn memory_add_batch(
             .insert_node(layer_id.as_str(), "Memory", properties, &item.actor)
             .map_err(map_error)?;
 
-        results.push(MemoryAddResponse { canonical_id, layer_id });
+        results.push(MemoryAddResponse { canonical_id, layer_id, extracted_facts: None });
     }
 
     Ok(Json(MemoryAddBatchResponse { results }))
@@ -1222,6 +1350,114 @@ async fn memory_stats(
     Ok(Json(MemoryStatsResponse {
         total_memories,
         per_layer,
+    }))
+}
+
+async fn memory_summarize(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemorySummarizeRequest>,
+) -> ApiResult<MemorySummarizeResponse> {
+    let extraction_provider = state.extraction_provider.as_ref().ok_or_else(|| {
+        (StatusCode::BAD_REQUEST, "extraction provider not configured; cannot summarize".to_string())
+    })?;
+
+    // Step 1: Read existing memories (under lock), then release lock.
+    let (layer_id, memory_entries) = {
+        let mut manager = lock_manager(&state)?;
+        let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
+
+        let stack = build_stack_for_request(&headers, &state, &manager)?;
+        let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {}", layer_id.as_str()))
+        })?;
+
+        let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
+        let mut entries: Vec<(String, String)> = Vec::new();
+        for cid in canonical_ids {
+            if let Some(_qr) = layer.node_by_canonical_id(&cid).map_err(map_core_error)? {
+                let subgraph = layer.export_subgraph(&cid).map_err(map_core_error)?;
+                if subgraph.label != "Memory" {
+                    continue;
+                }
+                let body = subgraph
+                    .properties
+                    .get("body")
+                    .and_then(|v| match v {
+                        grafeo::Value::String(s) => Some(s.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                entries.push((cid, body));
+            }
+        }
+        (layer_id, entries)
+    };
+
+    let original_count = memory_entries.len();
+    if original_count <= 1 {
+        return Ok(Json(MemorySummarizeResponse {
+            original_count,
+            summarized_count: original_count,
+            layer_id,
+        }));
+    }
+
+    // Step 2: Extract consolidated facts (no lock held).
+    let combined_text = memory_entries.iter().map(|(_, body)| body.as_str()).collect::<Vec<_>>().join("\n\n");
+    let context = ExtractionContext::new(MemoryType::Semantic);
+    let result = extraction_provider.extract(&combined_text, &context).await.map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("summarization extraction failed: {e}"))
+    })?;
+
+    // Embed the new facts.
+    let fact_texts: Vec<&str> = result.facts.iter().map(|f| f.text.as_str()).collect();
+    let embeddings = if let Some(provider) = &state.embedding_provider {
+        provider
+            .embed(&fact_texts, None)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("embedding failed: {e}")))?
+    } else {
+        Vec::new()
+    };
+
+    // Step 3: Delete originals and insert summarized (under lock).
+    let mut manager = lock_manager(&state)?;
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+
+    let mut stack = build_stack_for_request(&headers, &state, &manager)?;
+    stack.set_timeline(Arc::new(timeline));
+
+    // Delete original memories.
+    for (cid, _) in &memory_entries {
+        stack
+            .remove_node(layer_id.as_str(), cid, "summarize")
+            .map_err(map_error)?;
+    }
+
+    // Insert summarized facts.
+    let summarized_count = result.facts.len();
+    for (i, fact) in result.facts.iter().enumerate() {
+        let canonical_id = uuid::Uuid::new_v4().to_string();
+        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+        properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+        properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
+        properties.insert("summarized".to_owned(), grafeo::Value::String("true".into()));
+        if let Some(vec) = embeddings.get(i) {
+            properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
+        }
+
+        stack
+            .insert_node(layer_id.as_str(), "Memory", properties, "summarize")
+            .map_err(map_error)?;
+    }
+
+    Ok(Json(MemorySummarizeResponse {
+        original_count,
+        summarized_count,
+        layer_id,
     }))
 }
 
@@ -1375,6 +1611,7 @@ mod tests {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
                     embedding_provider: None,
+                    extraction_provider: None,
                 };
                 let app = Router::new()
                     .route("/session/create", post(session_create))
