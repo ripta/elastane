@@ -275,6 +275,50 @@ pub struct LayerStatsDto {
 }
 
 // ---------------------------------------------------------------------------
+// Elastane-specific tool DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTiersRequest {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierInfoDto {
+    pub name: String,
+    pub priority: u32,
+    pub layer_count: usize,
+    pub consensus_threshold: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTiersResponse {
+    pub tiers: Vec<TierInfoDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListLayersRequest {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerInfoDto {
+    pub layer_id: LayerId,
+    pub name: String,
+    pub tier: String,
+    pub priority: u32,
+    pub selectors: BTreeMap<String, String>,
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListLayersResponse {
+    pub layers: Vec<LayerInfoDto>,
+}
+
+// ---------------------------------------------------------------------------
 // Search protocol DTOs
 // ---------------------------------------------------------------------------
 

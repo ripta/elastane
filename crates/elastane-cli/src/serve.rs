@@ -11,15 +11,16 @@ use elastane_core::{ActivationContext, LayerId, LayerRegistry, ProjectActivation
 use elastane_engine::DatabaseManager;
 use elastane_inference::EmbeddingProvider;
 use elastane_protocol::{
-    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LayerStatsDto,
-    LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest,
-    LayerTimelineAfterRequest, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest,
-    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem, MemoryListRequest,
-    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemoryUpdateRequest, MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse,
-    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
-    TimelineEntriesResponse, VectorQueryDto,
+    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LayerInfoDto,
+    LayerStatsDto, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest,
+    LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
+    TierInfoDto, TimelineEntriesResponse, VectorQueryDto,
 };
 use elastane_timeline::Timeline;
 
@@ -159,6 +160,8 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/sync/get-cursor", post(get_cursor))
         .route("/sync/upsert-cursor", post(upsert_cursor))
         .route("/internalize", post(internalize))
+        .route("/elastane/list-tiers", post(elastane_list_tiers))
+        .route("/elastane/list-layers", post(elastane_list_layers))
         .route("/memory/add", post(memory_add))
         .route("/memory/add-batch", post(memory_add_batch))
         .route("/memory/extract", post(memory_extract))
@@ -486,6 +489,85 @@ async fn internalize(
         edges_imported: result.edges_imported,
         dropped_edges: result.dropped_edges,
     }))
+}
+
+async fn elastane_list_tiers(
+    State(state): State<AppState>,
+    Json(_request): Json<ListTiersRequest>,
+) -> ApiResult<ListTiersResponse> {
+    let manager = lock_manager(&state)?;
+    let hierarchy = manager.hierarchy().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+    })?;
+    let registry = manager.registry().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+    })?;
+    let tier_configs = manager.tier_configs();
+
+    let mut tiers = Vec::with_capacity(hierarchy.len());
+    for (i, tier_name) in hierarchy.iter().enumerate() {
+        let layers = registry.list_layers_by_tier(tier_name).map_err(map_core_error)?;
+        let config = tier_configs.get(tier_name);
+        tiers.push(TierInfoDto {
+            name: tier_name.as_str().to_owned(),
+            priority: i as u32,
+            layer_count: layers.len(),
+            consensus_threshold: config.consensus_threshold,
+        });
+    }
+
+    Ok(Json(ListTiersResponse { tiers }))
+}
+
+async fn elastane_list_layers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(_request): Json<ListLayersRequest>,
+) -> ApiResult<ListLayersResponse> {
+    let manager = lock_manager(&state)?;
+    let hierarchy = manager.hierarchy().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+    })?;
+    let registry = manager.registry().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+    })?;
+
+    let (registrations, writable_id) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        let all_layers = registry.list_layers().map_err(map_core_error)?;
+        let active: Vec<_> = all_layers
+            .into_iter()
+            .filter(|reg| session.active_layer_ids.contains(&reg.layer_id))
+            .collect();
+        (active, session.writable_layer_id.clone())
+    } else {
+        let all_layers = registry.list_layers().map_err(map_core_error)?;
+        (all_layers, None)
+    };
+
+    let layers: Vec<LayerInfoDto> = registrations
+        .into_iter()
+        .map(|reg| {
+            let priority = hierarchy
+                .priority_of(&reg.tier)
+                .map(|p| p.value() as u32)
+                .unwrap_or(u32::MAX);
+            let writable = writable_id.as_ref() == Some(&reg.layer_id);
+            LayerInfoDto {
+                layer_id: reg.layer_id,
+                name: reg.name,
+                tier: reg.tier.as_str().to_owned(),
+                priority,
+                selectors: reg.selectors,
+                writable,
+            }
+        })
+        .collect();
+
+    Ok(Json(ListLayersResponse { layers }))
 }
 
 async fn memory_search(

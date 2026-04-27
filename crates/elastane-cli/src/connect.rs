@@ -15,12 +15,13 @@ use tower::Service;
 
 use elastane_core::StarterTemplate;
 use elastane_protocol::{
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryDeleteAllRequest,
-    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse,
-    MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest,
-    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    ProjectActivationDto, RankedHitDto, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
-    TextQueryDto,
+    InternalizeRequest, InternalizeResponse, ListLayersRequest, ListLayersResponse, ListTiersRequest,
+    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
+    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
+    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest,
+    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemoryUpdateRequest, MemoryUpdateResponse, ProjectActivationDto, RankedHitDto, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, TextQueryDto,
 };
 
 use crate::instance;
@@ -444,6 +445,53 @@ fn memory_stats_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_stats",
         "description": "Get memory system statistics. Returns total count and per-layer breakdown.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    })
+}
+
+fn elastane_internalize_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "elastane_internalize",
+        "description": "Create a personal derived copy of a shared memory in your writable layer. The source memory remains unchanged; the copy carries provenance linking it to the original.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "memory_id": {
+                    "type": "string",
+                    "description": "The canonical ID of the memory to internalize"
+                },
+                "source_layer_id": {
+                    "type": "string",
+                    "description": "The layer ID that owns the source memory"
+                },
+                "text_override": {
+                    "type": "string",
+                    "description": "Optional replacement text for the internalized copy"
+                }
+            },
+            "required": ["memory_id", "source_layer_id"]
+        }
+    })
+}
+
+fn elastane_list_tiers_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "elastane_list_tiers",
+        "description": "List the database's tier hierarchy. Returns tiers ordered by authority (highest first) with layer counts and consensus thresholds.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    })
+}
+
+fn elastane_list_layers_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "elastane_list_layers",
+        "description": "List active layers for the current session with their tier, priority, and read/write status.",
         "inputSchema": {
             "type": "object",
             "properties": {}
@@ -991,6 +1039,175 @@ async fn handle_memory_stats(
     }))
 }
 
+async fn handle_elastane_internalize(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let memory_id = arguments
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `memory_id`".to_string(),
+        })?;
+
+    let source_layer_id = arguments
+        .get("source_layer_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `source_layer_id`".to_string(),
+        })?;
+
+    let text_override = arguments.get("text_override").and_then(|v| v.as_str()).map(String::from);
+
+    // Resolve target layer from session's writable layer via list-layers.
+    let layers_request = ListLayersRequest {};
+    let layers_bytes = post_json(transport, "/elastane/list-layers", &layers_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let layers_response: ListLayersResponse =
+        serde_json::from_slice(&layers_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse list-layers response: {e}"),
+        })?;
+
+    let target_layer_id = layers_response
+        .layers
+        .iter()
+        .find(|l| l.writable)
+        .map(|l| l.layer_id.as_str().to_owned())
+        .ok_or_else(|| JsonRpcError {
+            code: -32603,
+            message: "no writable layer in session".to_string(),
+        })?;
+
+    let internalize_request = InternalizeRequest {
+        canonical_id: memory_id.to_string(),
+        source_layer_id: elastane_core::LayerId::new(source_layer_id).map_err(|e| JsonRpcError {
+            code: -32602,
+            message: format!("invalid source_layer_id: {e}"),
+        })?,
+        target_layer_id: elastane_core::LayerId::new(&target_layer_id).map_err(|e| JsonRpcError {
+            code: -32602,
+            message: format!("invalid target_layer_id: {e}"),
+        })?,
+        actor: "agent".to_string(),
+        text_override,
+    };
+
+    let response_bytes = post_json(transport, "/internalize", &internalize_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: InternalizeResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse internalize response: {e}"),
+        })?;
+
+    Ok(serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": format!(
+                "Internalized {} into layer {} (edges: {}, dropped: {})",
+                response.canonical_id,
+                target_layer_id,
+                response.edges_imported,
+                response.dropped_edges.len(),
+            )
+        }]
+    }))
+}
+
+async fn handle_elastane_list_tiers(
+    transport: &Transport,
+    session_id: Option<&str>,
+    _arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let request = ListTiersRequest {};
+    let response_bytes = post_json(transport, "/elastane/list-tiers", &request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: ListTiersResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse list-tiers response: {e}"),
+        })?;
+
+    if response.tiers.is_empty() {
+        return Ok(serde_json::json!({
+            "content": [{ "type": "text", "text": "No tiers configured" }]
+        }));
+    }
+
+    let mut lines = vec!["Tier hierarchy (highest authority first):".to_string()];
+    for tier in &response.tiers {
+        lines.push(format!(
+            "  {} (priority: {}, layers: {}, consensus: {})",
+            tier.name, tier.priority, tier.layer_count, tier.consensus_threshold,
+        ));
+    }
+
+    Ok(serde_json::json!({
+        "content": [{ "type": "text", "text": lines.join("\n") }]
+    }))
+}
+
+async fn handle_elastane_list_layers(
+    transport: &Transport,
+    session_id: Option<&str>,
+    _arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let request = ListLayersRequest {};
+    let response_bytes = post_json(transport, "/elastane/list-layers", &request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: ListLayersResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse list-layers response: {e}"),
+        })?;
+
+    if response.layers.is_empty() {
+        return Ok(serde_json::json!({
+            "content": [{ "type": "text", "text": "No active layers" }]
+        }));
+    }
+
+    let content: Vec<serde_json::Value> = response
+        .layers
+        .iter()
+        .map(|l| {
+            let rw = if l.writable { "read-write" } else { "read-only" };
+            let selectors: Vec<String> = l.selectors.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let sel_str = if selectors.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", selectors.join(", "))
+            };
+            serde_json::json!({
+                "type": "text",
+                "text": format!(
+                    "{} ({}, tier: {}, priority: {}, {}){}",
+                    l.layer_id.as_str(),
+                    l.name,
+                    l.tier,
+                    l.priority,
+                    rw,
+                    sel_str,
+                )
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({ "content": content }))
+}
+
 async fn handle_tools_call(
     transport: &Transport,
     session_id: Option<&str>,
@@ -1015,6 +1232,9 @@ async fn handle_tools_call(
         "memory_add_batch" => handle_memory_add_batch(transport, session_id, arguments).await,
         "memory_history" => handle_memory_history(transport, session_id, arguments).await,
         "memory_stats" => handle_memory_stats(transport, session_id, arguments).await,
+        "elastane_internalize" => handle_elastane_internalize(transport, session_id, arguments).await,
+        "elastane_list_tiers" => handle_elastane_list_tiers(transport, session_id, arguments).await,
+        "elastane_list_layers" => handle_elastane_list_layers(transport, session_id, arguments).await,
         _ => Err(JsonRpcError {
             code: -32602,
             message: format!("unknown tool: `{tool_name}`"),
@@ -1060,6 +1280,9 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
                     memory_list_tool_definition(),
                     memory_history_tool_definition(),
                     memory_stats_tool_definition(),
+                    elastane_internalize_tool_definition(),
+                    elastane_list_tiers_tool_definition(),
+                    elastane_list_layers_tool_definition(),
                 ]
             }),
         ),
@@ -1376,7 +1599,7 @@ instance = "local://from-config"
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 13);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_add"));
@@ -1388,6 +1611,9 @@ instance = "local://from-config"
         assert!(names.contains(&"memory_list"));
         assert!(names.contains(&"memory_history"));
         assert!(names.contains(&"memory_stats"));
+        assert!(names.contains(&"elastane_internalize"));
+        assert!(names.contains(&"elastane_list_tiers"));
+        assert!(names.contains(&"elastane_list_layers"));
     }
 
     #[test]
