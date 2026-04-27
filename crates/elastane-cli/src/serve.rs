@@ -11,11 +11,14 @@ use elastane_core::{ActivationContext, LayerId, LayerRegistry, ProjectActivation
 use elastane_engine::DatabaseManager;
 use elastane_inference::EmbeddingProvider;
 use elastane_protocol::{
-    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
-    LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest,
-    MemoryAddRequest, MemoryAddResponse, MemoryExtractRequest, MemoryExtractResponse, MemorySearchRequest,
-    MemorySearchResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
+    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LayerStatsDto,
+    LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest,
+    LayerTimelineAfterRequest, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
+    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest,
+    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem, MemoryListRequest,
+    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemoryUpdateRequest, MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse,
+    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
     TimelineEntriesResponse, VectorQueryDto,
 };
 use elastane_timeline::Timeline;
@@ -157,7 +160,14 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/sync/upsert-cursor", post(upsert_cursor))
         .route("/internalize", post(internalize))
         .route("/memory/add", post(memory_add))
+        .route("/memory/add-batch", post(memory_add_batch))
         .route("/memory/extract", post(memory_extract))
+        .route("/memory/update", post(memory_update))
+        .route("/memory/delete", post(memory_delete))
+        .route("/memory/delete-all", post(memory_delete_all))
+        .route("/memory/list", post(memory_list))
+        .route("/memory/history", post(memory_history))
+        .route("/memory/stats", post(memory_stats))
         .route("/search", post(memory_search))
         .with_state(state))
 }
@@ -691,6 +701,463 @@ async fn memory_extract(
     }
 
     Err((StatusCode::NOT_FOUND, format!("memory not found: {}", request.canonical_id)))
+}
+
+async fn memory_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemoryUpdateRequest>,
+) -> ApiResult<MemoryUpdateResponse> {
+    // Pre-embed new content before acquiring the lock.
+    let content_embedding = if let Some(provider) = &state.embedding_provider {
+        let vectors = provider
+            .embed(&[request.content.as_str()], None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("content embedding failed: {e}"),
+                )
+            })?;
+        vectors.into_iter().next()
+    } else {
+        None
+    };
+
+    let mut manager = lock_manager(&state)?;
+
+    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    // Find which layer owns this node.
+    let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+
+    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?
+    } else {
+        manager.build_layer_stack().map_err(map_error)?
+    };
+    stack.set_timeline(Arc::new(timeline));
+
+    // Remove old node, then re-insert with updated content.
+    stack
+        .remove_node(&owning_layer_id, &request.canonical_id, &request.actor)
+        .map_err(map_error)?;
+
+    let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+    properties.insert(
+        "canonical_id".to_owned(),
+        grafeo::Value::String(request.canonical_id.clone().into()),
+    );
+    properties.insert("body".to_owned(), grafeo::Value::String(request.content.into()));
+    if let Some(ref mt) = request.memory_type {
+        properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
+    }
+    if let Some(metadata) = request.metadata {
+        for (k, v) in metadata {
+            if let Some(s) = v.as_str() {
+                properties.insert(k, grafeo::Value::String(s.to_owned().into()));
+            }
+        }
+    }
+    if let Some(vec) = content_embedding {
+        properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
+    }
+
+    stack
+        .insert_node(&owning_layer_id, "Memory", properties, &request.actor)
+        .map_err(map_error)?;
+
+    let layer_id = LayerId::new(&owning_layer_id).map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}"))
+    })?;
+    Ok(Json(MemoryUpdateResponse {
+        canonical_id: request.canonical_id,
+        layer_id,
+    }))
+}
+
+async fn memory_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemoryDeleteRequest>,
+) -> ApiResult<MemoryDeleteResponse> {
+    let mut manager = lock_manager(&state)?;
+
+    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    // Find which layer owns this node.
+    let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+
+    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?
+    } else {
+        manager.build_layer_stack().map_err(map_error)?
+    };
+    stack.set_timeline(Arc::new(timeline));
+
+    let deleted = stack
+        .remove_node(&owning_layer_id, &request.canonical_id, &request.actor)
+        .map_err(map_error)?;
+
+    Ok(Json(MemoryDeleteResponse { deleted }))
+}
+
+async fn memory_delete_all(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemoryDeleteAllRequest>,
+) -> ApiResult<MemoryDeleteAllResponse> {
+    let mut manager = lock_manager(&state)?;
+
+    // Resolve target layer: explicit override or session's writable layer.
+    let target_layer_id = if let Some(explicit) = request.layer_id {
+        explicit.as_str().to_owned()
+    } else if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        session
+            .writable_layer_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer in session".to_string()))?
+    } else {
+        return Err((StatusCode::BAD_REQUEST, "layer_id required without session".to_string()));
+    };
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+
+    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?
+    } else {
+        manager.build_layer_stack().map_err(map_error)?
+    };
+    stack.set_timeline(Arc::new(timeline));
+
+    let layer = stack.get_layer(&target_layer_id).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, format!("layer not found: {target_layer_id}"))
+    })?;
+
+    // Collect Memory node canonical IDs, then delete each.
+    let all_ids = layer.list_canonical_ids().map_err(map_core_error)?;
+    let mut deleted_count = 0usize;
+    for cid in &all_ids {
+        // Only delete nodes with label "Memory".
+        if let Some(_qr) = layer.node_by_canonical_id(cid).map_err(map_core_error)? {
+            let subgraph = layer.export_subgraph(cid).map_err(map_core_error)?;
+            if subgraph.label == "Memory" {
+                if stack
+                    .remove_node(&target_layer_id, cid, &request.actor)
+                    .map_err(map_error)?
+                {
+                    deleted_count += 1;
+                }
+            }
+        }
+    }
+
+    Ok(Json(MemoryDeleteAllResponse { deleted_count }))
+}
+
+async fn memory_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemoryListRequest>,
+) -> ApiResult<MemoryListResponse> {
+    let manager = lock_manager(&state)?;
+
+    let (stack, layer_ids) = if let Some(ref explicit) = request.layer_id {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        (s, vec![explicit.as_str().to_owned()])
+    } else if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    let mut memories = Vec::new();
+    for layer_id in &layer_ids {
+        let layer = stack.get_layer(layer_id).ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+        })?;
+        let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
+        for cid in canonical_ids {
+            if let Some(_qr) = layer.node_by_canonical_id(&cid).map_err(map_core_error)? {
+                let subgraph = layer.export_subgraph(&cid).map_err(map_core_error)?;
+                if subgraph.label != "Memory" {
+                    continue;
+                }
+                let content = subgraph
+                    .properties
+                    .get("body")
+                    .and_then(|v| match v {
+                        grafeo::Value::String(s) => Some(s.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let memory_type = subgraph
+                    .properties
+                    .get("memory_type")
+                    .and_then(|v| match v {
+                        grafeo::Value::String(s) => Some(s.to_string()),
+                        _ => None,
+                    });
+                let properties: HashMap<String, serde_json::Value> = subgraph
+                    .properties
+                    .into_iter()
+                    .filter_map(|(k, v)| serde_json::to_value(&v).ok().map(|jv| (k, jv)))
+                    .collect();
+                memories.push(MemoryListItem {
+                    canonical_id: cid,
+                    content,
+                    memory_type,
+                    source_layer: layer.id().clone(),
+                    properties,
+                });
+            }
+        }
+    }
+
+    Ok(Json(MemoryListResponse { memories }))
+}
+
+async fn memory_add_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemoryAddBatchRequest>,
+) -> ApiResult<MemoryAddBatchResponse> {
+    // Pre-embed all content in one batch call.
+    let texts: Vec<&str> = request.items.iter().map(|item| item.content.as_str()).collect();
+    let embeddings = if let Some(provider) = &state.embedding_provider {
+        let vectors = provider
+            .embed(&texts, None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("batch embedding failed: {e}"),
+                )
+            })?;
+        vectors
+    } else {
+        Vec::new()
+    };
+
+    let mut manager = lock_manager(&state)?;
+
+    // Resolve target layer (same logic as memory_add).
+    let default_layer_id = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        session.writable_layer_id.clone().ok_or_else(|| {
+            (StatusCode::BAD_REQUEST, "no writable layer in session".to_string())
+        })?
+    } else {
+        let hierarchy = manager.hierarchy().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+        })?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        let layers = registry.list_layers().map_err(map_core_error)?;
+        layers
+            .into_iter()
+            .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
+            .max_by_key(|(_, p)| p.value())
+            .map(|(id, _)| id)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer available".to_string()))?
+    };
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+
+    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?
+    } else {
+        manager.build_layer_stack().map_err(map_error)?
+    };
+    stack.set_timeline(Arc::new(timeline));
+
+    let mut results = Vec::with_capacity(request.items.len());
+    for (i, item) in request.items.into_iter().enumerate() {
+        let layer_id = item.layer_id.unwrap_or_else(|| default_layer_id.clone());
+        let canonical_id = uuid::Uuid::new_v4().to_string();
+
+        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+        properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.clone().into()));
+        properties.insert("body".to_owned(), grafeo::Value::String(item.content.into()));
+        if let Some(ref mt) = item.memory_type {
+            properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
+        }
+        if let Some(metadata) = item.metadata {
+            for (k, v) in metadata {
+                if let Some(s) = v.as_str() {
+                    properties.insert(k, grafeo::Value::String(s.to_owned().into()));
+                }
+            }
+        }
+        if let Some(vec) = embeddings.get(i) {
+            properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
+        }
+
+        stack
+            .insert_node(layer_id.as_str(), "Memory", properties, &item.actor)
+            .map_err(map_error)?;
+
+        results.push(MemoryAddResponse { canonical_id, layer_id });
+    }
+
+    Ok(Json(MemoryAddBatchResponse { results }))
+}
+
+async fn memory_history(
+    State(state): State<AppState>,
+    Json(request): Json<MemoryHistoryRequest>,
+) -> ApiResult<MemoryHistoryResponse> {
+    let mut manager = lock_manager(&state)?;
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let entries = timeline
+        .query_entity(&request.canonical_id)
+        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    Ok(Json(MemoryHistoryResponse { entries }))
+}
+
+async fn memory_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(_request): Json<MemoryStatsRequest>,
+) -> ApiResult<MemoryStatsResponse> {
+    let manager = lock_manager(&state)?;
+
+    let (stack, layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    let mut total_memories = 0u64;
+    let mut per_layer = Vec::with_capacity(layer_ids.len());
+    for layer_id in &layer_ids {
+        let layer = stack.get_layer(layer_id).ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+        })?;
+        let count = layer.node_count().map_err(map_core_error)?;
+        total_memories += count;
+        let lid = LayerId::new(layer_id).map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}"))
+        })?;
+        per_layer.push(LayerStatsDto { layer_id: lid, count });
+    }
+
+    Ok(Json(MemoryStatsResponse {
+        total_memories,
+        per_layer,
+    }))
+}
+
+/// Find which layer owns a node by scanning active layers.
+fn find_node_layer(
+    stack: &elastane_engine::LayerStack,
+    search_layer_ids: &[String],
+    canonical_id: &str,
+) -> HandlerResult<String> {
+    for layer_id in search_layer_ids {
+        let layer = stack.get_layer(layer_id).ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+        })?;
+        if layer.node_by_canonical_id(canonical_id).map_err(map_core_error)?.is_some() {
+            return Ok(layer_id.clone());
+        }
+    }
+    Err((StatusCode::NOT_FOUND, format!("memory not found: {canonical_id}")))
 }
 
 fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy, elastane_engine::Error> {

@@ -15,9 +15,12 @@ use tower::Service;
 
 use elastane_core::StarterTemplate;
 use elastane_protocol::{
-    MemoryAddRequest, MemoryAddResponse, MemoryExtractRequest, MemoryExtractResponse, MemorySearchRequest,
-    MemorySearchResponse, ProjectActivationDto, RankedHitDto, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, TextQueryDto,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemoryUpdateRequest, MemoryUpdateResponse,
+    ProjectActivationDto, RankedHitDto, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
+    TextQueryDto,
 };
 
 use crate::instance;
@@ -313,6 +316,141 @@ fn memory_extract_tool_definition() -> serde_json::Value {
     })
 }
 
+fn memory_update_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_update",
+        "description": "Update an existing memory's content. The memory is replaced in the layer that owns it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "memory_id": {
+                    "type": "string",
+                    "description": "The canonical ID of the memory to update"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "New text content for the memory"
+                },
+                "memory_type": {
+                    "type": "string",
+                    "enum": ["semantic", "procedural", "episodic"],
+                    "description": "Classification of the memory content"
+                }
+            },
+            "required": ["memory_id", "content"]
+        }
+    })
+}
+
+fn memory_delete_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_delete",
+        "description": "Delete a single memory by its ID.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "memory_id": {
+                    "type": "string",
+                    "description": "The canonical ID of the memory to delete"
+                }
+            },
+            "required": ["memory_id"]
+        }
+    })
+}
+
+fn memory_delete_all_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_delete_all",
+        "description": "Delete all memories. Scoped to your personal layer by default.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "layer": {
+                    "type": "string",
+                    "description": "Optional layer ID override. Defaults to user's writable layer."
+                }
+            }
+        }
+    })
+}
+
+fn memory_list_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_list",
+        "description": "List all stored memories. Returns memories across active layers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "layer": {
+                    "type": "string",
+                    "description": "Optional layer ID to restrict listing to a single layer."
+                }
+            }
+        }
+    })
+}
+
+fn memory_add_batch_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_add_batch",
+        "description": "Store multiple memories at once. Each item is stored in the user's writable layer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "content": {
+                                "type": "string",
+                                "description": "Text content to store as a memory"
+                            },
+                            "memory_type": {
+                                "type": "string",
+                                "enum": ["semantic", "procedural", "episodic"],
+                                "description": "Classification of the memory content"
+                            }
+                        },
+                        "required": ["content"]
+                    },
+                    "description": "Array of memories to store"
+                }
+            },
+            "required": ["items"]
+        }
+    })
+}
+
+fn memory_history_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_history",
+        "description": "Show the change history for a memory. Returns timeline entries showing creates, updates, and deletes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "memory_id": {
+                    "type": "string",
+                    "description": "The canonical ID of the memory to get history for"
+                }
+            },
+            "required": ["memory_id"]
+        }
+    })
+}
+
+fn memory_stats_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_stats",
+        "description": "Get memory system statistics. Returns total count and per-layer breakdown.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // HTTP request helpers
 // ---------------------------------------------------------------------------
@@ -545,6 +683,314 @@ async fn handle_memory_extract(
     }))
 }
 
+async fn handle_memory_update(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let memory_id = arguments
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `memory_id`".to_string(),
+        })?;
+
+    let content = arguments
+        .get("content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `content`".to_string(),
+        })?;
+
+    let memory_type = arguments.get("memory_type").and_then(|v| v.as_str()).map(String::from);
+
+    let update_request = MemoryUpdateRequest {
+        canonical_id: memory_id.to_string(),
+        content: content.to_string(),
+        actor: "agent".to_string(),
+        memory_type,
+        metadata: None,
+    };
+
+    let response_bytes = post_json(transport, "/memory/update", &update_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: MemoryUpdateResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse update response: {e}"),
+        })?;
+
+    Ok(serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": format!("Updated memory {} in layer {}", response.canonical_id, response.layer_id.as_str())
+        }]
+    }))
+}
+
+async fn handle_memory_delete(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let memory_id = arguments
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `memory_id`".to_string(),
+        })?;
+
+    let delete_request = MemoryDeleteRequest {
+        canonical_id: memory_id.to_string(),
+        actor: "agent".to_string(),
+    };
+
+    let response_bytes = post_json(transport, "/memory/delete", &delete_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: MemoryDeleteResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse delete response: {e}"),
+        })?;
+
+    let text = if response.deleted {
+        format!("Deleted memory {memory_id}")
+    } else {
+        format!("Memory {memory_id} not found")
+    };
+
+    Ok(serde_json::json!({ "content": [{ "type": "text", "text": text }] }))
+}
+
+async fn handle_memory_delete_all(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let layer = arguments.get("layer").and_then(|v| v.as_str());
+
+    let delete_all_request = MemoryDeleteAllRequest {
+        actor: "agent".to_string(),
+        layer_id: layer.map(|s| elastane_core::LayerId::new(s).unwrap()),
+    };
+
+    let response_bytes = post_json(transport, "/memory/delete-all", &delete_all_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: MemoryDeleteAllResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse delete-all response: {e}"),
+        })?;
+
+    Ok(serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": format!("Deleted {} memories", response.deleted_count)
+        }]
+    }))
+}
+
+async fn handle_memory_list(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let layer = arguments.get("layer").and_then(|v| v.as_str());
+
+    let list_request = MemoryListRequest {
+        layer_id: layer.map(|s| elastane_core::LayerId::new(s).unwrap()),
+    };
+
+    let response_bytes = post_json(transport, "/memory/list", &list_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: MemoryListResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse list response: {e}"),
+        })?;
+
+    if response.memories.is_empty() {
+        return Ok(serde_json::json!({
+            "content": [{ "type": "text", "text": "No memories found" }]
+        }));
+    }
+
+    let content: Vec<serde_json::Value> = response
+        .memories
+        .iter()
+        .map(|m| {
+            let mt = m.memory_type.as_deref().unwrap_or("unknown");
+            serde_json::json!({
+                "type": "text",
+                "text": format!(
+                    "[{}] (type: {}, layer: {}) {}",
+                    m.canonical_id,
+                    mt,
+                    m.source_layer.as_str(),
+                    m.content,
+                )
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({ "content": content }))
+}
+
+async fn handle_memory_add_batch(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let items_val = arguments.get("items").ok_or_else(|| JsonRpcError {
+        code: -32602,
+        message: "missing required parameter `items`".to_string(),
+    })?;
+
+    let items_arr = items_val.as_array().ok_or_else(|| JsonRpcError {
+        code: -32602,
+        message: "`items` must be an array".to_string(),
+    })?;
+
+    let items: Vec<MemoryAddRequest> = items_arr
+        .iter()
+        .map(|item| {
+            let content = item
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let memory_type = item.get("memory_type").and_then(|v| v.as_str()).map(String::from);
+            MemoryAddRequest {
+                content,
+                layer_id: None,
+                actor: "agent".to_string(),
+                memory_type,
+                metadata: None,
+            }
+        })
+        .collect();
+
+    let batch_request = MemoryAddBatchRequest { items };
+
+    let response_bytes = post_json(transport, "/memory/add-batch", &batch_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: MemoryAddBatchResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse add-batch response: {e}"),
+        })?;
+
+    let text = format!("Stored {} memories", response.results.len());
+    let details: Vec<String> = response
+        .results
+        .iter()
+        .map(|r| format!("  {} in layer {}", r.canonical_id, r.layer_id.as_str()))
+        .collect();
+
+    Ok(serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": format!("{}\n{}", text, details.join("\n"))
+        }]
+    }))
+}
+
+async fn handle_memory_history(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let memory_id = arguments
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `memory_id`".to_string(),
+        })?;
+
+    let history_request = MemoryHistoryRequest {
+        canonical_id: memory_id.to_string(),
+    };
+
+    let response_bytes = post_json(transport, "/memory/history", &history_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: MemoryHistoryResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse history response: {e}"),
+        })?;
+
+    if response.entries.is_empty() {
+        return Ok(serde_json::json!({
+            "content": [{ "type": "text", "text": format!("No history found for {memory_id}") }]
+        }));
+    }
+
+    let content: Vec<serde_json::Value> = response
+        .entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "type": "text",
+                "text": format!(
+                    "[{}] {} by {} on layer {}",
+                    entry.id,
+                    entry.action,
+                    entry.actor,
+                    entry.layer.as_str(),
+                )
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({ "content": content }))
+}
+
+async fn handle_memory_stats(
+    transport: &Transport,
+    session_id: Option<&str>,
+    _arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let stats_request = MemoryStatsRequest {};
+
+    let response_bytes = post_json(transport, "/memory/stats", &stats_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+
+    let response: MemoryStatsResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse stats response: {e}"),
+        })?;
+
+    let mut lines = vec![format!("Total memories: {}", response.total_memories)];
+    for stat in &response.per_layer {
+        lines.push(format!("  {}: {}", stat.layer_id.as_str(), stat.count));
+    }
+
+    Ok(serde_json::json!({
+        "content": [{
+            "type": "text",
+            "text": lines.join("\n")
+        }]
+    }))
+}
+
 async fn handle_tools_call(
     transport: &Transport,
     session_id: Option<&str>,
@@ -562,6 +1008,13 @@ async fn handle_tools_call(
         "memory_search" => handle_memory_search(transport, session_id, arguments).await,
         "memory_add" => handle_memory_add(transport, session_id, arguments).await,
         "memory_extract" => handle_memory_extract(transport, session_id, arguments).await,
+        "memory_update" => handle_memory_update(transport, session_id, arguments).await,
+        "memory_delete" => handle_memory_delete(transport, session_id, arguments).await,
+        "memory_delete_all" => handle_memory_delete_all(transport, session_id, arguments).await,
+        "memory_list" => handle_memory_list(transport, session_id, arguments).await,
+        "memory_add_batch" => handle_memory_add_batch(transport, session_id, arguments).await,
+        "memory_history" => handle_memory_history(transport, session_id, arguments).await,
+        "memory_stats" => handle_memory_stats(transport, session_id, arguments).await,
         _ => Err(JsonRpcError {
             code: -32602,
             message: format!("unknown tool: `{tool_name}`"),
@@ -599,7 +1052,14 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
                 "tools": [
                     memory_search_tool_definition(),
                     memory_add_tool_definition(),
+                    memory_add_batch_tool_definition(),
                     memory_extract_tool_definition(),
+                    memory_update_tool_definition(),
+                    memory_delete_tool_definition(),
+                    memory_delete_all_tool_definition(),
+                    memory_list_tool_definition(),
+                    memory_history_tool_definition(),
+                    memory_stats_tool_definition(),
                 ]
             }),
         ),
@@ -916,11 +1376,18 @@ instance = "local://from-config"
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 10);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_add"));
+        assert!(names.contains(&"memory_add_batch"));
         assert!(names.contains(&"memory_extract"));
+        assert!(names.contains(&"memory_update"));
+        assert!(names.contains(&"memory_delete"));
+        assert!(names.contains(&"memory_delete_all"));
+        assert!(names.contains(&"memory_list"));
+        assert!(names.contains(&"memory_history"));
+        assert!(names.contains(&"memory_stats"));
     }
 
     #[test]
