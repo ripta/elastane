@@ -13,7 +13,7 @@ mod registry;
 mod templates;
 mod types;
 
-pub use auth::{AuthenticatedUser, TokenRecord, generate_token, hash_token};
+pub use auth::{AuthenticatedUser, Credential, TokenRecord, generate_token, hash_token, resolve_credential};
 pub use activation::{
     ActivationContext, PathLanguageContext, ProjectActivationConfig, ResolvedActivation, resolve_activation,
 };

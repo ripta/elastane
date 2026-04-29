@@ -1798,6 +1798,7 @@ mod tests {
         let result = sync_layers(&SyncRequest {
             source: SyncEndpoint::Remote {
                 base_url: server.base_url.clone(),
+                bearer_token: None,
             },
             source_layer: LayerId::new("alice").unwrap(),
             target: SyncEndpoint::Local {
@@ -1834,6 +1835,7 @@ mod tests {
             source_layer: LayerId::new("alice").unwrap(),
             target: SyncEndpoint::Remote {
                 base_url: server.base_url.clone(),
+                bearer_token: None,
             },
             target_layer: LayerId::new("shared").unwrap(),
             rule_id: None,
@@ -2025,10 +2027,12 @@ mod tests {
         let report = sync_layers(&SyncRequest {
             source: SyncEndpoint::Remote {
                 base_url: source_server.base_url.clone(),
+                bearer_token: None,
             },
             source_layer: LayerId::new("alice").unwrap(),
             target: SyncEndpoint::Remote {
                 base_url: target_server.base_url.clone(),
+                bearer_token: None,
             },
             target_layer: LayerId::new("shared").unwrap(),
             rule_id: None,

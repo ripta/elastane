@@ -1,4 +1,5 @@
 mod connect;
+mod credential;
 mod hooks;
 mod ingest_commits;
 mod ingest_docs;
@@ -229,6 +230,12 @@ enum Command {
         #[command(subcommand)]
         action: TokenAction,
     },
+
+    /// Manage credentials for remote server authentication.
+    Credential {
+        #[command(subcommand)]
+        action: CredentialAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -370,6 +377,30 @@ enum TokenAction {
 
         /// SHA-256 hash prefix of the token to revoke.
         hash_prefix: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CredentialAction {
+    /// Store a credential for a remote server in the system keychain.
+    Store {
+        /// Remote server URL (e.g., https://elastane.corp.example.com).
+        #[arg(long)]
+        server: String,
+    },
+
+    /// Delete a stored credential for a remote server from the system keychain.
+    Delete {
+        /// Remote server URL.
+        #[arg(long)]
+        server: String,
+    },
+
+    /// Check whether a credential exists for a remote server.
+    Show {
+        /// Remote server URL.
+        #[arg(long)]
+        server: String,
     },
 }
 
@@ -700,6 +731,36 @@ fn run(cli: Cli) -> CliResult<()> {
             TokenAction::Create { db_dir, label, identity } => cmd_token_create(&db_dir, &label, &identity),
             TokenAction::List { db_dir } => cmd_token_list(&db_dir),
             TokenAction::Revoke { db_dir, hash_prefix } => cmd_token_revoke(&db_dir, &hash_prefix),
+        },
+        Command::Credential { action } => match action {
+            CredentialAction::Store { server } => {
+                let token = rpassword::read_password_from_tty(Some("API token: ")).map_err(|e| {
+                    CliError::Validation {
+                        reason: format!("failed to read token: {e}"),
+                    }
+                })?;
+                let token = token.trim();
+                if token.is_empty() {
+                    return Err(CliError::Validation {
+                        reason: "token must not be empty".to_string(),
+                    });
+                }
+                credential::keychain_store(&server, token).map_err(|reason| CliError::Validation { reason })?;
+                eprintln!("Credential stored for {server}");
+                Ok(())
+            }
+            CredentialAction::Delete { server } => {
+                credential::keychain_delete(&server).map_err(|reason| CliError::Validation { reason })?;
+                eprintln!("Credential deleted for {server}");
+                Ok(())
+            }
+            CredentialAction::Show { server } => {
+                match credential::resolve_remote_credential(&server) {
+                    Some(_) => println!("Credential found for {server}"),
+                    None => println!("No credential found for {server}"),
+                }
+                Ok(())
+            }
         },
     }
 }

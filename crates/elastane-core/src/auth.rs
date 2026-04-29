@@ -17,6 +17,39 @@ pub struct AuthenticatedUser {
     pub attributes: HashMap<String, Vec<String>>,
 }
 
+/// A resolved client-side credential for authenticating to a remote server.
+#[derive(Debug, Clone)]
+pub enum Credential {
+    /// A bearer token (API key) to send in the Authorization header.
+    BearerToken(String),
+}
+
+impl Credential {
+    /// Returns the value for an HTTP `Authorization` header.
+    pub fn authorization_header_value(&self) -> String {
+        match self {
+            Credential::BearerToken(token) => format!("Bearer {token}"),
+        }
+    }
+}
+
+/// Resolves a credential for a remote server.
+///
+/// Priority: `env_var_value` (from `ELASTANE_API_KEY`) then `keychain_lookup`
+/// by server URL. Returns `None` if no credential is available.
+pub fn resolve_credential(
+    server_url: &str,
+    env_var_value: Option<&str>,
+    keychain_lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<Credential> {
+    if let Some(token) = env_var_value {
+        if !token.is_empty() {
+            return Some(Credential::BearerToken(token.to_owned()));
+        }
+    }
+    keychain_lookup(server_url).map(Credential::BearerToken)
+}
+
 /// Metadata about a stored API token (never contains the raw token material).
 #[derive(Debug, Clone)]
 pub struct TokenRecord {
@@ -103,5 +136,41 @@ mod tests {
         let token = generate_token();
         // "elan_" (5) + 64 hex chars (2 * 32 bytes) = 69
         assert!(token.len() >= 60);
+    }
+
+    #[test]
+    fn resolve_credential_prefers_env_var() {
+        let cred = resolve_credential("https://example.com", Some("env-token"), |_| {
+            Some("keychain-token".into())
+        });
+        assert!(matches!(cred, Some(Credential::BearerToken(t)) if t == "env-token"));
+    }
+
+    #[test]
+    fn resolve_credential_falls_back_to_keychain() {
+        let cred = resolve_credential("https://example.com", None, |_| {
+            Some("keychain-token".into())
+        });
+        assert!(matches!(cred, Some(Credential::BearerToken(t)) if t == "keychain-token"));
+    }
+
+    #[test]
+    fn resolve_credential_returns_none_when_nothing_available() {
+        let cred = resolve_credential("https://example.com", None, |_| None);
+        assert!(cred.is_none());
+    }
+
+    #[test]
+    fn resolve_credential_ignores_empty_env_var() {
+        let cred = resolve_credential("https://example.com", Some(""), |_| {
+            Some("keychain-token".into())
+        });
+        assert!(matches!(cred, Some(Credential::BearerToken(t)) if t == "keychain-token"));
+    }
+
+    #[test]
+    fn credential_authorization_header_value() {
+        let cred = Credential::BearerToken("my-token".into());
+        assert_eq!(cred.authorization_header_value(), "Bearer my-token");
     }
 }

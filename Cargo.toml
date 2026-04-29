@@ -31,6 +31,8 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-m
 tower = { version = "0.5", features = ["util"] }
 axum = { version = "0.8", features = ["json"] }
 http = "1"
+keyring = { version = "3", features = ["apple-native", "linux-native"] }
+rpassword = "5"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }

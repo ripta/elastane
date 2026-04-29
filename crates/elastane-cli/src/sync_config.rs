@@ -259,8 +259,13 @@ pub(crate) fn resolve_instance_uri(instance: &str) -> CliResult<SyncEndpoint> {
     }
 
     if instance.starts_with("http://") || instance.starts_with("https://") {
+        let credential = crate::credential::resolve_remote_credential(instance);
+        let bearer_token = credential.map(|c| match c {
+            elastane_core::Credential::BearerToken(t) => t,
+        });
         return Ok(SyncEndpoint::Remote {
             base_url: instance.to_string(),
+            bearer_token,
         });
     }
 
@@ -374,11 +379,9 @@ schedule = "daily"
     #[test]
     fn resolves_remote_instance_uri() {
         let resolved = resolve_instance_uri("https://team.example.com").unwrap();
-        assert_eq!(
+        assert!(matches!(
             resolved,
-            SyncEndpoint::Remote {
-                base_url: "https://team.example.com".to_string(),
-            }
-        );
+            SyncEndpoint::Remote { base_url, .. } if base_url == "https://team.example.com"
+        ));
     }
 }

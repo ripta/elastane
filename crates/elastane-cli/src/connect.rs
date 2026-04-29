@@ -120,7 +120,7 @@ fn build_unix_client(sock_path: &Path) -> UnixClient {
 
 enum Transport {
     Unix { client: UnixClient },
-    Remote { client: reqwest::Client, base_url: String },
+    Remote { client: reqwest::Client, base_url: String, bearer_token: Option<String> },
 }
 
 // ---------------------------------------------------------------------------
@@ -591,12 +591,16 @@ async fn post_json(
 
             Ok(body)
         }
-        Transport::Remote { client, base_url } => {
+        Transport::Remote { client, base_url, bearer_token } => {
             let url = format!("{base_url}{path}");
 
             let mut request = client
                 .post(&url)
                 .header(http::header::CONTENT_TYPE, "application/json");
+
+            if let Some(token) = bearer_token {
+                request = request.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
 
             if let Some(sid) = session_id {
                 request = request.header("x-elastane-session", sid);
@@ -1706,9 +1710,17 @@ pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult
         }
         ResolvedInstance::Remote { base_url } => {
             eprintln!("elastane: connecting to remote instance {base_url}");
+            let credential = crate::credential::resolve_remote_credential(&base_url);
+            let bearer_token = credential.map(|c| match c {
+                elastane_core::Credential::BearerToken(t) => t,
+            });
+            if bearer_token.is_some() {
+                eprintln!("elastane: using credential for {base_url}");
+            }
             Transport::Remote {
                 client: reqwest::Client::new(),
                 base_url,
+                bearer_token,
             }
         }
     };

@@ -43,7 +43,7 @@ pub enum SyncMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncEndpoint {
     Local { db_dir: PathBuf },
-    Remote { base_url: String },
+    Remote { base_url: String, bearer_token: Option<String> },
 }
 
 /// General sync request between two endpoints.
@@ -212,10 +212,11 @@ struct RemoteSyncPeer {
     instance_id: String,
     base_url: Url,
     client: Client,
+    bearer_token: Option<String>,
 }
 
 impl RemoteSyncPeer {
-    fn new(base_url: &str) -> Result<Self> {
+    fn new(base_url: &str, bearer_token: Option<String>) -> Result<Self> {
         let base_url = Url::parse(base_url).map_err(|e| Error::InvalidRemoteEndpoint {
             endpoint: base_url.to_owned(),
             reason: e.to_string(),
@@ -224,6 +225,7 @@ impl RemoteSyncPeer {
             instance_id: base_url.as_str().trim_end_matches('/').to_owned(),
             base_url,
             client: Client::new(),
+            bearer_token,
         })
     }
 
@@ -236,7 +238,11 @@ impl RemoteSyncPeer {
             endpoint: self.base_url.to_string(),
             reason: e.to_string(),
         })?;
-        let response = self.client.post(url.clone()).json(body).send()?;
+        let mut req = self.client.post(url.clone());
+        if let Some(ref token) = self.bearer_token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let response = req.json(body).send()?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().unwrap_or_default();
@@ -440,7 +446,9 @@ pub fn sync_local_layers(options: &SyncOptions) -> Result<SyncReport> {
 fn open_sync_peer(endpoint: &SyncEndpoint) -> Result<Box<dyn SyncPeer>> {
     match endpoint {
         SyncEndpoint::Local { db_dir } => Ok(Box::new(LocalSyncPeer::open(db_dir)?)),
-        SyncEndpoint::Remote { base_url } => Ok(Box::new(RemoteSyncPeer::new(base_url)?)),
+        SyncEndpoint::Remote { base_url, bearer_token } => {
+            Ok(Box::new(RemoteSyncPeer::new(base_url, bearer_token.clone())?))
+        }
     }
 }
 
