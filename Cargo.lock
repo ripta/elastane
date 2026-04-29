@@ -987,7 +987,9 @@ dependencies = [
  "md5",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]

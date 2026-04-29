@@ -223,6 +223,12 @@ enum Command {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
     },
+
+    /// Manage API tokens for server authentication.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -329,6 +335,41 @@ enum MaterializeAction {
         /// Actor name recorded in the timeline entry.
         #[arg(long, default_value = "cli")]
         actor: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TokenAction {
+    /// Create a new API token and print it (the token is only shown once).
+    Create {
+        /// Database directory path.
+        #[arg(long)]
+        db_dir: PathBuf,
+
+        /// Human-readable label for this token.
+        #[arg(long)]
+        label: String,
+
+        /// Identity string associated with this token (e.g., email or username).
+        #[arg(long)]
+        identity: String,
+    },
+
+    /// List all tokens (active and revoked) without showing key material.
+    List {
+        /// Database directory path.
+        #[arg(long)]
+        db_dir: PathBuf,
+    },
+
+    /// Revoke a token identified by its hash prefix.
+    Revoke {
+        /// Database directory path.
+        #[arg(long)]
+        db_dir: PathBuf,
+
+        /// SHA-256 hash prefix of the token to revoke.
+        hash_prefix: String,
     },
 }
 
@@ -655,6 +696,11 @@ fn run(cli: Cli) -> CliResult<()> {
             }
             Ok(())
         }
+        Command::Token { action } => match action {
+            TokenAction::Create { db_dir, label, identity } => cmd_token_create(&db_dir, &label, &identity),
+            TokenAction::List { db_dir } => cmd_token_list(&db_dir),
+            TokenAction::Revoke { db_dir, hash_prefix } => cmd_token_revoke(&db_dir, &hash_prefix),
+        },
     }
 }
 
@@ -1445,6 +1491,99 @@ fn cmd_serve(db_dir: &Path, bind: &str, socket: bool) -> CliResult<()> {
             .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string()))
             .map_err(|reason| CliError::Server { reason })
     }
+}
+
+fn cmd_token_create(db_dir: &Path, label: &str, identity: &str) -> CliResult<()> {
+    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
+    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+
+    let raw_token = elastane_core::generate_token();
+    let token_hash = elastane_core::hash_token(&raw_token);
+
+    registry.store_token(&token_hash, label, identity).map_err(|e| CliError::Core(e))?;
+
+    println!("{raw_token}");
+    eprintln!("Token created. This is the only time the token will be shown.");
+    eprintln!("Hash prefix: {}", &token_hash[..12]);
+    eprintln!("Label:       {label}");
+    eprintln!("Identity:    {identity}");
+
+    Ok(())
+}
+
+fn cmd_token_list(db_dir: &Path) -> CliResult<()> {
+    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
+    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+
+    let tokens = registry.list_tokens().map_err(|e| CliError::Core(e))?;
+
+    if tokens.is_empty() {
+        println!("No tokens.");
+        return Ok(());
+    }
+
+    println!("{:<14} {:<20} {:<30} {:<24} {}", "HASH PREFIX", "LABEL", "IDENTITY", "CREATED", "STATUS");
+    for t in &tokens {
+        let hash_prefix = &t.token_hash[..t.token_hash.len().min(12)];
+        let status = if t.revoked { "revoked" } else { "active" };
+        let created = format_epoch(t.created_at);
+        println!("{:<14} {:<20} {:<30} {:<24} {}", hash_prefix, t.label, t.identity, created, status);
+    }
+
+    Ok(())
+}
+
+fn cmd_token_revoke(db_dir: &Path, hash_prefix: &str) -> CliResult<()> {
+    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
+    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+
+    let revoked = registry.revoke_token(hash_prefix).map_err(|e| CliError::Core(e))?;
+
+    if revoked {
+        println!("Token revoked.");
+    } else {
+        eprintln!("No active token found matching prefix `{hash_prefix}`.");
+        std::process::exit(1);
+    }
+
+    Ok(())
+}
+
+fn format_epoch(epoch_secs: i64) -> String {
+    let d = Duration::from_secs(epoch_secs as u64);
+    let secs = d.as_secs();
+    let days = secs / 86400;
+    let remaining = secs % 86400;
+    let hours = remaining / 3600;
+    let minutes = (remaining % 3600) / 60;
+
+    // Approximate date from epoch days (good enough for display).
+    let (year, month, day) = epoch_days_to_date(days as i64);
+    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02} UTC")
+}
+
+fn epoch_days_to_date(days: i64) -> (i64, i64, i64) {
+    // Civil date from days since Unix epoch (Algorithms by Howard Hinnant).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
 }
 
 fn now_millis() -> i64 {

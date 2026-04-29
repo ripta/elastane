@@ -7,6 +7,7 @@ use grafeo::{Config, GrafeoDB, Value};
 
 use crate::{
     Error, LayerId, LayerRegistration, Result, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName,
+    TokenRecord,
 };
 
 /// Extraction (LLM) provider configuration stored in the registry.
@@ -642,6 +643,103 @@ impl LayerRegistry {
 
         Ok(())
     }
+
+    // ── Token operations ──────────────────────────────────────────
+
+    /// Stores a hashed API token in the registry.
+    pub fn store_token(&self, hash: &str, label: &str, identity: &str) -> Result<()> {
+        let created_at = crate::auth::now_epoch_secs();
+
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(hash.into()));
+        params.insert("p1".to_owned(), Value::String(label.into()));
+        params.insert("p2".to_owned(), Value::String(identity.into()));
+        params.insert("p3".to_owned(), Value::Int64(created_at));
+
+        session.execute_with_params(
+            "INSERT (:_TokenEntry {\
+                token_hash: $p0, label: $p1, identity: $p2, \
+                created_at: $p3, revoked: 0\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Looks up a non-revoked token by its SHA-256 hash.
+    pub fn lookup_token_by_hash(&self, hash: &str) -> Result<Option<TokenRecord>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(hash.into()));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_TokenEntry WHERE n.token_hash = $p0 AND n.revoked = 0) \
+                 RETURN {TOKEN_RETURN_COLUMNS}"
+            ),
+            params,
+        )?;
+
+        if result.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(token_record_from_row(&result.rows()[0])))
+    }
+
+    /// Lists all token records (active and revoked).
+    pub fn list_tokens(&self) -> Result<Vec<TokenRecord>> {
+        let session = self.db.session();
+        let result = session.execute(
+            &format!("MATCH (n:_TokenEntry) RETURN {TOKEN_RETURN_COLUMNS} ORDER BY n.created_at"),
+        )?;
+
+        Ok(result.rows().iter().map(|row| token_record_from_row(row)).collect())
+    }
+
+    /// Returns true if any non-revoked token exists in the registry.
+    pub fn has_active_tokens(&self) -> Result<bool> {
+        let session = self.db.session();
+        let result = session.execute(
+            "MATCH (n:_TokenEntry WHERE n.revoked = 0) RETURN n.token_hash",
+        )?;
+        Ok(!result.is_empty())
+    }
+
+    /// Revokes a token identified by a hash prefix. Returns true if a token
+    /// was found and revoked.
+    pub fn revoke_token(&self, hash_prefix: &str) -> Result<bool> {
+        let tokens = self.list_tokens()?;
+        let matches: Vec<&TokenRecord> = tokens
+            .iter()
+            .filter(|t| t.token_hash.starts_with(hash_prefix) && !t.revoked)
+            .collect();
+
+        if matches.is_empty() {
+            return Ok(false);
+        }
+
+        if matches.len() > 1 {
+            return Err(Error::AmbiguousTokenPrefix {
+                prefix: hash_prefix.to_string(),
+                count: matches.len(),
+            });
+        }
+
+        let full_hash = &matches[0].token_hash;
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(full_hash.as_str().into()));
+
+        session.execute_with_params(
+            "MATCH (n:_TokenEntry WHERE n.token_hash = $p0) SET n.revoked = 1 RETURN n.token_hash",
+            params,
+        )?;
+
+        Ok(true)
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -652,6 +750,9 @@ const LAYER_RETURN_COLUMNS: &str =
 
 /// Columns returned by sync cursor queries, in fixed order.
 const SYNC_CURSOR_RETURN_COLUMNS: &str = "n.source_db_dir, n.source_layer, n.target_db_dir, n.target_layer, n.last_entry_id, n.last_timestamp_ms, n.updated_at_ms";
+
+/// Columns returned by token queries, in fixed order.
+const TOKEN_RETURN_COLUMNS: &str = "n.token_hash, n.label, n.identity, n.created_at, n.revoked";
 
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
@@ -708,6 +809,31 @@ fn registration_from_row(row: &[Value]) -> Result<LayerRegistration> {
         filename,
         selectors,
     })
+}
+
+/// Reconstructs a [`TokenRecord`] from a query result row.
+///
+/// Expects columns in the order defined by [`TOKEN_RETURN_COLUMNS`].
+fn token_record_from_row(row: &[Value]) -> TokenRecord {
+    let token_hash = value_as_str(&row[0]).unwrap_or_default().to_string();
+    let label = value_as_str(&row[1]).unwrap_or_default().to_string();
+    let identity = value_as_str(&row[2]).unwrap_or_default().to_string();
+    let created_at = match &row[3] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let revoked = match &row[4] {
+        Value::Int64(n) => *n != 0,
+        _ => false,
+    };
+
+    TokenRecord {
+        token_hash,
+        label,
+        identity,
+        created_at,
+        revoked,
+    }
 }
 
 /// Reconstructs a [`SyncCursor`] from a query result row.
@@ -1427,5 +1553,93 @@ mod tests {
 
         let loaded = reg.load_extraction_config().unwrap().unwrap();
         assert_eq!(loaded, second);
+    }
+
+    // ── Token operations tests ────────────────────────────────────
+
+    #[test]
+    fn store_and_lookup_token() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let hash = crate::hash_token("my-secret-token");
+
+        reg.store_token(&hash, "test-label", "alice@corp.com").unwrap();
+
+        let record = reg.lookup_token_by_hash(&hash).unwrap().unwrap();
+        assert_eq!(record.token_hash, hash);
+        assert_eq!(record.label, "test-label");
+        assert_eq!(record.identity, "alice@corp.com");
+        assert!(!record.revoked);
+        assert!(record.created_at > 0);
+    }
+
+    #[test]
+    fn lookup_token_not_found() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let result = reg.lookup_token_by_hash("nonexistent-hash").unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn list_tokens_empty() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(reg.list_tokens().unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_tokens_returns_all() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_token("hash-aaa", "first", "alice").unwrap();
+        reg.store_token("hash-bbb", "second", "bob").unwrap();
+
+        let tokens = reg.list_tokens().unwrap();
+        assert_eq!(tokens.len(), 2);
+    }
+
+    #[test]
+    fn has_active_tokens_empty() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(!reg.has_active_tokens().unwrap());
+    }
+
+    #[test]
+    fn has_active_tokens_with_token() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_token("hash-aaa", "test", "alice").unwrap();
+        assert!(reg.has_active_tokens().unwrap());
+    }
+
+    #[test]
+    fn revoke_token_by_prefix() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let hash = crate::hash_token("my-secret-token");
+        reg.store_token(&hash, "test-label", "alice").unwrap();
+
+        let prefix = &hash[..8];
+        assert!(reg.revoke_token(prefix).unwrap());
+
+        // Revoked token should not be returned by lookup.
+        assert!(reg.lookup_token_by_hash(&hash).unwrap().is_none());
+
+        // But should still appear in list as revoked.
+        let tokens = reg.list_tokens().unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert!(tokens[0].revoked);
+    }
+
+    #[test]
+    fn revoke_nonexistent_token() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(!reg.revoke_token("nonexistent").unwrap());
+    }
+
+    #[test]
+    fn has_active_tokens_false_after_revoke() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let hash = "full-hash-value-here";
+        reg.store_token(hash, "test", "alice").unwrap();
+        assert!(reg.has_active_tokens().unwrap());
+
+        reg.revoke_token(hash).unwrap();
+        assert!(!reg.has_active_tokens().unwrap());
     }
 }

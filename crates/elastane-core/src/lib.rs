@@ -5,6 +5,7 @@
 //! resolution policy, and the read-only [`Layer`] trait.
 
 mod activation;
+pub mod auth;
 mod context;
 mod error;
 mod layer;
@@ -12,6 +13,7 @@ mod registry;
 mod templates;
 mod types;
 
+pub use auth::{AuthenticatedUser, TokenRecord, generate_token, hash_token};
 pub use activation::{
     ActivationContext, PathLanguageContext, ProjectActivationConfig, ResolvedActivation, resolve_activation,
 };

@@ -82,6 +82,10 @@ pub enum Error {
     #[error("layer `{id}` is not in the context tree")]
     LayerNotInContextTree { id: String },
 
+    /// A token hash prefix matched multiple active tokens.
+    #[error("ambiguous token prefix `{prefix}`: matches {count} active tokens")]
+    AmbiguousTokenPrefix { prefix: String, count: usize },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),

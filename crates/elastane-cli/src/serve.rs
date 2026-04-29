@@ -2,12 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::Next;
+use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName};
+use elastane_core::{ActivationContext, AuthenticatedUser, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName, hash_token};
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
@@ -46,6 +48,7 @@ struct AppState {
     sessions: Arc<RwLock<HashMap<String, SessionState>>>,
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     extraction_provider: Option<Arc<dyn ExtractionProvider>>,
+    auth_required: bool,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -184,11 +187,21 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         eprintln!("warning: failed to create indexes: {msg}");
     }
 
+    // Auth is required when at least one active token exists in the registry.
+    let auth_required = match manager.registry() {
+        Some(registry) => registry.has_active_tokens().unwrap_or(false),
+        None => false,
+    };
+    if auth_required {
+        eprintln!("info: authentication enabled (active tokens found in registry)");
+    }
+
     let state = AppState {
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
         embedding_provider,
         extraction_provider,
+        auth_required,
     };
 
     Ok(Router::new()
@@ -219,7 +232,60 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/memory/stats", post(memory_stats))
         .route("/memory/summarize", post(memory_summarize))
         .route("/search", post(memory_search))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state))
+}
+
+/// Auth middleware that validates `Authorization: Bearer <token>` headers.
+///
+/// When `auth_required` is true (at least one active token in the registry),
+/// requests without a valid bearer token receive 401. When false, requests
+/// pass through without authentication.
+async fn auth_middleware(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> axum::response::Response {
+    if !state.auth_required {
+        return next.run(request).await;
+    }
+
+    let auth_header = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let token = match auth_header {
+        Some(ref h) if h.starts_with("Bearer ") => &h[7..],
+        _ => {
+            return (StatusCode::UNAUTHORIZED, "missing or invalid Authorization header").into_response();
+        }
+    };
+
+    let token_hash = hash_token(token);
+
+    let record = {
+        let manager = state.manager.lock().unwrap();
+        match manager.registry() {
+            Some(registry) => registry.lookup_token_by_hash(&token_hash).ok().flatten(),
+            None => None,
+        }
+    };
+
+    match record {
+        Some(rec) => {
+            let user = AuthenticatedUser {
+                identity: rec.identity,
+                attributes: HashMap::new(),
+            };
+            request.extensions_mut().insert(user);
+            next.run(request).await
+        }
+        None => {
+            (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response()
+        }
+    }
 }
 
 /// Creates text and vector indexes on all layers for `Memory` nodes.
@@ -1542,7 +1608,7 @@ fn find_node_layer(
     Err((StatusCode::NOT_FOUND, format!("memory not found: {canonical_id}")))
 }
 
-fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy, elastane_engine::Error> {
+pub(crate) fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy, elastane_engine::Error> {
     let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
     let (hierarchy, _) = registry
         .load_hierarchy()?
@@ -1671,11 +1737,16 @@ mod tests {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let manager = open_manager(&db_dir).unwrap();
                 setup(&manager);
+                let auth_required = match manager.registry() {
+                    Some(registry) => registry.has_active_tokens().unwrap_or(false),
+                    None => false,
+                };
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
                     embedding_provider: None,
                     extraction_provider: None,
+                    auth_required,
                 };
                 let app = Router::new()
                     .route("/session/create", post(session_create))
@@ -1694,6 +1765,7 @@ mod tests {
                     .route("/memory/add", post(memory_add))
                     .route("/memory/extract", post(memory_extract))
                     .route("/search", post(memory_search))
+                    .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state);
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
@@ -2738,5 +2810,115 @@ mod tests {
         // Both see shared.
         assert!(s1_layers.contains(&"shared"));
         assert!(s2_layers.contains(&"shared"));
+    }
+
+    // ── Auth middleware tests ──────────────────────────────────────
+
+    fn store_test_token(dir: &Path) -> String {
+        let registry_path = dir.join("_registry.db");
+        let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+        let raw_token = elastane_core::generate_token();
+        let hash = elastane_core::hash_token(&raw_token);
+        registry.store_token(&hash, "test-token", "alice@test.com").unwrap();
+        raw_token
+    }
+
+    #[test]
+    fn auth_not_required_when_no_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Request without auth header should succeed (no tokens = no auth required).
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn auth_valid_bearer_token_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let raw_token = store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {raw_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn auth_invalid_token_returns_401() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", "Bearer bad-token-value")
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn auth_missing_header_returns_401_when_tokens_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn auth_revoked_token_returns_401() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let raw_token = store_test_token(dir.path());
+        let token_hash = elastane_core::hash_token(&raw_token);
+
+        // Also create a second token so auth stays required after revoking one.
+        store_test_token(dir.path());
+
+        // Revoke the first token.
+        {
+            let registry_path = dir.path().join("_registry.db");
+            let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+            registry.revoke_token(&token_hash).unwrap();
+        }
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {raw_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
     }
 }
