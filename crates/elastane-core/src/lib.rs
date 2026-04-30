@@ -13,14 +13,17 @@ mod registry;
 mod templates;
 mod types;
 
-pub use auth::{AuthenticatedUser, Credential, TokenRecord, generate_token, hash_token, resolve_credential};
+pub use auth::{
+    AuthenticatedUser, Credential, TokenRecord, generate_token, hash_token, resolve_credential,
+    resolve_identity_selectors,
+};
 pub use activation::{
     ActivationContext, PathLanguageContext, ProjectActivationConfig, ResolvedActivation, resolve_activation,
 };
 pub use context::{ContextPath, ContextTree};
 pub use error::{Error, Result};
 pub use layer::{ContentSynthesizer, Layer};
-pub use registry::{EmbeddingConfig, ExtractionConfig, LayerRegistry};
+pub use registry::{AttributeMapping, EmbeddingConfig, ExtractionConfig, IdentityMapping, LayerRegistry};
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,

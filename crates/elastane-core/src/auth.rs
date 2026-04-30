@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use crate::TierName;
 
 /// A server-verified identity extracted from authentication middleware.
 ///
@@ -93,6 +95,54 @@ pub fn now_epoch_secs() -> i64 {
         .as_secs() as i64
 }
 
+/// Resolves identity-derived selectors from an authenticated user.
+///
+/// Three sources feed the resolution (in priority order):
+/// 1. **Convention-based default:** `identity_tier = user.identity`
+/// 2. **Override mappings:** explicit identity→selector entries from registry.
+///    If an override key matches the identity tier name, it replaces the
+///    convention entry; otherwise it adds a new selector.
+/// 3. **Attribute mappings:** for each (attribute_name → selector_key) rule,
+///    look up `user.attributes[attribute_name]` and extend the selector set.
+pub fn resolve_identity_selectors(
+    user: &AuthenticatedUser,
+    identity_tier: &TierName,
+    identity_overrides: &BTreeMap<String, String>,
+    attribute_mappings: &BTreeMap<String, String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut selectors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    // 1. Convention-based default.
+    selectors
+        .entry(identity_tier.as_str().to_owned())
+        .or_default()
+        .insert(user.identity.clone());
+
+    // 2. Override mappings.
+    for (key, value) in identity_overrides {
+        if key == identity_tier.as_str() {
+            // Replace the convention entry for the identity tier.
+            let set = selectors.entry(key.clone()).or_default();
+            set.clear();
+            set.insert(value.clone());
+        } else {
+            selectors.entry(key.clone()).or_default().insert(value.clone());
+        }
+    }
+
+    // 3. Attribute mappings.
+    for (attr_name, selector_key) in attribute_mappings {
+        if let Some(values) = user.attributes.get(attr_name) {
+            selectors
+                .entry(selector_key.clone())
+                .or_default()
+                .extend(values.iter().cloned());
+        }
+    }
+
+    selectors
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +222,149 @@ mod tests {
     fn credential_authorization_header_value() {
         let cred = Credential::BearerToken("my-token".into());
         assert_eq!(cred.authorization_header_value(), "Bearer my-token");
+    }
+
+    // ── resolve_identity_selectors tests ──────────────────────────
+
+    fn tier(name: &str) -> TierName {
+        TierName::new(name).unwrap()
+    }
+
+    fn user(identity: &str) -> AuthenticatedUser {
+        AuthenticatedUser {
+            identity: identity.to_string(),
+            attributes: HashMap::new(),
+        }
+    }
+
+    fn user_with_attrs(identity: &str, attrs: &[(&str, &[&str])]) -> AuthenticatedUser {
+        let attributes = attrs
+            .iter()
+            .map(|(k, vs)| (k.to_string(), vs.iter().map(|v| v.to_string()).collect()))
+            .collect();
+        AuthenticatedUser {
+            identity: identity.to_string(),
+            attributes,
+        }
+    }
+
+    #[test]
+    fn resolve_identity_selectors_convention_default() {
+        let result = resolve_identity_selectors(
+            &user("alice@corp.com"),
+            &tier("contributor"),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result["contributor"],
+            BTreeSet::from(["alice@corp.com".to_string()])
+        );
+    }
+
+    #[test]
+    fn resolve_identity_selectors_override_replaces_convention() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("contributor".to_string(), "alice".to_string());
+
+        let result = resolve_identity_selectors(
+            &user("alice@corp.com"),
+            &tier("contributor"),
+            &overrides,
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result["contributor"],
+            BTreeSet::from(["alice".to_string()])
+        );
+    }
+
+    #[test]
+    fn resolve_identity_selectors_override_adds_new_key() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("team".to_string(), "platform".to_string());
+
+        let result = resolve_identity_selectors(
+            &user("alice@corp.com"),
+            &tier("contributor"),
+            &overrides,
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(
+            result["contributor"],
+            BTreeSet::from(["alice@corp.com".to_string()])
+        );
+        assert_eq!(
+            result["team"],
+            BTreeSet::from(["platform".to_string()])
+        );
+    }
+
+    #[test]
+    fn resolve_identity_selectors_attribute_mapping() {
+        let mut attr_mappings = BTreeMap::new();
+        attr_mappings.insert("groups".to_string(), "team".to_string());
+
+        let u = user_with_attrs("alice@corp.com", &[("groups", &["platform", "infra"])]);
+
+        let result = resolve_identity_selectors(
+            &u,
+            &tier("contributor"),
+            &BTreeMap::new(),
+            &attr_mappings,
+        );
+
+        assert_eq!(result.len(), 2);
+        assert_eq!(
+            result["team"],
+            BTreeSet::from(["platform".to_string(), "infra".to_string()])
+        );
+    }
+
+    #[test]
+    fn resolve_identity_selectors_combined() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("contributor".to_string(), "alice".to_string());
+        overrides.insert("project".to_string(), "web-frontend".to_string());
+
+        let mut attr_mappings = BTreeMap::new();
+        attr_mappings.insert("groups".to_string(), "team".to_string());
+
+        let u = user_with_attrs("alice@corp.com", &[("groups", &["platform"])]);
+
+        let result = resolve_identity_selectors(
+            &u,
+            &tier("contributor"),
+            &overrides,
+            &attr_mappings,
+        );
+
+        assert_eq!(result.len(), 3);
+        assert_eq!(result["contributor"], BTreeSet::from(["alice".to_string()]));
+        assert_eq!(result["project"], BTreeSet::from(["web-frontend".to_string()]));
+        assert_eq!(result["team"], BTreeSet::from(["platform".to_string()]));
+    }
+
+    #[test]
+    fn resolve_identity_selectors_empty_attributes_ignored() {
+        let mut attr_mappings = BTreeMap::new();
+        attr_mappings.insert("groups".to_string(), "team".to_string());
+
+        // User has no "groups" attribute.
+        let result = resolve_identity_selectors(
+            &user("alice@corp.com"),
+            &tier("contributor"),
+            &BTreeMap::new(),
+            &attr_mappings,
+        );
+
+        assert_eq!(result.len(), 1);
+        assert!(result.get("team").is_none());
     }
 }

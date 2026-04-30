@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{ActivationContext, AuthenticatedUser, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName, hash_token};
+use elastane_core::{ActivationContext, AuthenticatedUser, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName, hash_token, resolve_identity_selectors};
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
@@ -38,7 +38,6 @@ struct SessionState {
     writable_layer_id: Option<LayerId>,
     activation: ActivationContext,
     project: ProjectActivationConfig,
-    #[allow(dead_code)]
     identity: Option<String>,
 }
 
@@ -406,9 +405,50 @@ fn build_stack_for_request(
 
 async fn session_create(
     State(state): State<AppState>,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<SessionCreateRequest>,
 ) -> ApiResult<SessionCreateResponse> {
-    let (activation, project, identity) = request.into_activation();
+    let (mut activation, project, client_identity) = request.into_activation();
+
+    // When an authenticated user is present, resolve identity-derived selectors
+    // and merge them into the activation context. The server's identity mapping
+    // is authoritative over client-supplied values.
+    let identity = if let Some(axum::Extension(ref user)) = auth_user {
+        let manager = lock_manager(&state)?;
+        let hierarchy = manager.hierarchy().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+        })?;
+
+        // Identity tier defaults to least-authoritative (last) tier.
+        let identity_tier = hierarchy.tiers().last().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string())
+        })?.clone();
+
+        let (identity_overrides, attribute_mappings) = match manager.registry() {
+            Some(registry) => {
+                let overrides = registry.load_identity_mappings(&user.identity).map_err(map_core_error)?;
+                let attrs = registry.load_attribute_mappings().map_err(map_core_error)?;
+                (overrides, attrs)
+            }
+            None => (Default::default(), Default::default()),
+        };
+
+        let identity_selectors = resolve_identity_selectors(
+            user,
+            &identity_tier,
+            &identity_overrides,
+            &attribute_mappings,
+        );
+
+        // Merge identity-derived selectors, replacing client-supplied values for matching keys.
+        for (key, values) in identity_selectors {
+            activation.selectors.insert(key, values);
+        }
+
+        Some(user.identity.clone())
+    } else {
+        client_identity
+    };
 
     let (active_layer_ids, writable_layer_id) = {
         let manager = lock_manager(&state)?;
@@ -437,6 +477,7 @@ async fn session_create(
         session_id: session_id.clone(),
         active_layer_ids: active_layer_ids.clone(),
         writable_layer_id: writable_layer_id.clone(),
+        resolved_identity: identity.clone(),
     };
 
     let session_state = SessionState {

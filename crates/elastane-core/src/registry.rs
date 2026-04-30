@@ -10,6 +10,21 @@ use crate::{
     TokenRecord,
 };
 
+/// An explicit identity-to-selector override stored in the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityMapping {
+    pub identity: String,
+    pub selector_key: String,
+    pub selector_value: String,
+}
+
+/// An attribute-to-selector mapping rule stored in the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeMapping {
+    pub attribute_name: String,
+    pub selector_key: String,
+}
+
 /// Extraction (LLM) provider configuration stored in the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionConfig {
@@ -740,6 +755,193 @@ impl LayerRegistry {
 
         Ok(true)
     }
+
+    // ── Identity mapping operations ──────────────────────────────
+
+    /// Stores an identity-to-selector override mapping. Upserts: if an entry
+    /// for the same (identity, selector_key) exists, it is replaced.
+    pub fn store_identity_mapping(
+        &self,
+        identity: &str,
+        selector_key: &str,
+        selector_value: &str,
+    ) -> Result<()> {
+        let session = self.db.session();
+
+        // Delete existing entry for this (identity, selector_key) pair.
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(identity.into()));
+        delete_params.insert("p1".to_owned(), Value::String(selector_key.into()));
+        session.execute_with_params(
+            "MATCH (n:_IdentityMapEntry WHERE n.identity = $p0 AND n.selector_key = $p1) DELETE n",
+            delete_params,
+        )?;
+
+        let created_at = crate::auth::now_epoch_secs();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(identity.into()));
+        params.insert("p1".to_owned(), Value::String(selector_key.into()));
+        params.insert("p2".to_owned(), Value::String(selector_value.into()));
+        params.insert("p3".to_owned(), Value::Int64(created_at));
+
+        session.execute_with_params(
+            "INSERT (:_IdentityMapEntry {\
+                identity: $p0, selector_key: $p1, selector_value: $p2, created_at: $p3\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Loads all selector overrides for a given identity.
+    pub fn load_identity_mappings(&self, identity: &str) -> Result<BTreeMap<String, String>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(identity.into()));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_IdentityMapEntry WHERE n.identity = $p0) \
+                 RETURN {IDENTITY_MAP_RETURN_COLUMNS}"
+            ),
+            params,
+        )?;
+
+        let mut mappings = BTreeMap::new();
+        for row in result.rows() {
+            let key = value_as_str(&row[1]).unwrap_or_default().to_string();
+            let value = value_as_str(&row[2]).unwrap_or_default().to_string();
+            mappings.insert(key, value);
+        }
+
+        Ok(mappings)
+    }
+
+    /// Lists all identity-to-selector override mappings.
+    pub fn list_all_identity_mappings(&self) -> Result<Vec<IdentityMapping>> {
+        let session = self.db.session();
+        let result = session.execute(
+            &format!(
+                "MATCH (n:_IdentityMapEntry) RETURN {IDENTITY_MAP_RETURN_COLUMNS} \
+                 ORDER BY n.identity, n.selector_key"
+            ),
+        )?;
+
+        Ok(result
+            .rows()
+            .iter()
+            .map(|row| IdentityMapping {
+                identity: value_as_str(&row[0]).unwrap_or_default().to_string(),
+                selector_key: value_as_str(&row[1]).unwrap_or_default().to_string(),
+                selector_value: value_as_str(&row[2]).unwrap_or_default().to_string(),
+            })
+            .collect())
+    }
+
+    /// Deletes a specific identity-to-selector mapping. Returns true if it existed.
+    pub fn delete_identity_mapping(&self, identity: &str, selector_key: &str) -> Result<bool> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(identity.into()));
+        params.insert("p1".to_owned(), Value::String(selector_key.into()));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_IdentityMapEntry WHERE n.identity = $p0 AND n.selector_key = $p1) \
+             DELETE n RETURN n.identity",
+            params,
+        )?;
+
+        Ok(!result.is_empty())
+    }
+
+    // ── Attribute mapping operations ─────────────────────────────
+
+    /// Stores an attribute-to-selector mapping rule. Upserts on attribute_name.
+    pub fn store_attribute_mapping(
+        &self,
+        attribute_name: &str,
+        selector_key: &str,
+    ) -> Result<()> {
+        let session = self.db.session();
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(attribute_name.into()));
+        session.execute_with_params(
+            "MATCH (n:_AttributeMapEntry WHERE n.attribute_name = $p0) DELETE n",
+            delete_params,
+        )?;
+
+        let created_at = crate::auth::now_epoch_secs();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(attribute_name.into()));
+        params.insert("p1".to_owned(), Value::String(selector_key.into()));
+        params.insert("p2".to_owned(), Value::Int64(created_at));
+
+        session.execute_with_params(
+            "INSERT (:_AttributeMapEntry {\
+                attribute_name: $p0, selector_key: $p1, created_at: $p2\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Loads all attribute-to-selector mapping rules.
+    pub fn load_attribute_mappings(&self) -> Result<BTreeMap<String, String>> {
+        let session = self.db.session();
+        let result = session.execute(
+            &format!(
+                "MATCH (n:_AttributeMapEntry) RETURN {ATTRIBUTE_MAP_RETURN_COLUMNS} \
+                 ORDER BY n.attribute_name"
+            ),
+        )?;
+
+        let mut mappings = BTreeMap::new();
+        for row in result.rows() {
+            let attr = value_as_str(&row[0]).unwrap_or_default().to_string();
+            let key = value_as_str(&row[1]).unwrap_or_default().to_string();
+            mappings.insert(attr, key);
+        }
+
+        Ok(mappings)
+    }
+
+    /// Lists all attribute-to-selector mapping rules.
+    pub fn list_attribute_mappings(&self) -> Result<Vec<AttributeMapping>> {
+        let session = self.db.session();
+        let result = session.execute(
+            &format!(
+                "MATCH (n:_AttributeMapEntry) RETURN {ATTRIBUTE_MAP_RETURN_COLUMNS} \
+                 ORDER BY n.attribute_name"
+            ),
+        )?;
+
+        Ok(result
+            .rows()
+            .iter()
+            .map(|row| AttributeMapping {
+                attribute_name: value_as_str(&row[0]).unwrap_or_default().to_string(),
+                selector_key: value_as_str(&row[1]).unwrap_or_default().to_string(),
+            })
+            .collect())
+    }
+
+    /// Deletes an attribute-to-selector mapping rule. Returns true if it existed.
+    pub fn delete_attribute_mapping(&self, attribute_name: &str) -> Result<bool> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(attribute_name.into()));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_AttributeMapEntry WHERE n.attribute_name = $p0) \
+             DELETE n RETURN n.attribute_name",
+            params,
+        )?;
+
+        Ok(!result.is_empty())
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -753,6 +955,12 @@ const SYNC_CURSOR_RETURN_COLUMNS: &str = "n.source_db_dir, n.source_layer, n.tar
 
 /// Columns returned by token queries, in fixed order.
 const TOKEN_RETURN_COLUMNS: &str = "n.token_hash, n.label, n.identity, n.created_at, n.revoked";
+
+/// Columns returned by identity mapping queries, in fixed order.
+const IDENTITY_MAP_RETURN_COLUMNS: &str = "n.identity, n.selector_key, n.selector_value";
+
+/// Columns returned by attribute mapping queries, in fixed order.
+const ATTRIBUTE_MAP_RETURN_COLUMNS: &str = "n.attribute_name, n.selector_key";
 
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
@@ -1641,5 +1849,131 @@ mod tests {
 
         reg.revoke_token(hash).unwrap();
         assert!(!reg.has_active_tokens().unwrap());
+    }
+
+    // ── Identity mapping tests ────────────────────────────────────
+
+    #[test]
+    fn store_and_load_identity_mapping() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_identity_mapping("alice@corp.com", "user", "alice").unwrap();
+
+        let mappings = reg.load_identity_mappings("alice@corp.com").unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings["user"], "alice");
+    }
+
+    #[test]
+    fn identity_mapping_upsert_replaces_existing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_identity_mapping("alice@corp.com", "user", "alice").unwrap();
+        reg.store_identity_mapping("alice@corp.com", "user", "alice-v2").unwrap();
+
+        let mappings = reg.load_identity_mappings("alice@corp.com").unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings["user"], "alice-v2");
+    }
+
+    #[test]
+    fn identity_mapping_multiple_selectors() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_identity_mapping("alice@corp.com", "user", "alice").unwrap();
+        reg.store_identity_mapping("alice@corp.com", "team", "platform").unwrap();
+
+        let mappings = reg.load_identity_mappings("alice@corp.com").unwrap();
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(mappings["user"], "alice");
+        assert_eq!(mappings["team"], "platform");
+    }
+
+    #[test]
+    fn load_identity_mappings_empty_for_unknown() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let mappings = reg.load_identity_mappings("nobody@corp.com").unwrap();
+        assert!(mappings.is_empty());
+    }
+
+    #[test]
+    fn list_all_identity_mappings_returns_all() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_identity_mapping("alice@corp.com", "user", "alice").unwrap();
+        reg.store_identity_mapping("bob@corp.com", "user", "bob").unwrap();
+
+        let all = reg.list_all_identity_mappings().unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn delete_identity_mapping_removes_entry() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_identity_mapping("alice@corp.com", "user", "alice").unwrap();
+        assert!(reg.delete_identity_mapping("alice@corp.com", "user").unwrap());
+
+        let mappings = reg.load_identity_mappings("alice@corp.com").unwrap();
+        assert!(mappings.is_empty());
+    }
+
+    #[test]
+    fn delete_identity_mapping_returns_false_when_missing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(!reg.delete_identity_mapping("nobody@corp.com", "user").unwrap());
+    }
+
+    // ── Attribute mapping tests ───────────────────────────────────
+
+    #[test]
+    fn store_and_load_attribute_mapping() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_attribute_mapping("groups", "team").unwrap();
+
+        let mappings = reg.load_attribute_mappings().unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings["groups"], "team");
+    }
+
+    #[test]
+    fn attribute_mapping_upsert_replaces_existing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_attribute_mapping("groups", "team").unwrap();
+        reg.store_attribute_mapping("groups", "department").unwrap();
+
+        let mappings = reg.load_attribute_mappings().unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings["groups"], "department");
+    }
+
+    #[test]
+    fn list_attribute_mappings_returns_all() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_attribute_mapping("groups", "team").unwrap();
+        reg.store_attribute_mapping("org", "organization").unwrap();
+
+        let all = reg.list_attribute_mappings().unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn delete_attribute_mapping_removes_entry() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_attribute_mapping("groups", "team").unwrap();
+        assert!(reg.delete_attribute_mapping("groups").unwrap());
+
+        let mappings = reg.load_attribute_mappings().unwrap();
+        assert!(mappings.is_empty());
+    }
+
+    #[test]
+    fn delete_attribute_mapping_returns_false_when_missing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(!reg.delete_attribute_mapping("nonexistent").unwrap());
     }
 }

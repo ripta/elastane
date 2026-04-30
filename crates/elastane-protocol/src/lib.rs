@@ -495,6 +495,8 @@ pub struct SessionCreateResponse {
     pub active_layer_ids: Vec<LayerId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writable_layer_id: Option<LayerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_identity: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
