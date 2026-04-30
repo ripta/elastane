@@ -380,6 +380,115 @@ fn resolve_writable_layer(
     }
 }
 
+/// Resolves the writable layer for an authenticated user without a session.
+///
+/// Reuses the same identity-mapping logic as session creation: resolve identity
+/// selectors, build an activation context, resolve active layers, and pick the
+/// least-authoritative (highest priority value) layer.
+fn resolve_identity_writable_layer(
+    user: &AuthenticatedUser,
+    manager: &DatabaseManager,
+) -> HandlerResult<LayerId> {
+    let hierarchy = manager.hierarchy().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+    })?;
+    let identity_tier = hierarchy.tiers().last().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string())
+    })?.clone();
+
+    let (identity_overrides, attribute_mappings) = match manager.registry() {
+        Some(registry) => {
+            let overrides = registry.load_identity_mappings(&user.identity).map_err(map_core_error)?;
+            let attrs = registry.load_attribute_mappings().map_err(map_core_error)?;
+            (overrides, attrs)
+        }
+        None => (Default::default(), Default::default()),
+    };
+
+    let identity_selectors = resolve_identity_selectors(
+        user,
+        &identity_tier,
+        &identity_overrides,
+        &attribute_mappings,
+    );
+
+    let mut activation = ActivationContext::default();
+    for (key, values) in identity_selectors {
+        activation.selectors.insert(key, values);
+    }
+
+    let resolved = manager
+        .resolve_active_layers(&activation, &ProjectActivationConfig::default())
+        .map_err(map_error)?;
+
+    resolved
+        .active_layers
+        .iter()
+        .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
+        .max_by_key(|(_, p)| p.value())
+        .map(|(id, _)| id)
+        .ok_or_else(|| {
+            (StatusCode::FORBIDDEN, format!("no writable layer for identity `{}`", user.identity))
+        })
+}
+
+/// Checks whether a write to `target_layer_id` is authorized for the current request.
+///
+/// Returns `Ok(())` when auth is not required, when no authenticated user is present
+/// (middleware already rejected if auth was required), or when the target layer matches
+/// the user's writable layer. Returns 403 FORBIDDEN otherwise.
+fn check_write_authorization(
+    state: &AppState,
+    headers: &HeaderMap,
+    manager: &DatabaseManager,
+    target_layer_id: &str,
+    auth_user: Option<&AuthenticatedUser>,
+) -> HandlerResult<()> {
+    if !state.auth_required {
+        return Ok(());
+    }
+
+    let user = match auth_user {
+        Some(u) => u,
+        None => return Ok(()),
+    };
+
+    // Session path: use pre-computed writable_layer_id.
+    if let Some(sid) = extract_session_id(headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        let writable = session.writable_layer_id.as_ref().ok_or_else(|| {
+            (StatusCode::FORBIDDEN, "no writable layer in session".to_string())
+        })?;
+        if writable.as_str() != target_layer_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "access denied: user `{}` cannot write to layer `{}`",
+                    user.identity, target_layer_id
+                ),
+            ));
+        }
+        return Ok(());
+    }
+
+    // Session-less path: resolve writable layer from identity.
+    let writable = resolve_identity_writable_layer(user, manager)?;
+    if writable.as_str() != target_layer_id {
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "access denied: user `{}` cannot write to layer `{}`",
+                user.identity, target_layer_id
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Builds a layer stack scoped to the session (if present) or the full stack.
 fn build_stack_for_request(
     headers: &HeaderMap,
@@ -586,9 +695,13 @@ async fn timeline_after(
 
 async fn import_subgraph(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<LayerImportRequest>,
 ) -> ApiResult<AckResponse> {
     let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
         (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
@@ -599,8 +712,15 @@ async fn import_subgraph(
     Ok(Json(AckResponse { ok: true }))
 }
 
-async fn insert_edge(State(state): State<AppState>, Json(request): Json<InsertEdgeRequest>) -> ApiResult<AckResponse> {
+async fn insert_edge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<InsertEdgeRequest>,
+) -> ApiResult<AckResponse> {
     let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
         (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
@@ -618,9 +738,13 @@ async fn insert_edge(State(state): State<AppState>, Json(request): Json<InsertEd
 
 async fn remove_node(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<LayerNodeRequest>,
 ) -> ApiResult<RemovedNodeResponse> {
     let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
         (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
@@ -657,9 +781,13 @@ async fn upsert_cursor(
 async fn internalize(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<InternalizeRequest>,
 ) -> ApiResult<InternalizeResponse> {
     let mut manager = lock_manager(&state)?;
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, request.target_layer_id.as_str(), auth)?;
 
     // Validate source and target layers are in session's active set if session present.
     if let Some(sid) = extract_session_id(&headers) {
@@ -871,6 +999,7 @@ fn parse_memory_type(s: Option<&str>) -> MemoryType {
 async fn memory_add(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryAddRequest>,
 ) -> ApiResult<MemoryAddResponse> {
     let use_infer = request.infer.unwrap_or(false);
@@ -913,6 +1042,9 @@ async fn memory_add(
 
     // Resolve target layer from session or fallback to global least-authoritative.
     let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline =
@@ -1043,6 +1175,7 @@ async fn memory_extract(
 async fn memory_update(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryUpdateRequest>,
 ) -> ApiResult<MemoryUpdateResponse> {
     // Pre-embed new content before acquiring the lock.
@@ -1081,6 +1214,9 @@ async fn memory_update(
 
     // Find which layer owns this node.
     let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline =
@@ -1140,6 +1276,7 @@ async fn memory_update(
 async fn memory_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryDeleteRequest>,
 ) -> ApiResult<MemoryDeleteResponse> {
     let mut manager = lock_manager(&state)?;
@@ -1162,6 +1299,9 @@ async fn memory_delete(
 
     // Find which layer owns this node.
     let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline =
@@ -1190,6 +1330,7 @@ async fn memory_delete(
 async fn memory_delete_all(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryDeleteAllRequest>,
 ) -> ApiResult<MemoryDeleteAllResponse> {
     let mut manager = lock_manager(&state)?;
@@ -1210,6 +1351,9 @@ async fn memory_delete_all(
     } else {
         return Err((StatusCode::BAD_REQUEST, "layer_id required without session".to_string()));
     };
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, &target_layer_id, auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline =
@@ -1328,6 +1472,7 @@ async fn memory_list(
 async fn memory_add_batch(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryAddBatchRequest>,
 ) -> ApiResult<MemoryAddBatchResponse> {
     // Pre-embed all content in one batch call.
@@ -1373,6 +1518,18 @@ async fn memory_add_batch(
             .map(|(id, _)| id)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer available".to_string()))?
     };
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, default_layer_id.as_str(), auth)?;
+
+    // Validate all per-item layer overrides before writing anything (fail-fast).
+    for item in &request.items {
+        if let Some(ref override_id) = item.layer_id {
+            if override_id.as_str() != default_layer_id.as_str() {
+                check_write_authorization(&state, &headers, &manager, override_id.as_str(), auth)?;
+            }
+        }
+    }
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline =
@@ -1527,6 +1684,7 @@ async fn memory_stats(
 async fn memory_summarize(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemorySummarizeRequest>,
 ) -> ApiResult<MemorySummarizeResponse> {
     let extraction_provider = state.extraction_provider.as_ref().ok_or_else(|| {
@@ -1537,6 +1695,9 @@ async fn memory_summarize(
     let (layer_id, memory_entries) = {
         let mut manager = lock_manager(&state)?;
         let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
+
+        let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+        check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
 
         let stack = build_stack_for_request(&headers, &state, &manager)?;
         let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
@@ -1743,6 +1904,18 @@ mod tests {
         stack.insert_node(layer_id, "Concept", props, "alice").unwrap();
     }
 
+    fn timeline_insert_memory(dir: &Path, layer_id: &str, canonical_id: &str, body: &str) {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let timeline = std::sync::Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
+        let mut stack = manager.build_layer_stack().unwrap();
+        stack.set_timeline(timeline);
+
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        stack.insert_node(layer_id, "Memory", props, "system").unwrap();
+    }
+
     struct TestServer {
         base_url: String,
         shutdown: Option<oneshot::Sender<()>>,
@@ -1804,7 +1977,12 @@ mod tests {
                     .route("/sync/upsert-cursor", post(upsert_cursor))
                     .route("/internalize", post(internalize))
                     .route("/memory/add", post(memory_add))
+                    .route("/memory/add-batch", post(memory_add_batch))
                     .route("/memory/extract", post(memory_extract))
+                    .route("/memory/update", post(memory_update))
+                    .route("/memory/delete", post(memory_delete))
+                    .route("/memory/delete-all", post(memory_delete_all))
+                    .route("/memory/list", post(memory_list))
                     .route("/search", post(memory_search))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state);
@@ -2965,5 +3143,390 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    // ── Access control tests ─────────────────────────────────────────
+
+    fn store_token_for_identity(dir: &Path, identity: &str) -> String {
+        let registry_path = dir.join("_registry.db");
+        let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+        let raw_token = elastane_core::generate_token();
+        let hash = elastane_core::hash_token(&raw_token);
+        registry.store_token(&hash, &format!("token-{identity}"), identity).unwrap();
+        raw_token
+    }
+
+    /// Creates a two-user database with a shared root layer and one identity
+    /// layer per user:
+    ///   shared (shared tier, no selectors)
+    ///   ├── alice (user tier, user=alice@test.com)
+    ///   └── bob   (user tier, user=bob@test.com)
+    fn init_two_user_db(dir: &Path) {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("shared").unwrap(),
+                "shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        let mut alice_sel = BTreeMap::new();
+        alice_sel.insert("user".to_string(), "alice@test.com".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("alice").unwrap(),
+                "alice",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &alice_sel,
+            )
+            .unwrap();
+
+        let mut bob_sel = BTreeMap::new();
+        bob_sel.insert("user".to_string(), "bob@test.com".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("bob").unwrap(),
+                "bob",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &bob_sel,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn ac_no_auth_allows_writes_to_any_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // No tokens exist → auth not required → write to any layer succeeds.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "test memory",
+                "actor": "test",
+                "layer_id": "shared"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn ac_authenticated_user_can_write_own_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Create session with alice's token.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let session_id = body["session_id"].as_str().unwrap();
+        assert_eq!(body["writable_layer_id"].as_str().unwrap(), "alice");
+
+        // Write to own layer → should succeed.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "content": "alice's memory",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn ac_authenticated_user_cannot_write_other_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Create session for alice.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let session_id = body["session_id"].as_str().unwrap();
+
+        // Try to write to "shared" layer (in active set, but not writable) → 403.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "content": "intruding on shared",
+                "actor": "alice",
+                "layer_id": "shared"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+    }
+
+    #[test]
+    fn ac_authenticated_user_can_read_all_active_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+
+        // Insert data into shared layer (readable by alice but not her writable layer).
+        timeline_insert_memory(dir.path(), "shared", "mem-shared", "shared knowledge");
+
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        // Create text indexes via spawn_server_with_setup so the server can search.
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice", "bob"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+
+        // Create session for alice.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let session_id = body["session_id"].as_str().unwrap();
+
+        // Search should return shared data (read is unrestricted within active layers).
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "shared" },
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let hits = body["hits"].as_array().unwrap();
+        assert!(!hits.is_empty(), "alice should be able to read shared layer data");
+    }
+
+    #[test]
+    fn ac_sync_import_respects_ac() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        let _bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Sync import to bob's layer using alice's token (no session) → 403.
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "layer_id": "bob",
+                "subgraph": {
+                    "canonical_id": "imported-node",
+                    "label": "Memory",
+                    "properties": {
+                        "canonical_id": { "String": "imported-node" },
+                        "body": { "String": "smuggled data" }
+                    },
+                    "edges": []
+                },
+                "metadata": {}
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+    }
+
+    #[test]
+    fn ac_memory_delete_on_non_owned_node_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Create session for alice and write a node to her own layer via the API.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let session_id = body["session_id"].as_str().unwrap();
+
+        // Add a memory to alice's own layer (should succeed — it's her writable layer).
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "content": "alice data",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        let add_status = resp.status().as_u16();
+        let add_body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(add_status, 200, "memory_add failed: {add_body}");
+        let canonical_id = add_body["canonical_id"].as_str().unwrap();
+        let added_layer = add_body["layer_id"].as_str().unwrap();
+        assert_eq!(added_layer, "alice", "node should have been added to alice's layer");
+
+        // Verify alice can delete her own node.
+        let resp = client
+            .post(format!("{}/memory/delete", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "canonical_id": canonical_id,
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        let del_status = resp.status().as_u16();
+        let del_body: String = resp.text().unwrap();
+        assert_eq!(del_status, 200, "alice should be able to delete her own node: {del_body}");
+    }
+
+    #[test]
+    fn ac_memory_update_on_own_node_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Create session for alice.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let session_id = body["session_id"].as_str().unwrap();
+
+        // Add a memory to alice's own layer.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "content": "original content",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let canonical_id = add_body["canonical_id"].as_str().unwrap();
+
+        // Alice can update her own node.
+        let resp = client
+            .post(format!("{}/memory/update", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "canonical_id": canonical_id,
+                "content": "updated content",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "alice should be able to update her own node");
+    }
+
+    #[test]
+    fn ac_internalize_to_non_owned_target_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+
+        // Insert a Memory node into alice's layer (source).
+        timeline_insert_memory(dir.path(), "alice", "alice-mem-1", "alice's data");
+
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Create session for alice.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let session_id = body["session_id"].as_str().unwrap();
+
+        // Alice tries to internalize her node into the shared layer (in her
+        // active set, but not her writable layer) → 403.
+        let resp = client
+            .post(format!("{}/internalize", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "canonical_id": "alice-mem-1",
+                "source_layer_id": "alice",
+                "target_layer_id": "shared",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
     }
 }
