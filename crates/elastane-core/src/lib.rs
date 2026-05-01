@@ -15,8 +15,8 @@ mod templates;
 mod types;
 
 pub use auth::{
-    AuthenticatedUser, Credential, TokenRecord, generate_token, hash_token, resolve_credential,
-    resolve_identity_selectors,
+    AuthenticatedUser, Credential, PrincipalType, TokenRecord, engine_autonomous_user,
+    generate_token, hash_token, resolve_credential, resolve_identity_selectors,
 };
 pub use activation::{
     ActivationContext, PathLanguageContext, ProjectActivationConfig, ResolvedActivation, resolve_activation,

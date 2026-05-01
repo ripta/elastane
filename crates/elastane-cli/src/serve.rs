@@ -276,6 +276,7 @@ async fn auth_middleware(
         Some(rec) => {
             let user = AuthenticatedUser {
                 identity: rec.identity,
+                principal_type: rec.principal_type,
                 attributes: HashMap::new(),
             };
             request.extensions_mut().insert(user);
@@ -542,18 +543,18 @@ fn check_write_scope_policy(
             Ok(())
         }
         elastane_core::WriteScope::ServiceOnly => {
-            // All authenticated users are interactive unless explicitly marked
-            // as service identities. Service identity support is deferred to
-            // a later milestone (ELN-023 M4), so currently all users are
-            // interactive.
-            Err((
-                StatusCode::FORBIDDEN,
-                format!(
-                    "access denied: tier `{}` write_scope is service-only; \
-                     interactive user `{}` cannot write to layer `{}`",
-                    target_tier, user.identity, target_layer_id
-                ),
-            ))
+            if user.principal_type.is_service_or_engine() {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "access denied: tier `{}` write_scope is service-only; \
+                         interactive user `{}` cannot write to layer `{}`",
+                        target_tier, user.identity, target_layer_id
+                    ),
+                ))
+            }
         }
         elastane_core::WriteScope::Explicit => Err((
             StatusCode::FORBIDDEN,
@@ -3217,7 +3218,7 @@ mod tests {
         let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
-        registry.store_token(&hash, "test-token", "alice@test.com").unwrap();
+        registry.store_token(&hash, "test-token", "alice@test.com", Default::default()).unwrap();
         raw_token
     }
 
@@ -3327,7 +3328,7 @@ mod tests {
         let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
-        registry.store_token(&hash, &format!("token-{identity}"), identity).unwrap();
+        registry.store_token(&hash, &format!("token-{identity}"), identity, Default::default()).unwrap();
         raw_token
     }
 

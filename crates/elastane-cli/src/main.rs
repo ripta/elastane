@@ -366,6 +366,10 @@ enum TokenAction {
         /// Identity string associated with this token (e.g., email or username).
         #[arg(long)]
         identity: String,
+
+        /// Principal type: "interactive" (default) or "service".
+        #[arg(long, default_value = "interactive")]
+        principal_type: String,
     },
 
     /// List all tokens (active and revoked) without showing key material.
@@ -793,7 +797,7 @@ fn run(cli: Cli) -> CliResult<()> {
             Ok(())
         }
         Command::Token { action } => match action {
-            TokenAction::Create { db_dir, label, identity } => cmd_token_create(&db_dir, &label, &identity),
+            TokenAction::Create { db_dir, label, identity, principal_type } => cmd_token_create(&db_dir, &label, &identity, &principal_type),
             TokenAction::List { db_dir } => cmd_token_list(&db_dir),
             TokenAction::Revoke { db_dir, hash_prefix } => cmd_token_revoke(&db_dir, &hash_prefix),
         },
@@ -1634,7 +1638,16 @@ fn cmd_serve(db_dir: &Path, bind: &str, socket: bool) -> CliResult<()> {
     }
 }
 
-fn cmd_token_create(db_dir: &Path, label: &str, identity: &str) -> CliResult<()> {
+fn cmd_token_create(db_dir: &Path, label: &str, identity: &str, principal_type_str: &str) -> CliResult<()> {
+    let principal_type: elastane_core::PrincipalType = principal_type_str.parse().map_err(|e| {
+        CliError::Core(e)
+    })?;
+    if principal_type == elastane_core::PrincipalType::EngineAutonomous {
+        return Err(CliError::Server {
+            reason: "engine-autonomous tokens cannot be created manually".to_string(),
+        });
+    }
+
     let hierarchy = serve::load_locked_hierarchy(db_dir)?;
     let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
@@ -1644,13 +1657,14 @@ fn cmd_token_create(db_dir: &Path, label: &str, identity: &str) -> CliResult<()>
     let raw_token = elastane_core::generate_token();
     let token_hash = elastane_core::hash_token(&raw_token);
 
-    registry.store_token(&token_hash, label, identity).map_err(|e| CliError::Core(e))?;
+    registry.store_token(&token_hash, label, identity, principal_type).map_err(|e| CliError::Core(e))?;
 
     println!("{raw_token}");
     eprintln!("Token created. This is the only time the token will be shown.");
     eprintln!("Hash prefix: {}", &token_hash[..12]);
     eprintln!("Label:       {label}");
     eprintln!("Identity:    {identity}");
+    eprintln!("Principal:   {principal_type}");
 
     Ok(())
 }

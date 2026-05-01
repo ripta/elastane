@@ -1,11 +1,54 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::TierName;
+use crate::{Error, TierName};
+
+/// Distinguishes interactive users, service accounts, and engine-autonomous operations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PrincipalType {
+    /// Human user interacting via CLI or MCP client.
+    #[default]
+    Interactive,
+    /// Automation client (sync, commit ingestion, admin tools).
+    Service,
+    /// Engine-internal operation (materialization, cascading, retirement).
+    EngineAutonomous,
+}
+
+impl fmt::Display for PrincipalType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Interactive => f.write_str("interactive"),
+            Self::Service => f.write_str("service"),
+            Self::EngineAutonomous => f.write_str("engine-autonomous"),
+        }
+    }
+}
+
+impl FromStr for PrincipalType {
+    type Err = Error;
+
+    fn from_str(s: &str) -> crate::Result<Self> {
+        match s {
+            "interactive" => Ok(Self::Interactive),
+            "service" => Ok(Self::Service),
+            "engine-autonomous" => Ok(Self::EngineAutonomous),
+            _ => Err(Error::InvalidPrincipalType(s.to_string())),
+        }
+    }
+}
+
+impl PrincipalType {
+    /// Returns true if this principal is allowed to write to `ServiceOnly` tiers.
+    pub fn is_service_or_engine(&self) -> bool {
+        matches!(self, Self::Service | Self::EngineAutonomous)
+    }
+}
 
 /// A server-verified identity extracted from authentication middleware.
 ///
@@ -16,7 +59,18 @@ use crate::TierName;
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
     pub identity: String,
+    pub principal_type: PrincipalType,
     pub attributes: HashMap<String, Vec<String>>,
+}
+
+/// Returns an `AuthenticatedUser` representing the engine itself for
+/// system-autonomous operations (materialization, cascading, retirement).
+pub fn engine_autonomous_user() -> AuthenticatedUser {
+    AuthenticatedUser {
+        identity: "_engine".to_string(),
+        principal_type: PrincipalType::EngineAutonomous,
+        attributes: HashMap::new(),
+    }
 }
 
 /// A resolved client-side credential for authenticating to a remote server.
@@ -58,6 +112,7 @@ pub struct TokenRecord {
     pub token_hash: String,
     pub label: String,
     pub identity: String,
+    pub principal_type: PrincipalType,
     pub created_at: i64,
     pub revoked: bool,
 }
@@ -147,6 +202,44 @@ pub fn resolve_identity_selectors(
 mod tests {
     use super::*;
 
+    // ── PrincipalType tests ──────────────────────────────────────
+
+    #[test]
+    fn principal_type_default_is_interactive() {
+        assert_eq!(PrincipalType::default(), PrincipalType::Interactive);
+    }
+
+    #[test]
+    fn principal_type_display_fromstr_roundtrip() {
+        for variant in [PrincipalType::Interactive, PrincipalType::Service, PrincipalType::EngineAutonomous] {
+            let s = variant.to_string();
+            let parsed: PrincipalType = s.parse().unwrap();
+            assert_eq!(parsed, variant);
+        }
+    }
+
+    #[test]
+    fn principal_type_invalid_string_returns_error() {
+        assert!("bogus".parse::<PrincipalType>().is_err());
+    }
+
+    #[test]
+    fn principal_type_is_service_or_engine() {
+        assert!(!PrincipalType::Interactive.is_service_or_engine());
+        assert!(PrincipalType::Service.is_service_or_engine());
+        assert!(PrincipalType::EngineAutonomous.is_service_or_engine());
+    }
+
+    #[test]
+    fn engine_autonomous_user_has_correct_fields() {
+        let u = engine_autonomous_user();
+        assert_eq!(u.identity, "_engine");
+        assert_eq!(u.principal_type, PrincipalType::EngineAutonomous);
+        assert!(u.attributes.is_empty());
+    }
+
+    // ── Token tests ─────────────────────────────────────────────
+
     #[test]
     fn hash_token_is_deterministic() {
         let hash1 = hash_token("my-secret-token");
@@ -233,6 +326,7 @@ mod tests {
     fn user(identity: &str) -> AuthenticatedUser {
         AuthenticatedUser {
             identity: identity.to_string(),
+            principal_type: PrincipalType::Interactive,
             attributes: HashMap::new(),
         }
     }
@@ -244,6 +338,7 @@ mod tests {
             .collect();
         AuthenticatedUser {
             identity: identity.to_string(),
+            principal_type: PrincipalType::Interactive,
             attributes,
         }
     }

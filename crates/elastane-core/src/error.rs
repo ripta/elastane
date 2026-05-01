@@ -86,6 +86,10 @@ pub enum Error {
     #[error("invalid {field} value `{value}`")]
     InvalidPolicyScope { field: String, value: String },
 
+    /// A principal type string is not recognized.
+    #[error("invalid principal type `{0}`")]
+    InvalidPrincipalType(String),
+
     /// An activation request violated the tier's activate_scope policy.
     #[error("activation policy violation for tier `{tier}`: {reason}")]
     ActivationPolicyViolation { tier: String, reason: String },

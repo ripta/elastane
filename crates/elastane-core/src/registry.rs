@@ -662,7 +662,13 @@ impl LayerRegistry {
     // ── Token operations ──────────────────────────────────────────
 
     /// Stores a hashed API token in the registry.
-    pub fn store_token(&self, hash: &str, label: &str, identity: &str) -> Result<()> {
+    pub fn store_token(
+        &self,
+        hash: &str,
+        label: &str,
+        identity: &str,
+        principal_type: crate::auth::PrincipalType,
+    ) -> Result<()> {
         let created_at = crate::auth::now_epoch_secs();
 
         let session = self.db.session();
@@ -671,11 +677,12 @@ impl LayerRegistry {
         params.insert("p1".to_owned(), Value::String(label.into()));
         params.insert("p2".to_owned(), Value::String(identity.into()));
         params.insert("p3".to_owned(), Value::Int64(created_at));
+        params.insert("p4".to_owned(), Value::String(principal_type.to_string().into()));
 
         session.execute_with_params(
             "INSERT (:_TokenEntry {\
                 token_hash: $p0, label: $p1, identity: $p2, \
-                created_at: $p3, revoked: 0\
+                created_at: $p3, revoked: 0, principal_type: $p4\
              })",
             params,
         )?;
@@ -1033,7 +1040,7 @@ const LAYER_RETURN_COLUMNS: &str =
 const SYNC_CURSOR_RETURN_COLUMNS: &str = "n.source_db_dir, n.source_layer, n.target_db_dir, n.target_layer, n.last_entry_id, n.last_timestamp_ms, n.updated_at_ms";
 
 /// Columns returned by token queries, in fixed order.
-const TOKEN_RETURN_COLUMNS: &str = "n.token_hash, n.label, n.identity, n.created_at, n.revoked";
+const TOKEN_RETURN_COLUMNS: &str = "n.token_hash, n.label, n.identity, n.created_at, n.revoked, n.principal_type";
 
 /// Columns returned by identity mapping queries, in fixed order.
 const IDENTITY_MAP_RETURN_COLUMNS: &str = "n.identity, n.selector_key, n.selector_value";
@@ -1140,11 +1147,18 @@ fn token_record_from_row(row: &[Value]) -> TokenRecord {
         Value::Int64(n) => *n != 0,
         _ => false,
     };
+    // Backward-compatible: missing or unrecognized principal_type defaults to Interactive.
+    let principal_type = row
+        .get(5)
+        .and_then(|v| value_as_str(v))
+        .and_then(|s| s.parse::<crate::auth::PrincipalType>().ok())
+        .unwrap_or_default();
 
     TokenRecord {
         token_hash,
         label,
         identity,
+        principal_type,
         created_at,
         revoked,
     }
@@ -1876,12 +1890,13 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let hash = crate::hash_token("my-secret-token");
 
-        reg.store_token(&hash, "test-label", "alice@corp.com").unwrap();
+        reg.store_token(&hash, "test-label", "alice@corp.com", Default::default()).unwrap();
 
         let record = reg.lookup_token_by_hash(&hash).unwrap().unwrap();
         assert_eq!(record.token_hash, hash);
         assert_eq!(record.label, "test-label");
         assert_eq!(record.identity, "alice@corp.com");
+        assert_eq!(record.principal_type, crate::auth::PrincipalType::Interactive);
         assert!(!record.revoked);
         assert!(record.created_at > 0);
     }
@@ -1902,8 +1917,8 @@ mod tests {
     #[test]
     fn list_tokens_returns_all() {
         let reg = LayerRegistry::in_memory().unwrap();
-        reg.store_token("hash-aaa", "first", "alice").unwrap();
-        reg.store_token("hash-bbb", "second", "bob").unwrap();
+        reg.store_token("hash-aaa", "first", "alice", Default::default()).unwrap();
+        reg.store_token("hash-bbb", "second", "bob", Default::default()).unwrap();
 
         let tokens = reg.list_tokens().unwrap();
         assert_eq!(tokens.len(), 2);
@@ -1918,7 +1933,7 @@ mod tests {
     #[test]
     fn has_active_tokens_with_token() {
         let reg = LayerRegistry::in_memory().unwrap();
-        reg.store_token("hash-aaa", "test", "alice").unwrap();
+        reg.store_token("hash-aaa", "test", "alice", Default::default()).unwrap();
         assert!(reg.has_active_tokens().unwrap());
     }
 
@@ -1926,7 +1941,7 @@ mod tests {
     fn revoke_token_by_prefix() {
         let reg = LayerRegistry::in_memory().unwrap();
         let hash = crate::hash_token("my-secret-token");
-        reg.store_token(&hash, "test-label", "alice").unwrap();
+        reg.store_token(&hash, "test-label", "alice", Default::default()).unwrap();
 
         let prefix = &hash[..8];
         assert!(reg.revoke_token(prefix).unwrap());
@@ -1950,11 +1965,23 @@ mod tests {
     fn has_active_tokens_false_after_revoke() {
         let reg = LayerRegistry::in_memory().unwrap();
         let hash = "full-hash-value-here";
-        reg.store_token(hash, "test", "alice").unwrap();
+        reg.store_token(hash, "test", "alice", Default::default()).unwrap();
         assert!(reg.has_active_tokens().unwrap());
 
         reg.revoke_token(hash).unwrap();
         assert!(!reg.has_active_tokens().unwrap());
+    }
+
+    #[test]
+    fn store_and_lookup_service_token() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let hash = crate::hash_token("service-token");
+
+        reg.store_token(&hash, "sync-bot", "sync@ci", crate::auth::PrincipalType::Service).unwrap();
+
+        let record = reg.lookup_token_by_hash(&hash).unwrap().unwrap();
+        assert_eq!(record.principal_type, crate::auth::PrincipalType::Service);
+        assert_eq!(record.identity, "sync@ci");
     }
 
     // ── Identity mapping tests ────────────────────────────────────
