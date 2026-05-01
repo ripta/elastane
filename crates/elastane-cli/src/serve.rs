@@ -554,6 +554,21 @@ async fn session_create(
             activation.selectors.insert(key, values);
         }
 
+        // Reject if the client supplied an identity that doesn't match the
+        // verified session identity.  Silent acceptance would violate the
+        // "verified identity is authoritative" contract.
+        if let Some(ref client_id) = client_identity {
+            if client_id != &user.identity {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "identity mismatch: session authenticated as `{}` but request supplied `{}`",
+                        user.identity, client_id
+                    ),
+                ));
+            }
+        }
+
         Some(user.identity.clone())
     } else {
         client_identity
@@ -3528,5 +3543,99 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 403);
+    }
+
+    // ── Verified-session identity contract tests ────────────────────
+
+    #[test]
+    fn ac_verified_session_rejects_mismatched_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Authenticated as alice but claiming to be bob → 403.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] },
+                "identity": "bob@test.com"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let body: String = resp.text().unwrap();
+        assert!(body.contains("identity mismatch"), "expected identity mismatch error, got: {body}");
+    }
+
+    #[test]
+    fn ac_verified_session_accepts_matching_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Authenticated as alice and declaring alice → should succeed.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] },
+                "identity": "alice@test.com"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["resolved_identity"].as_str().unwrap(), "alice@test.com");
+    }
+
+    #[test]
+    fn ac_verified_session_accepts_omitted_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Authenticated as alice, identity omitted → server fills in verified identity.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["resolved_identity"].as_str().unwrap(), "alice@test.com");
+    }
+
+    #[test]
+    fn ac_unauthenticated_uses_self_declared_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        // No tokens stored → auth not required.
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({
+                "identity": "self-declared@test.com"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["resolved_identity"].as_str().unwrap(), "self-declared@test.com");
     }
 }
