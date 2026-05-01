@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, TierHierarchy, TierName};
+use crate::{Error, LayerId, LayerRegistration, Result, TierHierarchy, TierName};
 
 // ── Scope enums ──────────────────────────────────────────────────────
 
@@ -242,6 +242,91 @@ pub fn evaluate_activation_selectors(
     }
 
     Ok(result)
+}
+
+// ── Read-scope filtering ────────────────────────────────────────────
+
+/// Layers that passed read-scope filtering, paired with `(layer_id, reason)`
+/// entries for layers that were excluded.
+pub type ReadScopeFilterResult = (Vec<LayerRegistration>, Vec<(LayerId, String)>);
+
+/// Filters a resolved active-layer set according to the identity tier's
+/// `read_scope` policy.
+///
+/// `own_layer_id` is the layer that identity mapping resolved as the user's
+/// writable layer (used to distinguish own vs peer layers at the same tier).
+///
+/// Returns the kept layers and a list of `(layer_id, reason)` pairs for
+/// layers that were excluded.
+///
+/// The identity tier's effective read_scope determines visibility:
+/// - `All`: all layers are kept.
+/// - `Ancestors`: own layer plus all ancestor (more-authoritative) tiers
+///   are kept; peer layers at the same tier are excluded.
+/// - `Explicit`: returns an error (not yet implemented).
+pub fn filter_layers_by_read_scope(
+    active_layers: Vec<LayerRegistration>,
+    identity_tier: &TierName,
+    own_layer_id: Option<&LayerId>,
+    tier_policies: &HashMap<TierName, TierPolicy>,
+    hierarchy: &TierHierarchy,
+    auth_required: bool,
+) -> Result<ReadScopeFilterResult> {
+    let effective = resolve_effective_policy(
+        identity_tier,
+        tier_policies.get(identity_tier),
+        identity_tier,
+        auth_required,
+    );
+
+    match effective.read_scope {
+        ReadScope::All => Ok((active_layers, Vec::new())),
+        ReadScope::Ancestors => {
+            let identity_priority = hierarchy.priority_of(identity_tier);
+            let mut kept = Vec::new();
+            let mut filtered = Vec::new();
+
+            for layer in active_layers {
+                let layer_priority = hierarchy.priority_of(&layer.tier);
+                match (layer_priority, identity_priority) {
+                    (Some(lp), Some(ip)) => {
+                        if lp.value() < ip.value() {
+                            // Ancestor tier (more authoritative) — always keep.
+                            kept.push(layer);
+                        } else if lp.value() == ip.value() {
+                            // Same tier — keep only the user's own layer.
+                            if own_layer_id == Some(&layer.layer_id) {
+                                kept.push(layer);
+                            } else {
+                                filtered.push((
+                                    layer.layer_id.clone(),
+                                    format!(
+                                        "read_scope ancestors: peer layer at tier `{}`",
+                                        layer.tier
+                                    ),
+                                ));
+                            }
+                        } else {
+                            // Descendant tier — should not normally appear in an
+                            // ancestor-scoped view, but keep for safety since
+                            // activation already scoped it in.
+                            kept.push(layer);
+                        }
+                    }
+                    _ => {
+                        // Tier not in hierarchy — keep for safety.
+                        kept.push(layer);
+                    }
+                }
+            }
+
+            Ok((kept, filtered))
+        }
+        ReadScope::Explicit => Err(Error::ActivationPolicyViolation {
+            tier: identity_tier.as_str().to_owned(),
+            reason: "explicit read_scope is not yet implemented".to_string(),
+        }),
+    }
 }
 
 /// Returns the `TierName` in the hierarchy that matches the given selector key,
@@ -547,5 +632,110 @@ mod tests {
 
         let result = evaluate_activation_selectors(&derived, &requested, &policies, &h).unwrap();
         assert_eq!(result["custom-key"], set(&["val1", "val2"]));
+    }
+
+    // ── filter_layers_by_read_scope ─────────────────────────────────
+
+    fn layer_reg(id: &str, tier_name: &str) -> LayerRegistration {
+        LayerRegistration {
+            layer_id: LayerId::new(id).unwrap(),
+            name: id.to_string(),
+            tier: tier(tier_name),
+            created_at: 0,
+            parent_layer_id: None,
+            filename: format!("{id}.db"),
+            selectors: Default::default(),
+        }
+    }
+
+    #[test]
+    fn read_scope_all_keeps_everything() {
+        let h = hierarchy(&["shared", "user"]);
+        let layers = vec![
+            layer_reg("shared", "shared"),
+            layer_reg("alice", "user"),
+            layer_reg("bob", "user"),
+        ];
+        let own = LayerId::new("alice").unwrap();
+        let mut policies = HashMap::new();
+        policies.insert(
+            tier("user"),
+            TierPolicy {
+                tier_name: tier("user"),
+                activate_scope: ActivateScope::Mapped,
+                read_scope: ReadScope::All,
+                write_scope: WriteScope::Own,
+            },
+        );
+
+        let (kept, filtered) =
+            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true)
+                .unwrap();
+        assert_eq!(kept.len(), 3);
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn read_scope_ancestors_filters_peers() {
+        let h = hierarchy(&["shared", "user"]);
+        let layers = vec![
+            layer_reg("shared", "shared"),
+            layer_reg("alice", "user"),
+            layer_reg("bob", "user"),
+        ];
+        let own = LayerId::new("alice").unwrap();
+        let policies = HashMap::new(); // defaults: read_scope=Ancestors when auth enabled
+
+        let (kept, filtered) =
+            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true)
+                .unwrap();
+
+        let kept_ids: Vec<&str> = kept.iter().map(|r| r.layer_id.as_str()).collect();
+        assert!(kept_ids.contains(&"shared"), "ancestor should be kept");
+        assert!(kept_ids.contains(&"alice"), "own layer should be kept");
+        assert!(!kept_ids.contains(&"bob"), "peer should be filtered");
+
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0.as_str(), "bob");
+    }
+
+    #[test]
+    fn read_scope_ancestors_no_auth_defaults_to_all() {
+        let h = hierarchy(&["shared", "user"]);
+        let layers = vec![
+            layer_reg("shared", "shared"),
+            layer_reg("alice", "user"),
+            layer_reg("bob", "user"),
+        ];
+        let own = LayerId::new("alice").unwrap();
+        let policies = HashMap::new(); // defaults: read_scope=All when auth disabled
+
+        let (kept, filtered) =
+            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, false)
+                .unwrap();
+        assert_eq!(kept.len(), 3);
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn read_scope_explicit_returns_error() {
+        let h = hierarchy(&["shared", "user"]);
+        let layers = vec![layer_reg("alice", "user")];
+        let own = LayerId::new("alice").unwrap();
+        let mut policies = HashMap::new();
+        policies.insert(
+            tier("user"),
+            TierPolicy {
+                tier_name: tier("user"),
+                activate_scope: ActivateScope::Mapped,
+                read_scope: ReadScope::Explicit,
+                write_scope: WriteScope::Own,
+            },
+        );
+
+        let err =
+            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true)
+                .unwrap_err();
+        assert!(err.to_string().contains("not yet implemented"));
     }
 }

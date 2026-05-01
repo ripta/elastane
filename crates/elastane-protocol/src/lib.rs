@@ -488,6 +488,13 @@ pub struct PathLanguageContextDto {
     pub languages: Vec<String>,
 }
 
+/// A layer that was activated but excluded by read-scope policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilteredLayer {
+    pub layer_id: LayerId,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionCreateResponse {
@@ -497,6 +504,8 @@ pub struct SessionCreateResponse {
     pub writable_layer_id: Option<LayerId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filtered_layers: Vec<FilteredLayer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{ActivationContext, AuthenticatedUser, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName, hash_token, resolve_identity_selectors};
+use elastane_core::{ActivationContext, AuthenticatedUser, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors};
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
@@ -23,7 +23,7 @@ use elastane_protocol::{
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
     MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
     MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
+    FilteredLayer, SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
     TierInfoDto, TimelineEntriesResponse, VectorQueryDto,
 };
 use elastane_timeline::Timeline;
@@ -436,7 +436,8 @@ fn resolve_identity_writable_layer(
 ///
 /// Returns `Ok(())` when auth is not required, when no authenticated user is present
 /// (middleware already rejected if auth was required), or when the target layer matches
-/// the user's writable layer. Returns 403 FORBIDDEN otherwise.
+/// the user's writable layer and the tier's write_scope allows it.
+/// Returns 403 FORBIDDEN otherwise.
 fn check_write_authorization(
     state: &AppState,
     headers: &HeaderMap,
@@ -452,6 +453,9 @@ fn check_write_authorization(
         Some(u) => u,
         None => return Ok(()),
     };
+
+    // Check tier-level write_scope policy for the target layer.
+    check_write_scope_policy(manager, target_layer_id, user)?;
 
     // Session path: use pre-computed writable_layer_id.
     if let Some(sid) = extract_session_id(headers) {
@@ -489,6 +493,78 @@ fn check_write_authorization(
     Ok(())
 }
 
+/// Checks the tier-level write_scope policy for the target layer.
+///
+/// - `Own`: defers to the existing writable-layer check (no additional restriction).
+/// - `ServiceOnly`: rejects interactive (non-service) users.
+/// - `Explicit`: not yet implemented (returns error).
+fn check_write_scope_policy(
+    manager: &DatabaseManager,
+    target_layer_id: &str,
+    user: &AuthenticatedUser,
+) -> HandlerResult<()> {
+    let registry = match manager.registry() {
+        Some(r) => r,
+        None => return Ok(()),
+    };
+    let hierarchy = match manager.hierarchy() {
+        Some(h) => h,
+        None => return Ok(()),
+    };
+
+    let target_lid = LayerId::new(target_layer_id).map_err(|e| {
+        (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}"))
+    })?;
+    let layer_reg = registry.get_layer(&target_lid).map_err(map_core_error)?;
+    let target_tier = match layer_reg {
+        Some(reg) => reg.tier,
+        None => return Ok(()), // Layer not in registry — defer to existing checks.
+    };
+
+    let identity_tier = match hierarchy.tiers().last() {
+        Some(t) => t.clone(),
+        None => return Ok(()),
+    };
+
+    let explicit_policy = registry
+        .load_tier_policy(&target_tier)
+        .map_err(map_core_error)?;
+    let effective = resolve_effective_policy(
+        &target_tier,
+        explicit_policy.as_ref(),
+        &identity_tier,
+        true, // auth_required is true (caller already checked)
+    );
+
+    match effective.write_scope {
+        elastane_core::WriteScope::Own => {
+            // Deferred to the existing writable-layer comparison.
+            Ok(())
+        }
+        elastane_core::WriteScope::ServiceOnly => {
+            // All authenticated users are interactive unless explicitly marked
+            // as service identities. Service identity support is deferred to
+            // a later milestone (ELN-023 M4), so currently all users are
+            // interactive.
+            Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "access denied: tier `{}` write_scope is service-only; \
+                     interactive user `{}` cannot write to layer `{}`",
+                    target_tier, user.identity, target_layer_id
+                ),
+            ))
+        }
+        elastane_core::WriteScope::Explicit => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "access denied: tier `{}` write_scope is explicit (not yet implemented)",
+                target_tier
+            ),
+        )),
+    }
+}
+
 /// Builds a layer stack scoped to the session (if present) or the full stack.
 fn build_stack_for_request(
     headers: &HeaderMap,
@@ -517,11 +593,18 @@ async fn session_create(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<SessionCreateRequest>,
 ) -> ApiResult<SessionCreateResponse> {
+    // Capture client-requested selectors before into_activation consumes them.
+    let requested_selectors = request.selectors.clone();
     let (mut activation, project, client_identity) = request.into_activation();
 
     // When an authenticated user is present, resolve identity-derived selectors
     // and merge them into the activation context. The server's identity mapping
     // is authoritative over client-supplied values.
+    //
+    // `derived_identity_selectors` is set when authenticated — used to identify
+    // the user's own layer for writable-layer and read-scope filtering.
+    let mut derived_identity_selectors = None;
+
     let identity = if let Some(axum::Extension(ref user)) = auth_user {
         let manager = lock_manager(&state)?;
         let hierarchy = manager.hierarchy().ok_or_else(|| {
@@ -533,13 +616,14 @@ async fn session_create(
             (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string())
         })?.clone();
 
-        let (identity_overrides, attribute_mappings) = match manager.registry() {
+        let (identity_overrides, attribute_mappings, tier_policies) = match manager.registry() {
             Some(registry) => {
                 let overrides = registry.load_identity_mappings(&user.identity).map_err(map_core_error)?;
                 let attrs = registry.load_attribute_mappings().map_err(map_core_error)?;
-                (overrides, attrs)
+                let policies = registry.load_all_tier_policies().map_err(map_core_error)?;
+                (overrides, attrs, policies)
             }
-            None => (Default::default(), Default::default()),
+            None => (Default::default(), Default::default(), Default::default()),
         };
 
         let identity_selectors = resolve_identity_selectors(
@@ -549,10 +633,26 @@ async fn session_create(
             &attribute_mappings,
         );
 
-        // Merge identity-derived selectors, replacing client-supplied values for matching keys.
-        for (key, values) in identity_selectors {
-            activation.selectors.insert(key, values);
-        }
+        // Evaluate activate_scope: validate requested selectors against
+        // identity-derived selectors using per-tier policy.
+        let policy_map: std::collections::HashMap<_, _> = tier_policies
+            .into_iter()
+            .map(|p| (p.tier_name.clone(), p))
+            .collect();
+
+        let merged_selectors = evaluate_activation_selectors(
+            &identity_selectors,
+            &requested_selectors,
+            &policy_map,
+            hierarchy,
+        )
+        .map_err(map_core_error)?;
+
+        // Save the identity-derived selectors for writable-layer resolution.
+        derived_identity_selectors = Some(identity_selectors);
+
+        // Use the policy-validated merged selectors as the activation context.
+        activation.selectors = merged_selectors;
 
         // Reject if the client supplied an identity that doesn't match the
         // verified session identity.  Silent acceptance would violate the
@@ -574,7 +674,7 @@ async fn session_create(
         client_identity
     };
 
-    let (active_layer_ids, writable_layer_id) = {
+    let (active_layer_ids, writable_layer_id, filtered_layers) = {
         let manager = lock_manager(&state)?;
         let hierarchy = manager.hierarchy().ok_or_else(|| {
             (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
@@ -583,17 +683,73 @@ async fn session_create(
             .resolve_active_layers(&activation, &project)
             .map_err(map_error)?;
 
-        let active_ids: Vec<LayerId> = resolved.active_layers.iter().map(|r| r.layer_id.clone()).collect();
+        // Writable target: when authenticated, pick the layer that matches
+        // the identity-derived selectors (the user's own layer).  When
+        // activate_scope=All activates peer layers, the writable layer must
+        // still be the one belonging to the authenticated user.
+        // When unauthenticated, fall back to least-authoritative (highest
+        // priority value) from the active set.
+        let writable = if let Some(ref id_sel) = derived_identity_selectors {
+            let identity_tier = hierarchy.tiers().last().cloned();
+            resolved
+                .active_layers
+                .iter()
+                .filter(|reg| {
+                    // Match the identity-tier layer whose selector values
+                    // intersect with the identity-derived selectors.
+                    identity_tier.as_ref() == Some(&reg.tier)
+                        && reg.selectors.iter().all(|(k, v)| {
+                            id_sel.get(k).map(|vs| vs.contains(v)).unwrap_or(false)
+                        })
+                })
+                .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
+                .max_by_key(|(_, p)| p.value())
+                .map(|(id, _)| id)
+        } else {
+            resolved
+                .active_layers
+                .iter()
+                .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
+                .max_by_key(|(_, p)| p.value())
+                .map(|(id, _)| id)
+        };
 
-        // Writable target: least-authoritative (highest priority value) from active set.
-        let writable = resolved
-            .active_layers
-            .iter()
-            .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
-            .max_by_key(|(_, p)| p.value())
-            .map(|(id, _)| id);
+        // Apply read_scope filtering when auth is enabled.
+        let (kept_layers, filtered) = if state.auth_required {
+            let identity_tier = hierarchy.tiers().last().ok_or_else(|| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string())
+            })?.clone();
 
-        (active_ids, writable)
+            let tier_policies: std::collections::HashMap<_, _> = match manager.registry() {
+                Some(registry) => registry
+                    .load_all_tier_policies()
+                    .map_err(map_core_error)?
+                    .into_iter()
+                    .map(|p| (p.tier_name.clone(), p))
+                    .collect(),
+                None => Default::default(),
+            };
+
+            filter_layers_by_read_scope(
+                resolved.active_layers,
+                &identity_tier,
+                writable.as_ref(),
+                &tier_policies,
+                hierarchy,
+                state.auth_required,
+            )
+            .map_err(map_core_error)?
+        } else {
+            (resolved.active_layers, Vec::new())
+        };
+
+        let active_ids: Vec<LayerId> = kept_layers.iter().map(|r| r.layer_id.clone()).collect();
+        let filtered_response: Vec<FilteredLayer> = filtered
+            .into_iter()
+            .map(|(layer_id, reason)| FilteredLayer { layer_id, reason })
+            .collect();
+
+        (active_ids, writable, filtered_response)
     };
 
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -602,6 +758,7 @@ async fn session_create(
         active_layer_ids: active_layer_ids.clone(),
         writable_layer_id: writable_layer_id.clone(),
         resolved_identity: identity.clone(),
+        filtered_layers,
     };
 
     let session_state = SessionState {
@@ -1840,7 +1997,7 @@ fn map_core_error(error: elastane_core::Error) -> (StatusCode, String) {
 }
 
 fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
-    let status = match error {
+    let status = match &error {
         elastane_engine::Error::LayerNotFound { .. } | elastane_engine::Error::NodeNotFound { .. } => {
             StatusCode::NOT_FOUND
         }
@@ -1848,6 +2005,9 @@ fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
             StatusCode::CONFLICT
         }
         elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
+        elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => {
+            StatusCode::FORBIDDEN
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, error.to_string())
@@ -3637,5 +3797,226 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 200);
         let body: serde_json::Value = resp.json().unwrap();
         assert_eq!(body["resolved_identity"].as_str().unwrap(), "self-declared@test.com");
+    }
+
+    // ── Tier-level authorization policy tests ───────────────────────────
+
+    fn store_tier_policy(dir: &Path, tier: &str, activate: &str, read: &str, write: &str) {
+        let registry_path = dir.join("_registry.db");
+        let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+        registry
+            .store_tier_policy(&elastane_core::TierPolicy {
+                tier_name: TierName::new(tier).unwrap(),
+                activate_scope: activate.parse().unwrap(),
+                read_scope: read.parse().unwrap(),
+                write_scope: write.parse().unwrap(),
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn ac_activate_scope_mapped_rejects_unmapped_selector() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Alice requests user=bob@test.com which is not in her identity-derived selectors.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com", "bob@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let body: String = resp.text().unwrap();
+        assert!(body.contains("bob@test.com"), "expected disallowed selector in error: {body}");
+    }
+
+    #[test]
+    fn ac_activate_scope_all_allows_any_selector() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        // Set user tier to activate_scope=all.
+        store_tier_policy(dir.path(), "user", "all", "ancestors", "own");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Alice requests both user=alice and user=bob — should succeed with activate_scope=all.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com", "bob@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let active = body["active_layer_ids"].as_array().unwrap();
+        // With read_scope=ancestors and both users activated, alice's own layer
+        // and shared should be present, bob should be filtered as a peer.
+        let active_ids: Vec<&str> = active.iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(active_ids.contains(&"shared"), "shared should be active");
+        assert!(active_ids.contains(&"alice"), "alice should be active");
+    }
+
+    #[test]
+    fn ac_read_scope_ancestors_filters_peer_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        // Set user tier to activate_scope=all so both alice and bob get activated,
+        // but keep read_scope=ancestors (the default).
+        store_tier_policy(dir.path(), "user", "all", "ancestors", "own");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com", "bob@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+
+        let active: Vec<&str> = body["active_layer_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(active.contains(&"shared"), "ancestor layer should be active");
+        assert!(active.contains(&"alice"), "own layer should be active");
+        assert!(!active.contains(&"bob"), "peer layer should be filtered");
+
+        let filtered = body["filtered_layers"].as_array().unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0]["layer_id"].as_str().unwrap(), "bob");
+        assert!(
+            filtered[0]["reason"].as_str().unwrap().contains("peer layer"),
+            "filtered reason should mention peer: {}",
+            filtered[0]["reason"]
+        );
+    }
+
+    #[test]
+    fn ac_read_scope_all_shows_all_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        // Set user tier to activate_scope=all and read_scope=all.
+        store_tier_policy(dir.path(), "user", "all", "all", "own");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com", "bob@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+
+        let active: Vec<&str> = body["active_layer_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(active.contains(&"shared"));
+        assert!(active.contains(&"alice"));
+        assert!(active.contains(&"bob"), "read_scope=all should keep peer layer");
+
+        // No filtered layers.
+        let filtered = body.get("filtered_layers");
+        assert!(
+            filtered.is_none() || filtered.unwrap().as_array().unwrap().is_empty(),
+            "no layers should be filtered with read_scope=all"
+        );
+    }
+
+    #[test]
+    fn ac_write_scope_service_only_rejects_interactive_user() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        // Default write_scope for shared tier is ServiceOnly when auth is enabled.
+        // No explicit policy needed — just test that writing to shared fails.
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Create session for alice.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .json(&serde_json::json!({
+                "selectors": { "user": ["alice@test.com"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let session_id = body["session_id"].as_str().unwrap();
+
+        // Try to write to shared layer → 403 with service-only message.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({
+                "content": "intruding on shared",
+                "actor": "alice",
+                "layer_id": "shared"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let body: String = resp.text().unwrap();
+        assert!(body.contains("service-only"), "expected service-only in error: {body}");
+    }
+
+    #[test]
+    fn ac_no_auth_skips_all_policy_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        // No tokens → auth not required → all policy checks skipped.
+
+        // Set restrictive policies — should be ignored when auth is not required.
+        store_tier_policy(dir.path(), "user", "mapped", "ancestors", "own");
+        store_tier_policy(dir.path(), "shared", "mapped", "ancestors", "service-only");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Write to shared layer without auth → should succeed.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "unauthenticated write",
+                "actor": "test",
+                "layer_id": "shared"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
     }
 }
