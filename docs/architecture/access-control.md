@@ -1,0 +1,207 @@
+# Access Control Model
+
+This document describes how Elastane's access control works in authenticated
+deployments and how operations are classified for AC purposes.
+
+## Overview
+
+Elastane uses a minimal access control model:
+
+- **Authenticated users can read all layers.**
+- **Authenticated users can write only to their own layer**, determined by
+  identity-to-layer mapping.
+- **Authentication is optional.** When no API tokens exist in the registry, all
+  requests pass through without authentication. When at least one active token
+  exists, all requests require a valid `Authorization: Bearer <token>` header.
+
+Not all operations are user-initiated writes to a layer. Operations are
+classified into categories that determine how access control applies.
+
+## `AuthenticatedUser` Flow
+
+The `AuthenticatedUser` type is the stable contract between authentication and
+all downstream logic. Handlers never know how the user was authenticated.
+
+An incoming HTTP request passes through three stages:
+
+1. **`auth_middleware`** extracts the `Authorization: Bearer <token>` header,
+   computes the SHA-256 hash of the raw token, and looks up the hash in the
+   registry's `_TokenEntry` nodes (filtering out revoked entries). On a match,
+   it constructs an `AuthenticatedUser` from the `TokenRecord`'s identity field
+   and inserts it into the request's axum extensions. Requests without a valid
+   token receive 401.
+
+2. **`session_create`** (optional) resolves the authenticated identity into
+   layer selectors using `resolve_identity_selectors()`, merges those selectors
+   into the activation context, resolves active layers, and picks the
+   least-authoritative layer as the session's `writable_layer_id`. The result
+   is stored in a `SessionState` keyed by session ID.
+
+3. **`check_write_authorization`** runs on every mutation. When auth is not
+   required or no authenticated user is present, the write is allowed. With a
+   session, the target layer is compared against the session's pre-computed
+   `writable_layer_id`. Without a session, the writable layer is resolved from
+   the identity on the fly. A mismatch returns 403.
+
+### Key types
+
+| Type | Crate | File | Purpose |
+|------|-------|------|---------|
+| `AuthenticatedUser` | elastane-core | `src/auth.rs`  | Identity + attributes from auth middleware |
+| `Credential`        | elastane-core | `src/auth.rs`  | Client-side credential (bearer token) |
+| `TokenRecord`       | elastane-core | `src/auth.rs`  | Stored token metadata (never raw material) |
+| `SessionState`      | elastane-cli  | `src/serve.rs` | Pre-computed writable layer and activation |
+
+### Key functions
+
+| Function | Crate | File | Purpose |
+|----------|-------|------|---------|
+| `auth_middleware` | elastane-cli | `src/serve.rs` | Validates bearer tokens, inserts `AuthenticatedUser` |
+| `resolve_identity_selectors` | elastane-core | `src/auth.rs` | Maps identity to layer selectors (3-level resolution) |
+| `resolve_identity_writable_layer` | elastane-cli | `src/serve.rs` | Picks the writable layer from resolved selectors |
+| `check_write_authorization` | elastane-cli | `src/serve.rs` | Enforces write-to-own-layer on every mutation |
+| `hash_token` | elastane-core | `src/auth.rs` | SHA-256 hex digest for token storage/lookup |
+| `resolve_credential` | elastane-core | `src/auth.rs` | Client-side credential resolution (env var + keychain) |
+
+### Identity selector resolution
+
+Resolution follows three levels in priority order:
+
+1. **Convention-based default.** The identity tier, which is least-authoritative
+   tier in the hierarchy, gets the user's identity string as its selector value.
+   For example, if the identity tier is `contributor` and the identity is
+   `alice@corp.com`, the selector is `contributor = "alice@corp.com"`.
+
+2. **Override mappings.** Explicit identity-to-selector entries in the registry's
+   `_IdentityMapEntry` nodes. If an override key matches the identity tier name,
+   it replaces the convention entry; otherwise it adds a new selector. Mappings
+   are managed using `elastane identity map` command.
+
+3. **Attribute mappings.** Rules mapping auth attributes to selector keys through
+   `_AttributeMapEntry` nodes. For each rule, values from `user.attributes[attribute_name]`
+   extend the selector set. Only relevant when the auth protocol provides attributes.
+   API keys currently populate only `identity`. Mappings are managed using the
+  `elastane identity map-attribute` command.
+
+## Operation Classes
+
+### 1. System-autonomous operations
+
+Operations triggered by a user write but executed by the engine, writing to
+layers the triggering user does not own.
+
+These are exempt from user access control, since the engine is the actor. They
+write to shared ancestor layers as a consequence of consensus detection; the
+user did not explicitly choose to write there. Requiring the triggering user to
+have write access to the target layer would prevent consensus from working.
+
+| Operation | Description | Actor | Source |
+|-----------|-------------|-------|--------|
+| Consensus materialization | User writes to own layer; engine detects consensus and materializes to the nearest shared ancestor | Caller-provided actor string | `layer_stack.rs`: `materialize_by_consensus()` |
+| Cascading materialization | A materialization write triggers consensus detection at the next tier, potentially materializing to a higher ancestor | Same actor as the triggering materialization | `layer_stack.rs`: `materialize_by_consensus()` cascade loop |
+| Re-materialization | User updates own layer; engine updates the materialized entity in the shared ancestor if consensus still holds | Caller-provided actor string | `layer_stack.rs`: `rematerialize_on_update()` |
+| Retirement on consensus break | User updates own layer; engine sets `retired_at` on the materialized entity in the shared ancestor if consensus no longer holds | Caller-provided actor string | `layer_stack.rs`: `rematerialize_on_update()` |
+
+### 2. Infrastructure operations
+
+Operations that write to system databases or registry state, not to user-owned
+layers.
+
+These are outside the layer access control model. Layer AC governs who can write
+to which layer, but these operations write to `_registry.db` or `_timeline.db`,
+which are not layers and have no per-user ownership concept.
+
+| Operation | Description | Source |
+|-----------|-------------|--------|
+| Timeline changelog writes | Every mutation records a `ChangelogEntry` with actor, layer, action, and before/after snapshots to `_timeline.db` | `layer_stack.rs`: `record_timeline_entry()` |
+| Legacy tier auto-assignment | On startup, unclassified layers are assigned to the `legacy` tier in `_registry.db` | `database_manager.rs` |
+| Tier lock | On first data write, the tier hierarchy is locked in `_registry.db` to prevent structural changes | `database_manager.rs`: `create_layer()` |
+| Database auto-creation | On first layer access, the layer database directory and `_registry.db` are created | `database_manager.rs`: `open_with_registry()` |
+
+### 3. Config-driven automation
+
+Automated operations that authenticate as a configured identity and follow the
+same access control rules as interactive users.
+
+These are subject to normal user access control. A scheduled sync or commit
+ingestion writes to a specific layer under a specific identity; the same rules
+apply as if a human made the request.
+
+| Operation | Description | Actor | Source |
+|-----------|-------------|-------|--------|
+| Commit ingestion via hook/cron | Writes to the project layer (main branch) or user layer (feature branch) | Git commit author | `ingest_commits.rs`, `hooks.rs` |
+| Scheduled sync | Writes to the target layer using the connection's authenticated identity | Connection's authenticated identity | `sync.rs` |
+
+### 4. Implicit consequences
+
+Side effects of an already-authorized write that occur on the same layer the
+user already has access to.
+
+No separate access control check is needed. These are engine-owned
+transformations of data the user already wrote, targeting the same layer the
+original write was authorized for.
+
+| Operation | Description | Source |
+|-----------|-------------|--------|
+| Re-embedding on `memory_update` | Engine re-generates the embedding vector for updated text, writing to the same layer | `serve.rs`: `memory_update` handler |
+| Provenance metadata | `_provenance_*` properties written by the engine as part of materialization, sync, or internalization | `layer_stack.rs`: `do_materialize()`, `promote_by_consensus()` |
+
+## Adding a New Operation
+
+When adding an operation that writes data, classify it by asking these
+questions in order:
+
+1. **Does it write to a layer the requesting user owns?** Normal user
+   operation. `check_write_authorization()` applies automatically.
+
+2. **Does it write to a system database (`_registry.db`, `_timeline.db`)
+   rather than a layer?** Infrastructure operation. No layer AC applies.
+   Add it to the infrastructure inventory above.
+
+3. **Is it triggered by a user write but writes to a different layer
+   (e.g., a shared ancestor)?** System-autonomous operation. The engine is the
+   actor — pass an appropriate actor string, not the triggering user's identity,
+   to the mutation function. Add it to the system-autonomous inventory above.
+
+4. **Is it a side effect that writes to the same layer the user's write was
+   authorized for?** Implicit consequence. No separate AC check is needed.
+   Add it to the implicit consequences inventory above.
+
+If an operation does not fit any of these categories, it likely requires a new
+AC mechanism and should be discussed in a proposal before implementing.
+
+## Extending to Tier-Level AC
+
+The minimal model is a valid subset of tier-level access control. Upgrading
+does not require changing existing behavior — it adds restrictions on top.
+
+Tier-level AC would introduce:
+
+- **Per-tier write permissions.** Contributors can write to their own layer,
+  team leads can write to team layers, admins can write to any layer. The
+  current model is equivalent to a single rule: all authenticated users can
+  write to their identity-tier layer.
+
+- **Per-tier read permissions.** Contractors can read the project tier but not
+  the organization tier. The current model has no read restrictions.
+
+- **Selector activation rules.** Only members of team X can activate
+  `team = X`. The current model allows any authenticated user to activate any
+  selector; server-side identity mappings set the identity selector, but users
+  can still supply additional selectors.
+
+The integration points are `AuthenticatedUser` and
+`check_write_authorization()`. Tier-level AC would:
+
+1. Add a policy store in the registry or config, mapping tiers to permission
+   rules.
+2. Extend `check_write_authorization()` to consult the policy store and check
+   the target layer's tier against the user's permissions.
+3. Add a corresponding `check_read_authorization()` for read operations.
+4. Add selector activation validation in `session_create`.
+
+System-autonomous operations would remain exempt, since they are
+engine-initiated and do not represent user intent. Infrastructure operations
+would remain outside the model, since they do not write to layers. Config-driven
+automation would be subject to the new tier-level rules under its configured
+identity.
