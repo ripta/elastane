@@ -82,6 +82,14 @@ pub enum Error {
     #[error("layer `{id}` is not in the context tree")]
     LayerNotInContextTree { id: String },
 
+    /// A policy scope field value is invalid.
+    #[error("invalid {field} value `{value}`")]
+    InvalidPolicyScope { field: String, value: String },
+
+    /// An activation request violated the tier's activate_scope policy.
+    #[error("activation policy violation for tier `{tier}`: {reason}")]
+    ActivationPolicyViolation { tier: String, reason: String },
+
     /// A token hash prefix matched multiple active tokens.
     #[error("ambiguous token prefix `{prefix}`: matches {count} active tokens")]
     AmbiguousTokenPrefix { prefix: String, count: usize },
@@ -242,6 +250,27 @@ mod tests {
             id: "unknown".to_string(),
         };
         assert_eq!(err.to_string(), "layer `unknown` is not in the context tree");
+    }
+
+    #[test]
+    fn invalid_policy_scope_display() {
+        let err = Error::InvalidPolicyScope {
+            field: "read_scope".to_string(),
+            value: "bogus".to_string(),
+        };
+        assert_eq!(err.to_string(), "invalid read_scope value `bogus`");
+    }
+
+    #[test]
+    fn activation_policy_violation_display() {
+        let err = Error::ActivationPolicyViolation {
+            tier: "contributor".to_string(),
+            reason: "selector values not allowed under mapped scope: [bob]".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "activation policy violation for tier `contributor`: selector values not allowed under mapped scope: [bob]"
+        );
     }
 
     #[test]

@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use grafeo::{Config, GrafeoDB, Value};
 
 use crate::{
-    Error, LayerId, LayerRegistration, Result, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName,
-    TokenRecord,
+    ActivateScope, Error, LayerId, LayerRegistration, ReadScope, Result, SyncCursor, TierConfig, TierConfigMap,
+    TierHierarchy, TierName, TierPolicy, TokenRecord, WriteScope,
 };
 
 /// An explicit identity-to-selector override stored in the registry.
@@ -942,6 +942,85 @@ impl LayerRegistry {
 
         Ok(!result.is_empty())
     }
+
+    // ── Tier policy operations ───────────────────────────────────
+
+    /// Stores a tier-level authorization policy. Upserts on tier_name.
+    pub fn store_tier_policy(&self, policy: &TierPolicy) -> Result<()> {
+        let session = self.db.session();
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(policy.tier_name.as_str().into()));
+        session.execute_with_params(
+            "MATCH (n:_TierPolicy WHERE n.tier_name = $p0) DELETE n",
+            delete_params,
+        )?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(policy.tier_name.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(policy.activate_scope.to_string().into()));
+        params.insert("p2".to_owned(), Value::String(policy.read_scope.to_string().into()));
+        params.insert("p3".to_owned(), Value::String(policy.write_scope.to_string().into()));
+
+        session.execute_with_params(
+            "INSERT (:_TierPolicy {\
+                tier_name: $p0, activate_scope: $p1, read_scope: $p2, write_scope: $p3\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Loads the tier-level authorization policy for a specific tier.
+    pub fn load_tier_policy(&self, tier_name: &TierName) -> Result<Option<TierPolicy>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(tier_name.as_str().into()));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_TierPolicy WHERE n.tier_name = $p0) RETURN {TIER_POLICY_RETURN_COLUMNS}"
+            ),
+            params,
+        )?;
+
+        match result.rows().first() {
+            Some(row) => Ok(Some(tier_policy_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Loads all tier-level authorization policies.
+    pub fn load_all_tier_policies(&self) -> Result<Vec<TierPolicy>> {
+        let session = self.db.session();
+        let result = session.execute(
+            &format!(
+                "MATCH (n:_TierPolicy) RETURN {TIER_POLICY_RETURN_COLUMNS} ORDER BY n.tier_name"
+            ),
+        )?;
+
+        result
+            .rows()
+            .iter()
+            .map(|row| tier_policy_from_row(row))
+            .collect()
+    }
+
+    /// Deletes a tier-level authorization policy. Returns true if it existed.
+    pub fn delete_tier_policy(&self, tier_name: &TierName) -> Result<bool> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(tier_name.as_str().into()));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_TierPolicy WHERE n.tier_name = $p0) \
+             DELETE n RETURN n.tier_name",
+            params,
+        )?;
+
+        Ok(!result.is_empty())
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -961,6 +1040,10 @@ const IDENTITY_MAP_RETURN_COLUMNS: &str = "n.identity, n.selector_key, n.selecto
 
 /// Columns returned by attribute mapping queries, in fixed order.
 const ATTRIBUTE_MAP_RETURN_COLUMNS: &str = "n.attribute_name, n.selector_key";
+
+/// Columns returned by tier policy queries, in fixed order.
+const TIER_POLICY_RETURN_COLUMNS: &str =
+    "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
 
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
@@ -985,6 +1068,29 @@ fn value_as_str(v: &Value) -> Option<&str> {
 
 fn selectors_json(selectors: &BTreeMap<String, String>) -> String {
     serde_json::to_string(selectors).expect("BTreeMap<String, String> serialization cannot fail")
+}
+
+/// Reconstructs a [`TierPolicy`] from a query result row.
+///
+/// Expects columns in the order defined by [`TIER_POLICY_RETURN_COLUMNS`].
+fn tier_policy_from_row(row: &[Value]) -> Result<TierPolicy> {
+    let tier_name = TierName::new(value_as_str(&row[0]).unwrap_or_default())?;
+    let activate_scope: ActivateScope = value_as_str(&row[1])
+        .unwrap_or("mapped")
+        .parse()?;
+    let read_scope: ReadScope = value_as_str(&row[2])
+        .unwrap_or("ancestors")
+        .parse()?;
+    let write_scope: WriteScope = value_as_str(&row[3])
+        .unwrap_or("own")
+        .parse()?;
+
+    Ok(TierPolicy {
+        tier_name,
+        activate_scope,
+        read_scope,
+        write_scope,
+    })
 }
 
 /// Reconstructs a [`LayerRegistration`] from a query result row.
@@ -1975,5 +2081,90 @@ mod tests {
     fn delete_attribute_mapping_returns_false_when_missing() {
         let reg = LayerRegistry::in_memory().unwrap();
         assert!(!reg.delete_attribute_mapping("nonexistent").unwrap());
+    }
+
+    // ── Tier policy tests ────────────────────────────────────────────
+
+    fn make_tier_policy(name: &str) -> TierPolicy {
+        TierPolicy {
+            tier_name: TierName::new(name).unwrap(),
+            activate_scope: ActivateScope::Mapped,
+            read_scope: ReadScope::Ancestors,
+            write_scope: WriteScope::Own,
+        }
+    }
+
+    #[test]
+    fn store_and_load_tier_policy_round_trip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let policy = TierPolicy {
+            tier_name: TierName::new("contributor").unwrap(),
+            activate_scope: ActivateScope::All,
+            read_scope: ReadScope::All,
+            write_scope: WriteScope::ServiceOnly,
+        };
+
+        reg.store_tier_policy(&policy).unwrap();
+        let loaded = reg
+            .load_tier_policy(&TierName::new("contributor").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, policy);
+    }
+
+    #[test]
+    fn store_tier_policy_upsert_replaces() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let mut policy = make_tier_policy("org");
+
+        reg.store_tier_policy(&policy).unwrap();
+        policy.write_scope = WriteScope::Explicit;
+        reg.store_tier_policy(&policy).unwrap();
+
+        let loaded = reg
+            .load_tier_policy(&TierName::new("org").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.write_scope, WriteScope::Explicit);
+    }
+
+    #[test]
+    fn load_tier_policy_returns_none_when_missing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let result = reg
+            .load_tier_policy(&TierName::new("nonexistent").unwrap())
+            .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn load_all_tier_policies_returns_multiple() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_tier_policy(&make_tier_policy("org")).unwrap();
+        reg.store_tier_policy(&make_tier_policy("contributor")).unwrap();
+
+        let all = reg.load_all_tier_policies().unwrap();
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn delete_tier_policy_removes_and_returns_true() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_tier_policy(&make_tier_policy("org")).unwrap();
+
+        assert!(reg.delete_tier_policy(&TierName::new("org").unwrap()).unwrap());
+        assert!(reg
+            .load_tier_policy(&TierName::new("org").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn delete_tier_policy_returns_false_when_missing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(!reg
+            .delete_tier_policy(&TierName::new("nonexistent").unwrap())
+            .unwrap());
     }
 }

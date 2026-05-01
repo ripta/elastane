@@ -9,6 +9,7 @@ pub mod auth;
 mod context;
 mod error;
 mod layer;
+mod policy;
 mod registry;
 mod templates;
 mod types;
@@ -23,6 +24,10 @@ pub use activation::{
 pub use context::{ContextPath, ContextTree};
 pub use error::{Error, Result};
 pub use layer::{ContentSynthesizer, Layer};
+pub use policy::{
+    ActivateScope, ReadScope, TierPolicy, WriteScope, evaluate_activation_selectors,
+    resolve_effective_policy,
+};
 pub use registry::{AttributeMapping, EmbeddingConfig, ExtractionConfig, IdentityMapping, LayerRegistry};
 pub use templates::StarterTemplate;
 pub use types::{
