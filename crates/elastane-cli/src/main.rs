@@ -308,6 +308,10 @@ enum DbAction {
         /// Name of the environment variable holding the API key.
         #[arg(long)]
         api_key_env: String,
+
+        /// Override the embedding model lock (required when changing provider/model/dimensions).
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 
     /// Inspect or trigger consensus materialization.
@@ -590,6 +594,9 @@ enum CliError {
     #[error("failed to run server: {reason}")]
     Server { reason: String },
 
+    #[error("embedding config is locked: {reason}")]
+    EmbeddingLocked { reason: String },
+
     #[error("materialization failed: {reason}")]
     Materialize { reason: String },
 
@@ -793,8 +800,8 @@ fn run(cli: Cli) -> CliResult<()> {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
             DbAction::Info { name } => cmd_db_info(&name),
             DbAction::Layers { name, tier } => cmd_db_layers(&name, tier.as_deref()),
-            DbAction::Embedding { name, provider, model, dimensions, api_key_env } => {
-                cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env)
+            DbAction::Embedding { name, provider, model, dimensions, api_key_env, force } => {
+                cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force)
             }
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status { canonical_id, trigger_layer } => {
@@ -1084,12 +1091,77 @@ fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
     Ok(())
 }
 
+/// Check whether an existing embedding config conflicts with a new one.
+///
+/// Returns `Ok(None)` if there is no conflict (no existing config, or only
+/// `api_key_env` changed). Returns `Ok(Some(warning))` if `force` is true and
+/// model-affecting fields differ. Returns `Err` if model-affecting fields differ
+/// and `force` is false.
+fn check_embedding_lock(
+    existing: Option<&EmbeddingConfig>,
+    new: &EmbeddingConfig,
+    force: bool,
+) -> CliResult<Option<String>> {
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+
+    let model_fields_changed = existing.provider != new.provider
+        || existing.model != new.model
+        || existing.dimensions != new.dimensions;
+
+    if !model_fields_changed {
+        return Ok(None);
+    }
+
+    if !force {
+        return Err(CliError::EmbeddingLocked {
+            reason: format!(
+                "existing config (provider={}, model={}, dimensions={}) differs from \
+                 new config (provider={}, model={}, dimensions={}). \
+                 Use --force to override",
+                existing.provider,
+                existing.model,
+                existing.dimensions,
+                new.provider,
+                new.model,
+                new.dimensions,
+            ),
+        });
+    }
+
+    let warning = format!(
+        "WARNING: overriding embedding model lock.\n\
+         \n\
+         Previous config:\n\
+         \x20 Provider:   {}\n\
+         \x20 Model:      {}\n\
+         \x20 Dimensions: {}\n\
+         \n\
+         New config:\n\
+         \x20 Provider:   {}\n\
+         \x20 Model:      {}\n\
+         \x20 Dimensions: {}\n\
+         \n\
+         Existing vectors are incompatible with the new model.\n\
+         Search quality will degrade until affected data is re-ingested.",
+        existing.provider,
+        existing.model,
+        existing.dimensions,
+        new.provider,
+        new.model,
+        new.dimensions,
+    );
+    Ok(Some(warning))
+}
+
 fn cmd_db_embedding(
     name: &str,
     provider: &str,
     model: &str,
     dimensions: usize,
     api_key_env: &str,
+    force: bool,
 ) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
     let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
@@ -1112,6 +1184,12 @@ fn cmd_db_embedding(
         dimensions,
         api_key_env: api_key_env.to_string(),
     };
+
+    // Check embedding model lock before overwriting.
+    let existing = registry.load_embedding_config()?;
+    if let Some(warning) = check_embedding_lock(existing.as_ref(), &config, force)? {
+        eprintln!("{warning}");
+    }
 
     registry.store_embedding_config(&config)?;
 
@@ -3541,5 +3619,172 @@ new_parent_layer_id = "shared"
         let shared_layer = elastane_layer::SeparateDbLayer::from_db(shared_db, LayerId::new("shared").unwrap(), Priority::new(10));
         let node = shared_layer.node_by_canonical_id("mem::setup-guide").unwrap();
         assert!(node.is_some());
+    }
+
+    // ── Embedding model lock tests ──────────────────────────────────
+
+    #[test]
+    fn clap_parses_db_embedding_force_flag() {
+        let cli = Cli::parse_from([
+            "elastane", "db", "embedding",
+            "--provider", "openai",
+            "--model", "text-embedding-3-small",
+            "--dimensions", "1536",
+            "--api-key-env", "OPENAI_API_KEY",
+            "--force",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Embedding { force, .. },
+            } => {
+                assert!(force);
+            }
+            other => panic!("expected db embedding command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_db_embedding_force_defaults_false() {
+        let cli = Cli::parse_from([
+            "elastane", "db", "embedding",
+            "--provider", "openai",
+            "--model", "text-embedding-3-small",
+            "--dimensions", "1536",
+            "--api-key-env", "OPENAI_API_KEY",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Embedding { force, .. },
+            } => {
+                assert!(!force);
+            }
+            other => panic!("expected db embedding command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn embedding_lock_no_existing_config() {
+        let result = check_embedding_lock(None, &EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        }, false);
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn embedding_lock_same_config() {
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let result = check_embedding_lock(Some(&config), &config, false);
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn embedding_lock_api_key_only_change_allowed() {
+        let existing = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let new = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "NEW_OPENAI_KEY".to_string(),
+        };
+        let result = check_embedding_lock(Some(&existing), &new, false);
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn embedding_lock_errors_on_model_change_without_force() {
+        let existing = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let new = EmbeddingConfig {
+            provider: "voyage".to_string(),
+            model: "voyage-3".to_string(),
+            dimensions: 1024,
+            api_key_env: "VOYAGE_API_KEY".to_string(),
+        };
+        let result = check_embedding_lock(Some(&existing), &new, false);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("locked"), "expected lock error, got: {err}");
+        assert!(err.contains("--force"), "expected --force hint, got: {err}");
+    }
+
+    #[test]
+    fn embedding_lock_force_returns_warning() {
+        let existing = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let new = EmbeddingConfig {
+            provider: "voyage".to_string(),
+            model: "voyage-3".to_string(),
+            dimensions: 1024,
+            api_key_env: "VOYAGE_API_KEY".to_string(),
+        };
+        let result = check_embedding_lock(Some(&existing), &new, true);
+        assert!(result.is_ok());
+        let warning = result.unwrap().expect("expected warning string");
+        assert!(warning.contains("WARNING"), "expected WARNING header, got: {warning}");
+        assert!(warning.contains("re-ingested"), "expected re-ingestion note, got: {warning}");
+        assert!(warning.contains("openai"), "expected old provider in warning");
+        assert!(warning.contains("voyage"), "expected new provider in warning");
+    }
+
+    #[test]
+    fn embedding_lock_errors_on_provider_change_only() {
+        let existing = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let new = EmbeddingConfig {
+            provider: "mistral".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let result = check_embedding_lock(Some(&existing), &new, false);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn embedding_lock_errors_on_dimensions_change_only() {
+        let existing = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let new = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 768,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let result = check_embedding_lock(Some(&existing), &new, false);
+        assert!(result.is_err());
     }
 }
