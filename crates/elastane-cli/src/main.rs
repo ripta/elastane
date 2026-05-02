@@ -1200,13 +1200,14 @@ fn cmd_db_embedding(
         eprintln!("{warning}");
     }
 
-    registry.store_embedding_config(&config)?;
+    let config_id = registry.store_embedding_config(&config)?;
 
     println!("Embedding configuration saved for database `{name}`:");
     println!("  Provider:    {provider}");
     println!("  Model:       {model}");
     println!("  Dimensions:  {dimensions}");
     println!("  API key env: {api_key_env}");
+    println!("  Config ID:   {config_id}");
 
     Ok(())
 }

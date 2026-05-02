@@ -49,6 +49,20 @@ pub struct EmbeddingConfig {
     pub api_key_env: String,
 }
 
+/// An entry in the embedding config mapping table, associating a monotonic
+/// integer ID with a (provider, model, dimensions) tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingConfigEntry {
+    /// Monotonically increasing integer, unique per database.
+    pub id: i64,
+    /// Backend provider name (e.g. "openai", "mistral").
+    pub provider: String,
+    /// Model identifier (e.g. "text-embedding-3-small").
+    pub model: String,
+    /// Embedding vector dimensions.
+    pub dimensions: usize,
+}
+
 /// Manages the layer registry database (`_registry.db`).
 ///
 /// Stores tier hierarchy as `_TierEntry` nodes and layer metadata as
@@ -492,7 +506,7 @@ impl LayerRegistry {
     ///
     /// Replaces any existing `_EmbeddingConfig` node. Only one embedding
     /// configuration is stored per database instance.
-    pub fn store_embedding_config(&self, config: &EmbeddingConfig) -> Result<()> {
+    pub fn store_embedding_config(&self, config: &EmbeddingConfig) -> Result<i64> {
         let session = self.db.session();
 
         // Remove any existing config.
@@ -509,7 +523,9 @@ impl LayerRegistry {
             params,
         )?;
 
-        Ok(())
+        // Ensure a mapping entry exists for this config's tuple.
+        let config_id = self.store_embedding_config_entry(config)?;
+        Ok(config_id)
     }
 
     /// Loads the persisted embedding configuration, or `None` if not configured.
@@ -538,6 +554,111 @@ impl LayerRegistry {
             dimensions,
             api_key_env,
         }))
+    }
+
+    // ── Embedding config mapping table operations ──────────────────
+
+    /// Loads all embedding config mapping entries, ordered by ID.
+    pub fn load_embedding_config_entries(&self) -> Result<Vec<EmbeddingConfigEntry>> {
+        let session = self.db.session();
+        let result = session.execute(
+            &format!(
+                "MATCH (n:_EmbeddingConfigEntry) \
+                 RETURN {EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS} ORDER BY n.id"
+            ),
+        )?;
+
+        Ok(result.rows().iter().map(|row| embedding_config_entry_from_row(row)).collect())
+    }
+
+    /// Looks up a mapping entry by its (provider, model, dimensions) tuple.
+    pub fn find_embedding_config_entry(
+        &self,
+        provider: &str,
+        model: &str,
+        dimensions: usize,
+    ) -> Result<Option<EmbeddingConfigEntry>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(provider.into()));
+        params.insert("p1".to_owned(), Value::String(model.into()));
+        params.insert("p2".to_owned(), Value::Int64(dimensions as i64));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_EmbeddingConfigEntry WHERE n.provider = $p0 AND n.model = $p1 AND n.dimensions = $p2) \
+                 RETURN {EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS}"
+            ),
+            params,
+        )?;
+
+        if result.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(embedding_config_entry_from_row(&result.rows()[0])))
+    }
+
+    /// Returns the next available mapping entry ID (max existing + 1, or 1).
+    fn next_embedding_config_id(&self) -> Result<i64> {
+        let session = self.db.session();
+        let result = session.execute(
+            "MATCH (n:_EmbeddingConfigEntry) RETURN n.id ORDER BY n.id DESC",
+        )?;
+
+        if result.is_empty() {
+            return Ok(1);
+        }
+        match &result.rows()[0][0] {
+            Value::Int64(n) => Ok(n + 1),
+            _ => Ok(1),
+        }
+    }
+
+    /// Ensures a mapping entry exists for the given config's (provider, model,
+    /// dimensions) tuple. Returns the entry's integer ID.
+    ///
+    /// If a matching entry already exists, its ID is returned without creating
+    /// a duplicate. Otherwise a new entry is inserted with a monotonically
+    /// increasing ID.
+    pub fn store_embedding_config_entry(&self, config: &EmbeddingConfig) -> Result<i64> {
+        // Reuse existing entry if the tuple already exists.
+        if let Some(entry) = self.find_embedding_config_entry(
+            &config.provider,
+            &config.model,
+            config.dimensions,
+        )? {
+            return Ok(entry.id);
+        }
+
+        let id = self.next_embedding_config_id()?;
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(id));
+        params.insert("p1".to_owned(), Value::String(config.provider.as_str().into()));
+        params.insert("p2".to_owned(), Value::String(config.model.as_str().into()));
+        params.insert("p3".to_owned(), Value::Int64(config.dimensions as i64));
+
+        session.execute_with_params(
+            "INSERT (:_EmbeddingConfigEntry {id: $p0, provider: $p1, model: $p2, dimensions: $p3})",
+            params,
+        )?;
+
+        Ok(id)
+    }
+
+    /// Returns the mapping entry ID for the current embedding configuration,
+    /// or `None` if no embedding config is stored.
+    pub fn current_embedding_config_id(&self) -> Result<Option<i64>> {
+        let config = match self.load_embedding_config()? {
+            Some(c) => c,
+            None => return Ok(None),
+        };
+        let entry = self.find_embedding_config_entry(
+            &config.provider,
+            &config.model,
+            config.dimensions,
+        )?;
+        Ok(entry.map(|e| e.id))
     }
 
     // ── Extraction configuration operations ────────────────────────
@@ -1048,6 +1169,9 @@ const IDENTITY_MAP_RETURN_COLUMNS: &str = "n.identity, n.selector_key, n.selecto
 /// Columns returned by attribute mapping queries, in fixed order.
 const ATTRIBUTE_MAP_RETURN_COLUMNS: &str = "n.attribute_name, n.selector_key";
 
+/// Columns returned by embedding config entry queries, in fixed order.
+const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, n.dimensions";
+
 /// Columns returned by tier policy queries, in fixed order.
 const TIER_POLICY_RETURN_COLUMNS: &str =
     "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
@@ -1162,6 +1286,23 @@ fn token_record_from_row(row: &[Value]) -> TokenRecord {
         created_at,
         revoked,
     }
+}
+
+/// Reconstructs an [`EmbeddingConfigEntry`] from a query result row.
+///
+/// Expects columns in the order defined by [`EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS`].
+fn embedding_config_entry_from_row(row: &[Value]) -> EmbeddingConfigEntry {
+    let id = match &row[0] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let provider = value_as_str(&row[1]).unwrap_or_default().to_string();
+    let model = value_as_str(&row[2]).unwrap_or_default().to_string();
+    let dimensions = match &row[3] {
+        Value::Int64(n) => *n as usize,
+        _ => 0,
+    };
+    EmbeddingConfigEntry { id, provider, model, dimensions }
 }
 
 /// Reconstructs a [`SyncCursor`] from a query result row.
@@ -1836,6 +1977,141 @@ mod tests {
 
         let loaded = reg.load_embedding_config().unwrap().unwrap();
         assert_eq!(loaded, second);
+    }
+
+    // ── Embedding config mapping table tests ───────────────────────
+
+    #[test]
+    fn store_embedding_config_creates_mapping_entry() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+
+        let id = reg.store_embedding_config(&config).unwrap();
+        assert_eq!(id, 1);
+
+        let entries = reg.load_embedding_config_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, 1);
+        assert_eq!(entries[0].provider, "openai");
+        assert_eq!(entries[0].model, "text-embedding-3-small");
+        assert_eq!(entries[0].dimensions, 1536);
+    }
+
+    #[test]
+    fn store_same_config_returns_same_id() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+
+        let id1 = reg.store_embedding_config(&config).unwrap();
+        let id2 = reg.store_embedding_config(&config).unwrap();
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 1);
+
+        let entries = reg.load_embedding_config_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn store_different_config_increments_id() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let first = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let second = EmbeddingConfig {
+            provider: "voyage".to_string(),
+            model: "voyage-3".to_string(),
+            dimensions: 1024,
+            api_key_env: "VOYAGE_API_KEY".to_string(),
+        };
+
+        let id1 = reg.store_embedding_config(&first).unwrap();
+        let id2 = reg.store_embedding_config(&second).unwrap();
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+    }
+
+    #[test]
+    fn current_embedding_config_id_when_empty() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(reg.current_embedding_config_id().unwrap().is_none());
+    }
+
+    #[test]
+    fn current_embedding_config_id_matches_stored() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+
+        reg.store_embedding_config(&config).unwrap();
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn load_embedding_config_entries_ordered() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let first = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let second = EmbeddingConfig {
+            provider: "voyage".to_string(),
+            model: "voyage-3".to_string(),
+            dimensions: 1024,
+            api_key_env: "VOYAGE_API_KEY".to_string(),
+        };
+
+        reg.store_embedding_config(&first).unwrap();
+        reg.store_embedding_config(&second).unwrap();
+
+        let entries = reg.load_embedding_config_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, 1);
+        assert_eq!(entries[0].provider, "openai");
+        assert_eq!(entries[1].id, 2);
+        assert_eq!(entries[1].provider, "voyage");
+    }
+
+    #[test]
+    fn same_tuple_different_api_key_returns_same_id() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config_a = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let config_b = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "DIFFERENT_KEY_ENV".to_string(),
+        };
+
+        let id1 = reg.store_embedding_config(&config_a).unwrap();
+        let id2 = reg.store_embedding_config(&config_b).unwrap();
+        assert_eq!(id1, id2);
+
+        let entries = reg.load_embedding_config_entries().unwrap();
+        assert_eq!(entries.len(), 1);
     }
 
     // ── Extraction config tests ──────────────────────────────────

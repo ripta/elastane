@@ -28,7 +28,7 @@ pub use policy::{
     ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope,
     evaluate_activation_selectors, filter_layers_by_read_scope, resolve_effective_policy,
 };
-pub use registry::{AttributeMapping, EmbeddingConfig, ExtractionConfig, IdentityMapping, LayerRegistry};
+pub use registry::{AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig, IdentityMapping, LayerRegistry};
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,

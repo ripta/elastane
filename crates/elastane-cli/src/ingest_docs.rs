@@ -643,6 +643,10 @@ pub(crate) fn run(
     })?;
     stack.set_timeline(Arc::new(timeline));
 
+    let embedding_config_id = manager
+        .registry()
+        .and_then(|r| r.current_embedding_config_id().ok().flatten());
+
     let mut processed = 0usize;
     let mut chunk_count = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -673,6 +677,9 @@ pub(crate) fn run(
                 "source_directory".to_owned(),
                 grafeo::Value::String(dir_name.clone().into()),
             );
+            if let Some(config_id) = embedding_config_id {
+                properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
+            }
 
             match stack.insert_node(layer_id.as_str(), "Memory", properties, "ingest-docs") {
                 Ok(_) => chunk_count += 1,

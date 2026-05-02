@@ -49,6 +49,7 @@ struct AppState {
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     extraction_provider: Option<Arc<dyn ExtractionProvider>>,
     auth_required: bool,
+    embedding_config_id: Option<i64>,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -196,12 +197,19 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         eprintln!("info: authentication enabled (active tokens found in registry)");
     }
 
+    // Resolve the current embedding config's mapping ID for per-node stamping.
+    let embedding_config_id = match manager.registry() {
+        Some(registry) => registry.current_embedding_config_id().unwrap_or(None),
+        None => None,
+    };
+
     let state = AppState {
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
         embedding_provider,
         extraction_provider,
         auth_required,
+        embedding_config_id,
     };
 
     Ok(Router::new()
@@ -1253,6 +1261,9 @@ async fn memory_add(
             if let Some(vec) = embeddings.get(i) {
                 properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
             }
+            if let Some(config_id) = state.embedding_config_id {
+                properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
+            }
 
             stack
                 .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
@@ -1283,6 +1294,9 @@ async fn memory_add(
         }
         if let Some(vec) = embeddings.into_iter().next() {
             properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
+        }
+        if let Some(config_id) = state.embedding_config_id {
+            properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
         }
 
         stack
@@ -1434,6 +1448,9 @@ async fn memory_update(
     }
     if let Some(vec) = content_embedding {
         properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
+    }
+    if let Some(config_id) = state.embedding_config_id {
+        properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
     }
 
     stack
@@ -1780,6 +1797,9 @@ async fn memory_add_batch(
         if let Some(vec) = embeddings.get(i) {
             properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
         }
+        if let Some(config_id) = state.embedding_config_id {
+            properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
+        }
 
         stack
             .insert_node(layer_id.as_str(), "Memory", properties, &item.actor)
@@ -1990,6 +2010,9 @@ async fn memory_summarize(
         properties.insert("summarized".to_owned(), grafeo::Value::String("true".into()));
         if let Some(vec) = embeddings.get(i) {
             properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
+        }
+        if let Some(config_id) = state.embedding_config_id {
+            properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
         }
 
         stack
@@ -2228,12 +2251,17 @@ mod tests {
                     Some(registry) => registry.has_active_tokens().unwrap_or(false),
                     None => false,
                 };
+                let embedding_config_id = match manager.registry() {
+                    Some(registry) => registry.current_embedding_config_id().unwrap_or(None),
+                    None => None,
+                };
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
                     embedding_provider: None,
                     extraction_provider: None,
                     auth_required,
+                    embedding_config_id,
                 };
                 let app = Router::new()
                     .route("/session/create", post(session_create))
