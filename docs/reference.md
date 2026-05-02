@@ -73,6 +73,55 @@ Instance URI schemes:
 | `local://` | `local://my-project` | Database at `~/.local/share/elastane/dbs/my-project/` |
 | `http://` or `https://` | `https://elastane.example.com` | Connect to remote server |
 
+## Data access patterns
+
+Each CLI command accesses data through one of three mechanisms:
+
+| Pattern | Description |
+|---------|-------------|
+| **Direct DB** | Opens the local database directory via `DatabaseManager`. Requires filesystem access to the database. |
+| **Server API** | Communicates with an elastane server over HTTP or Unix socket. Works locally or remotely. |
+| **Filesystem / keychain** | Reads or writes local files or system keychain entries. No database involved. |
+
+| Command | Access pattern |
+|---------|---------------|
+| `init` | Direct DB |
+| `connect` | Server API |
+| `serve` | Direct DB (runs the server that other commands connect to) |
+| `ingest-docs` | Direct DB |
+| `ingest-commits` | Direct DB |
+| `sync` | Direct DB |
+| `migrate` | Direct DB |
+| `migrate-tier` | Direct DB |
+| `db create` | Direct DB |
+| `db info` | Direct DB |
+| `db layers` | Direct DB |
+| `db embedding` | Direct DB |
+| `db materialize` | Direct DB |
+| `token create` | Direct DB |
+| `token list` | Direct DB |
+| `token revoke` | Direct DB |
+| `identity map` | Direct DB |
+| `identity map-attribute` | Direct DB |
+| `identity list` | Direct DB |
+| `identity delete-map` | Direct DB |
+| `identity delete-attribute` | Direct DB |
+| `policy set` | Direct DB |
+| `policy get` | Direct DB |
+| `policy list` | Direct DB |
+| `policy delete` | Direct DB |
+| `credential store` | Filesystem / keychain |
+| `credential delete` | Filesystem / keychain |
+| `credential show` | Filesystem / keychain |
+| `install-hook` | Filesystem / keychain |
+| `uninstall-hook` | Filesystem / keychain |
+| `install-cron` | Filesystem / keychain |
+| `uninstall-cron` | Filesystem / keychain |
+
+All "Direct DB" commands must be run on the same machine where the database
+directory resides. Only `connect` interacts with the server API (and by
+extension can operate against a remote instance).
+
 ## Commands
 
 ### elastane init
@@ -210,6 +259,22 @@ List registered layers.
 elastane db layers [NAME] [--tier TIER]
 ```
 
+### elastane db embedding
+
+Configure the embedding provider for a database.
+
+```
+elastane db embedding [NAME] --provider PROVIDER --model MODEL --dimensions N --api-key-env VAR
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--provider` | Embedding backend: `openai`, `mistral`, `voyage`, `bedrock` |
+| `--model` | Model identifier (e.g., `text-embedding-3-small`) |
+| `--dimensions` | Embedding vector dimensions |
+| `--api-key-env` | Environment variable holding the API key |
+
 ### elastane db materialize
 
 Inspect or trigger consensus materialization.
@@ -218,6 +283,149 @@ Inspect or trigger consensus materialization.
 elastane db materialize [NAME] status CANONICAL_ID --trigger-layer ID
 elastane db materialize [NAME] dry-run CANONICAL_ID --trigger-layer ID
 elastane db materialize [NAME] trigger CANONICAL_ID --trigger-layer ID [--actor NAME]
+```
+
+### elastane token create
+
+Create a new API token and print it. The token value is only shown once.
+
+```
+elastane token create --db-dir PATH --label LABEL --identity IDENTITY [--principal-type TYPE]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--db-dir` | Database directory path (required) |
+| `--label` | Human-readable label for this token |
+| `--identity` | Identity string (e.g., email or username) |
+| `--principal-type` | `interactive` (default) or `service` |
+
+### elastane token list
+
+List all tokens (active and revoked) without showing key material.
+
+```
+elastane token list --db-dir PATH
+```
+
+### elastane token revoke
+
+Revoke a token identified by its hash prefix.
+
+```
+elastane token revoke --db-dir PATH HASH_PREFIX
+```
+
+### elastane credential store
+
+Store a credential for a remote server in the system keychain. Reads the
+token from `ELASTANE_API_KEY` or prompts interactively.
+
+```
+elastane credential store --server URL
+```
+
+### elastane credential delete
+
+Delete a stored credential from the system keychain.
+
+```
+elastane credential delete --server URL
+```
+
+### elastane credential show
+
+Check whether a credential exists for a remote server.
+
+```
+elastane credential show --server URL
+```
+
+### elastane identity map
+
+Map an identity to a layer selector override.
+
+```
+elastane identity map --db-dir PATH IDENTITY SELECTOR
+```
+
+| Argument | Description |
+|----------|-------------|
+| `IDENTITY` | Identity string (e.g., `alice@corp.com`) |
+| `SELECTOR` | Selector in `key=value` format (e.g., `user=alice`) |
+
+### elastane identity map-attribute
+
+Map an auth attribute to a selector key.
+
+```
+elastane identity map-attribute --db-dir PATH ATTRIBUTE SELECTOR_KEY
+```
+
+| Argument | Description |
+|----------|-------------|
+| `ATTRIBUTE` | Auth attribute name (e.g., `groups`) |
+| `SELECTOR_KEY` | Selector key to map to (e.g., `team`) |
+
+### elastane identity list
+
+List all identity and attribute mappings.
+
+```
+elastane identity list --db-dir PATH
+```
+
+### elastane identity delete-map
+
+Delete an identity-to-selector mapping.
+
+```
+elastane identity delete-map --db-dir PATH IDENTITY SELECTOR_KEY
+```
+
+### elastane identity delete-attribute
+
+Delete an attribute-to-selector mapping.
+
+```
+elastane identity delete-attribute --db-dir PATH ATTRIBUTE
+```
+
+### elastane policy set
+
+Set tier-level authorization policy.
+
+```
+elastane policy set --db-dir PATH TIER SCOPE [SCOPE...]
+```
+
+| Argument | Description |
+|----------|-------------|
+| `TIER` | Tier name (must exist in the database hierarchy) |
+| `SCOPE` | Scope assignments in `key=value` format (e.g., `read=all write=own activate=mapped`) |
+
+### elastane policy get
+
+Show the current authorization policy for a tier.
+
+```
+elastane policy get --db-dir PATH TIER
+```
+
+### elastane policy list
+
+List all tier authorization policies.
+
+```
+elastane policy list --db-dir PATH
+```
+
+### elastane policy delete
+
+Remove a tier-level authorization policy (reverts to defaults).
+
+```
+elastane policy delete --db-dir PATH TIER
 ```
 
 ### elastane migrate
