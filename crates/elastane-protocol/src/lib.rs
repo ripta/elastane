@@ -329,6 +329,38 @@ pub struct MemorySummarizeResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Memory export/import protocol DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryExportRequest {
+    pub canonical_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryExportResponse {
+    pub subgraph: Subgraph,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryImportRequest {
+    pub subgraph: Subgraph,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryImportResponse {
+    pub canonical_id: String,
+    pub layer_id: LayerId,
+}
+
+// ---------------------------------------------------------------------------
 // Elastane-specific tool DTOs
 // ---------------------------------------------------------------------------
 

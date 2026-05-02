@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Read as IoRead;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -7,12 +8,14 @@ use serde::Serialize;
 
 use elastane_core::LayerId;
 use elastane_protocol::{
-    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, MemoryAddRequest,
-    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
-    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest,
-    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest,
-    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
-    MemoryStatsResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto,
+    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
+    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
+    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
+    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
+    MemoryImportResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto,
     RankingPolicyDto, TextQueryDto,
 };
 
@@ -343,6 +346,97 @@ pub(crate) enum MemoryAction {
         #[arg(short, long)]
         instance: Option<String>,
     },
+
+    /// Bulk add memories from stdin (JSON array or JSONL).
+    AddBatch {
+        /// Default actor for items that don't specify one (defaults to system username).
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Default memory type for items that don't specify one.
+        #[arg(long, rename_all = "kebab-case", name = "type")]
+        memory_type: Option<String>,
+
+        /// Default target layer for items that don't specify one.
+        #[arg(long)]
+        layer: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Trigger LLM-driven summarization/compaction of memories.
+    Summarize {
+        /// Target layer for summarization.
+        #[arg(long)]
+        layer: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Export a memory's subgraph as JSON.
+    Export {
+        /// Canonical ID of the memory to export.
+        id: String,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Import a memory subgraph from stdin or file.
+    Import {
+        /// Actor performing the import (defaults to system username).
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Target layer for the imported memory.
+        #[arg(long)]
+        layer: Option<String>,
+
+        /// Path to a JSON file containing the subgraph. Reads from stdin if omitted.
+        #[arg(long)]
+        file: Option<PathBuf>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +511,18 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 &target_layer, actor, text_override, output,
             ).await
         }
+        MemoryAction::AddBatch { actor, memory_type, layer, output, .. } => {
+            cmd_add_batch(&transport, session_id.as_deref(), actor, memory_type, layer, output).await
+        }
+        MemoryAction::Summarize { layer, output, .. } => {
+            cmd_summarize(&transport, session_id.as_deref(), layer, output).await
+        }
+        MemoryAction::Export { id, output, .. } => {
+            cmd_export(&transport, session_id.as_deref(), &id, output).await
+        }
+        MemoryAction::Import { actor, layer, file, output, .. } => {
+            cmd_import(&transport, session_id.as_deref(), actor, layer, file, output).await
+        }
     };
 
     if let Some(sid) = &session_id {
@@ -439,7 +545,11 @@ fn extract_common(action: &MemoryAction) -> (Option<&Path>, Option<&str>) {
         | MemoryAction::Update { project, instance, .. }
         | MemoryAction::Delete { project, instance, .. }
         | MemoryAction::DeleteAll { project, instance, .. }
-        | MemoryAction::Internalize { project, instance, .. } => {
+        | MemoryAction::Internalize { project, instance, .. }
+        | MemoryAction::AddBatch { project, instance, .. }
+        | MemoryAction::Summarize { project, instance, .. }
+        | MemoryAction::Export { project, instance, .. }
+        | MemoryAction::Import { project, instance, .. } => {
             (project.as_deref(), instance.as_deref())
         }
     }
@@ -1033,6 +1143,217 @@ async fn cmd_internalize(
                     println!("  {src} -> {tgt}");
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Bulk and advanced handlers
+// ---------------------------------------------------------------------------
+
+async fn cmd_add_batch(
+    transport: &Transport,
+    session_id: Option<&str>,
+    actor: Option<String>,
+    memory_type: Option<String>,
+    layer: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let default_actor = resolve_actor(actor)?;
+    let layer_id = layer.map(|s| LayerId::new(&s).unwrap());
+
+    let mut stdin_buf = String::new();
+    std::io::stdin().read_to_string(&mut stdin_buf).map_err(|e| CliError::Server {
+        reason: format!("failed to read stdin: {e}"),
+    })?;
+    let stdin_buf = stdin_buf.trim();
+    if stdin_buf.is_empty() {
+        return Err(CliError::Validation {
+            reason: "no input on stdin; provide a JSON array or JSONL".to_string(),
+        });
+    }
+
+    // Try JSON array first, then JSONL.
+    let raw_items: Vec<serde_json::Value> =
+        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(stdin_buf) {
+            arr
+        } else {
+            stdin_buf
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| {
+                    serde_json::from_str(line).map_err(|e| CliError::Validation {
+                        reason: format!("invalid JSON line: {e}"),
+                    })
+                })
+                .collect::<CliResult<Vec<_>>>()?
+        };
+
+    let items: Vec<MemoryAddRequest> = raw_items
+        .into_iter()
+        .map(|val| {
+            let content = val
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CliError::Validation {
+                    reason: "each item must have a \"content\" string field".to_string(),
+                })?
+                .to_string();
+            let item_actor = val
+                .get("actor")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| default_actor.clone());
+            let item_layer = val
+                .get("layer_id")
+                .and_then(|v| v.as_str())
+                .map(|s| LayerId::new(s).unwrap())
+                .or_else(|| layer_id.clone());
+            let item_type = val
+                .get("memory_type")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .or_else(|| memory_type.clone());
+            let item_metadata = val
+                .get("metadata")
+                .and_then(|v| {
+                    serde_json::from_value::<HashMap<String, serde_json::Value>>(v.clone()).ok()
+                });
+            let item_infer = val.get("infer").and_then(|v| v.as_bool());
+
+            Ok(MemoryAddRequest {
+                content,
+                layer_id: item_layer,
+                actor: item_actor,
+                memory_type: item_type,
+                metadata: item_metadata,
+                infer: item_infer,
+            })
+        })
+        .collect::<CliResult<Vec<_>>>()?;
+
+    let request = MemoryAddBatchRequest { items };
+    let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryAddBatchResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json => print_json(&response),
+        OutputFormat::Jsonl => {
+            for r in &response.results {
+                print_json_line(r);
+            }
+        }
+        OutputFormat::Table => {
+            let headers = &["ID", "LAYER"];
+            let rows: Vec<Vec<String>> = response
+                .results
+                .iter()
+                .map(|r| vec![r.canonical_id.clone(), r.layer_id.as_str().to_owned()])
+                .collect();
+            print_table(headers, &rows);
+            eprintln!("\nAdded {} memories", response.results.len());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_summarize(
+    transport: &Transport,
+    session_id: Option<&str>,
+    layer: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let request = MemorySummarizeRequest {
+        layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
+    };
+    let bytes = post_json(transport, "/memory/summarize", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemorySummarizeResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("Layer:            {}", response.layer_id.as_str());
+            println!("Original count:   {}", response.original_count);
+            println!("Summarized count: {}", response.summarized_count);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_export(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let request = MemoryExportRequest {
+        canonical_id: id.to_string(),
+    };
+    let bytes = post_json(transport, "/memory/export", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryExportResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response.subgraph),
+        OutputFormat::Table => {
+            let sg = &response.subgraph;
+            println!("ID:         {}", sg.canonical_id);
+            println!("Label:      {}", sg.label);
+            println!("Properties: {}", sg.properties.len());
+            println!("Edges:      {}", sg.edges.len());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_import(
+    transport: &Transport,
+    session_id: Option<&str>,
+    actor: Option<String>,
+    layer: Option<String>,
+    file: Option<PathBuf>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let actor = resolve_actor(actor)?;
+
+    let json_str = if let Some(ref path) = file {
+        std::fs::read_to_string(path).map_err(|e| CliError::Server {
+            reason: format!("failed to read file `{}`: {e}", path.display()),
+        })?
+    } else {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| CliError::Server {
+            reason: format!("failed to read stdin: {e}"),
+        })?;
+        buf
+    };
+
+    let subgraph: elastane_core::Subgraph =
+        serde_json::from_str(&json_str).map_err(|e| CliError::Validation {
+            reason: format!("invalid subgraph JSON: {e}"),
+        })?;
+
+    let request = MemoryImportRequest {
+        subgraph,
+        layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
+        actor,
+    };
+    let bytes = post_json(transport, "/memory/import", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryImportResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("ID:    {}", response.canonical_id);
+            println!("Layer: {}", response.layer_id.as_str());
         }
     }
     Ok(())

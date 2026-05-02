@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{ActivationContext, AuthenticatedUser, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors};
+use elastane_core::{ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors};
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
@@ -21,6 +21,7 @@ use elastane_protocol::{
     MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
     MemoryConfigRequest, MemoryConfigResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemoryExportRequest, MemoryExportResponse, MemoryImportRequest, MemoryImportResponse,
     MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
     MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
     FilteredLayer, SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
@@ -230,6 +231,8 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/memory/config", post(memory_config))
         .route("/memory/stats", post(memory_stats))
         .route("/memory/summarize", post(memory_summarize))
+        .route("/memory/export", post(memory_export))
+        .route("/memory/import", post(memory_import))
         .route("/search", post(memory_search))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state))
@@ -2001,6 +2004,65 @@ async fn memory_summarize(
     }))
 }
 
+async fn memory_export(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemoryExportRequest>,
+) -> ApiResult<MemoryExportResponse> {
+    let manager = lock_manager(&state)?;
+
+    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state.sessions.read().map_err(|e| {
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
+        })?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    let layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+    let layer = stack.get_layer(&layer_id).ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+    })?;
+    let subgraph = layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?;
+    Ok(Json(MemoryExportResponse { subgraph }))
+}
+
+async fn memory_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<MemoryImportRequest>,
+) -> ApiResult<MemoryImportResponse> {
+    let mut manager = lock_manager(&state)?;
+    let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
+
+    let stack = build_stack_for_request(&headers, &state, &manager)?;
+    let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
+        (StatusCode::NOT_FOUND, format!("layer `{}` not found", layer_id.as_str()))
+    })?;
+
+    let canonical_id = request.subgraph.canonical_id.clone();
+    layer
+        .import_subgraph(&request.subgraph, &ImportMetadata::empty())
+        .map_err(map_core_error)?;
+
+    Ok(Json(MemoryImportResponse {
+        canonical_id,
+        layer_id,
+    }))
+}
+
 /// Find which layer owns a node by scanning active layers.
 fn find_node_layer(
     stack: &elastane_engine::LayerStack,
@@ -2194,6 +2256,8 @@ mod tests {
                     .route("/memory/delete", post(memory_delete))
                     .route("/memory/delete-all", post(memory_delete_all))
                     .route("/memory/list", post(memory_list))
+                    .route("/memory/export", post(memory_export))
+                    .route("/memory/import", post(memory_import))
                     .route("/search", post(memory_search))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state);
