@@ -350,7 +350,19 @@ pub(crate) async fn create_session(transport: &Transport, project_config_path: O
 pub(crate) async fn connect_transport(
     project_config_path: Option<&Path>,
 ) -> CliResult<(Transport, Option<String>)> {
-    let instance_str = resolve_instance(project_config_path)?;
+    connect_transport_with_instance(project_config_path, None).await
+}
+
+/// Like [`connect_transport`], but accepts an explicit instance override that
+/// bypasses env-var and config-file resolution.
+pub(crate) async fn connect_transport_with_instance(
+    project_config_path: Option<&Path>,
+    instance_override: Option<&str>,
+) -> CliResult<(Transport, Option<String>)> {
+    let instance_str = match instance_override {
+        Some(inst) => inst.to_string(),
+        None => resolve_instance(project_config_path)?,
+    };
     let target = resolve_instance_target(&instance_str)?;
 
     let transport = match target {
@@ -384,6 +396,15 @@ pub(crate) async fn connect_transport(
 
     let session_id = create_session(&transport, project_config_path).await?;
     Ok((transport, session_id))
+}
+
+/// Destroy an ephemeral session. Errors are silently ignored since this is
+/// best-effort cleanup.
+pub(crate) async fn destroy_session(transport: &Transport, session_id: &str) {
+    let request = elastane_protocol::SessionDestroyRequest {
+        session_id: session_id.to_string(),
+    };
+    let _ = post_json(transport, "/session/destroy", &request, None).await;
 }
 
 // ---------------------------------------------------------------------------

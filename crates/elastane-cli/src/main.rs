@@ -5,6 +5,7 @@ mod ingest_commits;
 mod ingest_docs;
 mod init;
 mod instance;
+mod memory_cmd;
 mod project_config;
 mod serve;
 mod sync_config;
@@ -249,6 +250,12 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: PolicyAction,
+    },
+
+    /// Read-only memory inspection commands.
+    Memory {
+        #[command(subcommand)]
+        action: memory_cmd::MemoryAction,
     },
 }
 
@@ -910,6 +917,7 @@ fn run(cli: Cli) -> CliResult<()> {
             PolicyAction::List { db_dir } => cmd_policy_list(&db_dir),
             PolicyAction::Delete { db_dir, tier } => cmd_policy_delete(&db_dir, &tier),
         },
+        Command::Memory { action } => memory_cmd::run_memory(action),
     }
 }
 

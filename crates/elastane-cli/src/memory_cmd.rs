@@ -1,0 +1,640 @@
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use clap::{Subcommand, ValueEnum};
+use serde::Serialize;
+
+use elastane_core::LayerId;
+use elastane_protocol::{
+    DiversityPolicyDto, MemoryConfigRequest, MemoryConfigResponse, MemoryExtractRequest,
+    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest,
+    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
+    MemoryStatsResponse, PerLayerFusionDto, RankingPolicyDto, TextQueryDto,
+};
+
+use crate::transport::{
+    connect_transport_with_instance, destroy_session, post_json, Transport,
+};
+use crate::{CliError, CliResult};
+
+// ---------------------------------------------------------------------------
+// Output format
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub(crate) enum OutputFormat {
+    #[default]
+    Table,
+    Json,
+    Jsonl,
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand definitions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum MemoryAction {
+    /// List memories with optional pagination.
+    List {
+        /// Maximum number of memories to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        /// Cursor: canonical ID of the last item on the previous page.
+        #[arg(long)]
+        after: Option<String>,
+
+        /// Restrict to a specific layer.
+        #[arg(long)]
+        layer: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Read a single memory by canonical ID.
+    Get {
+        /// Canonical ID of the memory.
+        id: String,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Search memories by text query.
+    Search {
+        /// Search query text.
+        query: String,
+
+        /// Number of results to return.
+        #[arg(long, default_value_t = 10)]
+        k: usize,
+
+        /// Restrict to specific tiers (comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        tier: Option<Vec<String>>,
+
+        /// Minimum relevance score threshold.
+        #[arg(long)]
+        min_score: Option<f64>,
+
+        /// MMR diversity lambda (0.0 = max diversity, 1.0 = max relevance).
+        #[arg(long)]
+        diversity_lambda: Option<f64>,
+
+        /// MMR diversity candidate pool size.
+        #[arg(long)]
+        diversity_fetch_k: Option<usize>,
+
+        /// Per-layer fusion method: "rrf" or "weighted:TEXT_W,VEC_W".
+        #[arg(long)]
+        per_layer_fusion: Option<String>,
+
+        /// Include derived/materialized memories.
+        #[arg(long)]
+        include_derivations: bool,
+
+        /// Cross-layer ranking: "rrf", "priority-weighted", or "relevance-only".
+        #[arg(long)]
+        ranking: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Show timeline entries for a memory.
+    History {
+        /// Canonical ID of the memory.
+        id: String,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Show per-layer memory counts.
+    Stats {
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Show active memory configuration.
+    Config {
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+pub(crate) fn run_memory(action: MemoryAction) -> CliResult<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
+        reason: format!("failed to create tokio runtime: {e}"),
+    })?;
+    runtime.block_on(run_memory_async(action))
+}
+
+async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
+    let (project, instance) = extract_common(&action);
+    let (transport, session_id) =
+        connect_transport_with_instance(project, instance).await?;
+
+    let result = match action {
+        MemoryAction::List { limit, after, layer, output, .. } => {
+            cmd_list(&transport, session_id.as_deref(), limit, after, layer, output).await
+        }
+        MemoryAction::Get { id, output, .. } => {
+            cmd_get(&transport, session_id.as_deref(), &id, output).await
+        }
+        MemoryAction::Search {
+            query, k, tier, min_score, diversity_lambda, diversity_fetch_k,
+            per_layer_fusion, include_derivations, ranking, output, ..
+        } => {
+            cmd_search(
+                &transport, session_id.as_deref(), &query, k, tier, min_score,
+                diversity_lambda, diversity_fetch_k, per_layer_fusion.as_deref(),
+                include_derivations, ranking.as_deref(), output,
+            ).await
+        }
+        MemoryAction::History { id, output, .. } => {
+            cmd_history(&transport, session_id.as_deref(), &id, output).await
+        }
+        MemoryAction::Stats { output, .. } => {
+            cmd_stats(&transport, session_id.as_deref(), output).await
+        }
+        MemoryAction::Config { output, .. } => {
+            cmd_config(&transport, session_id.as_deref(), output).await
+        }
+    };
+
+    if let Some(sid) = &session_id {
+        destroy_session(&transport, sid).await;
+    }
+
+    result
+}
+
+/// Extract the common `--project` and `--instance` fields from any variant.
+fn extract_common(action: &MemoryAction) -> (Option<&Path>, Option<&str>) {
+    match action {
+        MemoryAction::List { project, instance, .. }
+        | MemoryAction::Get { project, instance, .. }
+        | MemoryAction::Search { project, instance, .. }
+        | MemoryAction::History { project, instance, .. }
+        | MemoryAction::Stats { project, instance, .. }
+        | MemoryAction::Config { project, instance, .. } => {
+            (project.as_deref(), instance.as_deref())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+async fn cmd_list(
+    transport: &Transport,
+    session_id: Option<&str>,
+    limit: usize,
+    after: Option<String>,
+    layer: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let request = MemoryListRequest {
+        layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
+        limit: Some(limit),
+        after,
+    };
+    let bytes = post_json(transport, "/memory/list", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryListResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json => print_json(&response),
+        OutputFormat::Jsonl => {
+            for m in &response.memories {
+                print_json_line(m);
+            }
+        }
+        OutputFormat::Table => {
+            let headers = &["ID", "LAYER", "TYPE", "CONTENT"];
+            let rows: Vec<Vec<String>> = response
+                .memories
+                .iter()
+                .map(|m| {
+                    vec![
+                        m.canonical_id.clone(),
+                        m.source_layer.as_str().to_owned(),
+                        m.memory_type.as_deref().unwrap_or("-").to_owned(),
+                        truncate(&m.content, 60),
+                    ]
+                })
+                .collect();
+            print_table(headers, &rows);
+            eprintln!(
+                "\nShowing {} of {} total{}",
+                response.memories.len(),
+                response.total_count,
+                if response.has_more { " (more available)" } else { "" },
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_get(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let request = MemoryExtractRequest {
+        canonical_id: id.to_string(),
+    };
+    let bytes = post_json(transport, "/memory/extract", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryExtractResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("ID:      {}", response.canonical_id);
+            println!("Layer:   {}", response.source_layer.as_str());
+            println!("Content: {}", response.content);
+            if !response.properties.is_empty() {
+                println!("Properties:");
+                for (k, v) in &response.properties {
+                    println!("  {k}: {v}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_search(
+    transport: &Transport,
+    session_id: Option<&str>,
+    query: &str,
+    k: usize,
+    tier: Option<Vec<String>>,
+    min_score: Option<f64>,
+    diversity_lambda: Option<f64>,
+    diversity_fetch_k: Option<usize>,
+    per_layer_fusion: Option<&str>,
+    include_derivations: bool,
+    ranking: Option<&str>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let ranking_dto = match ranking {
+        Some("rrf") | None => RankingPolicyDto::default(),
+        Some("priority-weighted") => RankingPolicyDto::PriorityWeighted { base_weight: 0.5 },
+        Some("relevance-only") => RankingPolicyDto::RelevanceOnly,
+        Some(other) => {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "unknown ranking policy `{other}` \
+                     (expected: rrf, priority-weighted, relevance-only)"
+                ),
+            });
+        }
+    };
+
+    let fusion = match per_layer_fusion {
+        None => None,
+        Some("rrf") => Some(PerLayerFusionDto::Rrf { k: 60 }),
+        Some(s) if s.starts_with("weighted:") => {
+            let parts: Vec<&str> = s.trim_start_matches("weighted:").split(',').collect();
+            if parts.len() != 2 {
+                return Err(CliError::Validation {
+                    reason: "weighted fusion format: weighted:TEXT_W,VEC_W".to_string(),
+                });
+            }
+            let tw: f64 = parts[0].parse().map_err(|_| CliError::Validation {
+                reason: "invalid text weight in per-layer-fusion".to_string(),
+            })?;
+            let vw: f64 = parts[1].parse().map_err(|_| CliError::Validation {
+                reason: "invalid vector weight in per-layer-fusion".to_string(),
+            })?;
+            Some(PerLayerFusionDto::Weighted { text_weight: tw, vector_weight: vw })
+        }
+        Some(other) => {
+            return Err(CliError::Validation {
+                reason: format!(
+                    "unknown per-layer-fusion `{other}` \
+                     (expected: rrf, weighted:TEXT_W,VEC_W)"
+                ),
+            });
+        }
+    };
+
+    let diversity = match diversity_lambda {
+        Some(lambda) => Some(DiversityPolicyDto { lambda, fetch_k: diversity_fetch_k }),
+        None => None,
+    };
+
+    let request = MemorySearchRequest {
+        label: "Memory".to_string(),
+        text: Some(TextQueryDto {
+            property: "body".to_string(),
+            query_text: query.to_string(),
+        }),
+        vector: None,
+        k,
+        ranking: ranking_dto,
+        per_layer_fusion: fusion,
+        include_derivations,
+        diversity,
+        tier_names: tier,
+        min_score,
+    };
+
+    let bytes = post_json(transport, "/search", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemorySearchResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json => print_json(&response),
+        OutputFormat::Jsonl => {
+            for hit in &response.hits {
+                print_json_line(hit);
+            }
+        }
+        OutputFormat::Table => {
+            let headers = &["ID", "SCORE", "LAYER", "CONTENT"];
+            let rows: Vec<Vec<String>> = response
+                .hits
+                .iter()
+                .map(|hit| {
+                    let content = hit
+                        .properties
+                        .get("body")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-");
+                    vec![
+                        hit.canonical_id.as_deref().unwrap_or("-").to_owned(),
+                        format!("{:.4}", hit.score),
+                        hit.source_layer.as_str().to_owned(),
+                        truncate(content, 60),
+                    ]
+                })
+                .collect();
+            print_table(headers, &rows);
+            eprintln!("\n{} result(s)", response.hits.len());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_history(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let request = MemoryHistoryRequest {
+        canonical_id: id.to_string(),
+    };
+    let bytes = post_json(transport, "/memory/history", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryHistoryResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json => print_json(&response),
+        OutputFormat::Jsonl => {
+            for entry in &response.entries {
+                print_json_line(entry);
+            }
+        }
+        OutputFormat::Table => {
+            let headers = &["ID", "TIMESTAMP", "ACTOR", "LAYER", "ACTION", "ENTITY"];
+            let rows: Vec<Vec<String>> = response
+                .entries
+                .iter()
+                .map(|e| {
+                    let ts = e
+                        .timestamp
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| {
+                            let secs = d.as_secs();
+                            // Simple ISO-ish format without chrono dependency.
+                            format!("{secs}")
+                        })
+                        .unwrap_or_else(|_| "?".to_string());
+                    vec![
+                        e.id.to_string(),
+                        ts,
+                        e.actor.clone(),
+                        e.layer.as_str().to_owned(),
+                        format!("{:?}", e.action),
+                        e.entity_id.clone(),
+                    ]
+                })
+                .collect();
+            print_table(headers, &rows);
+            eprintln!("\n{} entry(ies)", response.entries.len());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_stats(
+    transport: &Transport,
+    session_id: Option<&str>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let request = MemoryStatsRequest {};
+    let bytes = post_json(transport, "/memory/stats", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryStatsResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            let headers = &["LAYER", "COUNT"];
+            let rows: Vec<Vec<String>> = response
+                .per_layer
+                .iter()
+                .map(|l| vec![l.layer_id.as_str().to_owned(), l.count.to_string()])
+                .collect();
+            print_table(headers, &rows);
+            eprintln!("\nTotal: {}", response.total_memories);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_config(
+    transport: &Transport,
+    session_id: Option<&str>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let request = MemoryConfigRequest {};
+    let bytes = post_json(transport, "/memory/config", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryConfigResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            if let Some(ref p) = response.db_path {
+                println!("Database:         {p}");
+            }
+            if let Some(ref m) = response.embedding_model {
+                println!("Embedding model:  {m}");
+            }
+            if let Some(ref m) = response.extraction_model {
+                println!("Extraction model: {m}");
+            }
+            let layers: Vec<&str> = response.active_layers.iter().map(|l| l.as_str()).collect();
+            println!("Active layers:    {}", layers.join(", "));
+            if let Some(ref w) = response.writable_layer {
+                println!("Writable layer:   {}", w.as_str());
+            }
+            if let Some(ref u) = response.user {
+                println!("User:             {u}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+
+fn parse_response<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> CliResult<T> {
+    serde_json::from_slice(bytes).map_err(|e| CliError::Server {
+        reason: format!("failed to parse response: {e}"),
+    })
+}
+
+fn print_json(value: &impl Serialize) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).expect("serialize to JSON")
+    );
+}
+
+fn print_json_line(value: &impl Serialize) {
+    println!(
+        "{}",
+        serde_json::to_string(value).expect("serialize to JSON")
+    );
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let s = s.replace('\n', " ");
+    if s.len() <= max {
+        s
+    } else {
+        format!("{}...", &s[..max - 3])
+    }
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    if rows.is_empty() {
+        for h in headers {
+            print!("{h}  ");
+        }
+        println!();
+        println!("(no results)");
+        return;
+    }
+
+    // Compute column widths.
+    let ncols = headers.len();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i < ncols {
+                widths[i] = widths[i].max(cell.len());
+            }
+        }
+    }
+
+    // Print header.
+    for (i, h) in headers.iter().enumerate() {
+        if i > 0 {
+            print!("  ");
+        }
+        print!("{h:<width$}", width = widths[i]);
+    }
+    println!();
+
+    // Print rows.
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i >= ncols {
+                break;
+            }
+            if i > 0 {
+                print!("  ");
+            }
+            print!("{cell:<width$}", width = widths[i]);
+        }
+        println!();
+    }
+}

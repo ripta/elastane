@@ -217,6 +217,11 @@ pub struct MemoryDeleteAllResponse {
 pub struct MemoryListRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_id: Option<LayerId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Cursor: canonical_id of the last item on the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -234,6 +239,8 @@ pub struct MemoryListItem {
 #[serde(deny_unknown_fields)]
 pub struct MemoryListResponse {
     pub memories: Vec<MemoryListItem>,
+    pub total_count: usize,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

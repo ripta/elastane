@@ -1639,7 +1639,42 @@ async fn memory_list(
         }
     }
 
-    Ok(Json(MemoryListResponse { memories }))
+    // Stable sort for cursor-based pagination.
+    memories.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+
+    // Apply cursor: skip items up to and including the cursor value.
+    if let Some(ref cursor) = request.after {
+        if let Some(pos) = memories.iter().position(|m| m.canonical_id == *cursor) {
+            memories.drain(..=pos);
+        }
+    }
+
+    let total_count = memories.len();
+
+    // Enforce hard max of 1000; reject explicit requests above it.
+    const HARD_MAX: usize = 1000;
+    if let Some(limit) = request.limit {
+        if limit > HARD_MAX {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("limit must not exceed {HARD_MAX}"),
+            ));
+        }
+    }
+
+    let has_more = match request.limit {
+        Some(limit) if total_count > limit => {
+            memories.truncate(limit);
+            true
+        }
+        _ => false,
+    };
+
+    Ok(Json(MemoryListResponse {
+        memories,
+        total_count,
+        has_more,
+    }))
 }
 
 async fn memory_add_batch(
