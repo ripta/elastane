@@ -8,6 +8,7 @@ mod instance;
 mod project_config;
 mod serve;
 mod sync_config;
+mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
