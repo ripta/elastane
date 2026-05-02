@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -6,14 +7,17 @@ use serde::Serialize;
 
 use elastane_core::LayerId;
 use elastane_protocol::{
-    DiversityPolicyDto, MemoryConfigRequest, MemoryConfigResponse, MemoryExtractRequest,
+    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, MemoryAddRequest,
+    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest,
     MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest,
     MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
-    MemoryStatsResponse, PerLayerFusionDto, RankingPolicyDto, TextQueryDto,
+    MemoryStatsResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto,
+    RankingPolicyDto, TextQueryDto,
 };
 
 use crate::transport::{
-    connect_transport_with_instance, destroy_session, post_json, Transport,
+    connect_transport_with_instance, destroy_session, post_json, resolve_user_identity, Transport,
 };
 use crate::{CliError, CliResult};
 
@@ -177,6 +181,168 @@ pub(crate) enum MemoryAction {
         #[arg(short, long)]
         instance: Option<String>,
     },
+
+    /// Add a new memory.
+    Add {
+        /// Memory content text.
+        content: String,
+
+        /// Actor performing the write (defaults to system username).
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Memory type (e.g. "note", "fact").
+        #[arg(long, rename_all = "kebab-case", name = "type")]
+        memory_type: Option<String>,
+
+        /// Target layer for the new memory.
+        #[arg(long)]
+        layer: Option<String>,
+
+        /// Metadata key=value pairs (repeatable). Values are parsed as JSON, falling back to string.
+        #[arg(long)]
+        metadata: Vec<String>,
+
+        /// Full JSON object merged with --metadata (wins on key conflict).
+        #[arg(long)]
+        metadata_json: Option<String>,
+
+        /// Run fact extraction on the content.
+        #[arg(long)]
+        infer: bool,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Update an existing memory's content and metadata.
+    Update {
+        /// Canonical ID of the memory to update.
+        id: String,
+
+        /// New memory content text.
+        content: String,
+
+        /// Actor performing the write (defaults to system username).
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Memory type (e.g. "note", "fact").
+        #[arg(long, rename_all = "kebab-case", name = "type")]
+        memory_type: Option<String>,
+
+        /// Metadata key=value pairs (repeatable). Values are parsed as JSON, falling back to string.
+        #[arg(long)]
+        metadata: Vec<String>,
+
+        /// Full JSON object merged with --metadata (wins on key conflict).
+        #[arg(long)]
+        metadata_json: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Delete a single memory by canonical ID.
+    Delete {
+        /// Canonical ID of the memory to delete.
+        id: String,
+
+        /// Actor performing the delete (defaults to system username).
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Delete all memories in scope. Requires --confirm to execute.
+    DeleteAll {
+        /// Actor performing the delete (defaults to system username).
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Restrict deletion to a specific layer.
+        #[arg(long)]
+        layer: Option<String>,
+
+        /// Actually perform the deletion. Without this flag, shows what would be deleted.
+        #[arg(long)]
+        confirm: bool,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Copy a memory across layers (internalization).
+    Internalize {
+        /// Canonical ID of the memory to internalize.
+        id: String,
+
+        /// Source layer to copy from.
+        #[arg(long)]
+        source_layer: String,
+
+        /// Target layer to copy into.
+        #[arg(long)]
+        target_layer: String,
+
+        /// Actor performing the internalization (defaults to system username).
+        #[arg(long)]
+        actor: Option<String>,
+
+        /// Override the memory text during internalization.
+        #[arg(long)]
+        text_override: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -221,6 +387,36 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
         MemoryAction::Config { output, .. } => {
             cmd_config(&transport, session_id.as_deref(), output).await
         }
+        MemoryAction::Add {
+            content, actor, memory_type, layer, metadata, metadata_json, infer, output, ..
+        } => {
+            cmd_add(
+                &transport, session_id.as_deref(), content, actor,
+                memory_type, layer, &metadata, metadata_json.as_deref(), infer, output,
+            ).await
+        }
+        MemoryAction::Update {
+            id, content, actor, memory_type, metadata, metadata_json, output, ..
+        } => {
+            cmd_update(
+                &transport, session_id.as_deref(), &id, content, actor,
+                memory_type, &metadata, metadata_json.as_deref(), output,
+            ).await
+        }
+        MemoryAction::Delete { id, actor, output, .. } => {
+            cmd_delete(&transport, session_id.as_deref(), &id, actor, output).await
+        }
+        MemoryAction::DeleteAll { actor, layer, confirm, output, .. } => {
+            cmd_delete_all(&transport, session_id.as_deref(), actor, layer, confirm, output).await
+        }
+        MemoryAction::Internalize {
+            id, source_layer, target_layer, actor, text_override, output, ..
+        } => {
+            cmd_internalize(
+                &transport, session_id.as_deref(), &id, &source_layer,
+                &target_layer, actor, text_override, output,
+            ).await
+        }
     };
 
     if let Some(sid) = &session_id {
@@ -238,7 +434,12 @@ fn extract_common(action: &MemoryAction) -> (Option<&Path>, Option<&str>) {
         | MemoryAction::Search { project, instance, .. }
         | MemoryAction::History { project, instance, .. }
         | MemoryAction::Stats { project, instance, .. }
-        | MemoryAction::Config { project, instance, .. } => {
+        | MemoryAction::Config { project, instance, .. }
+        | MemoryAction::Add { project, instance, .. }
+        | MemoryAction::Update { project, instance, .. }
+        | MemoryAction::Delete { project, instance, .. }
+        | MemoryAction::DeleteAll { project, instance, .. }
+        | MemoryAction::Internalize { project, instance, .. } => {
             (project.as_deref(), instance.as_deref())
         }
     }
@@ -555,6 +756,282 @@ async fn cmd_config(
             }
             if let Some(ref u) = response.user {
                 println!("User:             {u}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Write helpers
+// ---------------------------------------------------------------------------
+
+fn resolve_actor(actor: Option<String>) -> CliResult<String> {
+    actor
+        .or_else(resolve_user_identity)
+        .ok_or_else(|| CliError::Validation {
+            reason: "could not determine actor: pass --actor or set ELASTANE_USER / USER".to_string(),
+        })
+}
+
+fn parse_metadata(
+    metadata: &[String],
+    metadata_json: Option<&str>,
+) -> CliResult<Option<HashMap<String, serde_json::Value>>> {
+    let mut map = HashMap::new();
+
+    for entry in metadata {
+        let (key, value) = entry.split_once('=').ok_or_else(|| CliError::Validation {
+            reason: format!("invalid --metadata format `{entry}`: expected key=value"),
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(value)
+            .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+        map.insert(key.to_string(), parsed);
+    }
+
+    if let Some(json_str) = metadata_json {
+        let obj: HashMap<String, serde_json::Value> =
+            serde_json::from_str(json_str).map_err(|e| CliError::Validation {
+                reason: format!("invalid --metadata-json: {e}"),
+            })?;
+        // --metadata-json wins on key conflict.
+        map.extend(obj);
+    }
+
+    if map.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(map))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Write handlers
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_add(
+    transport: &Transport,
+    session_id: Option<&str>,
+    content: String,
+    actor: Option<String>,
+    memory_type: Option<String>,
+    layer: Option<String>,
+    metadata: &[String],
+    metadata_json: Option<&str>,
+    infer: bool,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let actor = resolve_actor(actor)?;
+    let metadata = parse_metadata(metadata, metadata_json)?;
+
+    let request = MemoryAddRequest {
+        content,
+        layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
+        actor,
+        memory_type,
+        metadata,
+        infer: if infer { Some(true) } else { None },
+    };
+    let bytes = post_json(transport, "/memory/add", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryAddResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("ID:    {}", response.canonical_id);
+            println!("Layer: {}", response.layer_id.as_str());
+            if let Some(facts) = &response.extracted_facts {
+                if !facts.is_empty() {
+                    println!("Extracted facts:");
+                    for f in facts {
+                        println!("  - {f}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_update(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    content: String,
+    actor: Option<String>,
+    memory_type: Option<String>,
+    metadata: &[String],
+    metadata_json: Option<&str>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let actor = resolve_actor(actor)?;
+    let metadata = parse_metadata(metadata, metadata_json)?;
+
+    let request = MemoryUpdateRequest {
+        canonical_id: id.to_string(),
+        content,
+        actor,
+        memory_type,
+        metadata,
+    };
+    let bytes = post_json(transport, "/memory/update", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryUpdateResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("ID:    {}", response.canonical_id);
+            println!("Layer: {}", response.layer_id.as_str());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_delete(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    actor: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let actor = resolve_actor(actor)?;
+
+    let request = MemoryDeleteRequest {
+        canonical_id: id.to_string(),
+        actor,
+    };
+    let bytes = post_json(transport, "/memory/delete", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryDeleteResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            if response.deleted {
+                println!("Deleted {id}");
+            } else {
+                println!("Not found: {id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_delete_all(
+    transport: &Transport,
+    session_id: Option<&str>,
+    actor: Option<String>,
+    layer: Option<String>,
+    confirm: bool,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let layer_id = layer.map(|s| LayerId::new(&s).unwrap());
+
+    if !confirm {
+        // Dry-run: show what would be deleted via memory list.
+        let request = MemoryListRequest {
+            layer_id: layer_id.clone(),
+            limit: Some(1000),
+            after: None,
+        };
+        let bytes = post_json(transport, "/memory/list", &request, session_id)
+            .await
+            .map_err(|msg| CliError::Server { reason: msg })?;
+        let response: MemoryListResponse = parse_response(&bytes)?;
+
+        match output {
+            OutputFormat::Json => print_json(&response),
+            OutputFormat::Jsonl => {
+                for m in &response.memories {
+                    print_json_line(m);
+                }
+            }
+            OutputFormat::Table => {
+                let headers = &["ID", "LAYER", "TYPE", "CONTENT"];
+                let rows: Vec<Vec<String>> = response
+                    .memories
+                    .iter()
+                    .map(|m| {
+                        vec![
+                            m.canonical_id.clone(),
+                            m.source_layer.as_str().to_owned(),
+                            m.memory_type.as_deref().unwrap_or("-").to_owned(),
+                            truncate(&m.content, 60),
+                        ]
+                    })
+                    .collect();
+                print_table(headers, &rows);
+                eprintln!(
+                    "\nWould delete {} of {} total. Pass --confirm to delete.",
+                    response.memories.len(),
+                    response.total_count,
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let actor = resolve_actor(actor)?;
+    let request = MemoryDeleteAllRequest {
+        actor,
+        layer_id,
+    };
+    let bytes = post_json(transport, "/memory/delete-all", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: MemoryDeleteAllResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("Deleted {} memories", response.deleted_count);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_internalize(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    source_layer: &str,
+    target_layer: &str,
+    actor: Option<String>,
+    text_override: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let actor = resolve_actor(actor)?;
+
+    let request = InternalizeRequest {
+        canonical_id: id.to_string(),
+        source_layer_id: LayerId::new(source_layer).unwrap(),
+        target_layer_id: LayerId::new(target_layer).unwrap(),
+        actor,
+        text_override,
+    };
+    let bytes = post_json(transport, "/internalize", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: InternalizeResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("ID:             {}", response.canonical_id);
+            println!("Edges imported: {}", response.edges_imported);
+            if !response.dropped_edges.is_empty() {
+                println!("Dropped edges:");
+                for (src, tgt) in &response.dropped_edges {
+                    println!("  {src} -> {tgt}");
+                }
             }
         }
     }
