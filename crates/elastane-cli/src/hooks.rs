@@ -213,12 +213,9 @@ fn cron_marker(repo: &Path) -> CliResult<String> {
 
 /// Read the current user crontab. Returns empty string if none exists.
 fn read_crontab() -> CliResult<String> {
-    let output = Command::new("crontab")
-        .arg("-l")
-        .output()
-        .map_err(|e| CliError::Hook {
-            reason: format!("crontab command not found: {e}"),
-        })?;
+    let output = Command::new("crontab").arg("-l").output().map_err(|e| CliError::Hook {
+        reason: format!("crontab command not found: {e}"),
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if stderr.to_lowercase().contains("no crontab") {
@@ -468,11 +465,7 @@ mod tests {
 
         let worktree = tmp.path().join("worktree");
         fs::create_dir(&worktree).unwrap();
-        fs::write(
-            worktree.join(".git"),
-            format!("gitdir: {}\n", actual_git.display()),
-        )
-        .unwrap();
+        fs::write(worktree.join(".git"), format!("gitdir: {}\n", actual_git.display())).unwrap();
 
         let hook = install_hook(&worktree).unwrap();
         let expected = actual_git.join("hooks").join("post-commit").canonicalize().unwrap();

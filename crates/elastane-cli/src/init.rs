@@ -185,8 +185,12 @@ pub(crate) fn run_init(
     let project_toml_path = project_dir.join(".elastane.toml");
 
     if project_toml_path.exists() {
-        write!(writer, "{} already exists. Overwrite? [y/N]: ", project_toml_path.display())
-            .map_err(|e| CliError::Init { reason: e.to_string() })?;
+        write!(
+            writer,
+            "{} already exists. Overwrite? [y/N]: ",
+            project_toml_path.display()
+        )
+        .map_err(|e| CliError::Init { reason: e.to_string() })?;
         writer.flush().map_err(|e| CliError::Init { reason: e.to_string() })?;
 
         let mut line = String::new();
@@ -253,9 +257,7 @@ pub(crate) fn run_init(
     let project_toml = render_project_toml(&slug, &instance);
     let mcp_json = render_mcp_json(&project_toml_path);
 
-    let db_slug = instance
-        .strip_prefix("local://")
-        .map(|s| s.to_string());
+    let db_slug = instance.strip_prefix("local://").map(|s| s.to_string());
 
     Ok(InitResult {
         project_toml,
@@ -268,11 +270,7 @@ pub(crate) fn run_init(
 
 pub(crate) fn write_init_result(result: &InitResult) -> CliResult<()> {
     fs::write(&result.project_toml_path, &result.project_toml).map_err(|e| CliError::Init {
-        reason: format!(
-            "failed to write {}: {}",
-            result.project_toml_path.display(),
-            e
-        ),
+        reason: format!("failed to write {}: {}", result.project_toml_path.display(), e),
     })?;
     Ok(())
 }
@@ -284,8 +282,7 @@ pub(crate) fn ensure_local_database(slug: &str) -> CliResult<bool> {
         return Ok(false);
     }
 
-    let template = elastane_core::StarterTemplate::from_name("personal")
-        .expect("personal template must exist");
+    let template = elastane_core::StarterTemplate::from_name("personal").expect("personal template must exist");
     let hierarchy = template.tier_hierarchy();
     let tier_configs = template.tier_config_map();
 
@@ -374,10 +371,7 @@ mod tests {
 
         // Verify it parses as valid TOML
         let parsed: toml::Value = toml::from_str(&toml).unwrap();
-        assert_eq!(
-            parsed["defaults"]["instance"].as_str().unwrap(),
-            "local://my-project"
-        );
+        assert_eq!(parsed["defaults"]["instance"].as_str().unwrap(), "local://my-project");
     }
 
     #[test]

@@ -8,20 +8,16 @@ use serde::Serialize;
 
 use elastane_core::LayerId;
 use elastane_protocol::{
-    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, MemoryAddBatchRequest,
-    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
-    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
-    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
-    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
-    MemoryImportResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest,
-    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto,
-    RankingPolicyDto, TextQueryDto,
+    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
+    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
+    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
+    MemoryImportResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, PerLayerFusionDto, RankingPolicyDto, TextQueryDto,
 };
 
-use crate::transport::{
-    connect_transport_with_instance, destroy_session, post_json, resolve_user_identity, Transport,
-};
+use crate::transport::{Transport, connect_transport_with_instance, destroy_session, post_json, resolve_user_identity};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -452,77 +448,146 @@ pub(crate) fn run_memory(action: MemoryAction) -> CliResult<()> {
 
 async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
     let (project, instance) = extract_common(&action);
-    let (transport, session_id) =
-        connect_transport_with_instance(project, instance).await?;
+    let (transport, session_id) = connect_transport_with_instance(project, instance).await?;
 
     let result = match action {
-        MemoryAction::List { limit, after, layer, output, .. } => {
-            cmd_list(&transport, session_id.as_deref(), limit, after, layer, output).await
-        }
-        MemoryAction::Get { id, output, .. } => {
-            cmd_get(&transport, session_id.as_deref(), &id, output).await
-        }
+        MemoryAction::List {
+            limit,
+            after,
+            layer,
+            output,
+            ..
+        } => cmd_list(&transport, session_id.as_deref(), limit, after, layer, output).await,
+        MemoryAction::Get { id, output, .. } => cmd_get(&transport, session_id.as_deref(), &id, output).await,
         MemoryAction::Search {
-            query, k, tier, min_score, diversity_lambda, diversity_fetch_k,
-            per_layer_fusion, include_derivations, ranking, output, ..
+            query,
+            k,
+            tier,
+            min_score,
+            diversity_lambda,
+            diversity_fetch_k,
+            per_layer_fusion,
+            include_derivations,
+            ranking,
+            output,
+            ..
         } => {
             cmd_search(
-                &transport, session_id.as_deref(), &query, k, tier, min_score,
-                diversity_lambda, diversity_fetch_k, per_layer_fusion.as_deref(),
-                include_derivations, ranking.as_deref(), output,
-            ).await
+                &transport,
+                session_id.as_deref(),
+                &query,
+                k,
+                tier,
+                min_score,
+                diversity_lambda,
+                diversity_fetch_k,
+                per_layer_fusion.as_deref(),
+                include_derivations,
+                ranking.as_deref(),
+                output,
+            )
+            .await
         }
-        MemoryAction::History { id, output, .. } => {
-            cmd_history(&transport, session_id.as_deref(), &id, output).await
-        }
-        MemoryAction::Stats { output, .. } => {
-            cmd_stats(&transport, session_id.as_deref(), output).await
-        }
-        MemoryAction::Config { output, .. } => {
-            cmd_config(&transport, session_id.as_deref(), output).await
-        }
+        MemoryAction::History { id, output, .. } => cmd_history(&transport, session_id.as_deref(), &id, output).await,
+        MemoryAction::Stats { output, .. } => cmd_stats(&transport, session_id.as_deref(), output).await,
+        MemoryAction::Config { output, .. } => cmd_config(&transport, session_id.as_deref(), output).await,
         MemoryAction::Add {
-            content, actor, memory_type, layer, metadata, metadata_json, infer, output, ..
+            content,
+            actor,
+            memory_type,
+            layer,
+            metadata,
+            metadata_json,
+            infer,
+            output,
+            ..
         } => {
             cmd_add(
-                &transport, session_id.as_deref(), content, actor,
-                memory_type, layer, &metadata, metadata_json.as_deref(), infer, output,
-            ).await
+                &transport,
+                session_id.as_deref(),
+                content,
+                actor,
+                memory_type,
+                layer,
+                &metadata,
+                metadata_json.as_deref(),
+                infer,
+                output,
+            )
+            .await
         }
         MemoryAction::Update {
-            id, content, actor, memory_type, metadata, metadata_json, output, ..
+            id,
+            content,
+            actor,
+            memory_type,
+            metadata,
+            metadata_json,
+            output,
+            ..
         } => {
             cmd_update(
-                &transport, session_id.as_deref(), &id, content, actor,
-                memory_type, &metadata, metadata_json.as_deref(), output,
-            ).await
+                &transport,
+                session_id.as_deref(),
+                &id,
+                content,
+                actor,
+                memory_type,
+                &metadata,
+                metadata_json.as_deref(),
+                output,
+            )
+            .await
         }
         MemoryAction::Delete { id, actor, output, .. } => {
             cmd_delete(&transport, session_id.as_deref(), &id, actor, output).await
         }
-        MemoryAction::DeleteAll { actor, layer, confirm, output, .. } => {
-            cmd_delete_all(&transport, session_id.as_deref(), actor, layer, confirm, output).await
-        }
+        MemoryAction::DeleteAll {
+            actor,
+            layer,
+            confirm,
+            output,
+            ..
+        } => cmd_delete_all(&transport, session_id.as_deref(), actor, layer, confirm, output).await,
         MemoryAction::Internalize {
-            id, source_layer, target_layer, actor, text_override, output, ..
+            id,
+            source_layer,
+            target_layer,
+            actor,
+            text_override,
+            output,
+            ..
         } => {
             cmd_internalize(
-                &transport, session_id.as_deref(), &id, &source_layer,
-                &target_layer, actor, text_override, output,
-            ).await
+                &transport,
+                session_id.as_deref(),
+                &id,
+                &source_layer,
+                &target_layer,
+                actor,
+                text_override,
+                output,
+            )
+            .await
         }
-        MemoryAction::AddBatch { actor, memory_type, layer, output, .. } => {
-            cmd_add_batch(&transport, session_id.as_deref(), actor, memory_type, layer, output).await
-        }
+        MemoryAction::AddBatch {
+            actor,
+            memory_type,
+            layer,
+            output,
+            ..
+        } => cmd_add_batch(&transport, session_id.as_deref(), actor, memory_type, layer, output).await,
         MemoryAction::Summarize { layer, output, .. } => {
             cmd_summarize(&transport, session_id.as_deref(), layer, output).await
         }
-        MemoryAction::Export { id, output, .. } => {
-            cmd_export(&transport, session_id.as_deref(), &id, output).await
-        }
-        MemoryAction::Import { actor, layer, file, output, .. } => {
-            cmd_import(&transport, session_id.as_deref(), actor, layer, file, output).await
-        }
+        MemoryAction::Export { id, output, .. } => cmd_export(&transport, session_id.as_deref(), &id, output).await,
+        MemoryAction::Import {
+            actor,
+            layer,
+            file,
+            output,
+            ..
+        } => cmd_import(&transport, session_id.as_deref(), actor, layer, file, output).await,
     };
 
     if let Some(sid) = &session_id {
@@ -549,9 +614,7 @@ fn extract_common(action: &MemoryAction) -> (Option<&Path>, Option<&str>) {
         | MemoryAction::AddBatch { project, instance, .. }
         | MemoryAction::Summarize { project, instance, .. }
         | MemoryAction::Export { project, instance, .. }
-        | MemoryAction::Import { project, instance, .. } => {
-            (project.as_deref(), instance.as_deref())
-        }
+        | MemoryAction::Import { project, instance, .. } => (project.as_deref(), instance.as_deref()),
     }
 }
 
@@ -610,12 +673,7 @@ async fn cmd_list(
     Ok(())
 }
 
-async fn cmd_get(
-    transport: &Transport,
-    session_id: Option<&str>,
-    id: &str,
-    output: OutputFormat,
-) -> CliResult<()> {
+async fn cmd_get(transport: &Transport, session_id: Option<&str>, id: &str, output: OutputFormat) -> CliResult<()> {
     let request = MemoryExtractRequest {
         canonical_id: id.to_string(),
     };
@@ -685,7 +743,10 @@ async fn cmd_search(
             let vw: f64 = parts[1].parse().map_err(|_| CliError::Validation {
                 reason: "invalid vector weight in per-layer-fusion".to_string(),
             })?;
-            Some(PerLayerFusionDto::Weighted { text_weight: tw, vector_weight: vw })
+            Some(PerLayerFusionDto::Weighted {
+                text_weight: tw,
+                vector_weight: vw,
+            })
         }
         Some(other) => {
             return Err(CliError::Validation {
@@ -698,7 +759,10 @@ async fn cmd_search(
     };
 
     let diversity = match diversity_lambda {
-        Some(lambda) => Some(DiversityPolicyDto { lambda, fetch_k: diversity_fetch_k }),
+        Some(lambda) => Some(DiversityPolicyDto {
+            lambda,
+            fetch_k: diversity_fetch_k,
+        }),
         None => None,
     };
 
@@ -736,11 +800,7 @@ async fn cmd_search(
                 .hits
                 .iter()
                 .map(|hit| {
-                    let content = hit
-                        .properties
-                        .get("body")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("-");
+                    let content = hit.properties.get("body").and_then(|v| v.as_str()).unwrap_or("-");
                     vec![
                         hit.canonical_id.as_deref().unwrap_or("-").to_owned(),
                         format!("{:.4}", hit.score),
@@ -756,12 +816,7 @@ async fn cmd_search(
     Ok(())
 }
 
-async fn cmd_history(
-    transport: &Transport,
-    session_id: Option<&str>,
-    id: &str,
-    output: OutputFormat,
-) -> CliResult<()> {
+async fn cmd_history(transport: &Transport, session_id: Option<&str>, id: &str, output: OutputFormat) -> CliResult<()> {
     let request = MemoryHistoryRequest {
         canonical_id: id.to_string(),
     };
@@ -809,11 +864,7 @@ async fn cmd_history(
     Ok(())
 }
 
-async fn cmd_stats(
-    transport: &Transport,
-    session_id: Option<&str>,
-    output: OutputFormat,
-) -> CliResult<()> {
+async fn cmd_stats(transport: &Transport, session_id: Option<&str>, output: OutputFormat) -> CliResult<()> {
     let request = MemoryStatsRequest {};
     let bytes = post_json(transport, "/memory/stats", &request, session_id)
         .await
@@ -836,11 +887,7 @@ async fn cmd_stats(
     Ok(())
 }
 
-async fn cmd_config(
-    transport: &Transport,
-    session_id: Option<&str>,
-    output: OutputFormat,
-) -> CliResult<()> {
+async fn cmd_config(transport: &Transport, session_id: Option<&str>, output: OutputFormat) -> CliResult<()> {
     let request = MemoryConfigRequest {};
     let bytes = post_json(transport, "/memory/config", &request, session_id)
         .await
@@ -894,8 +941,8 @@ fn parse_metadata(
         let (key, value) = entry.split_once('=').ok_or_else(|| CliError::Validation {
             reason: format!("invalid --metadata format `{entry}`: expected key=value"),
         })?;
-        let parsed: serde_json::Value = serde_json::from_str(value)
-            .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+        let parsed: serde_json::Value =
+            serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
         map.insert(key.to_string(), parsed);
     }
 
@@ -908,11 +955,7 @@ fn parse_metadata(
         map.extend(obj);
     }
 
-    if map.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(map))
-    }
+    if map.is_empty() { Ok(None) } else { Ok(Some(map)) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1089,10 +1132,7 @@ async fn cmd_delete_all(
     }
 
     let actor = resolve_actor(actor)?;
-    let request = MemoryDeleteAllRequest {
-        actor,
-        layer_id,
-    };
+    let request = MemoryDeleteAllRequest { actor, layer_id };
     let bytes = post_json(transport, "/memory/delete-all", &request, session_id)
         .await
         .map_err(|msg| CliError::Server { reason: msg })?;
@@ -1164,9 +1204,11 @@ async fn cmd_add_batch(
     let layer_id = layer.map(|s| LayerId::new(&s).unwrap());
 
     let mut stdin_buf = String::new();
-    std::io::stdin().read_to_string(&mut stdin_buf).map_err(|e| CliError::Server {
-        reason: format!("failed to read stdin: {e}"),
-    })?;
+    std::io::stdin()
+        .read_to_string(&mut stdin_buf)
+        .map_err(|e| CliError::Server {
+            reason: format!("failed to read stdin: {e}"),
+        })?;
     let stdin_buf = stdin_buf.trim();
     if stdin_buf.is_empty() {
         return Err(CliError::Validation {
@@ -1175,20 +1217,19 @@ async fn cmd_add_batch(
     }
 
     // Try JSON array first, then JSONL.
-    let raw_items: Vec<serde_json::Value> =
-        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(stdin_buf) {
-            arr
-        } else {
-            stdin_buf
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(|line| {
-                    serde_json::from_str(line).map_err(|e| CliError::Validation {
-                        reason: format!("invalid JSON line: {e}"),
-                    })
+    let raw_items: Vec<serde_json::Value> = if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(stdin_buf) {
+        arr
+    } else {
+        stdin_buf
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line).map_err(|e| CliError::Validation {
+                    reason: format!("invalid JSON line: {e}"),
                 })
-                .collect::<CliResult<Vec<_>>>()?
-        };
+            })
+            .collect::<CliResult<Vec<_>>>()?
+    };
 
     let items: Vec<MemoryAddRequest> = raw_items
         .into_iter()
@@ -1217,9 +1258,7 @@ async fn cmd_add_batch(
                 .or_else(|| memory_type.clone());
             let item_metadata = val
                 .get("metadata")
-                .and_then(|v| {
-                    serde_json::from_value::<HashMap<String, serde_json::Value>>(v.clone()).ok()
-                });
+                .and_then(|v| serde_json::from_value::<HashMap<String, serde_json::Value>>(v.clone()).ok());
             let item_infer = val.get("infer").and_then(|v| v.as_bool());
 
             Ok(MemoryAddRequest {
@@ -1285,12 +1324,7 @@ async fn cmd_summarize(
     Ok(())
 }
 
-async fn cmd_export(
-    transport: &Transport,
-    session_id: Option<&str>,
-    id: &str,
-    output: OutputFormat,
-) -> CliResult<()> {
+async fn cmd_export(transport: &Transport, session_id: Option<&str>, id: &str, output: OutputFormat) -> CliResult<()> {
     let request = MemoryExportRequest {
         canonical_id: id.to_string(),
     };
@@ -1328,16 +1362,17 @@ async fn cmd_import(
         })?
     } else {
         let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf).map_err(|e| CliError::Server {
-            reason: format!("failed to read stdin: {e}"),
-        })?;
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CliError::Server {
+                reason: format!("failed to read stdin: {e}"),
+            })?;
         buf
     };
 
-    let subgraph: elastane_core::Subgraph =
-        serde_json::from_str(&json_str).map_err(|e| CliError::Validation {
-            reason: format!("invalid subgraph JSON: {e}"),
-        })?;
+    let subgraph: elastane_core::Subgraph = serde_json::from_str(&json_str).map_err(|e| CliError::Validation {
+        reason: format!("invalid subgraph JSON: {e}"),
+    })?;
 
     let request = MemoryImportRequest {
         subgraph,
@@ -1370,17 +1405,11 @@ fn parse_response<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> CliResult<T> 
 }
 
 fn print_json(value: &impl Serialize) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).expect("serialize to JSON")
-    );
+    println!("{}", serde_json::to_string_pretty(value).expect("serialize to JSON"));
 }
 
 fn print_json_line(value: &impl Serialize) {
-    println!(
-        "{}",
-        serde_json::to_string(value).expect("serialize to JSON")
-    );
+    println!("{}", serde_json::to_string(value).expect("serialize to JSON"));
 }
 
 fn truncate(s: &str, max: usize) -> String {

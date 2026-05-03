@@ -130,11 +130,7 @@ fn build_heading_prefix(hierarchy: &[(String, u8)]) -> String {
 }
 
 /// Split oversized content at paragraph boundaries, prepending heading context.
-fn split_oversized(
-    content: &str,
-    heading_stack: &[(String, u8)],
-    max_tokens: usize,
-) -> Vec<String> {
+fn split_oversized(content: &str, heading_stack: &[(String, u8)], max_tokens: usize) -> Vec<String> {
     if estimate_tokens(content) <= max_tokens {
         return vec![content.to_string()];
     }
@@ -248,9 +244,7 @@ fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
         let h = &headings[0];
         // Find the start of the heading line: walk back from content_start
         // past the newline and the heading text.
-        text[..h.content_start]
-            .rfind('#')
-            .unwrap_or(h.content_start)
+        text[..h.content_start].rfind('#').unwrap_or(h.content_start)
     };
 
     let pre_content = text[..first_content_end].trim();
@@ -271,18 +265,13 @@ fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
         let section_end = if i + 1 < headings.len() {
             // Find start of next heading line.
             let next = &headings[i + 1];
-            text[..next.content_start]
-                .rfind('#')
-                .unwrap_or(next.content_start)
+            text[..next.content_start].rfind('#').unwrap_or(next.content_start)
         } else {
             text.len()
         };
 
         // Update heading stack: pop headings at same or lower level (higher number = lower level).
-        while heading_stack
-            .last()
-            .is_some_and(|(_, lv)| *lv >= heading.level)
-        {
+        while heading_stack.last().is_some_and(|(_, lv)| *lv >= heading.level) {
             heading_stack.pop();
         }
         heading_stack.push((heading.title.clone(), heading.level));
@@ -439,11 +428,7 @@ fn hash_content(content: &str) -> String {
 }
 
 /// Filter files to only those whose content hash differs from state.
-fn filter_changed(
-    files: &[PathBuf],
-    directory: &Path,
-    state: &DocState,
-) -> Vec<(PathBuf, String, String)> {
+fn filter_changed(files: &[PathBuf], directory: &Path, state: &DocState) -> Vec<(PathBuf, String, String)> {
     // Returns (path, content, hash) for changed files.
     let mut changed = Vec::new();
     for path in files {
@@ -451,11 +436,7 @@ fn filter_changed(
             continue;
         };
         let hash = hash_content(&content);
-        let rel = path
-            .strip_prefix(directory)
-            .unwrap_or(path)
-            .display()
-            .to_string();
+        let rel = path.strip_prefix(directory).unwrap_or(path).display().to_string();
         if state.files.get(&rel).map(|h| h.as_str()) != Some(hash.as_str()) {
             changed.push((path.clone(), content, hash));
         }
@@ -472,8 +453,7 @@ fn resolve_db_dir(base_dir: &Path) -> CliResult<PathBuf> {
     let config_path = base_dir.join(".elastane.toml");
 
     let instance_uri = if config_path.exists() {
-        project_config::load_project_defaults(&config_path)?
-            .unwrap_or_else(|| "local://default".to_string())
+        project_config::load_project_defaults(&config_path)?.unwrap_or_else(|| "local://default".to_string())
     } else {
         "local://default".to_string()
     };
@@ -519,19 +499,11 @@ fn resolve_target_layer(manager: &DatabaseManager) -> CliResult<LayerId> {
 // ---------------------------------------------------------------------------
 
 /// Entry point: run the ingest-docs pipeline.
-pub(crate) fn run(
-    directory: &Path,
-    mode: IngestMode,
-    dry_run: bool,
-) -> CliResult<()> {
+pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResult<()> {
     let directory = directory.canonicalize().map_err(|e| CliError::IngestDocs {
         reason: format!("invalid directory `{}`: {e}", directory.display()),
     })?;
-    let dir_name = directory
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
+    let dir_name = directory.file_name().unwrap_or_default().to_string_lossy().to_string();
 
     let db_dir = resolve_db_dir(&directory)?;
 
@@ -552,16 +524,14 @@ pub(crate) fn run(
     };
 
     let to_process: Vec<(PathBuf, String, String)> = match mode {
-        IngestMode::Bulk => {
-            all_files
-                .iter()
-                .filter_map(|p| {
-                    let content = fs::read_to_string(p).ok()?;
-                    let hash = hash_content(&content);
-                    Some((p.clone(), content, hash))
-                })
-                .collect()
-        }
+        IngestMode::Bulk => all_files
+            .iter()
+            .filter_map(|p| {
+                let content = fs::read_to_string(p).ok()?;
+                let hash = hash_content(&content);
+                Some((p.clone(), content, hash))
+            })
+            .collect(),
         IngestMode::CatchUp => filter_changed(&all_files, &directory, &doc_state),
     };
 
@@ -657,18 +627,9 @@ pub(crate) fn run(
             let canonical_id = uuid::Uuid::new_v4().to_string();
 
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-            properties.insert(
-                "canonical_id".to_owned(),
-                grafeo::Value::String(canonical_id.into()),
-            );
-            properties.insert(
-                "body".to_owned(),
-                grafeo::Value::String(enriched.clone().into()),
-            );
-            properties.insert(
-                "memory_type".to_owned(),
-                grafeo::Value::String("semantic".into()),
-            );
+            properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+            properties.insert("body".to_owned(), grafeo::Value::String(enriched.clone().into()));
+            properties.insert("memory_type".to_owned(), grafeo::Value::String("semantic".into()));
             properties.insert(
                 "source_file".to_owned(),
                 grafeo::Value::String(doc.relative_path.display().to_string().into()),
@@ -738,10 +699,7 @@ mod tests {
         let text = "---\nStatus: draft\nCreated: 2026-04-12\n---\n\n# Hello\n\nWorld.\n";
         let (fm, body) = extract_frontmatter(text);
         assert_eq!(fm.raw.get("Status").map(|s| s.as_str()), Some("draft"));
-        assert_eq!(
-            fm.raw.get("Created").map(|s| s.as_str()),
-            Some("2026-04-12")
-        );
+        assert_eq!(fm.raw.get("Created").map(|s| s.as_str()), Some("2026-04-12"));
         assert!(body.starts_with("# Hello"));
     }
 
@@ -778,10 +736,7 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].heading_hierarchy, vec!["Introduction"]);
         assert!(chunks[0].content.contains("Hello world."));
-        assert_eq!(
-            chunks[1].heading_hierarchy,
-            vec!["Introduction", "Subsection"]
-        );
+        assert_eq!(chunks[1].heading_hierarchy, vec!["Introduction", "Subsection"]);
         assert!(chunks[1].content.contains("Details here."));
         assert_eq!(chunks[2].heading_hierarchy, vec!["Another"]);
         assert!(chunks[2].content.contains("More."));
@@ -814,17 +769,15 @@ mod tests {
         // But empty content sections are skipped, so:
         let c_chunk = chunks.iter().find(|c| c.content.contains("Deep.")).unwrap();
         assert_eq!(c_chunk.heading_hierarchy, vec!["A", "B", "C"]);
-        let d_chunk = chunks
-            .iter()
-            .find(|c| c.content.contains("Back to h2."))
-            .unwrap();
+        let d_chunk = chunks.iter().find(|c| c.content.contains("Back to h2.")).unwrap();
         assert_eq!(d_chunk.heading_hierarchy, vec!["A", "D"]);
     }
 
     #[test]
     fn chunk_oversized_splits_at_paragraphs() {
         // Create content that exceeds 10 tokens per section.
-        let text = "# Big Section\n\nParagraph one has several words here.\n\nParagraph two also has several words here.\n";
+        let text =
+            "# Big Section\n\nParagraph one has several words here.\n\nParagraph two also has several words here.\n";
         let chunks = chunk_markdown(text, 5); // Very low token limit.
         assert!(chunks.len() > 1);
     }
@@ -914,9 +867,7 @@ mod tests {
         let path = dir.path().join(".doc-state-test.json");
 
         let mut state = DocState::default();
-        state
-            .files
-            .insert("file.md".to_string(), "abc123".to_string());
+        state.files.insert("file.md".to_string(), "abc123".to_string());
         save_doc_state(&path, &state).unwrap();
 
         let loaded = load_doc_state(&path);
@@ -951,9 +902,7 @@ mod tests {
         fs::write(&file_b, "content b").unwrap();
 
         let mut state = DocState::default();
-        state
-            .files
-            .insert("a.md".to_string(), hash_content("content a"));
+        state.files.insert("a.md".to_string(), hash_content("content a"));
         // b.md is not in state (new file).
 
         let files = vec![file_a.clone(), file_b.clone()];
@@ -970,9 +919,7 @@ mod tests {
         fs::write(&file, "new content").unwrap();
 
         let mut state = DocState::default();
-        state
-            .files
-            .insert("a.md".to_string(), hash_content("old content"));
+        state.files.insert("a.md".to_string(), hash_content("old content"));
 
         let changed = filter_changed(&[file.clone()], dir.path(), &state);
         assert_eq!(changed.len(), 1);
@@ -1024,10 +971,7 @@ mod tests {
 
     #[test]
     fn parse_date_with_trailing_text() {
-        assert_eq!(
-            parse_frontmatter_date("2026-04-12 some extra"),
-            Some(20260412)
-        );
+        assert_eq!(parse_frontmatter_date("2026-04-12 some extra"), Some(20260412));
     }
 
     // ── integration: full chunking + enrichment ─────────────────────

@@ -6,17 +6,16 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use elastane_protocol::{
     DiversityPolicyDto, InternalizeRequest, InternalizeResponse, ListLayersRequest, ListLayersResponse,
     ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
-    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
-    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest,
-    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListRequest, MemoryListResponse,
-    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto,
-    RankedHitDto, SessionDestroyRequest, TextQueryDto,
+    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
+    MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
+    MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest, TextQueryDto,
 };
 
-use crate::transport::{Transport, post_json, connect_transport};
 #[cfg(test)]
 use crate::transport::build_unix_client;
+use crate::transport::{Transport, connect_transport, post_json};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -68,7 +67,6 @@ impl JsonRpcResponse {
         }
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // MCP tool definitions
@@ -364,7 +362,6 @@ fn elastane_list_layers_tool_definition() -> serde_json::Value {
     })
 }
 
-
 // ---------------------------------------------------------------------------
 // MCP tool dispatch
 // ---------------------------------------------------------------------------
@@ -399,10 +396,7 @@ async fn handle_memory_search(
             message: "missing required parameter `query`".to_string(),
         })?;
 
-    let k = arguments
-        .get("k")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(10) as usize;
+    let k = arguments.get("k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
 
     let tier_names: Option<Vec<String>> = arguments
         .get("tier_names")
@@ -436,13 +430,15 @@ async fn handle_memory_search(
 
     let response_bytes = post_json(transport, "/search", &search_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let search_response: MemorySearchResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse search response: {e}"),
+            message: msg,
         })?;
+
+    let search_response: MemorySearchResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse search response: {e}"),
+    })?;
 
     let content: Vec<serde_json::Value> = search_response
         .hits
@@ -486,13 +482,15 @@ async fn handle_memory_add(
 
     let response_bytes = post_json(transport, "/memory/add", &add_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let add_response: MemoryAddResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse add response: {e}"),
+            message: msg,
         })?;
+
+    let add_response: MemoryAddResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse add response: {e}"),
+    })?;
 
     let msg = if let Some(ref facts) = add_response.extracted_facts {
         format!(
@@ -503,7 +501,11 @@ async fn handle_memory_add(
             facts.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n"),
         )
     } else {
-        format!("Stored memory {} in layer {}", add_response.canonical_id, add_response.layer_id.as_str())
+        format!(
+            "Stored memory {} in layer {}",
+            add_response.canonical_id,
+            add_response.layer_id.as_str()
+        )
     };
 
     Ok(serde_json::json!({
@@ -533,7 +535,10 @@ async fn handle_memory_extract(
 
     let response_bytes = post_json(transport, "/memory/extract", &extract_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
+        .map_err(|msg| JsonRpcError {
+            code: -32603,
+            message: msg,
+        })?;
 
     let extract_response: MemoryExtractResponse =
         serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
@@ -587,13 +592,15 @@ async fn handle_memory_update(
 
     let response_bytes = post_json(transport, "/memory/update", &update_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: MemoryUpdateResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse update response: {e}"),
+            message: msg,
         })?;
+
+    let response: MemoryUpdateResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse update response: {e}"),
+    })?;
 
     Ok(serde_json::json!({
         "content": [{
@@ -623,13 +630,15 @@ async fn handle_memory_delete(
 
     let response_bytes = post_json(transport, "/memory/delete", &delete_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: MemoryDeleteResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse delete response: {e}"),
+            message: msg,
         })?;
+
+    let response: MemoryDeleteResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse delete response: {e}"),
+    })?;
 
     let text = if response.deleted {
         format!("Deleted memory {memory_id}")
@@ -654,13 +663,15 @@ async fn handle_memory_delete_all(
 
     let response_bytes = post_json(transport, "/memory/delete-all", &delete_all_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: MemoryDeleteAllResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse delete-all response: {e}"),
+            message: msg,
         })?;
+
+    let response: MemoryDeleteAllResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse delete-all response: {e}"),
+    })?;
 
     Ok(serde_json::json!({
         "content": [{
@@ -685,13 +696,15 @@ async fn handle_memory_list(
 
     let response_bytes = post_json(transport, "/memory/list", &list_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: MemoryListResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse list response: {e}"),
+            message: msg,
         })?;
+
+    let response: MemoryListResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse list response: {e}"),
+    })?;
 
     if response.memories.is_empty() {
         return Ok(serde_json::json!({
@@ -738,11 +751,7 @@ async fn handle_memory_add_batch(
     let items: Vec<MemoryAddRequest> = items_arr
         .iter()
         .map(|item| {
-            let content = item
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let memory_type = item.get("memory_type").and_then(|v| v.as_str()).map(String::from);
             MemoryAddRequest {
                 content,
@@ -759,13 +768,15 @@ async fn handle_memory_add_batch(
 
     let response_bytes = post_json(transport, "/memory/add-batch", &batch_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: MemoryAddBatchResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse add-batch response: {e}"),
+            message: msg,
         })?;
+
+    let response: MemoryAddBatchResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse add-batch response: {e}"),
+    })?;
 
     let text = format!("Stored {} memories", response.results.len());
     let details: Vec<String> = response
@@ -801,13 +812,15 @@ async fn handle_memory_history(
 
     let response_bytes = post_json(transport, "/memory/history", &history_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: MemoryHistoryResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse history response: {e}"),
+            message: msg,
         })?;
+
+    let response: MemoryHistoryResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse history response: {e}"),
+    })?;
 
     if response.entries.is_empty() {
         return Ok(serde_json::json!({
@@ -844,13 +857,15 @@ async fn handle_memory_stats(
 
     let response_bytes = post_json(transport, "/memory/stats", &stats_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: MemoryStatsResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse stats response: {e}"),
+            message: msg,
         })?;
+
+    let response: MemoryStatsResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse stats response: {e}"),
+    })?;
 
     let mut lines = vec![format!("Total memories: {}", response.total_memories)];
     for stat in &response.per_layer {
@@ -885,13 +900,15 @@ async fn handle_memory_summarize(
 
     let response_bytes = post_json(transport, "/memory/summarize", &summarize_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: MemorySummarizeResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse summarize response: {e}"),
+            message: msg,
         })?;
+
+    let response: MemorySummarizeResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse summarize response: {e}"),
+    })?;
 
     Ok(serde_json::json!({
         "content": [{
@@ -927,19 +944,24 @@ async fn handle_elastane_internalize(
             message: "missing required parameter `source_layer_id`".to_string(),
         })?;
 
-    let text_override = arguments.get("text_override").and_then(|v| v.as_str()).map(String::from);
+    let text_override = arguments
+        .get("text_override")
+        .and_then(|v| v.as_str())
+        .map(String::from);
 
     // Resolve target layer from session's writable layer via list-layers.
     let layers_request = ListLayersRequest {};
     let layers_bytes = post_json(transport, "/elastane/list-layers", &layers_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let layers_response: ListLayersResponse =
-        serde_json::from_slice(&layers_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse list-layers response: {e}"),
+            message: msg,
         })?;
+
+    let layers_response: ListLayersResponse = serde_json::from_slice(&layers_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse list-layers response: {e}"),
+    })?;
 
     let target_layer_id = layers_response
         .layers
@@ -967,13 +989,15 @@ async fn handle_elastane_internalize(
 
     let response_bytes = post_json(transport, "/internalize", &internalize_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: InternalizeResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse internalize response: {e}"),
+            message: msg,
         })?;
+
+    let response: InternalizeResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse internalize response: {e}"),
+    })?;
 
     Ok(serde_json::json!({
         "content": [{
@@ -997,13 +1021,15 @@ async fn handle_elastane_list_tiers(
     let request = ListTiersRequest {};
     let response_bytes = post_json(transport, "/elastane/list-tiers", &request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: ListTiersResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse list-tiers response: {e}"),
+            message: msg,
         })?;
+
+    let response: ListTiersResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse list-tiers response: {e}"),
+    })?;
 
     if response.tiers.is_empty() {
         return Ok(serde_json::json!({
@@ -1032,13 +1058,15 @@ async fn handle_elastane_list_layers(
     let request = ListLayersRequest {};
     let response_bytes = post_json(transport, "/elastane/list-layers", &request, session_id)
         .await
-        .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-
-    let response: ListLayersResponse =
-        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        .map_err(|msg| JsonRpcError {
             code: -32603,
-            message: format!("failed to parse list-layers response: {e}"),
+            message: msg,
         })?;
+
+    let response: ListLayersResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+        code: -32603,
+        message: format!("failed to parse list-layers response: {e}"),
+    })?;
 
     if response.layers.is_empty() {
         return Ok(serde_json::json!({
@@ -1080,10 +1108,13 @@ async fn handle_tools_call(
     session_id: Option<&str>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
-    let tool_name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| JsonRpcError {
-        code: -32602,
-        message: "missing `name` in tools/call params".to_string(),
-    })?;
+    let tool_name = params
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing `name` in tools/call params".to_string(),
+        })?;
 
     let empty = serde_json::Value::Object(Default::default());
     let arguments = params.get("arguments").unwrap_or(&empty);
@@ -1119,25 +1150,24 @@ async fn handle_resources_read(
     session_id: Option<&str>,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
-    let uri = params
-        .get("uri")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "missing required parameter `uri`".to_string(),
-        })?;
+    let uri = params.get("uri").and_then(|v| v.as_str()).ok_or_else(|| JsonRpcError {
+        code: -32602,
+        message: "missing required parameter `uri`".to_string(),
+    })?;
 
     match uri {
         "memory://config" => {
             let request = MemoryConfigRequest {};
             let response_bytes = post_json(transport, "/memory/config", &request, session_id)
                 .await
-                .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-            let config: MemoryConfigResponse =
-                serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+                .map_err(|msg| JsonRpcError {
                     code: -32603,
-                    message: format!("failed to parse config response: {e}"),
+                    message: msg,
                 })?;
+            let config: MemoryConfigResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+                code: -32603,
+                message: format!("failed to parse config response: {e}"),
+            })?;
 
             let mut text = String::new();
             if let Some(ref path) = config.db_path {
@@ -1172,12 +1202,14 @@ async fn handle_resources_read(
             let request = MemoryStatsRequest {};
             let response_bytes = post_json(transport, "/memory/stats", &request, session_id)
                 .await
-                .map_err(|msg| JsonRpcError { code: -32603, message: msg })?;
-            let stats: MemoryStatsResponse =
-                serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+                .map_err(|msg| JsonRpcError {
                     code: -32603,
-                    message: format!("failed to parse stats response: {e}"),
+                    message: msg,
                 })?;
+            let stats: MemoryStatsResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+                code: -32603,
+                message: format!("failed to parse stats response: {e}"),
+            })?;
 
             let mut text = format!("Total memories: {}\n\nPer layer:\n", stats.total_memories);
             for layer in &stats.per_layer {
@@ -1244,7 +1276,7 @@ fn handle_prompts_get(params: &serde_json::Value) -> Result<serde_json::Value, J
             return Err(JsonRpcError {
                 code: -32602,
                 message: format!("unknown prompt: `{name}`"),
-            })
+            });
         }
     };
 
@@ -1381,11 +1413,7 @@ pub(crate) async fn run_connect(project_config_path: Option<&Path>) -> CliResult
         let request: JsonRpcRequest = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
-                let err_resp = JsonRpcResponse::error(
-                    serde_json::Value::Null,
-                    -32700,
-                    format!("parse error: {e}"),
-                );
+                let err_resp = JsonRpcResponse::error(serde_json::Value::Null, -32700, format!("parse error: {e}"));
                 let out = serde_json::to_string(&err_resp).expect("serialize error response");
                 let _ = stdout.write_all(out.as_bytes()).await;
                 let _ = stdout.write_all(b"\n").await;

@@ -16,8 +16,8 @@ pub(crate) fn resolve_remote_credential(server_url: &str) -> Option<Credential> 
 /// Store a credential in the system keychain, keyed by normalized server URL.
 pub(crate) fn keychain_store(server_url: &str, token: &str) -> Result<(), String> {
     let normalized = normalize_server_url(server_url);
-    let entry = keyring::Entry::new(SERVICE_NAME, &normalized)
-        .map_err(|e| format!("failed to create keychain entry: {e}"))?;
+    let entry =
+        keyring::Entry::new(SERVICE_NAME, &normalized).map_err(|e| format!("failed to create keychain entry: {e}"))?;
     entry
         .set_password(token)
         .map_err(|e| format!("failed to store credential in keychain: {e}"))
@@ -26,8 +26,8 @@ pub(crate) fn keychain_store(server_url: &str, token: &str) -> Result<(), String
 /// Delete a credential from the system keychain.
 pub(crate) fn keychain_delete(server_url: &str) -> Result<(), String> {
     let normalized = normalize_server_url(server_url);
-    let entry = keyring::Entry::new(SERVICE_NAME, &normalized)
-        .map_err(|e| format!("failed to create keychain entry: {e}"))?;
+    let entry =
+        keyring::Entry::new(SERVICE_NAME, &normalized).map_err(|e| format!("failed to create keychain entry: {e}"))?;
     entry
         .delete_credential()
         .map_err(|e| format!("failed to delete credential from keychain: {e}"))

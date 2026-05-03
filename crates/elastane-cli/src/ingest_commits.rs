@@ -24,12 +24,7 @@ const RECORD_SEP: char = '\x01';
 // Skip patterns and ignore globs — match Python defaults exactly.
 // ---------------------------------------------------------------------------
 
-const SKIP_PATTERNS: &[&str] = &[
-    r"(?i)^fix typo",
-    r"(?i)^wip\b",
-    r"(?i)^formatting\b",
-    r"(?i)^lint\b",
-];
+const SKIP_PATTERNS: &[&str] = &[r"(?i)^fix typo", r"(?i)^wip\b", r"(?i)^formatting\b", r"(?i)^lint\b"];
 
 const IGNORE_GLOBS: &[&str] = &["*.lock", ".gitignore"];
 
@@ -183,11 +178,7 @@ fn parse_diffstat_files(diffstat: &str) -> Vec<String> {
         .filter_map(|line| {
             let (path_part, _) = line.split_once('|')?;
             let path = path_part.trim();
-            if path.is_empty() {
-                None
-            } else {
-                Some(path.to_string())
-            }
+            if path.is_empty() { None } else { Some(path.to_string()) }
         })
         .collect()
 }
@@ -240,10 +231,7 @@ fn filter_commits(commits: Vec<Commit>, no_filter: bool) -> (Vec<Commit>, usize)
 
     let skip_set = RegexSet::new(SKIP_PATTERNS).expect("hard-coded patterns are valid");
     let total = commits.len();
-    let kept: Vec<Commit> = commits
-        .into_iter()
-        .filter(|c| !is_trivial(c, &skip_set))
-        .collect();
+    let kept: Vec<Commit> = commits.into_iter().filter(|c| !is_trivial(c, &skip_set)).collect();
     let skipped = total - kept.len();
     (kept, skipped)
 }
@@ -320,11 +308,7 @@ fn save_commit_state(path: &Path, sha: &str) -> CliResult<()> {
 
 /// Derive a repository name from the repo path.
 fn repo_name(repo_path: &Path) -> String {
-    repo_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string()
+    repo_path.file_name().unwrap_or_default().to_string_lossy().to_string()
 }
 
 /// Resolve the database directory from .elastane.toml in the repo.
@@ -332,8 +316,7 @@ fn resolve_db_dir(repo_path: &Path) -> CliResult<PathBuf> {
     let config_path = repo_path.join(".elastane.toml");
 
     let instance_uri = if config_path.exists() {
-        project_config::load_project_defaults(&config_path)?
-            .unwrap_or_else(|| "local://default".to_string())
+        project_config::load_project_defaults(&config_path)?.unwrap_or_else(|| "local://default".to_string())
     } else {
         "local://default".to_string()
     };
@@ -347,9 +330,7 @@ fn resolve_db_dir(repo_path: &Path) -> CliResult<PathBuf> {
         Ok(instance::resolve_local_db_dir(slug))
     } else {
         Err(CliError::IngestCommits {
-            reason: format!(
-                "ingest-commits requires a local instance, got `{instance_uri}`"
-            ),
+            reason: format!("ingest-commits requires a local instance, got `{instance_uri}`"),
         })
     }
 }
@@ -368,11 +349,7 @@ fn resolve_target_layer(manager: &DatabaseManager) -> CliResult<LayerId> {
 
     layers
         .into_iter()
-        .filter_map(|reg| {
-            hierarchy
-                .priority_of(&reg.tier)
-                .map(|p| (reg.layer_id, p))
-        })
+        .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
         .max_by_key(|(_, p)| p.value())
         .map(|(id, _)| id)
         .ok_or_else(|| CliError::IngestCommits {
@@ -385,12 +362,7 @@ fn resolve_target_layer(manager: &DatabaseManager) -> CliResult<LayerId> {
 // ---------------------------------------------------------------------------
 
 /// Entry point: run the ingest-commits pipeline.
-pub(crate) fn run(
-    repo_path: &Path,
-    mode: IngestMode,
-    no_filter: bool,
-    dry_run: bool,
-) -> CliResult<()> {
+pub(crate) fn run(repo_path: &Path, mode: IngestMode, no_filter: bool, dry_run: bool) -> CliResult<()> {
     let repo_path = repo_path.canonicalize().map_err(|e| CliError::IngestCommits {
         reason: format!("invalid repo path `{}`: {e}", repo_path.display()),
     })?;
@@ -445,10 +417,9 @@ pub(crate) fn run(
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestCommits {
         reason: format!("failed to open timeline: {e}"),
     })?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| CliError::IngestCommits {
-            reason: format!("failed to load timeline: {e}"),
-        })?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| CliError::IngestCommits {
+        reason: format!("failed to load timeline: {e}"),
+    })?;
     let mut stack = manager.build_layer_stack().map_err(|e| CliError::IngestCommits {
         reason: format!("failed to build layer stack: {e}"),
     })?;
@@ -466,18 +437,9 @@ pub(crate) fn run(
         let canonical_id = uuid::Uuid::new_v4().to_string();
 
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-        properties.insert(
-            "canonical_id".to_owned(),
-            grafeo::Value::String(canonical_id.into()),
-        );
-        properties.insert(
-            "body".to_owned(),
-            grafeo::Value::String(enriched.into()),
-        );
-        properties.insert(
-            "memory_type".to_owned(),
-            grafeo::Value::String("episodic".into()),
-        );
+        properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+        properties.insert("body".to_owned(), grafeo::Value::String(enriched.into()));
+        properties.insert("memory_type".to_owned(), grafeo::Value::String("episodic".into()));
         properties.insert(
             "commit_sha".to_owned(),
             grafeo::Value::String(commit.sha.clone().into()),
@@ -490,10 +452,7 @@ pub(crate) fn run(
             "commit_date".to_owned(),
             grafeo::Value::String(commit.date.clone().into()),
         );
-        properties.insert(
-            "repository".to_owned(),
-            grafeo::Value::String(repo_name.clone().into()),
-        );
+        properties.insert("repository".to_owned(), grafeo::Value::String(repo_name.clone().into()));
         if let Some(config_id) = embedding_config_id {
             properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
         }
@@ -503,13 +462,7 @@ pub(crate) fn run(
             Err(e) => errors.push(format!("{}: {e}", &commit.sha[..7])),
         }
 
-        println!(
-            "[{}/{}] {} {}",
-            idx + 1,
-            total,
-            &commit.sha[..7],
-            commit.subject
-        );
+        println!("[{}/{}] {} {}", idx + 1, total, &commit.sha[..7], commit.subject);
     }
 
     // Save commit state (both bulk and catch-up).
@@ -634,11 +587,7 @@ mod tests {
 
     #[test]
     fn not_trivial_lock_plus_source() {
-        let c = make_commit(
-            "Update deps",
-            1,
-            " Cargo.lock | 100 +++++\n src/lib.rs | 2 +-\n",
-        );
+        let c = make_commit("Update deps", 1, " Cargo.lock | 100 +++++\n src/lib.rs | 2 +-\n");
         assert!(!is_trivial(&c, &skip_set()));
     }
 
@@ -672,10 +621,7 @@ mod tests {
 
     #[test]
     fn filter_no_filter_keeps_all() {
-        let commits = vec![
-            make_commit("wip", 1, ""),
-            make_commit("fix typo", 1, ""),
-        ];
+        let commits = vec![make_commit("wip", 1, ""), make_commit("fix typo", 1, "")];
         let (kept, skipped) = filter_commits(commits, true);
         assert_eq!(kept.len(), 2);
         assert_eq!(skipped, 0);
