@@ -190,6 +190,11 @@ enum Command {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
 
+        /// Override origin-derived repo identity (max 256 bytes).
+        /// Use when the repository has no `origin` remote configured.
+        #[arg(long, value_parser = ingest_commits::parse_repo_name)]
+        repo_name: Option<String>,
+
         /// Disable trivial commit filtering.
         #[arg(long)]
         no_filter: bool,
@@ -737,6 +742,7 @@ fn run(cli: Cli) -> CliResult<()> {
             bulk: _,
             catch_up,
             repo,
+            repo_name,
             no_filter,
             dry_run,
         } => {
@@ -745,7 +751,7 @@ fn run(cli: Cli) -> CliResult<()> {
             } else {
                 ingest_commits::IngestMode::Bulk
             };
-            ingest_commits::run(&repo, mode, no_filter, dry_run)
+            ingest_commits::run(&repo, mode, no_filter, dry_run, repo_name.as_deref())
         }
         Command::Db { action } => match action {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
