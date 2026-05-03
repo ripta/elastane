@@ -672,3 +672,57 @@ impl From<RankedHit> for RankedHitDto {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Admin API — token management DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTokenCreateRequest {
+    pub label: String,
+    pub identity: String,
+    pub principal_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTokenCreateResponse {
+    pub raw_token: String,
+    pub token_hash: String,
+    pub label: String,
+    pub identity: String,
+    pub principal_type: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenInfoDto {
+    pub token_hash: String,
+    pub label: String,
+    pub identity: String,
+    pub principal_type: String,
+    pub created_at: i64,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTokenListResponse {
+    pub tokens: Vec<TokenInfoDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTokenRevokeRequest {
+    pub hash_prefix: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminTokenRevokeResponse {
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_hash: Option<String>,
+}

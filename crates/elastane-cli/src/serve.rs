@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::extract::{Request, State};
@@ -13,19 +14,19 @@ use elastane_core::{ActivationContext, AuthenticatedUser, ImportMetadata, LayerI
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
-    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LayerInfoDto,
-    LayerStatsDto, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerNodeRequest, LayerRequest,
-    LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryDeleteAllRequest,
-    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse,
-    MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
-    MemoryConfigRequest, MemoryConfigResponse,
-    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemoryExportRequest, MemoryExportResponse, MemoryImportRequest, MemoryImportResponse,
-    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    AckResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
+    AdminTokenRevokeRequest, AdminTokenRevokeResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest,
+    InternalizeResponse, LayerInfoDto, LayerStatsDto, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
+    LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse,
+    ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
+    MemoryAddResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
+    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem,
+    MemoryListRequest, MemoryListResponse, MemoryConfigRequest, MemoryConfigResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemoryExportRequest, MemoryExportResponse,
+    MemoryImportRequest, MemoryImportResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
     MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
     FilteredLayer, SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
-    TierInfoDto, TimelineEntriesResponse, VectorQueryDto,
+    TierInfoDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_timeline::Timeline;
 
@@ -48,7 +49,11 @@ struct AppState {
     sessions: Arc<RwLock<HashMap<String, SessionState>>>,
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     extraction_provider: Option<Arc<dyn ExtractionProvider>>,
-    auth_required: bool,
+    /// Whether the data plane requires bearer-token authentication.
+    ///
+    /// Initialised from `LayerRegistry::has_active_tokens` at startup and
+    /// refreshed by admin token-write handlers via [`refresh_auth_required`].
+    auth_required: Arc<AtomicBool>,
     embedding_config_id: Option<i64>,
 }
 
@@ -208,7 +213,7 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         sessions: Arc::new(RwLock::new(HashMap::new())),
         embedding_provider,
         extraction_provider,
-        auth_required,
+        auth_required: Arc::new(AtomicBool::new(auth_required)),
         embedding_config_id,
     };
 
@@ -257,7 +262,7 @@ async fn auth_middleware(
     mut request: Request,
     next: Next,
 ) -> axum::response::Response {
-    if !state.auth_required {
+    if !state.auth_required.load(Ordering::Acquire) {
         return next.run(request).await;
     }
 
@@ -405,12 +410,139 @@ async fn admin_auth_middleware(
 
 /// Constructs the admin sub-router with the admin auth middleware applied.
 ///
-/// Currently exposes no routes; subsequent milestones will register
-/// `/admin/token/*`, `/admin/identity/*`, and `/admin/policy/*` here.
+/// Subsequent milestones will register `/admin/identity/*` and
+/// `/admin/policy/*` here.
 fn admin_router(state: AppState) -> Router {
     Router::new()
+        .route("/admin/token/create", post(admin_token_create))
+        .route("/admin/token/list", post(admin_token_list))
+        .route("/admin/token/revoke", post(admin_token_revoke))
         .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
         .with_state(state)
+}
+
+async fn admin_token_create(
+    State(state): State<AppState>,
+    Json(req): Json<AdminTokenCreateRequest>,
+) -> ApiResult<AdminTokenCreateResponse> {
+    let label = req.label.trim();
+    let identity = req.identity.trim();
+    if label.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "label must not be empty".to_string()));
+    }
+    if identity.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "identity must not be empty".to_string()));
+    }
+
+    let principal_type: PrincipalType = req
+        .principal_type
+        .parse()
+        .map_err(|e: elastane_core::Error| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if matches!(principal_type, PrincipalType::EngineAutonomous) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "engine-autonomous tokens cannot be created via API".to_string(),
+        ));
+    }
+
+    let raw_token = elastane_core::generate_token();
+    let token_hash = hash_token(&raw_token);
+
+    {
+        let manager = lock_manager(&state)?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        registry
+            .store_token(&token_hash, label, identity, principal_type)
+            .map_err(map_core_error)?;
+    }
+
+    refresh_auth_required(&state)?;
+
+    Ok(Json(AdminTokenCreateResponse {
+        raw_token,
+        token_hash,
+        label: label.to_string(),
+        identity: identity.to_string(),
+        principal_type: principal_type.to_string(),
+        created_at: elastane_core::now_epoch_secs(),
+    }))
+}
+
+async fn admin_token_list(
+    State(state): State<AppState>,
+) -> ApiResult<AdminTokenListResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager.registry().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+    })?;
+    let records = registry.list_tokens().map_err(map_core_error)?;
+    let tokens = records
+        .into_iter()
+        .map(|t| TokenInfoDto {
+            token_hash: t.token_hash,
+            label: t.label,
+            identity: t.identity,
+            principal_type: t.principal_type.to_string(),
+            created_at: t.created_at,
+            revoked: t.revoked,
+        })
+        .collect();
+    Ok(Json(AdminTokenListResponse { tokens }))
+}
+
+async fn admin_token_revoke(
+    State(state): State<AppState>,
+    Json(req): Json<AdminTokenRevokeRequest>,
+) -> ApiResult<AdminTokenRevokeResponse> {
+    let prefix = req.hash_prefix.trim();
+    if prefix.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "hash_prefix must not be empty".to_string()));
+    }
+
+    // Look up the matching token first so we can echo its full hash on success.
+    // Holding the manager lock ensures no concurrent writes between the lookup
+    // and the revoke call.
+    let (revoked, token_hash) = {
+        let manager = lock_manager(&state)?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        let candidates: Vec<_> = registry
+            .list_tokens()
+            .map_err(map_core_error)?
+            .into_iter()
+            .filter(|t| t.token_hash.starts_with(prefix) && !t.revoked)
+            .collect();
+        if candidates.len() > 1 {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "ambiguous hash prefix `{prefix}` matches {} active tokens",
+                    candidates.len()
+                ),
+            ));
+        }
+        let full_hash = candidates.into_iter().next().map(|t| t.token_hash);
+        let revoked = registry.revoke_token(prefix).map_err(|e| match e {
+            elastane_core::Error::AmbiguousTokenPrefix { prefix, count } => (
+                StatusCode::BAD_REQUEST,
+                format!("ambiguous hash prefix `{prefix}` matches {count} active tokens"),
+            ),
+            other => map_core_error(other),
+        })?;
+        (revoked, full_hash)
+    };
+
+    if revoked {
+        refresh_auth_required(&state)?;
+    }
+
+    Ok(Json(AdminTokenRevokeResponse {
+        revoked,
+        token_hash: if revoked { token_hash } else { None },
+    }))
 }
 
 /// Creates text and vector indexes on all layers for `Memory` nodes.
@@ -439,6 +571,19 @@ fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, Dat
         .manager
         .lock()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("lock poisoned: {e}")))
+}
+
+/// Recomputes whether the data plane requires authentication by querying the
+/// registry for any active tokens. Called after admin token writes so the
+/// server reflects the new state without a restart.
+fn refresh_auth_required(state: &AppState) -> HandlerResult<()> {
+    let manager = lock_manager(state)?;
+    let active = match manager.registry() {
+        Some(registry) => registry.has_active_tokens().map_err(map_core_error)?,
+        None => false,
+    };
+    state.auth_required.store(active, Ordering::Release);
+    Ok(())
 }
 
 fn extract_session_id(headers: &HeaderMap) -> Option<String> {
@@ -571,7 +716,7 @@ fn check_write_authorization(
     target_layer_id: &str,
     auth_user: Option<&AuthenticatedUser>,
 ) -> HandlerResult<()> {
-    if !state.auth_required {
+    if !state.auth_required.load(Ordering::Acquire) {
         return Ok(());
     }
 
@@ -841,7 +986,8 @@ async fn session_create(
         };
 
         // Apply read_scope filtering when auth is enabled.
-        let (kept_layers, filtered) = if state.auth_required {
+        let auth_required = state.auth_required.load(Ordering::Acquire);
+        let (kept_layers, filtered) = if auth_required {
             let identity_tier = hierarchy.tiers().last().ok_or_else(|| {
                 (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string())
             })?.clone();
@@ -862,7 +1008,7 @@ async fn session_create(
                 writable.as_ref(),
                 &tier_policies,
                 hierarchy,
-                state.auth_required,
+                auth_required,
             )
             .map_err(map_core_error)?
         } else {
@@ -2359,14 +2505,14 @@ mod tests {
         }))
     }
 
-    /// Builds an admin sub-router with two test-only routes wired through
-    /// `admin_auth_middleware`:
-    ///
-    /// - `/admin/token/create` — same path the bootstrap flow recognizes.
-    /// - `/admin/_ping` — a generic admin path that bootstrap must not honor.
+    /// Builds an admin sub-router for tests that mirrors the production
+    /// `admin_router` plus a `/admin/_ping` route used by the 36.1 middleware
+    /// regression tests (a generic admin path that bootstrap must not honor).
     fn test_admin_router(state: AppState) -> Router {
         Router::new()
-            .route("/admin/token/create", post(admin_test_ping))
+            .route("/admin/token/create", post(admin_token_create))
+            .route("/admin/token/list", post(admin_token_list))
+            .route("/admin/token/revoke", post(admin_token_revoke))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
             .with_state(state)
@@ -2399,7 +2545,7 @@ mod tests {
                     sessions: Arc::new(RwLock::new(HashMap::new())),
                     embedding_provider: None,
                     extraction_provider: None,
-                    auth_required,
+                    auth_required: Arc::new(AtomicBool::new(auth_required)),
                     embedding_config_id,
                 };
                 let app = Router::new()
@@ -3723,13 +3869,19 @@ mod tests {
         let resp = client
             .post(format!("{}/admin/token/create", server.base_url))
             .header("Authorization", "Bearer boot-secret-1")
-            .json(&serde_json::json!({}))
+            .json(&serde_json::json!({
+                "label": "first-admin",
+                "identity": "ops@test.com",
+                "principal_type": "admin",
+            }))
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         let body: serde_json::Value = resp.json().unwrap();
-        assert_eq!(body["identity"].as_str().unwrap(), BOOTSTRAP_IDENTITY);
+        assert!(body["raw_token"].as_str().unwrap().starts_with("elan_"));
+        assert_eq!(body["identity"].as_str().unwrap(), "ops@test.com");
         assert_eq!(body["principal_type"].as_str().unwrap(), "admin");
+        assert_eq!(body["label"].as_str().unwrap(), "first-admin");
     }
 
     #[test]
@@ -3786,6 +3938,363 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    // ── Admin token endpoint tests ───────────────────────────────────
+
+    #[test]
+    fn admin_token_create_returns_token_and_persists() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "label": "alice-key",
+                "identity": "alice@corp.com",
+                "principal_type": "interactive",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let raw_token = body["raw_token"].as_str().unwrap();
+        assert!(raw_token.starts_with("elan_"));
+        assert_eq!(body["label"].as_str().unwrap(), "alice-key");
+        assert_eq!(body["identity"].as_str().unwrap(), "alice@corp.com");
+        assert_eq!(body["principal_type"].as_str().unwrap(), "interactive");
+        assert!(body["created_at"].as_i64().unwrap() > 0);
+
+        // Returned hash matches what hash_token would produce for the raw token.
+        let expected_hash = elastane_core::hash_token(raw_token);
+        assert_eq!(body["token_hash"].as_str().unwrap(), expected_hash);
+
+        // Drop the server to release the registry lock and verify persistence
+        // via direct DB access.
+        drop(server);
+        let registry_path = dir.path().join("_registry.db");
+        let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+        let lookup = registry.lookup_token_by_hash(&expected_hash).unwrap().unwrap();
+        assert_eq!(lookup.label, "alice-key");
+        assert_eq!(lookup.identity, "alice@corp.com");
+        assert_eq!(lookup.principal_type, PrincipalType::Interactive);
+    }
+
+    #[test]
+    fn admin_token_create_rejects_engine_autonomous() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "label": "auto",
+                "identity": "auto@x",
+                "principal_type": "engine-autonomous",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn admin_token_create_rejects_invalid_principal_type() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "label": "bad",
+                "identity": "x@y",
+                "principal_type": "wizard",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn admin_token_create_rejects_empty_label_or_identity() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let empty_label = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "label": "  ",
+                "identity": "x@y",
+                "principal_type": "interactive",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(empty_label.status().as_u16(), 400);
+
+        let empty_identity = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "label": "label",
+                "identity": "",
+                "principal_type": "interactive",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(empty_identity.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn admin_token_list_returns_active_and_revoked_tokens() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        // Pre-seed an additional active token and a revoked one.
+        let registry_path = dir.path().join("_registry.db");
+        {
+            let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+            let raw = elastane_core::generate_token();
+            let hash = elastane_core::hash_token(&raw);
+            registry.store_token(&hash, "active-extra", "user-a", PrincipalType::Interactive).unwrap();
+
+            let raw2 = elastane_core::generate_token();
+            let hash2 = elastane_core::hash_token(&raw2);
+            registry.store_token(&hash2, "to-revoke", "user-b", PrincipalType::Service).unwrap();
+            registry.revoke_token(&hash2).unwrap();
+        }
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/list", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let tokens = body["tokens"].as_array().unwrap();
+        assert_eq!(tokens.len(), 3);
+
+        let active_extra = tokens.iter().find(|t| t["label"] == "active-extra").unwrap();
+        assert_eq!(active_extra["revoked"], false);
+        assert_eq!(active_extra["principal_type"], "interactive");
+        assert_eq!(active_extra["identity"], "user-a");
+
+        let revoked = tokens.iter().find(|t| t["label"] == "to-revoke").unwrap();
+        assert_eq!(revoked["revoked"], true);
+        assert_eq!(revoked["principal_type"], "service");
+
+        let admin = tokens.iter().find(|t| t["principal_type"] == "admin").unwrap();
+        assert_eq!(admin["identity"], "ops@test.com");
+    }
+
+    #[test]
+    fn admin_token_revoke_marks_token_revoked() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        // Seed an extra token to revoke (so the admin token survives).
+        let target_hash = {
+            let registry_path = dir.path().join("_registry.db");
+            let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+            let raw = elastane_core::generate_token();
+            let hash = elastane_core::hash_token(&raw);
+            registry.store_token(&hash, "doomed", "victim", PrincipalType::Interactive).unwrap();
+            hash
+        };
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/revoke", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "hash_prefix": target_hash }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["revoked"], true);
+        assert_eq!(body["token_hash"].as_str().unwrap(), target_hash);
+
+        // Second call returns revoked: false (no active token now).
+        let again = client
+            .post(format!("{}/admin/token/revoke", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "hash_prefix": target_hash }))
+            .send()
+            .unwrap();
+        assert_eq!(again.status().as_u16(), 200);
+        let again_body: serde_json::Value = again.json().unwrap();
+        assert_eq!(again_body["revoked"], false);
+        assert!(again_body["token_hash"].is_null());
+    }
+
+    #[test]
+    fn admin_token_revoke_supports_hash_prefix() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let target_hash = {
+            let registry_path = dir.path().join("_registry.db");
+            let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+            let raw = elastane_core::generate_token();
+            let hash = elastane_core::hash_token(&raw);
+            registry.store_token(&hash, "doomed", "victim", PrincipalType::Interactive).unwrap();
+            hash
+        };
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let prefix = &target_hash[..12];
+        let resp = client
+            .post(format!("{}/admin/token/revoke", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "hash_prefix": prefix }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["revoked"], true);
+        assert_eq!(body["token_hash"].as_str().unwrap(), target_hash);
+    }
+
+    #[test]
+    fn admin_token_revoke_ambiguous_prefix_returns_400() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        // store_token treats the hash field as opaque — insert two records
+        // sharing a known prefix to force the ambiguity branch deterministically.
+        {
+            let registry_path = dir.path().join("_registry.db");
+            let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+            registry.store_token(
+                "aaaa1111000000000000000000000000000000000000000000000000000000aa",
+                "twin-a", "twin-a", PrincipalType::Interactive,
+            ).unwrap();
+            registry.store_token(
+                "aaaa2222000000000000000000000000000000000000000000000000000000bb",
+                "twin-b", "twin-b", PrincipalType::Interactive,
+            ).unwrap();
+        }
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/revoke", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "hash_prefix": "aaaa" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+
+        // Empty prefix is rejected before scanning.
+        let empty = client
+            .post(format!("{}/admin/token/revoke", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "hash_prefix": "" }))
+            .send()
+            .unwrap();
+        assert_eq!(empty.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn admin_token_revoke_unknown_returns_revoked_false() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/revoke", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "hash_prefix": "deadbeefcafebabe" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["revoked"], false);
+        assert!(body["token_hash"].is_null());
+    }
+
+    #[test]
+    fn admin_token_create_via_bootstrap_enables_auth_required() {
+        let _guard = BootstrapEnvGuard::set(Some("boot-refresh"));
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Before any token exists, the data plane should accept unauthenticated
+        // requests (auth_required starts false because no active tokens).
+        let before = client
+            .post(format!("{}/sync/layer-exists", server.base_url))
+            .json(&serde_json::json!({ "layer_id": "alice" }))
+            .send()
+            .unwrap();
+        assert_ne!(before.status().as_u16(), 401, "expected data plane open before bootstrap");
+
+        // Bootstrap-create the first admin token.
+        let create = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", "Bearer boot-refresh")
+            .json(&serde_json::json!({
+                "label": "first",
+                "identity": "ops@test.com",
+                "principal_type": "admin",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(create.status().as_u16(), 200);
+
+        // After the write, the in-memory auth_required flag must have flipped:
+        // the same unauthenticated request should now return 401.
+        let after = client
+            .post(format!("{}/sync/layer-exists", server.base_url))
+            .json(&serde_json::json!({ "layer_id": "alice" }))
+            .send()
+            .unwrap();
+        assert_eq!(after.status().as_u16(), 401, "expected auth_required to refresh after token create");
     }
 
     // ── Access control tests ─────────────────────────────────────────
