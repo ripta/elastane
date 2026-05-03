@@ -929,6 +929,44 @@ fn create_text_index_is_idempotent() {
     l.create_text_index("Article", "body").unwrap();
 }
 
+#[test]
+fn remove_vector_index_drops_existing() {
+    let l = layer("idx_vec_drop", 0);
+
+    insert_with_vector(&l, "Doc", "rd-1", &[1.0, 0.0, 0.0]);
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
+
+    let removed = l.remove_vector_index("Doc", "embedding").unwrap();
+    assert!(removed);
+}
+
+#[test]
+fn remove_vector_index_returns_false_when_missing() {
+    let l = layer("idx_vec_drop_miss", 0);
+
+    let removed = l.remove_vector_index("Doc", "embedding").unwrap();
+    assert!(!removed);
+}
+
+#[test]
+fn rebuild_vector_index_preserves_search() {
+    let l = layer("idx_vec_rebuild", 0);
+
+    insert_with_vector(&l, "Doc", "rb-1", &[1.0, 0.0, 0.0]);
+    insert_with_vector(&l, "Doc", "rb-2", &[0.0, 1.0, 0.0]);
+    l.create_vector_index("Doc", "embedding", Some(3), Some("cosine"))
+        .unwrap();
+
+    l.rebuild_vector_index("Doc", "embedding").unwrap();
+
+    let hits = l
+        .vector_search("Doc", "embedding", &[1.0, 0.0, 0.0], 1, None, None)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].canonical_id.as_deref(), Some("rb-1"));
+}
+
 // ── materialization provenance serialization ────────────────────
 
 #[test]

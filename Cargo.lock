@@ -1008,9 +1008,11 @@ dependencies = [
 name = "elastane-engine"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "criterion",
  "elastane-core",
+ "elastane-inference",
  "elastane-layer",
  "elastane-protocol",
  "elastane-timeline",

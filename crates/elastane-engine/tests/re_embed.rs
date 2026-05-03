@@ -1,0 +1,361 @@
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use grafeo::Value;
+
+use elastane_core::{Layer, LayerId, Priority};
+use elastane_engine::re_embed::{ReEmbedConfig, re_embed_layer};
+use elastane_inference::{EmbedProgress, EmbeddingProvider, ProgressCallback};
+use elastane_layer::SeparateDbLayer;
+
+fn layer(name: &str, priority: i32) -> SeparateDbLayer {
+    let id = LayerId::new(name).unwrap();
+    SeparateDbLayer::new_in_memory(id, Priority::new(priority))
+}
+
+/// Insert a Memory node with a body, embedding vector, and config ID.
+fn insert_memory(l: &dyn Layer, cid: &str, body: &str, embedding: &[f32], config_id: i64) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+    props.insert("body".to_owned(), Value::String(body.into()));
+    props.insert("embedding".to_owned(), Value::from(embedding));
+    props.insert("embedding_config_id".to_owned(), Value::Int64(config_id));
+    l.insert_node("Memory", props).unwrap();
+}
+
+/// Read a node's embedding_config_id.
+fn read_config_id(l: &dyn Layer, cid: &str) -> Option<i64> {
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), Value::String(cid.into()));
+    let result = l
+        .execute_query_with_params(
+            "MATCH (n:Memory WHERE n.canonical_id = $cid) RETURN n.embedding_config_id",
+            params,
+        )
+        .unwrap();
+    result.rows().first().and_then(|row| match row.first() {
+        Some(Value::Int64(n)) => Some(*n),
+        _ => None,
+    })
+}
+
+/// Read a node's embedding vector.
+fn read_embedding(l: &dyn Layer, cid: &str) -> Option<Vec<f32>> {
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), Value::String(cid.into()));
+    let result = l
+        .execute_query_with_params(
+            "MATCH (n:Memory WHERE n.canonical_id = $cid) RETURN n.embedding",
+            params,
+        )
+        .unwrap();
+    result.rows().first().and_then(|row| match row.first() {
+        Some(Value::Vector(v)) => Some(v.to_vec()),
+        _ => None,
+    })
+}
+
+/// A mock embedding provider that returns deterministic vectors.
+struct MockProvider {
+    dimensions: usize,
+}
+
+impl MockProvider {
+    fn new(dimensions: usize) -> Self {
+        Self { dimensions }
+    }
+}
+
+#[async_trait]
+impl EmbeddingProvider for MockProvider {
+    async fn embed(
+        &self,
+        texts: &[&str],
+        progress: Option<&ProgressCallback>,
+    ) -> elastane_inference::Result<Vec<Vec<f32>>> {
+        let mut results = Vec::with_capacity(texts.len());
+        for (i, text) in texts.iter().enumerate() {
+            // Deterministic: hash text length into a vector.
+            let mut vec = vec![0.0f32; self.dimensions];
+            if !vec.is_empty() {
+                vec[0] = text.len() as f32;
+            }
+            results.push(vec);
+
+            if let Some(cb) = progress {
+                if let ControlFlow::Break(()) = cb(EmbedProgress {
+                    completed: i + 1,
+                    total: texts.len(),
+                }) {
+                    return Err(elastane_inference::Error::Cancelled);
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    fn model_id(&self) -> &str {
+        "mock-model"
+    }
+
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+}
+
+// ── basic migration ──────────────────────────────────────────
+
+#[tokio::test]
+async fn re_embed_migrates_nodes_with_mismatched_config() {
+    let l = layer("re_basic", 0);
+    // Old config ID = 1, target = 2.
+    insert_memory(&l, "m-1", "hello world", &[1.0, 0.0, 0.0], 1);
+    insert_memory(&l, "m-2", "goodbye", &[0.0, 1.0, 0.0], 1);
+
+    l.create_vector_index("Memory", "embedding", Some(3), Some("cosine"))
+        .unwrap();
+
+    let provider = MockProvider::new(3);
+    let config = ReEmbedConfig {
+        target_config_id: 2,
+        rebuild_index: false,
+        dry_run: false,
+    };
+
+    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.nodes_migrated, 2);
+    assert_eq!(result.nodes_skipped, 0);
+    assert!(!result.index_rebuilt);
+    assert!(!result.dimension_change);
+
+    // Both nodes should now have config_id = 2.
+    assert_eq!(read_config_id(&l, "m-1"), Some(2));
+    assert_eq!(read_config_id(&l, "m-2"), Some(2));
+
+    // Embeddings should have been replaced by the mock provider.
+    let emb1 = read_embedding(&l, "m-1").unwrap();
+    assert_eq!(emb1[0], 11.0); // "hello world".len() = 11
+    let emb2 = read_embedding(&l, "m-2").unwrap();
+    assert_eq!(emb2[0], 7.0); // "goodbye".len() = 7
+}
+
+// ── skips already-migrated nodes ─────────────────────────────
+
+#[tokio::test]
+async fn re_embed_skips_already_migrated_nodes() {
+    let l = layer("re_skip", 0);
+    insert_memory(&l, "m-1", "old node", &[1.0, 0.0, 0.0], 1);
+    insert_memory(&l, "m-2", "new node", &[0.0, 1.0, 0.0], 2); // already at target
+
+    let provider = MockProvider::new(3);
+    let config = ReEmbedConfig {
+        target_config_id: 2,
+        rebuild_index: false,
+        dry_run: false,
+    };
+
+    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.nodes_migrated, 1);
+    assert_eq!(result.nodes_skipped, 1);
+
+    // m-1 updated, m-2 untouched.
+    assert_eq!(read_config_id(&l, "m-1"), Some(2));
+    assert_eq!(read_config_id(&l, "m-2"), Some(2));
+
+    // m-2's embedding should be unchanged.
+    let emb2 = read_embedding(&l, "m-2").unwrap();
+    assert_eq!(emb2, vec![0.0, 1.0, 0.0]);
+}
+
+// ── resumption after partial migration ───────────────────────
+
+#[tokio::test]
+async fn re_embed_resumes_after_partial_migration() {
+    let l = layer("re_resume", 0);
+    insert_memory(&l, "m-1", "first", &[1.0, 0.0, 0.0], 1);
+    insert_memory(&l, "m-2", "second", &[0.0, 1.0, 0.0], 1);
+    insert_memory(&l, "m-3", "third", &[0.0, 0.0, 1.0], 1);
+
+    let provider = MockProvider::new(3);
+
+    // Simulate partial migration: manually update m-1 to target config.
+    {
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String("m-1".into()));
+        params.insert("config_id".to_owned(), Value::Int64(2));
+        l.execute_query_with_params(
+            "MATCH (n:Memory WHERE n.canonical_id = $cid) SET n.embedding_config_id = $config_id",
+            params,
+        )
+        .unwrap();
+    }
+
+    let config = ReEmbedConfig {
+        target_config_id: 2,
+        rebuild_index: false,
+        dry_run: false,
+    };
+
+    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+        .await
+        .unwrap();
+
+    // Only m-2 and m-3 should be migrated.
+    assert_eq!(result.nodes_migrated, 2);
+    assert_eq!(result.nodes_skipped, 1);
+}
+
+// ── dry run ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn re_embed_dry_run_does_not_modify() {
+    let l = layer("re_dry", 0);
+    insert_memory(&l, "m-1", "hello", &[1.0, 0.0, 0.0], 1);
+
+    let provider = MockProvider::new(3);
+    let config = ReEmbedConfig {
+        target_config_id: 2,
+        rebuild_index: false,
+        dry_run: true,
+    };
+
+    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.nodes_migrated, 0);
+    assert_eq!(result.nodes_skipped, 0);
+    assert!(!result.index_rebuilt);
+
+    // Node should still have old config ID.
+    assert_eq!(read_config_id(&l, "m-1"), Some(1));
+
+    // Embedding unchanged.
+    let emb = read_embedding(&l, "m-1").unwrap();
+    assert_eq!(emb, vec![1.0, 0.0, 0.0]);
+}
+
+// ── dimension change triggers auto-rebuild ───────────────────
+
+#[tokio::test]
+async fn re_embed_dimension_change_triggers_index_rebuild() {
+    let l = layer("re_dim", 0);
+    insert_memory(&l, "m-1", "hello", &[1.0, 0.0, 0.0], 1);
+    l.create_vector_index("Memory", "embedding", Some(3), Some("cosine"))
+        .unwrap();
+
+    // New provider has 4 dimensions (was 3).
+    let provider = MockProvider::new(4);
+    let config = ReEmbedConfig {
+        target_config_id: 2,
+        rebuild_index: false, // not requested, but should auto-rebuild
+        dry_run: false,
+    };
+
+    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.nodes_migrated, 1);
+    assert!(result.index_rebuilt);
+    assert!(result.dimension_change);
+
+    // Embedding should now be 4-dimensional.
+    let emb = read_embedding(&l, "m-1").unwrap();
+    assert_eq!(emb.len(), 4);
+}
+
+// ── rebuild-index flag ───────────────────────────────────────
+
+#[tokio::test]
+async fn re_embed_rebuild_index_flag() {
+    let l = layer("re_rebuild", 0);
+    insert_memory(&l, "m-1", "hello", &[1.0, 0.0, 0.0], 1);
+    l.create_vector_index("Memory", "embedding", Some(3), Some("cosine"))
+        .unwrap();
+
+    let provider = MockProvider::new(3);
+    let config = ReEmbedConfig {
+        target_config_id: 2,
+        rebuild_index: true,
+        dry_run: false,
+    };
+
+    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.nodes_migrated, 1);
+    assert!(result.index_rebuilt);
+    assert!(!result.dimension_change);
+
+    // Search should still work after rebuild.
+    let emb = read_embedding(&l, "m-1").unwrap();
+    let hits = l
+        .vector_search("Memory", "embedding", &emb, 1, None, None)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+// ── progress callback ────────────────────────────────────────
+
+#[tokio::test]
+async fn re_embed_invokes_progress_callback() {
+    let l = layer("re_progress", 0);
+    insert_memory(&l, "m-1", "alpha", &[1.0, 0.0, 0.0], 1);
+    insert_memory(&l, "m-2", "beta", &[0.0, 1.0, 0.0], 1);
+
+    let provider = MockProvider::new(3);
+    let config = ReEmbedConfig {
+        target_config_id: 2,
+        rebuild_index: false,
+        dry_run: false,
+    };
+
+    let progress_count = Arc::new(AtomicUsize::new(0));
+    let counter = progress_count.clone();
+    let callback = move |_progress: EmbedProgress| -> ControlFlow<()> {
+        counter.fetch_add(1, Ordering::SeqCst);
+        ControlFlow::Continue(())
+    };
+
+    let result = re_embed_layer(&l, &provider, &config, Some(3), Some(&callback))
+        .await
+        .unwrap();
+
+    assert_eq!(result.nodes_migrated, 2);
+    assert!(progress_count.load(Ordering::SeqCst) > 0);
+}
+
+// ── no-op when all nodes already migrated ────────────────────
+
+#[tokio::test]
+async fn re_embed_no_op_when_all_migrated() {
+    let l = layer("re_noop", 0);
+    insert_memory(&l, "m-1", "hello", &[1.0, 0.0, 0.0], 2);
+    insert_memory(&l, "m-2", "world", &[0.0, 1.0, 0.0], 2);
+
+    let provider = MockProvider::new(3);
+    let config = ReEmbedConfig {
+        target_config_id: 2,
+        rebuild_index: false,
+        dry_run: false,
+    };
+
+    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.nodes_migrated, 0);
+    assert_eq!(result.nodes_skipped, 2);
+    assert!(!result.index_rebuilt);
+}

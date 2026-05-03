@@ -97,4 +97,8 @@ pub enum Error {
     /// Diversity reranking was requested without a vector query.
     #[error("diversity reranking requires a vector query")]
     DiversityRequiresVector,
+
+    /// A re-embedding operation failed.
+    #[error("re-embed failed: {0}")]
+    ReEmbed(String),
 }

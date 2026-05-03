@@ -133,6 +133,19 @@ pub trait Layer: Send + Sync {
         metric: Option<&str>,
     ) -> Result<()>;
 
+    /// Drops the HNSW vector index for the given label and property.
+    ///
+    /// Returns `Ok(true)` if the index existed and was removed,
+    /// `Ok(false)` if no such index existed.
+    fn remove_vector_index(&self, label: &str, property: &str) -> Result<bool>;
+
+    /// Drops and recreates the HNSW vector index, rescanning all matching nodes.
+    ///
+    /// Preserves the previous index configuration (dimensions, metric) when the
+    /// index still exists. Useful after bulk vector updates to eliminate
+    /// incremental fragmentation.
+    fn rebuild_vector_index(&self, label: &str, property: &str) -> Result<()>;
+
     /// Creates a BM25 text index on a node property for full-text search.
     ///
     /// Idempotent — safe to call when the index already exists.

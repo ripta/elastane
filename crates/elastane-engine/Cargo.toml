@@ -6,7 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 elastane-core = { path = "../elastane-core" }
+elastane-inference = { path = "../elastane-inference" }
 elastane-layer = { path = "../elastane-layer" }
 elastane-protocol = { path = "../elastane-protocol" }
 elastane-timeline = { path = "../elastane-timeline" }

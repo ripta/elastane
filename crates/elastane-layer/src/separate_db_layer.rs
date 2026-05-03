@@ -392,6 +392,15 @@ impl Layer for SeparateDbLayer {
         Ok(())
     }
 
+    fn remove_vector_index(&self, label: &str, property: &str) -> elastane_core::Result<bool> {
+        Ok(self.db.drop_vector_index(label, property))
+    }
+
+    fn rebuild_vector_index(&self, label: &str, property: &str) -> elastane_core::Result<()> {
+        self.db.rebuild_vector_index(label, property)?;
+        Ok(())
+    }
+
     fn create_text_index(&self, label: &str, property: &str) -> elastane_core::Result<()> {
         self.db.create_text_index(label, property)?;
         Ok(())
