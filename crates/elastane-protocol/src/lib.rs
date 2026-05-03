@@ -726,3 +726,84 @@ pub struct AdminTokenRevokeResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_hash: Option<String>,
 }
+
+// ---------------------------------------------------------------------------
+// Admin API — identity management DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityMapRequest {
+    pub identity: String,
+    pub selector_key: String,
+    pub selector_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityMapResponse {
+    pub identity: String,
+    pub selector_key: String,
+    pub selector_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityMapAttributeRequest {
+    pub attribute_name: String,
+    pub selector_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityMapAttributeResponse {
+    pub attribute_name: String,
+    pub selector_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityMappingDto {
+    pub identity: String,
+    pub selector_key: String,
+    pub selector_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttributeMappingDto {
+    pub attribute_name: String,
+    pub selector_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityListResponse {
+    pub identity_mappings: Vec<IdentityMappingDto>,
+    pub attribute_mappings: Vec<AttributeMappingDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityDeleteMapRequest {
+    pub identity: String,
+    pub selector_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityDeleteMapResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityDeleteAttributeRequest {
+    pub attribute_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdentityDeleteAttributeResponse {
+    pub deleted: bool,
+}

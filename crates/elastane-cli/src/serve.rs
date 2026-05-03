@@ -14,8 +14,12 @@ use elastane_core::{ActivationContext, AuthenticatedUser, ImportMetadata, LayerI
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
-    AckResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
-    AdminTokenRevokeRequest, AdminTokenRevokeResponse, CanonicalIdsResponse, InsertEdgeRequest, InternalizeRequest,
+    AckResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
+    AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
+    AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
+    AdminIdentityMapResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
+    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AttributeMappingDto, CanonicalIdsResponse,
+    IdentityMappingDto, InsertEdgeRequest, InternalizeRequest,
     InternalizeResponse, LayerInfoDto, LayerStatsDto, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
     LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse,
     ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
@@ -410,13 +414,17 @@ async fn admin_auth_middleware(
 
 /// Constructs the admin sub-router with the admin auth middleware applied.
 ///
-/// Subsequent milestones will register `/admin/identity/*` and
-/// `/admin/policy/*` here.
+/// A subsequent milestone will register `/admin/policy/*` here.
 fn admin_router(state: AppState) -> Router {
     Router::new()
         .route("/admin/token/create", post(admin_token_create))
         .route("/admin/token/list", post(admin_token_list))
         .route("/admin/token/revoke", post(admin_token_revoke))
+        .route("/admin/identity/map", post(admin_identity_map))
+        .route("/admin/identity/map-attribute", post(admin_identity_map_attribute))
+        .route("/admin/identity/list", post(admin_identity_list))
+        .route("/admin/identity/delete-map", post(admin_identity_delete_map))
+        .route("/admin/identity/delete-attribute", post(admin_identity_delete_attribute))
         .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
         .with_state(state)
 }
@@ -543,6 +551,149 @@ async fn admin_token_revoke(
         revoked,
         token_hash: if revoked { token_hash } else { None },
     }))
+}
+
+async fn admin_identity_map(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdentityMapRequest>,
+) -> ApiResult<AdminIdentityMapResponse> {
+    let identity = req.identity.trim();
+    let selector_key = req.selector_key.trim();
+    let selector_value = req.selector_value.trim();
+    if identity.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "identity must not be empty".to_string()));
+    }
+    if selector_key.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "selector_key must not be empty".to_string()));
+    }
+    if selector_value.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "selector_value must not be empty".to_string()));
+    }
+
+    {
+        let manager = lock_manager(&state)?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        registry
+            .store_identity_mapping(identity, selector_key, selector_value)
+            .map_err(map_core_error)?;
+    }
+
+    Ok(Json(AdminIdentityMapResponse {
+        identity: identity.to_string(),
+        selector_key: selector_key.to_string(),
+        selector_value: selector_value.to_string(),
+    }))
+}
+
+async fn admin_identity_map_attribute(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdentityMapAttributeRequest>,
+) -> ApiResult<AdminIdentityMapAttributeResponse> {
+    let attribute_name = req.attribute_name.trim();
+    let selector_key = req.selector_key.trim();
+    if attribute_name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "attribute_name must not be empty".to_string()));
+    }
+    if selector_key.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "selector_key must not be empty".to_string()));
+    }
+
+    {
+        let manager = lock_manager(&state)?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        registry
+            .store_attribute_mapping(attribute_name, selector_key)
+            .map_err(map_core_error)?;
+    }
+
+    Ok(Json(AdminIdentityMapAttributeResponse {
+        attribute_name: attribute_name.to_string(),
+        selector_key: selector_key.to_string(),
+    }))
+}
+
+async fn admin_identity_list(
+    State(state): State<AppState>,
+) -> ApiResult<AdminIdentityListResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager.registry().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+    })?;
+    let identity_mappings = registry
+        .list_all_identity_mappings()
+        .map_err(map_core_error)?
+        .into_iter()
+        .map(|m| IdentityMappingDto {
+            identity: m.identity,
+            selector_key: m.selector_key,
+            selector_value: m.selector_value,
+        })
+        .collect();
+    let attribute_mappings = registry
+        .list_attribute_mappings()
+        .map_err(map_core_error)?
+        .into_iter()
+        .map(|m| AttributeMappingDto {
+            attribute_name: m.attribute_name,
+            selector_key: m.selector_key,
+        })
+        .collect();
+    Ok(Json(AdminIdentityListResponse {
+        identity_mappings,
+        attribute_mappings,
+    }))
+}
+
+async fn admin_identity_delete_map(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdentityDeleteMapRequest>,
+) -> ApiResult<AdminIdentityDeleteMapResponse> {
+    let identity = req.identity.trim();
+    let selector_key = req.selector_key.trim();
+    if identity.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "identity must not be empty".to_string()));
+    }
+    if selector_key.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "selector_key must not be empty".to_string()));
+    }
+
+    let deleted = {
+        let manager = lock_manager(&state)?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        registry
+            .delete_identity_mapping(identity, selector_key)
+            .map_err(map_core_error)?
+    };
+
+    Ok(Json(AdminIdentityDeleteMapResponse { deleted }))
+}
+
+async fn admin_identity_delete_attribute(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdentityDeleteAttributeRequest>,
+) -> ApiResult<AdminIdentityDeleteAttributeResponse> {
+    let attribute_name = req.attribute_name.trim();
+    if attribute_name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "attribute_name must not be empty".to_string()));
+    }
+
+    let deleted = {
+        let manager = lock_manager(&state)?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        registry
+            .delete_attribute_mapping(attribute_name)
+            .map_err(map_core_error)?
+    };
+
+    Ok(Json(AdminIdentityDeleteAttributeResponse { deleted }))
 }
 
 /// Creates text and vector indexes on all layers for `Memory` nodes.
@@ -2513,6 +2664,11 @@ mod tests {
             .route("/admin/token/create", post(admin_token_create))
             .route("/admin/token/list", post(admin_token_list))
             .route("/admin/token/revoke", post(admin_token_revoke))
+            .route("/admin/identity/map", post(admin_identity_map))
+            .route("/admin/identity/map-attribute", post(admin_identity_map_attribute))
+            .route("/admin/identity/list", post(admin_identity_list))
+            .route("/admin/identity/delete-map", post(admin_identity_delete_map))
+            .route("/admin/identity/delete-attribute", post(admin_identity_delete_attribute))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
             .with_state(state)
@@ -4295,6 +4451,599 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(after.status().as_u16(), 401, "expected auth_required to refresh after token create");
+    }
+
+    // ── Admin identity endpoint tests ────────────────────────────────
+
+    fn seed_identity_mapping(dir: &Path, identity: &str, key: &str, value: &str) {
+        let registry_path = dir.join("_registry.db");
+        let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+        registry.store_identity_mapping(identity, key, value).unwrap();
+    }
+
+    fn seed_attribute_mapping(dir: &Path, attribute: &str, selector_key: &str) {
+        let registry_path = dir.join("_registry.db");
+        let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+        registry.store_attribute_mapping(attribute, selector_key).unwrap();
+    }
+
+    #[test]
+    fn admin_identity_map_creates_mapping() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/identity/map", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "identity": "alice@corp.com",
+                "selector_key": "user",
+                "selector_value": "alice",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["identity"], "alice@corp.com");
+        assert_eq!(body["selector_key"], "user");
+        assert_eq!(body["selector_value"], "alice");
+
+        let listed = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(listed.status().as_u16(), 200);
+        let listed: serde_json::Value = listed.json().unwrap();
+        let mappings = listed["identity_mappings"].as_array().unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0]["identity"], "alice@corp.com");
+        assert_eq!(mappings[0]["selector_key"], "user");
+        assert_eq!(mappings[0]["selector_value"], "alice");
+    }
+
+    #[test]
+    fn admin_identity_map_upserts() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        for value in ["alice", "alice-v2"] {
+            let resp = client
+                .post(format!("{}/admin/identity/map", server.base_url))
+                .header("Authorization", format!("Bearer {admin_token}"))
+                .json(&serde_json::json!({
+                    "identity": "alice@corp.com",
+                    "selector_key": "user",
+                    "selector_value": value,
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+        }
+
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let mappings = listed["identity_mappings"].as_array().unwrap();
+        assert_eq!(mappings.len(), 1, "upsert should leave a single row");
+        assert_eq!(mappings[0]["selector_value"], "alice-v2");
+    }
+
+    #[test]
+    fn admin_identity_map_rejects_empty_inputs() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        for body in [
+            serde_json::json!({ "identity": "", "selector_key": "user", "selector_value": "alice" }),
+            serde_json::json!({ "identity": "alice@x", "selector_key": "", "selector_value": "alice" }),
+            serde_json::json!({ "identity": "alice@x", "selector_key": "user", "selector_value": "" }),
+        ] {
+            let resp = client
+                .post(format!("{}/admin/identity/map", server.base_url))
+                .header("Authorization", format!("Bearer {admin_token}"))
+                .json(&body)
+                .send()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 400, "expected 400 for body {body}");
+        }
+    }
+
+    #[test]
+    fn admin_identity_map_attribute_creates_mapping() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/identity/map-attribute", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "attribute_name": "groups",
+                "selector_key": "team",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["attribute_name"], "groups");
+        assert_eq!(body["selector_key"], "team");
+
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let attrs = listed["attribute_mappings"].as_array().unwrap();
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0]["attribute_name"], "groups");
+        assert_eq!(attrs[0]["selector_key"], "team");
+    }
+
+    #[test]
+    fn admin_identity_map_attribute_rejects_empty() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        for body in [
+            serde_json::json!({ "attribute_name": "", "selector_key": "team" }),
+            serde_json::json!({ "attribute_name": "groups", "selector_key": "" }),
+        ] {
+            let resp = client
+                .post(format!("{}/admin/identity/map-attribute", server.base_url))
+                .header("Authorization", format!("Bearer {admin_token}"))
+                .json(&body)
+                .send()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 400);
+        }
+    }
+
+    #[test]
+    fn admin_identity_list_returns_both_kinds_ordered() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        // Seed in a non-sorted order to verify the registry's ORDER BY clauses
+        // surface through the response.
+        seed_identity_mapping(dir.path(), "bob@corp.com", "user", "bob");
+        seed_identity_mapping(dir.path(), "alice@corp.com", "team", "platform");
+        seed_identity_mapping(dir.path(), "alice@corp.com", "user", "alice");
+        seed_attribute_mapping(dir.path(), "roles", "tier");
+        seed_attribute_mapping(dir.path(), "groups", "team");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+
+        let id_mappings = listed["identity_mappings"].as_array().unwrap();
+        assert_eq!(id_mappings.len(), 3);
+        assert_eq!(id_mappings[0]["identity"], "alice@corp.com");
+        assert_eq!(id_mappings[0]["selector_key"], "team");
+        assert_eq!(id_mappings[1]["identity"], "alice@corp.com");
+        assert_eq!(id_mappings[1]["selector_key"], "user");
+        assert_eq!(id_mappings[2]["identity"], "bob@corp.com");
+
+        let attr_mappings = listed["attribute_mappings"].as_array().unwrap();
+        assert_eq!(attr_mappings.len(), 2);
+        assert_eq!(attr_mappings[0]["attribute_name"], "groups");
+        assert_eq!(attr_mappings[1]["attribute_name"], "roles");
+    }
+
+    #[test]
+    fn admin_identity_list_empty() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+
+        assert_eq!(listed["identity_mappings"].as_array().unwrap().len(), 0);
+        assert_eq!(listed["attribute_mappings"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn admin_identity_delete_map_returns_true_when_present() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+        seed_identity_mapping(dir.path(), "alice@corp.com", "user", "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let first: serde_json::Value = client
+            .post(format!("{}/admin/identity/delete-map", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "identity": "alice@corp.com",
+                "selector_key": "user",
+            }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(first["deleted"], true);
+
+        let second: serde_json::Value = client
+            .post(format!("{}/admin/identity/delete-map", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "identity": "alice@corp.com",
+                "selector_key": "user",
+            }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(second["deleted"], false);
+
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(listed["identity_mappings"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn admin_identity_delete_map_rejects_empty() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        for body in [
+            serde_json::json!({ "identity": "", "selector_key": "user" }),
+            serde_json::json!({ "identity": "alice@x", "selector_key": "" }),
+        ] {
+            let resp = client
+                .post(format!("{}/admin/identity/delete-map", server.base_url))
+                .header("Authorization", format!("Bearer {admin_token}"))
+                .json(&body)
+                .send()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 400);
+        }
+    }
+
+    #[test]
+    fn admin_identity_delete_attribute_returns_true_when_present() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+        seed_attribute_mapping(dir.path(), "groups", "team");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let first: serde_json::Value = client
+            .post(format!("{}/admin/identity/delete-attribute", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "attribute_name": "groups" }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(first["deleted"], true);
+
+        let second: serde_json::Value = client
+            .post(format!("{}/admin/identity/delete-attribute", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "attribute_name": "groups" }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(second["deleted"], false);
+    }
+
+    #[test]
+    fn admin_identity_delete_attribute_rejects_empty() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/identity/delete-attribute", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "attribute_name": "" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn admin_identity_endpoints_require_admin() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let interactive_token = store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let endpoints = [
+            ("/admin/identity/map", serde_json::json!({
+                "identity": "x", "selector_key": "y", "selector_value": "z",
+            })),
+            ("/admin/identity/map-attribute", serde_json::json!({
+                "attribute_name": "x", "selector_key": "y",
+            })),
+            ("/admin/identity/list", serde_json::json!({})),
+            ("/admin/identity/delete-map", serde_json::json!({
+                "identity": "x", "selector_key": "y",
+            })),
+            ("/admin/identity/delete-attribute", serde_json::json!({
+                "attribute_name": "x",
+            })),
+        ];
+
+        for (path, body) in &endpoints {
+            // No auth → 401
+            let unauth = client
+                .post(format!("{}{}", server.base_url, path))
+                .json(body)
+                .send()
+                .unwrap();
+            assert_eq!(unauth.status().as_u16(), 401, "expected 401 for {path}");
+
+            // Non-admin token → 403
+            let forbidden = client
+                .post(format!("{}{}", server.base_url, path))
+                .header("Authorization", format!("Bearer {interactive_token}"))
+                .json(body)
+                .send()
+                .unwrap();
+            assert_eq!(forbidden.status().as_u16(), 403, "expected 403 for {path}");
+        }
+    }
+
+    // ── Admin identity scenarios ─────────────────────────────────────
+
+    #[test]
+    fn scenario_admin_identity_full_lifecycle() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let auth = format!("Bearer {admin_token}");
+
+        // 1. Initially empty.
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({}))
+            .send().unwrap().json().unwrap();
+        assert!(listed["identity_mappings"].as_array().unwrap().is_empty());
+        assert!(listed["attribute_mappings"].as_array().unwrap().is_empty());
+
+        // 2. Map alice@x → user=alice.
+        let resp = client
+            .post(format!("{}/admin/identity/map", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({
+                "identity": "alice@x", "selector_key": "user", "selector_value": "alice",
+            }))
+            .send().unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // 3. Map alice@x → team=platform (second selector_key for same identity).
+        let resp = client
+            .post(format!("{}/admin/identity/map", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({
+                "identity": "alice@x", "selector_key": "team", "selector_value": "platform",
+            }))
+            .send().unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // 4. Map attribute groups → team.
+        let resp = client
+            .post(format!("{}/admin/identity/map-attribute", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({
+                "attribute_name": "groups", "selector_key": "team",
+            }))
+            .send().unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+
+        // 5. List shows both kinds, identity rows ordered by (identity, selector_key).
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({}))
+            .send().unwrap().json().unwrap();
+        let id_rows = listed["identity_mappings"].as_array().unwrap();
+        assert_eq!(id_rows.len(), 2);
+        assert_eq!(id_rows[0]["selector_key"], "team");
+        assert_eq!(id_rows[1]["selector_key"], "user");
+        let attr_rows = listed["attribute_mappings"].as_array().unwrap();
+        assert_eq!(attr_rows.len(), 1);
+        assert_eq!(attr_rows[0]["attribute_name"], "groups");
+
+        // 6. Upsert alice@x user=alice → alice-v2.
+        let resp = client
+            .post(format!("{}/admin/identity/map", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({
+                "identity": "alice@x", "selector_key": "user", "selector_value": "alice-v2",
+            }))
+            .send().unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({}))
+            .send().unwrap().json().unwrap();
+        let id_rows = listed["identity_mappings"].as_array().unwrap();
+        assert_eq!(id_rows.len(), 2, "upsert should not create a duplicate row");
+        let user_row = id_rows.iter().find(|r| r["selector_key"] == "user").unwrap();
+        assert_eq!(user_row["selector_value"], "alice-v2");
+
+        // 7. Delete alice@x user mapping.
+        let resp: serde_json::Value = client
+            .post(format!("{}/admin/identity/delete-map", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "identity": "alice@x", "selector_key": "user" }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(resp["deleted"], true);
+
+        // 8. Idempotent delete returns false.
+        let resp: serde_json::Value = client
+            .post(format!("{}/admin/identity/delete-map", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "identity": "alice@x", "selector_key": "user" }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(resp["deleted"], false);
+
+        // 9. Delete the attribute mapping.
+        let resp: serde_json::Value = client
+            .post(format!("{}/admin/identity/delete-attribute", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "attribute_name": "groups" }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(resp["deleted"], true);
+
+        // 10. Final list: only alice@x team=platform remains; no attribute mappings.
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({}))
+            .send().unwrap().json().unwrap();
+        let id_rows = listed["identity_mappings"].as_array().unwrap();
+        assert_eq!(id_rows.len(), 1);
+        assert_eq!(id_rows[0]["identity"], "alice@x");
+        assert_eq!(id_rows[0]["selector_key"], "team");
+        assert_eq!(id_rows[0]["selector_value"], "platform");
+        assert!(listed["attribute_mappings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scenario_admin_identity_bootstrap_then_manage() {
+        let _guard = BootstrapEnvGuard::set(Some("scenario-boot"));
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Bootstrap: create the first admin token via the bootstrap env var.
+        let create: serde_json::Value = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", "Bearer scenario-boot")
+            .json(&serde_json::json!({
+                "label": "first-admin",
+                "identity": "ops@test.com",
+                "principal_type": "admin",
+            }))
+            .send().unwrap().json().unwrap();
+        let admin_raw = create["raw_token"].as_str().unwrap().to_string();
+        let admin_auth = format!("Bearer {admin_raw}");
+
+        // Bootstrap path is now inert; reuse with the same token must fail.
+        let inert = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", "Bearer scenario-boot")
+            .json(&serde_json::json!({
+                "label": "second-admin",
+                "identity": "ops2@test.com",
+                "principal_type": "admin",
+            }))
+            .send().unwrap();
+        assert_eq!(inert.status().as_u16(), 401);
+
+        // Use the freshly minted admin token to map an identity.
+        let mapped = client
+            .post(format!("{}/admin/identity/map", server.base_url))
+            .header("Authorization", &admin_auth)
+            .json(&serde_json::json!({
+                "identity": "alice@corp.com",
+                "selector_key": "user",
+                "selector_value": "alice",
+            }))
+            .send().unwrap();
+        assert_eq!(mapped.status().as_u16(), 200);
+
+        // List confirms persistence under the same admin credential.
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/identity/list", server.base_url))
+            .header("Authorization", &admin_auth)
+            .json(&serde_json::json!({}))
+            .send().unwrap().json().unwrap();
+        let rows = listed["identity_mappings"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["identity"], "alice@corp.com");
+        assert_eq!(rows[0]["selector_value"], "alice");
     }
 
     // ── Access control tests ─────────────────────────────────────────
