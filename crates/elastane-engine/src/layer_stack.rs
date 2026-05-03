@@ -132,7 +132,7 @@ impl LayerStack {
         let dominated: Vec<String> = self
             .layers
             .keys()
-            .filter(|id| self.layer_tier_map.get(*id).map_or(true, |t| !tiers.contains(t)))
+            .filter(|id| self.layer_tier_map.get(*id).is_none_or(|t| !tiers.contains(t)))
             .cloned()
             .collect();
         for id in dominated {
@@ -1064,6 +1064,7 @@ impl LayerStack {
     ///
     /// Returns [`RematerializationOutcome::NoChange`] if no materialized entity
     /// existed for this `canonical_id` in the parent layer.
+    #[allow(clippy::while_let_loop)]
     pub fn rematerialize_on_update(
         &self,
         canonical_id: &str,
@@ -1265,6 +1266,7 @@ impl LayerStack {
     /// Fans out `hybrid_search` to every layer in parallel, deduplicates by
     /// `canonical_id` using the configured [`ConflictPolicy`], and returns
     /// results sorted by score descending.
+    #[allow(clippy::too_many_arguments)]
     pub fn hybrid_search(
         &self,
         label: &str,
@@ -2446,6 +2448,7 @@ fn priority_weights(layers: &[LayerSearchResult], base_weight: f64) -> Vec<f64> 
 /// share the same `canonical_id`, so dedup collapses them to the materialized version.
 ///
 /// Hits without a `canonical_id` are never deduplicated.
+#[cfg(test)]
 fn dedup_by_canonical_id(hits: Vec<RankedHit>) -> Vec<RankedHit> {
     let mut best: HashMap<String, RankedHit> = HashMap::new();
     let mut no_cid: Vec<RankedHit> = Vec::new();

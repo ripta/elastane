@@ -208,19 +208,14 @@ impl TierHierarchy {
 }
 
 /// Content strategy for materialized entities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum MaterializationStrategy {
     /// Use the version from the highest-priority agreeing layer.
+    #[default]
     CopyWinner,
     /// Call a [`ContentSynthesizer`](crate::ContentSynthesizer) to merge
     /// agreeing versions into a single synthesized entry.
     LlmSynthesis,
-}
-
-impl Default for MaterializationStrategy {
-    fn default() -> Self {
-        Self::CopyWinner
-    }
 }
 
 /// Per-tier configuration stored in the layer registry alongside the tier

@@ -485,7 +485,7 @@ fn promote_by_consensus_succeeds_when_quorum_met() {
         Some(&Value::String("team,alice,bob".into()))
     );
     assert!(
-        sg.properties.get("_provenance_dissenting_layers").is_none(),
+        !sg.properties.contains_key("_provenance_dissenting_layers"),
         "no dissenters expected"
     );
 }
@@ -5299,7 +5299,7 @@ fn cascade_full_three_level() {
     let cascade = result.unwrap();
 
     // First tier: user-tier materialization into team-foo.
-    assert!(cascade.tiers.len() >= 1);
+    assert!(!cascade.tiers.is_empty());
     let team_foo = stack.get_layer("team-foo").unwrap();
     assert!(
         team_foo.node_by_canonical_id("casc-2").unwrap().is_some(),

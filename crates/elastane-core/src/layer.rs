@@ -108,6 +108,7 @@ pub trait Layer: Send + Sync {
     ///
     /// Runs both text and vector search, then fuses results using
     /// Reciprocal Rank Fusion. Excludes soft-deleted nodes.
+    #[allow(clippy::too_many_arguments)]
     fn hybrid_search(
         &self,
         label: &str,

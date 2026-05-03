@@ -50,7 +50,7 @@ fn node_insert_produces_create_change_event() {
     // followed by an Update that populates properties. Verify the pattern.
     let events_with_after: Vec<_> = changes
         .iter()
-        .filter(|e| e.entity_id.is_node() && e.after.as_ref().map_or(false, |p| p.contains_key("canonical_id")))
+        .filter(|e| e.entity_id.is_node() && e.after.as_ref().is_some_and(|p| p.contains_key("canonical_id")))
         .collect();
     assert!(
         !events_with_after.is_empty(),
@@ -108,7 +108,7 @@ fn soft_delete_produces_update_not_delete() {
         .filter(|e| {
             kind_is(e, "Update")
                 && e.entity_id.is_node()
-                && e.after.as_ref().map_or(false, |p| p.contains_key("retired_at"))
+                && e.after.as_ref().is_some_and(|p| p.contains_key("retired_at"))
         })
         .collect();
     assert!(

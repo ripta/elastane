@@ -203,13 +203,12 @@ impl SyncPeer for LocalSyncPeer {
         target_instance: &str,
         target_layer: &LayerId,
     ) -> Result<Option<SyncCursor>> {
-        Ok(self
-            .manager
-            .get_sync_cursor(source_instance, source_layer, target_instance, target_layer)?)
+        self.manager
+            .get_sync_cursor(source_instance, source_layer, target_instance, target_layer)
     }
 
     fn upsert_sync_cursor(&mut self, cursor: &SyncCursor) -> Result<()> {
-        Ok(self.manager.upsert_sync_cursor(cursor)?)
+        self.manager.upsert_sync_cursor(cursor)
     }
 }
 

@@ -462,6 +462,6 @@ mod tests {
         );
 
         assert_eq!(result.len(), 1);
-        assert!(result.get("team").is_none());
+        assert!(!result.contains_key("team"));
     }
 }
