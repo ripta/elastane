@@ -618,9 +618,7 @@ impl MemorySearchRequest {
                 ef: v.ef,
                 filters: v.filters.map(|f| {
                     f.into_iter()
-                        .filter_map(|(k, v)| {
-                            serde_json::from_value(v).ok().map(|gv| (k, gv))
-                        })
+                        .filter_map(|(k, v)| serde_json::from_value(v).ok().map(|gv| (k, gv)))
                         .collect()
                 }),
             }),
@@ -631,9 +629,7 @@ impl MemorySearchRequest {
             k: self.k,
             ranking: match self.ranking {
                 RankingPolicyDto::Rrf { k } => RankingPolicy::Rrf { k },
-                RankingPolicyDto::PriorityWeighted { base_weight } => {
-                    RankingPolicy::PriorityWeighted { base_weight }
-                }
+                RankingPolicyDto::PriorityWeighted { base_weight } => RankingPolicy::PriorityWeighted { base_weight },
                 RankingPolicyDto::RelevanceOnly => RankingPolicy::RelevanceOnly,
             },
             per_layer_fusion: self.per_layer_fusion.map(|p| match p {

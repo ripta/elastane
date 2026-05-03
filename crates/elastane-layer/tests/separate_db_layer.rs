@@ -986,15 +986,9 @@ fn import_subgraph_serializes_materialization_provenance() {
 
     let mut prov = Provenance::new(LayerId::new("team-foo").unwrap(), "system", 1_000_000);
     prov.transferred_at = Some(2_000_000);
-    prov.materialized_from = vec![
-        LayerId::new("alice").unwrap(),
-        LayerId::new("bob").unwrap(),
-    ];
+    prov.materialized_from = vec![LayerId::new("alice").unwrap(), LayerId::new("bob").unwrap()];
     prov.materialization_type = Some("consensus".to_string());
-    prov.agreeing_layers = vec![
-        LayerId::new("alice").unwrap(),
-        LayerId::new("bob").unwrap(),
-    ];
+    prov.agreeing_layers = vec![LayerId::new("alice").unwrap(), LayerId::new("bob").unwrap()];
 
     l.import_subgraph(
         &sg,

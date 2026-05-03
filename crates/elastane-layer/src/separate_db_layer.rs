@@ -457,7 +457,10 @@ impl Layer for SeparateDbLayer {
                 props.insert("_provenance_internalized_at".to_owned(), Value::Int64(at));
             }
             if let Some(ref by) = provenance.internalized_by {
-                props.insert("_provenance_internalized_by".to_owned(), Value::String(by.clone().into()));
+                props.insert(
+                    "_provenance_internalized_by".to_owned(),
+                    Value::String(by.clone().into()),
+                );
             }
             if let Some(at) = provenance.transferred_at {
                 props.insert("_provenance_transferred_at".to_owned(), Value::Int64(at));
