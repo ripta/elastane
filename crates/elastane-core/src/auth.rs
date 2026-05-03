@@ -131,7 +131,11 @@ impl fmt::Display for TokenRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let hash_prefix = &self.token_hash[..self.token_hash.len().min(12)];
         let status = if self.revoked { "revoked" } else { "active" };
-        write!(f, "{}  {}  {}  {}  {}", hash_prefix, self.label, self.identity, self.created_at, status)
+        write!(
+            f,
+            "{}  {}  {}  {}  {}",
+            hash_prefix, self.label, self.identity, self.created_at, status
+        )
     }
 }
 
@@ -315,9 +319,7 @@ mod tests {
 
     #[test]
     fn resolve_credential_falls_back_to_keychain() {
-        let cred = resolve_credential("https://example.com", None, |_| {
-            Some("keychain-token".into())
-        });
+        let cred = resolve_credential("https://example.com", None, |_| Some("keychain-token".into()));
         assert!(matches!(cred, Some(Credential::BearerToken(t)) if t == "keychain-token"));
     }
 
@@ -329,9 +331,7 @@ mod tests {
 
     #[test]
     fn resolve_credential_ignores_empty_env_var() {
-        let cred = resolve_credential("https://example.com", Some(""), |_| {
-            Some("keychain-token".into())
-        });
+        let cred = resolve_credential("https://example.com", Some(""), |_| Some("keychain-token".into()));
         assert!(matches!(cred, Some(Credential::BearerToken(t)) if t == "keychain-token"));
     }
 
@@ -377,10 +377,7 @@ mod tests {
         );
 
         assert_eq!(result.len(), 1);
-        assert_eq!(
-            result["contributor"],
-            BTreeSet::from(["alice@corp.com".to_string()])
-        );
+        assert_eq!(result["contributor"], BTreeSet::from(["alice@corp.com".to_string()]));
     }
 
     #[test]
@@ -396,10 +393,7 @@ mod tests {
         );
 
         assert_eq!(result.len(), 1);
-        assert_eq!(
-            result["contributor"],
-            BTreeSet::from(["alice".to_string()])
-        );
+        assert_eq!(result["contributor"], BTreeSet::from(["alice".to_string()]));
     }
 
     #[test]
@@ -415,14 +409,8 @@ mod tests {
         );
 
         assert_eq!(result.len(), 2);
-        assert_eq!(
-            result["contributor"],
-            BTreeSet::from(["alice@corp.com".to_string()])
-        );
-        assert_eq!(
-            result["team"],
-            BTreeSet::from(["platform".to_string()])
-        );
+        assert_eq!(result["contributor"], BTreeSet::from(["alice@corp.com".to_string()]));
+        assert_eq!(result["team"], BTreeSet::from(["platform".to_string()]));
     }
 
     #[test]
@@ -432,12 +420,7 @@ mod tests {
 
         let u = user_with_attrs("alice@corp.com", &[("groups", &["platform", "infra"])]);
 
-        let result = resolve_identity_selectors(
-            &u,
-            &tier("contributor"),
-            &BTreeMap::new(),
-            &attr_mappings,
-        );
+        let result = resolve_identity_selectors(&u, &tier("contributor"), &BTreeMap::new(), &attr_mappings);
 
         assert_eq!(result.len(), 2);
         assert_eq!(
@@ -457,12 +440,7 @@ mod tests {
 
         let u = user_with_attrs("alice@corp.com", &[("groups", &["platform"])]);
 
-        let result = resolve_identity_selectors(
-            &u,
-            &tier("contributor"),
-            &overrides,
-            &attr_mappings,
-        );
+        let result = resolve_identity_selectors(&u, &tier("contributor"), &overrides, &attr_mappings);
 
         assert_eq!(result.len(), 3);
         assert_eq!(result["contributor"], BTreeSet::from(["alice".to_string()]));

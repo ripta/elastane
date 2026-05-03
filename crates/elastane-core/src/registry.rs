@@ -531,9 +531,8 @@ impl LayerRegistry {
     /// Loads the persisted embedding configuration, or `None` if not configured.
     pub fn load_embedding_config(&self) -> Result<Option<EmbeddingConfig>> {
         let session = self.db.session();
-        let result = session.execute(
-            "MATCH (n:_EmbeddingConfig) RETURN n.provider, n.model, n.dimensions, n.api_key_env",
-        )?;
+        let result =
+            session.execute("MATCH (n:_EmbeddingConfig) RETURN n.provider, n.model, n.dimensions, n.api_key_env")?;
 
         if result.is_empty() {
             return Ok(None);
@@ -561,14 +560,16 @@ impl LayerRegistry {
     /// Loads all embedding config mapping entries, ordered by ID.
     pub fn load_embedding_config_entries(&self) -> Result<Vec<EmbeddingConfigEntry>> {
         let session = self.db.session();
-        let result = session.execute(
-            &format!(
-                "MATCH (n:_EmbeddingConfigEntry) \
+        let result = session.execute(&format!(
+            "MATCH (n:_EmbeddingConfigEntry) \
                  RETURN {EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS} ORDER BY n.id"
-            ),
-        )?;
+        ))?;
 
-        Ok(result.rows().iter().map(|row| embedding_config_entry_from_row(row)).collect())
+        Ok(result
+            .rows()
+            .iter()
+            .map(|row| embedding_config_entry_from_row(row))
+            .collect())
     }
 
     /// Looks up a mapping entry by its (provider, model, dimensions) tuple.
@@ -601,9 +602,7 @@ impl LayerRegistry {
     /// Returns the next available mapping entry ID (max existing + 1, or 1).
     fn next_embedding_config_id(&self) -> Result<i64> {
         let session = self.db.session();
-        let result = session.execute(
-            "MATCH (n:_EmbeddingConfigEntry) RETURN n.id ORDER BY n.id DESC",
-        )?;
+        let result = session.execute("MATCH (n:_EmbeddingConfigEntry) RETURN n.id ORDER BY n.id DESC")?;
 
         if result.is_empty() {
             return Ok(1);
@@ -622,11 +621,7 @@ impl LayerRegistry {
     /// increasing ID.
     pub fn store_embedding_config_entry(&self, config: &EmbeddingConfig) -> Result<i64> {
         // Reuse existing entry if the tuple already exists.
-        if let Some(entry) = self.find_embedding_config_entry(
-            &config.provider,
-            &config.model,
-            config.dimensions,
-        )? {
+        if let Some(entry) = self.find_embedding_config_entry(&config.provider, &config.model, config.dimensions)? {
             return Ok(entry.id);
         }
 
@@ -653,11 +648,7 @@ impl LayerRegistry {
             Some(c) => c,
             None => return Ok(None),
         };
-        let entry = self.find_embedding_config_entry(
-            &config.provider,
-            &config.model,
-            config.dimensions,
-        )?;
+        let entry = self.find_embedding_config_entry(&config.provider, &config.model, config.dimensions)?;
         Ok(entry.map(|e| e.id))
     }
 
@@ -689,9 +680,7 @@ impl LayerRegistry {
     /// Loads the persisted extraction configuration, or `None` if not configured.
     pub fn load_extraction_config(&self) -> Result<Option<ExtractionConfig>> {
         let session = self.db.session();
-        let result = session.execute(
-            "MATCH (n:_ExtractionConfig) RETURN n.provider, n.model, n.api_key_env",
-        )?;
+        let result = session.execute("MATCH (n:_ExtractionConfig) RETURN n.provider, n.model, n.api_key_env")?;
 
         if result.is_empty() {
             return Ok(None);
@@ -835,9 +824,9 @@ impl LayerRegistry {
     /// Lists all token records (active and revoked).
     pub fn list_tokens(&self) -> Result<Vec<TokenRecord>> {
         let session = self.db.session();
-        let result = session.execute(
-            &format!("MATCH (n:_TokenEntry) RETURN {TOKEN_RETURN_COLUMNS} ORDER BY n.created_at"),
-        )?;
+        let result = session.execute(&format!(
+            "MATCH (n:_TokenEntry) RETURN {TOKEN_RETURN_COLUMNS} ORDER BY n.created_at"
+        ))?;
 
         Ok(result.rows().iter().map(|row| token_record_from_row(row)).collect())
     }
@@ -845,9 +834,7 @@ impl LayerRegistry {
     /// Returns true if any non-revoked token exists in the registry.
     pub fn has_active_tokens(&self) -> Result<bool> {
         let session = self.db.session();
-        let result = session.execute(
-            "MATCH (n:_TokenEntry WHERE n.revoked = 0) RETURN n.token_hash",
-        )?;
+        let result = session.execute("MATCH (n:_TokenEntry WHERE n.revoked = 0) RETURN n.token_hash")?;
         Ok(!result.is_empty())
     }
 
@@ -888,12 +875,7 @@ impl LayerRegistry {
 
     /// Stores an identity-to-selector override mapping. Upserts: if an entry
     /// for the same (identity, selector_key) exists, it is replaced.
-    pub fn store_identity_mapping(
-        &self,
-        identity: &str,
-        selector_key: &str,
-        selector_value: &str,
-    ) -> Result<()> {
+    pub fn store_identity_mapping(&self, identity: &str, selector_key: &str, selector_value: &str) -> Result<()> {
         let session = self.db.session();
 
         // Delete existing entry for this (identity, selector_key) pair.
@@ -949,12 +931,10 @@ impl LayerRegistry {
     /// Lists all identity-to-selector override mappings.
     pub fn list_all_identity_mappings(&self) -> Result<Vec<IdentityMapping>> {
         let session = self.db.session();
-        let result = session.execute(
-            &format!(
-                "MATCH (n:_IdentityMapEntry) RETURN {IDENTITY_MAP_RETURN_COLUMNS} \
+        let result = session.execute(&format!(
+            "MATCH (n:_IdentityMapEntry) RETURN {IDENTITY_MAP_RETURN_COLUMNS} \
                  ORDER BY n.identity, n.selector_key"
-            ),
-        )?;
+        ))?;
 
         Ok(result
             .rows()
@@ -986,11 +966,7 @@ impl LayerRegistry {
     // ── Attribute mapping operations ─────────────────────────────
 
     /// Stores an attribute-to-selector mapping rule. Upserts on attribute_name.
-    pub fn store_attribute_mapping(
-        &self,
-        attribute_name: &str,
-        selector_key: &str,
-    ) -> Result<()> {
+    pub fn store_attribute_mapping(&self, attribute_name: &str, selector_key: &str) -> Result<()> {
         let session = self.db.session();
 
         let mut delete_params = HashMap::new();
@@ -1019,12 +995,10 @@ impl LayerRegistry {
     /// Loads all attribute-to-selector mapping rules.
     pub fn load_attribute_mappings(&self) -> Result<BTreeMap<String, String>> {
         let session = self.db.session();
-        let result = session.execute(
-            &format!(
-                "MATCH (n:_AttributeMapEntry) RETURN {ATTRIBUTE_MAP_RETURN_COLUMNS} \
+        let result = session.execute(&format!(
+            "MATCH (n:_AttributeMapEntry) RETURN {ATTRIBUTE_MAP_RETURN_COLUMNS} \
                  ORDER BY n.attribute_name"
-            ),
-        )?;
+        ))?;
 
         let mut mappings = BTreeMap::new();
         for row in result.rows() {
@@ -1039,12 +1013,10 @@ impl LayerRegistry {
     /// Lists all attribute-to-selector mapping rules.
     pub fn list_attribute_mappings(&self) -> Result<Vec<AttributeMapping>> {
         let session = self.db.session();
-        let result = session.execute(
-            &format!(
-                "MATCH (n:_AttributeMapEntry) RETURN {ATTRIBUTE_MAP_RETURN_COLUMNS} \
+        let result = session.execute(&format!(
+            "MATCH (n:_AttributeMapEntry) RETURN {ATTRIBUTE_MAP_RETURN_COLUMNS} \
                  ORDER BY n.attribute_name"
-            ),
-        )?;
+        ))?;
 
         Ok(result
             .rows()
@@ -1079,10 +1051,7 @@ impl LayerRegistry {
 
         let mut delete_params = HashMap::new();
         delete_params.insert("p0".to_owned(), Value::String(policy.tier_name.as_str().into()));
-        session.execute_with_params(
-            "MATCH (n:_TierPolicy WHERE n.tier_name = $p0) DELETE n",
-            delete_params,
-        )?;
+        session.execute_with_params("MATCH (n:_TierPolicy WHERE n.tier_name = $p0) DELETE n", delete_params)?;
 
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(policy.tier_name.as_str().into()));
@@ -1107,9 +1076,7 @@ impl LayerRegistry {
         params.insert("p0".to_owned(), Value::String(tier_name.as_str().into()));
 
         let result = session.execute_with_params(
-            &format!(
-                "MATCH (n:_TierPolicy WHERE n.tier_name = $p0) RETURN {TIER_POLICY_RETURN_COLUMNS}"
-            ),
+            &format!("MATCH (n:_TierPolicy WHERE n.tier_name = $p0) RETURN {TIER_POLICY_RETURN_COLUMNS}"),
             params,
         )?;
 
@@ -1122,17 +1089,11 @@ impl LayerRegistry {
     /// Loads all tier-level authorization policies.
     pub fn load_all_tier_policies(&self) -> Result<Vec<TierPolicy>> {
         let session = self.db.session();
-        let result = session.execute(
-            &format!(
-                "MATCH (n:_TierPolicy) RETURN {TIER_POLICY_RETURN_COLUMNS} ORDER BY n.tier_name"
-            ),
-        )?;
+        let result = session.execute(&format!(
+            "MATCH (n:_TierPolicy) RETURN {TIER_POLICY_RETURN_COLUMNS} ORDER BY n.tier_name"
+        ))?;
 
-        result
-            .rows()
-            .iter()
-            .map(|row| tier_policy_from_row(row))
-            .collect()
+        result.rows().iter().map(|row| tier_policy_from_row(row)).collect()
     }
 
     /// Deletes a tier-level authorization policy. Returns true if it existed.
@@ -1173,8 +1134,7 @@ const ATTRIBUTE_MAP_RETURN_COLUMNS: &str = "n.attribute_name, n.selector_key";
 const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, n.dimensions";
 
 /// Columns returned by tier policy queries, in fixed order.
-const TIER_POLICY_RETURN_COLUMNS: &str =
-    "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
+const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
 
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
@@ -1206,15 +1166,9 @@ fn selectors_json(selectors: &BTreeMap<String, String>) -> String {
 /// Expects columns in the order defined by [`TIER_POLICY_RETURN_COLUMNS`].
 fn tier_policy_from_row(row: &[Value]) -> Result<TierPolicy> {
     let tier_name = TierName::new(value_as_str(&row[0]).unwrap_or_default())?;
-    let activate_scope: ActivateScope = value_as_str(&row[1])
-        .unwrap_or("mapped")
-        .parse()?;
-    let read_scope: ReadScope = value_as_str(&row[2])
-        .unwrap_or("ancestors")
-        .parse()?;
-    let write_scope: WriteScope = value_as_str(&row[3])
-        .unwrap_or("own")
-        .parse()?;
+    let activate_scope: ActivateScope = value_as_str(&row[1]).unwrap_or("mapped").parse()?;
+    let read_scope: ReadScope = value_as_str(&row[2]).unwrap_or("ancestors").parse()?;
+    let write_scope: WriteScope = value_as_str(&row[3]).unwrap_or("own").parse()?;
 
     Ok(TierPolicy {
         tier_name,
@@ -1302,7 +1256,12 @@ fn embedding_config_entry_from_row(row: &[Value]) -> EmbeddingConfigEntry {
         Value::Int64(n) => *n as usize,
         _ => 0,
     };
-    EmbeddingConfigEntry { id, provider, model, dimensions }
+    EmbeddingConfigEntry {
+        id,
+        provider,
+        model,
+        dimensions,
+    }
 }
 
 /// Reconstructs a [`SyncCursor`] from a query result row.
@@ -1754,7 +1713,13 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let h = hierarchy(&["shared", "user"]);
         let mut configs = TierConfigMap::new();
-        configs.insert(tier("user"), TierConfig { consensus_threshold: 3, ..TierConfig::default() });
+        configs.insert(
+            tier("user"),
+            TierConfig {
+                consensus_threshold: 3,
+                ..TierConfig::default()
+            },
+        );
 
         reg.store_hierarchy(&h, &configs).unwrap();
 
@@ -1770,8 +1735,14 @@ mod tests {
         let h = hierarchy(&["shared", "user"]);
         reg.store_hierarchy(&h, &default_configs()).unwrap();
 
-        reg.update_tier_config(&tier("user"), TierConfig { consensus_threshold: 5, ..TierConfig::default() })
-            .unwrap();
+        reg.update_tier_config(
+            &tier("user"),
+            TierConfig {
+                consensus_threshold: 5,
+                ..TierConfig::default()
+            },
+        )
+        .unwrap();
 
         let (_, configs) = reg.load_hierarchy().unwrap().unwrap();
         assert_eq!(configs.get(&tier("user")).consensus_threshold, 5);
@@ -1785,7 +1756,13 @@ mod tests {
         reg.store_hierarchy(&h, &default_configs()).unwrap();
 
         let err = reg
-            .update_tier_config(&tier("project"), TierConfig { consensus_threshold: 3, ..TierConfig::default() })
+            .update_tier_config(
+                &tier("project"),
+                TierConfig {
+                    consensus_threshold: 3,
+                    ..TierConfig::default()
+                },
+            )
             .unwrap_err();
         assert!(matches!(err, Error::TierNotInHierarchy { .. }));
     }
@@ -1816,7 +1793,13 @@ mod tests {
             .unwrap();
 
         let mut configs = TierConfigMap::new();
-        configs.insert(tier("project"), TierConfig { consensus_threshold: 3, ..TierConfig::default() });
+        configs.insert(
+            tier("project"),
+            TierConfig {
+                consensus_threshold: 3,
+                ..TierConfig::default()
+            },
+        );
         reg.replace_hierarchy(&hierarchy(&["shared", "project"]), &configs)
             .unwrap();
 
@@ -2166,7 +2149,8 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let hash = crate::hash_token("my-secret-token");
 
-        reg.store_token(&hash, "test-label", "alice@corp.com", Default::default()).unwrap();
+        reg.store_token(&hash, "test-label", "alice@corp.com", Default::default())
+            .unwrap();
 
         let record = reg.lookup_token_by_hash(&hash).unwrap().unwrap();
         assert_eq!(record.token_hash, hash);
@@ -2193,8 +2177,10 @@ mod tests {
     #[test]
     fn list_tokens_returns_all() {
         let reg = LayerRegistry::in_memory().unwrap();
-        reg.store_token("hash-aaa", "first", "alice", Default::default()).unwrap();
-        reg.store_token("hash-bbb", "second", "bob", Default::default()).unwrap();
+        reg.store_token("hash-aaa", "first", "alice", Default::default())
+            .unwrap();
+        reg.store_token("hash-bbb", "second", "bob", Default::default())
+            .unwrap();
 
         let tokens = reg.list_tokens().unwrap();
         assert_eq!(tokens.len(), 2);
@@ -2209,7 +2195,8 @@ mod tests {
     #[test]
     fn has_active_tokens_with_token() {
         let reg = LayerRegistry::in_memory().unwrap();
-        reg.store_token("hash-aaa", "test", "alice", Default::default()).unwrap();
+        reg.store_token("hash-aaa", "test", "alice", Default::default())
+            .unwrap();
         assert!(reg.has_active_tokens().unwrap());
     }
 
@@ -2217,7 +2204,8 @@ mod tests {
     fn revoke_token_by_prefix() {
         let reg = LayerRegistry::in_memory().unwrap();
         let hash = crate::hash_token("my-secret-token");
-        reg.store_token(&hash, "test-label", "alice", Default::default()).unwrap();
+        reg.store_token(&hash, "test-label", "alice", Default::default())
+            .unwrap();
 
         let prefix = &hash[..8];
         assert!(reg.revoke_token(prefix).unwrap());
@@ -2253,7 +2241,8 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let hash = crate::hash_token("service-token");
 
-        reg.store_token(&hash, "sync-bot", "sync@ci", crate::auth::PrincipalType::Service).unwrap();
+        reg.store_token(&hash, "sync-bot", "sync@ci", crate::auth::PrincipalType::Service)
+            .unwrap();
 
         let record = reg.lookup_token_by_hash(&hash).unwrap().unwrap();
         assert_eq!(record.principal_type, crate::auth::PrincipalType::Service);
@@ -2278,7 +2267,8 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
 
         reg.store_identity_mapping("alice@corp.com", "user", "alice").unwrap();
-        reg.store_identity_mapping("alice@corp.com", "user", "alice-v2").unwrap();
+        reg.store_identity_mapping("alice@corp.com", "user", "alice-v2")
+            .unwrap();
 
         let mappings = reg.load_identity_mappings("alice@corp.com").unwrap();
         assert_eq!(mappings.len(), 1);
@@ -2290,7 +2280,8 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
 
         reg.store_identity_mapping("alice@corp.com", "user", "alice").unwrap();
-        reg.store_identity_mapping("alice@corp.com", "team", "platform").unwrap();
+        reg.store_identity_mapping("alice@corp.com", "team", "platform")
+            .unwrap();
 
         let mappings = reg.load_identity_mappings("alice@corp.com").unwrap();
         assert_eq!(mappings.len(), 2);
@@ -2424,19 +2415,14 @@ mod tests {
         policy.write_scope = WriteScope::Explicit;
         reg.store_tier_policy(&policy).unwrap();
 
-        let loaded = reg
-            .load_tier_policy(&TierName::new("org").unwrap())
-            .unwrap()
-            .unwrap();
+        let loaded = reg.load_tier_policy(&TierName::new("org").unwrap()).unwrap().unwrap();
         assert_eq!(loaded.write_scope, WriteScope::Explicit);
     }
 
     #[test]
     fn load_tier_policy_returns_none_when_missing() {
         let reg = LayerRegistry::in_memory().unwrap();
-        let result = reg
-            .load_tier_policy(&TierName::new("nonexistent").unwrap())
-            .unwrap();
+        let result = reg.load_tier_policy(&TierName::new("nonexistent").unwrap()).unwrap();
         assert!(result.is_none());
     }
 
@@ -2457,17 +2443,12 @@ mod tests {
         reg.store_tier_policy(&make_tier_policy("org")).unwrap();
 
         assert!(reg.delete_tier_policy(&TierName::new("org").unwrap()).unwrap());
-        assert!(reg
-            .load_tier_policy(&TierName::new("org").unwrap())
-            .unwrap()
-            .is_none());
+        assert!(reg.load_tier_policy(&TierName::new("org").unwrap()).unwrap().is_none());
     }
 
     #[test]
     fn delete_tier_policy_returns_false_when_missing() {
         let reg = LayerRegistry::in_memory().unwrap();
-        assert!(!reg
-            .delete_tier_policy(&TierName::new("nonexistent").unwrap())
-            .unwrap());
+        assert!(!reg.delete_tier_policy(&TierName::new("nonexistent").unwrap()).unwrap());
     }
 }

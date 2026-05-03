@@ -205,21 +205,14 @@ pub fn evaluate_activation_selectors(
                 let derived_values = derived_selectors.get(key);
                 let disallowed: BTreeSet<&String> = requested_values
                     .iter()
-                    .filter(|v| {
-                        derived_values
-                            .map(|dv| !dv.contains(*v))
-                            .unwrap_or(true)
-                    })
+                    .filter(|v| derived_values.map(|dv| !dv.contains(*v)).unwrap_or(true))
                     .collect();
 
                 if !disallowed.is_empty() {
                     let list: Vec<&str> = disallowed.iter().map(|s| s.as_str()).collect();
                     return Err(Error::ActivationPolicyViolation {
                         tier: key.clone(),
-                        reason: format!(
-                            "selector values not allowed under mapped scope: [{}]",
-                            list.join(", ")
-                        ),
+                        reason: format!("selector values not allowed under mapped scope: [{}]", list.join(", ")),
                     });
                 }
 
@@ -300,10 +293,7 @@ pub fn filter_layers_by_read_scope(
                             } else {
                                 filtered.push((
                                     layer.layer_id.clone(),
-                                    format!(
-                                        "read_scope ancestors: peer layer at tier `{}`",
-                                        layer.tier
-                                    ),
+                                    format!("read_scope ancestors: peer layer at tier `{}`", layer.tier),
                                 ));
                             }
                         } else {
@@ -332,10 +322,7 @@ pub fn filter_layers_by_read_scope(
 /// Returns the `TierName` in the hierarchy that matches the given selector key,
 /// if any.
 fn tier_name_for_key(key: &str, hierarchy: &TierHierarchy) -> Option<TierName> {
-    hierarchy
-        .iter()
-        .find(|tn| tn.as_str() == key)
-        .cloned()
+    hierarchy.iter().find(|tn| tn.as_str() == key).cloned()
 }
 
 #[cfg(test)]
@@ -418,23 +405,13 @@ mod tests {
             read_scope: ReadScope::All,
             write_scope: WriteScope::Explicit,
         };
-        let result = resolve_effective_policy(
-            &tier("contributor"),
-            Some(&explicit),
-            &tier("contributor"),
-            true,
-        );
+        let result = resolve_effective_policy(&tier("contributor"), Some(&explicit), &tier("contributor"), true);
         assert_eq!(result, explicit);
     }
 
     #[test]
     fn default_identity_tier_auth_enabled() {
-        let result = resolve_effective_policy(
-            &tier("contributor"),
-            None,
-            &tier("contributor"),
-            true,
-        );
+        let result = resolve_effective_policy(&tier("contributor"), None, &tier("contributor"), true);
         assert_eq!(result.activate_scope, ActivateScope::Mapped);
         assert_eq!(result.read_scope, ReadScope::Ancestors);
         assert_eq!(result.write_scope, WriteScope::Own);
@@ -442,12 +419,7 @@ mod tests {
 
     #[test]
     fn default_ancestor_tier_auth_enabled() {
-        let result = resolve_effective_policy(
-            &tier("org"),
-            None,
-            &tier("contributor"),
-            true,
-        );
+        let result = resolve_effective_policy(&tier("org"), None, &tier("contributor"), true);
         assert_eq!(result.activate_scope, ActivateScope::Mapped);
         assert_eq!(result.read_scope, ReadScope::Ancestors);
         assert_eq!(result.write_scope, WriteScope::ServiceOnly);
@@ -455,12 +427,7 @@ mod tests {
 
     #[test]
     fn default_auth_disabled() {
-        let result = resolve_effective_policy(
-            &tier("contributor"),
-            None,
-            &tier("contributor"),
-            false,
-        );
+        let result = resolve_effective_policy(&tier("contributor"), None, &tier("contributor"), false);
         assert_eq!(result.read_scope, ReadScope::All);
     }
 
@@ -473,9 +440,7 @@ mod tests {
             ("contributor".to_string(), set(&["alice"])),
             ("org".to_string(), set(&["acme"])),
         ]);
-        let requested = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice"])),
-        ]);
+        let requested = BTreeMap::from([("contributor".to_string(), set(&["alice"]))]);
         let policies = HashMap::new(); // defaults to Mapped
 
         let result = evaluate_activation_selectors(&derived, &requested, &policies, &h).unwrap();
@@ -486,12 +451,8 @@ mod tests {
     #[test]
     fn mapped_superset_fails() {
         let h = hierarchy(&["org", "contributor"]);
-        let derived = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice"])),
-        ]);
-        let requested = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice", "bob"])),
-        ]);
+        let derived = BTreeMap::from([("contributor".to_string(), set(&["alice"]))]);
+        let requested = BTreeMap::from([("contributor".to_string(), set(&["alice", "bob"]))]);
         let policies = HashMap::new();
 
         let err = evaluate_activation_selectors(&derived, &requested, &policies, &h).unwrap_err();
@@ -503,9 +464,7 @@ mod tests {
     fn mapped_no_derived_for_key_fails() {
         let h = hierarchy(&["org", "contributor"]);
         let derived = BTreeMap::new();
-        let requested = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice"])),
-        ]);
+        let requested = BTreeMap::from([("contributor".to_string(), set(&["alice"]))]);
         let policies = HashMap::new();
 
         let err = evaluate_activation_selectors(&derived, &requested, &policies, &h).unwrap_err();
@@ -515,12 +474,8 @@ mod tests {
     #[test]
     fn all_scope_allows_anything() {
         let h = hierarchy(&["org", "contributor"]);
-        let derived = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice"])),
-        ]);
-        let requested = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice", "bob"])),
-        ]);
+        let derived = BTreeMap::from([("contributor".to_string(), set(&["alice"]))]);
+        let requested = BTreeMap::from([("contributor".to_string(), set(&["alice", "bob"]))]);
         let mut policies = HashMap::new();
         policies.insert(
             tier("contributor"),
@@ -539,12 +494,8 @@ mod tests {
     #[test]
     fn explicit_scope_returns_error() {
         let h = hierarchy(&["org", "contributor"]);
-        let derived = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice"])),
-        ]);
-        let requested = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice"])),
-        ]);
+        let derived = BTreeMap::from([("contributor".to_string(), set(&["alice"]))]);
+        let requested = BTreeMap::from([("contributor".to_string(), set(&["alice"]))]);
         let mut policies = HashMap::new();
         policies.insert(
             tier("contributor"),
@@ -591,9 +542,7 @@ mod tests {
     #[test]
     fn empty_requested_passes() {
         let h = hierarchy(&["org", "contributor"]);
-        let derived = BTreeMap::from([
-            ("contributor".to_string(), set(&["alice"])),
-        ]);
+        let derived = BTreeMap::from([("contributor".to_string(), set(&["alice"]))]);
         let requested = BTreeMap::new();
         let policies = HashMap::new();
 
@@ -608,9 +557,7 @@ mod tests {
             ("contributor".to_string(), set(&["alice"])),
             ("custom-key".to_string(), set(&["val1"])),
         ]);
-        let requested = BTreeMap::from([
-            ("custom-key".to_string(), set(&["val1", "val2"])),
-        ]);
+        let requested = BTreeMap::from([("custom-key".to_string(), set(&["val1", "val2"]))]);
         let policies = HashMap::new();
 
         // "val2" is not in derived for "custom-key", so this should fail
@@ -625,9 +572,7 @@ mod tests {
             ("contributor".to_string(), set(&["alice"])),
             ("custom-key".to_string(), set(&["val1", "val2"])),
         ]);
-        let requested = BTreeMap::from([
-            ("custom-key".to_string(), set(&["val1"])),
-        ]);
+        let requested = BTreeMap::from([("custom-key".to_string(), set(&["val1"]))]);
         let policies = HashMap::new();
 
         let result = evaluate_activation_selectors(&derived, &requested, &policies, &h).unwrap();
@@ -669,8 +614,7 @@ mod tests {
         );
 
         let (kept, filtered) =
-            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true)
-                .unwrap();
+            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true).unwrap();
         assert_eq!(kept.len(), 3);
         assert!(filtered.is_empty());
     }
@@ -687,8 +631,7 @@ mod tests {
         let policies = HashMap::new(); // defaults: read_scope=Ancestors when auth enabled
 
         let (kept, filtered) =
-            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true)
-                .unwrap();
+            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true).unwrap();
 
         let kept_ids: Vec<&str> = kept.iter().map(|r| r.layer_id.as_str()).collect();
         assert!(kept_ids.contains(&"shared"), "ancestor should be kept");
@@ -711,8 +654,7 @@ mod tests {
         let policies = HashMap::new(); // defaults: read_scope=All when auth disabled
 
         let (kept, filtered) =
-            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, false)
-                .unwrap();
+            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, false).unwrap();
         assert_eq!(kept.len(), 3);
         assert!(filtered.is_empty());
     }
@@ -733,9 +675,7 @@ mod tests {
             },
         );
 
-        let err =
-            filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true)
-                .unwrap_err();
+        let err = filter_layers_by_read_scope(layers, &tier("user"), Some(&own), &policies, &h, true).unwrap_err();
         assert!(err.to_string().contains("not yet implemented"));
     }
 }

@@ -14,28 +14,28 @@ mod registry;
 mod templates;
 mod types;
 
-pub use auth::{
-    AuthenticatedUser, Credential, PrincipalType, TokenRecord, engine_autonomous_user,
-    generate_token, hash_token, now_epoch_secs, resolve_credential, resolve_identity_selectors,
-};
 pub use activation::{
     ActivationContext, PathLanguageContext, ProjectActivationConfig, ResolvedActivation, resolve_activation,
+};
+pub use auth::{
+    AuthenticatedUser, Credential, PrincipalType, TokenRecord, engine_autonomous_user, generate_token, hash_token,
+    now_epoch_secs, resolve_credential, resolve_identity_selectors,
 };
 pub use context::{ContextPath, ContextTree};
 pub use error::{Error, Result};
 pub use layer::{ContentSynthesizer, Layer};
 pub use policy::{
-    ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope,
-    evaluate_activation_selectors, filter_layers_by_read_scope, resolve_effective_policy,
+    ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope, evaluate_activation_selectors,
+    filter_layers_by_read_scope, resolve_effective_policy,
 };
-pub use registry::{AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig, IdentityMapping, LayerRegistry};
+pub use registry::{
+    AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig, IdentityMapping, LayerRegistry,
+};
 pub use templates::StarterTemplate;
 pub use types::{
-    AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,
-    ConsensusCandidate, ConsensusConfig, ConsensusDecision, DiversityPolicy, ImportMetadata, ImportResult, LayerId,
-    LayerRegistration, LayeredEntity, LayeredQueryResult,
-    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
-    Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery, MaterializationStrategy, TierConfig, TierConfigMap,
-    TierHierarchy, TierName,
-    VectorQuery,
+    AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
+    ConsensusConfig, ConsensusDecision, DiversityPolicy, ImportMetadata, ImportResult, LayerId, LayerRegistration,
+    LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance, RankedHit,
+    RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor,
+    SyncMetadata, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
 };

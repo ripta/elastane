@@ -77,8 +77,7 @@ impl ContextTree {
     /// the input set. Children within each node are sorted by tier priority
     /// (lower = more authoritative first), then by `LayerId` for determinism.
     pub fn build(layers: &[LayerRegistration], hierarchy: &TierHierarchy) -> Result<Self> {
-        let by_id: HashMap<&str, &LayerRegistration> =
-            layers.iter().map(|l| (l.layer_id.as_str(), l)).collect();
+        let by_id: HashMap<&str, &LayerRegistration> = layers.iter().map(|l| (l.layer_id.as_str(), l)).collect();
 
         // Build nodes, validating parent references.
         let mut nodes: HashMap<LayerId, ContextNode> = HashMap::with_capacity(layers.len());
@@ -166,9 +165,7 @@ impl ContextTree {
         stack.push(id.clone());
         let node = &self.nodes[id];
         if node.children.is_empty() {
-            result.push(ContextPath {
-                layers: stack.clone(),
-            });
+            result.push(ContextPath { layers: stack.clone() });
         } else {
             for child in &node.children {
                 self.collect_paths(child, stack, result);
@@ -180,9 +177,7 @@ impl ContextTree {
     /// Returns the path from root to the given layer.
     pub fn path_to(&self, id: &LayerId) -> Result<ContextPath> {
         if !self.nodes.contains_key(id) {
-            return Err(Error::LayerNotInContextTree {
-                id: id.to_string(),
-            });
+            return Err(Error::LayerNotInContextTree { id: id.to_string() });
         }
         let mut layers = Vec::new();
         let mut current = id.clone();
@@ -233,20 +228,14 @@ impl ContextTree {
         let node = self
             .nodes
             .get(id)
-            .ok_or_else(|| Error::LayerNotInContextTree {
-                id: id.to_string(),
-            })?;
+            .ok_or_else(|| Error::LayerNotInContextTree { id: id.to_string() })?;
 
         let sibling_source = match &node.parent {
             Some(parent_id) => &self.nodes[parent_id].children,
             None => &self.roots,
         };
 
-        Ok(sibling_source
-            .iter()
-            .filter(|s| *s != id)
-            .cloned()
-            .collect())
+        Ok(sibling_source.iter().filter(|s| *s != id).cloned().collect())
     }
 
     /// Returns the direct children of the given layer.
@@ -254,9 +243,7 @@ impl ContextTree {
         let node = self
             .nodes
             .get(id)
-            .ok_or_else(|| Error::LayerNotInContextTree {
-                id: id.to_string(),
-            })?;
+            .ok_or_else(|| Error::LayerNotInContextTree { id: id.to_string() })?;
         Ok(node.children.clone())
     }
 
@@ -285,9 +272,7 @@ impl ContextTree {
         let node = self
             .nodes
             .get(id)
-            .ok_or_else(|| Error::LayerNotInContextTree {
-                id: id.to_string(),
-            })?;
+            .ok_or_else(|| Error::LayerNotInContextTree { id: id.to_string() })?;
         Ok(&node.tier)
     }
 
@@ -296,9 +281,7 @@ impl ContextTree {
         let node = self
             .nodes
             .get(id)
-            .ok_or_else(|| Error::LayerNotInContextTree {
-                id: id.to_string(),
-            })?;
+            .ok_or_else(|| Error::LayerNotInContextTree { id: id.to_string() })?;
         Ok(node.parent.as_ref())
     }
 
@@ -307,9 +290,7 @@ impl ContextTree {
         let node = self
             .nodes
             .get(id)
-            .ok_or_else(|| Error::LayerNotInContextTree {
-                id: id.to_string(),
-            })?;
+            .ok_or_else(|| Error::LayerNotInContextTree { id: id.to_string() })?;
         Ok(node.children.is_empty())
     }
 }
@@ -454,9 +435,7 @@ mod tests {
 
     #[test]
     fn build_rejects_orphan_parent() {
-        let layers = vec![
-            layer("bob", "user", Some("missing-parent"), &[("user", "bob")]),
-        ];
+        let layers = vec![layer("bob", "user", Some("missing-parent"), &[("user", "bob")])];
         let err = ContextTree::build(&layers, &hierarchy(&["user"])).unwrap_err();
         assert!(matches!(err, Error::ContextTreeOrphan { .. }));
     }
@@ -501,9 +480,7 @@ mod tests {
             layer("alice", "user", Some("team-foo"), &[("user", "alice")]),
         ];
         let tree = ContextTree::build(&layers, &hierarchy(&["shared", "team", "user"])).unwrap();
-        let nca = tree
-            .nearest_common_ancestor(&[&lid("bob"), &lid("alice")])
-            .unwrap();
+        let nca = tree.nearest_common_ancestor(&[&lid("bob"), &lid("alice")]).unwrap();
         assert_eq!(nca, Some(lid("team-foo")));
     }
 
@@ -511,9 +488,7 @@ mod tests {
     fn nca_of_same_layer() {
         let layers = vec![layer("shared", "shared", None, &[])];
         let tree = ContextTree::build(&layers, &hierarchy(&["shared"])).unwrap();
-        let nca = tree
-            .nearest_common_ancestor(&[&lid("shared"), &lid("shared")])
-            .unwrap();
+        let nca = tree.nearest_common_ancestor(&[&lid("shared"), &lid("shared")]).unwrap();
         assert_eq!(nca, Some(lid("shared")));
     }
 
@@ -528,9 +503,7 @@ mod tests {
             layer("charlie", "user", Some("team-bar"), &[("user", "charlie")]),
         ];
         let tree = ContextTree::build(&layers, &hierarchy(&["shared", "language", "team", "user"])).unwrap();
-        let nca = tree
-            .nearest_common_ancestor(&[&lid("bob"), &lid("charlie")])
-            .unwrap();
+        let nca = tree.nearest_common_ancestor(&[&lid("bob"), &lid("charlie")]).unwrap();
         assert_eq!(nca, Some(lid("golang")));
     }
 
@@ -559,9 +532,7 @@ mod tests {
     #[test]
     fn nca_with_unknown_layer_errors() {
         let tree = ContextTree::build(&[], &hierarchy(&["shared"])).unwrap();
-        let err = tree
-            .nearest_common_ancestor(&[&lid("missing")])
-            .unwrap_err();
+        let err = tree.nearest_common_ancestor(&[&lid("missing")]).unwrap_err();
         assert!(matches!(err, Error::LayerNotInContextTree { .. }));
     }
 

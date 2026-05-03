@@ -1535,23 +1535,11 @@ mod tests {
     fn internalized_and_materialized_are_mutually_exclusive() {
         let origin = LayerId::new("user-alice").unwrap();
         let source = LayerId::new("team-shared").unwrap();
-        let internalized = Provenance::internalized(
-            origin,
-            "alice",
-            2_000_000,
-            "fact-123",
-            source,
-            "alice",
-            2_000_100,
-        );
+        let internalized = Provenance::internalized(origin, "alice", 2_000_000, "fact-123", source, "alice", 2_000_100);
         assert!(internalized.is_internalized());
         assert!(internalized.materialization_type.is_none());
 
-        let mut materialized = Provenance::new(
-            LayerId::new("team-shared").unwrap(),
-            "system",
-            3_000_000,
-        );
+        let mut materialized = Provenance::new(LayerId::new("team-shared").unwrap(), "system", 3_000_000);
         materialized.materialization_type = Some("consensus".to_owned());
         assert!(!materialized.is_internalized());
     }
