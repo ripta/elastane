@@ -807,3 +807,76 @@ pub struct AdminIdentityDeleteAttributeRequest {
 pub struct AdminIdentityDeleteAttributeResponse {
     pub deleted: bool,
 }
+
+// ---------------------------------------------------------------------------
+// Admin API — policy management DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierPolicyDto {
+    pub tier_name: String,
+    pub activate_scope: String,
+    pub read_scope: String,
+    pub write_scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicySetRequest {
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activate_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicySetResponse {
+    pub policy: TierPolicyDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicyGetRequest {
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicyGetResponse {
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<TierPolicyDto>,
+    pub effective: TierPolicyDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicyListEntry {
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit: Option<TierPolicyDto>,
+    pub effective: TierPolicyDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicyListResponse {
+    pub policies: Vec<AdminPolicyListEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicyDeleteRequest {
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminPolicyDeleteResponse {
+    pub deleted: bool,
+}

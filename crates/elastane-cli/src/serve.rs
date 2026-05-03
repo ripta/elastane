@@ -10,16 +10,18 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, PrincipalType, ProjectActivationConfig, TierHierarchy, TierName, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors};
+use elastane_core::{ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, PrincipalType, ProjectActivationConfig, ReadScope, TierHierarchy, TierName, TierPolicy, WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors};
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
     AckResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
     AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
     AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
-    AdminIdentityMapResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
-    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AttributeMappingDto, CanonicalIdsResponse,
-    IdentityMappingDto, InsertEdgeRequest, InternalizeRequest,
+    AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse,
+    AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse,
+    AdminPolicySetRequest, AdminPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
+    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AttributeMappingDto,
+    CanonicalIdsResponse, IdentityMappingDto, InsertEdgeRequest, InternalizeRequest, TierPolicyDto,
     InternalizeResponse, LayerInfoDto, LayerStatsDto, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
     LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse,
     ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
@@ -413,8 +415,6 @@ async fn admin_auth_middleware(
 }
 
 /// Constructs the admin sub-router with the admin auth middleware applied.
-///
-/// A subsequent milestone will register `/admin/policy/*` here.
 fn admin_router(state: AppState) -> Router {
     Router::new()
         .route("/admin/token/create", post(admin_token_create))
@@ -425,6 +425,10 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/identity/list", post(admin_identity_list))
         .route("/admin/identity/delete-map", post(admin_identity_delete_map))
         .route("/admin/identity/delete-attribute", post(admin_identity_delete_attribute))
+        .route("/admin/policy/set", post(admin_policy_set))
+        .route("/admin/policy/get", post(admin_policy_get))
+        .route("/admin/policy/list", post(admin_policy_list))
+        .route("/admin/policy/delete", post(admin_policy_delete))
         .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
         .with_state(state)
 }
@@ -694,6 +698,172 @@ async fn admin_identity_delete_attribute(
     };
 
     Ok(Json(AdminIdentityDeleteAttributeResponse { deleted }))
+}
+
+fn tier_policy_to_dto(policy: &TierPolicy) -> TierPolicyDto {
+    TierPolicyDto {
+        tier_name: policy.tier_name.to_string(),
+        activate_scope: policy.activate_scope.to_string(),
+        read_scope: policy.read_scope.to_string(),
+        write_scope: policy.write_scope.to_string(),
+    }
+}
+
+fn parse_tier_400(tier: &str) -> HandlerResult<TierName> {
+    let trimmed = tier.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "tier must not be empty".to_string()));
+    }
+    TierName::new(trimmed).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+async fn admin_policy_set(
+    State(state): State<AppState>,
+    Json(req): Json<AdminPolicySetRequest>,
+) -> ApiResult<AdminPolicySetResponse> {
+    let tier_name = parse_tier_400(&req.tier)?;
+
+    let policy = {
+        let manager = lock_manager(&state)?;
+        let hierarchy = manager.hierarchy().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+        })?;
+        if !hierarchy.contains(&tier_name) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("tier `{tier_name}` does not exist in the database hierarchy"),
+            ));
+        }
+
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+
+        let identity_tier = hierarchy.tiers().last().cloned().unwrap_or_else(|| tier_name.clone());
+        let auth_required = registry.has_active_tokens().map_err(map_core_error)?;
+        let existing = registry.load_tier_policy(&tier_name).map_err(map_core_error)?;
+        let mut policy = resolve_effective_policy(
+            &tier_name,
+            existing.as_ref(),
+            &identity_tier,
+            auth_required,
+        );
+
+        if let Some(value) = req.activate_scope.as_deref() {
+            policy.activate_scope = value
+                .parse::<ActivateScope>()
+                .map_err(|e: elastane_core::Error| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        if let Some(value) = req.read_scope.as_deref() {
+            policy.read_scope = value
+                .parse::<ReadScope>()
+                .map_err(|e: elastane_core::Error| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        if let Some(value) = req.write_scope.as_deref() {
+            policy.write_scope = value
+                .parse::<WriteScope>()
+                .map_err(|e: elastane_core::Error| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+
+        registry.store_tier_policy(&policy).map_err(map_core_error)?;
+        policy
+    };
+
+    Ok(Json(AdminPolicySetResponse {
+        policy: tier_policy_to_dto(&policy),
+    }))
+}
+
+async fn admin_policy_get(
+    State(state): State<AppState>,
+    Json(req): Json<AdminPolicyGetRequest>,
+) -> ApiResult<AdminPolicyGetResponse> {
+    let tier_name = parse_tier_400(&req.tier)?;
+
+    let manager = lock_manager(&state)?;
+    let hierarchy = manager.hierarchy().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+    })?;
+    if !hierarchy.contains(&tier_name) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("tier `{tier_name}` does not exist in the database hierarchy"),
+        ));
+    }
+
+    let registry = manager.registry().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+    })?;
+
+    let explicit = registry.load_tier_policy(&tier_name).map_err(map_core_error)?;
+    let identity_tier = hierarchy.tiers().last().cloned().unwrap_or_else(|| tier_name.clone());
+    let auth_required = registry.has_active_tokens().map_err(map_core_error)?;
+    let effective = resolve_effective_policy(
+        &tier_name,
+        explicit.as_ref(),
+        &identity_tier,
+        auth_required,
+    );
+
+    Ok(Json(AdminPolicyGetResponse {
+        tier: tier_name.to_string(),
+        explicit: explicit.as_ref().map(tier_policy_to_dto),
+        effective: tier_policy_to_dto(&effective),
+    }))
+}
+
+async fn admin_policy_list(
+    State(state): State<AppState>,
+) -> ApiResult<AdminPolicyListResponse> {
+    let manager = lock_manager(&state)?;
+    let hierarchy = manager.hierarchy().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
+    })?;
+    let registry = manager.registry().ok_or_else(|| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+    })?;
+
+    let explicit_policies = registry.load_all_tier_policies().map_err(map_core_error)?;
+    let explicit_map: HashMap<TierName, TierPolicy> = explicit_policies
+        .into_iter()
+        .map(|p| (p.tier_name.clone(), p))
+        .collect();
+
+    let identity_tier = hierarchy.tiers().last().cloned();
+    let auth_required = registry.has_active_tokens().map_err(map_core_error)?;
+
+    let policies = hierarchy
+        .iter()
+        .map(|tier_name| {
+            let explicit = explicit_map.get(tier_name);
+            let id_tier = identity_tier.as_ref().unwrap_or(tier_name);
+            let effective = resolve_effective_policy(tier_name, explicit, id_tier, auth_required);
+            AdminPolicyListEntry {
+                tier: tier_name.to_string(),
+                explicit: explicit.map(tier_policy_to_dto),
+                effective: tier_policy_to_dto(&effective),
+            }
+        })
+        .collect();
+
+    Ok(Json(AdminPolicyListResponse { policies }))
+}
+
+async fn admin_policy_delete(
+    State(state): State<AppState>,
+    Json(req): Json<AdminPolicyDeleteRequest>,
+) -> ApiResult<AdminPolicyDeleteResponse> {
+    let tier_name = parse_tier_400(&req.tier)?;
+
+    let deleted = {
+        let manager = lock_manager(&state)?;
+        let registry = manager.registry().ok_or_else(|| {
+            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
+        })?;
+        registry.delete_tier_policy(&tier_name).map_err(map_core_error)?
+    };
+
+    Ok(Json(AdminPolicyDeleteResponse { deleted }))
 }
 
 /// Creates text and vector indexes on all layers for `Memory` nodes.
@@ -2669,6 +2839,10 @@ mod tests {
             .route("/admin/identity/list", post(admin_identity_list))
             .route("/admin/identity/delete-map", post(admin_identity_delete_map))
             .route("/admin/identity/delete-attribute", post(admin_identity_delete_attribute))
+            .route("/admin/policy/set", post(admin_policy_set))
+            .route("/admin/policy/get", post(admin_policy_get))
+            .route("/admin/policy/list", post(admin_policy_list))
+            .route("/admin/policy/delete", post(admin_policy_delete))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
             .with_state(state)
@@ -5044,6 +5218,274 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["identity"], "alice@corp.com");
         assert_eq!(rows[0]["selector_value"], "alice");
+    }
+
+    // ── Admin policy tests ────────────────────────────────────────────
+
+    #[test]
+    fn admin_policy_set_creates_explicit_policy() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let auth = format!("Bearer {admin_token}");
+
+        let set: serde_json::Value = client
+            .post(format!("{}/admin/policy/set", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({
+                "tier": "user",
+                "activate_scope": "all",
+                "read_scope": "all",
+                "write_scope": "own",
+            }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(set["policy"]["tier_name"], "user");
+        assert_eq!(set["policy"]["activate_scope"], "all");
+        assert_eq!(set["policy"]["read_scope"], "all");
+        assert_eq!(set["policy"]["write_scope"], "own");
+
+        let got: serde_json::Value = client
+            .post(format!("{}/admin/policy/get", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "tier": "user" }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(got["explicit"]["activate_scope"], "all");
+        assert_eq!(got["explicit"]["read_scope"], "all");
+        assert_eq!(got["explicit"]["write_scope"], "own");
+        assert_eq!(got["effective"]["read_scope"], "all");
+    }
+
+    #[test]
+    fn admin_policy_set_partial_update_preserves_other_scopes() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let auth = format!("Bearer {admin_token}");
+
+        // First set read_scope=all explicitly.
+        client
+            .post(format!("{}/admin/policy/set", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "tier": "user", "read_scope": "all" }))
+            .send().unwrap();
+
+        // Then update only write_scope; read should remain `all`.
+        let updated: serde_json::Value = client
+            .post(format!("{}/admin/policy/set", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "tier": "user", "write_scope": "service-only" }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(updated["policy"]["read_scope"], "all");
+        assert_eq!(updated["policy"]["write_scope"], "service-only");
+    }
+
+    #[test]
+    fn admin_policy_set_rejects_unknown_tier() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/policy/set", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "tier": "nope", "read_scope": "all" }))
+            .send().unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn admin_policy_set_rejects_invalid_scope_value() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        for body in [
+            serde_json::json!({ "tier": "user", "activate_scope": "bogus" }),
+            serde_json::json!({ "tier": "user", "read_scope": "bogus" }),
+            serde_json::json!({ "tier": "user", "write_scope": "bogus" }),
+        ] {
+            let resp = client
+                .post(format!("{}/admin/policy/set", server.base_url))
+                .header("Authorization", format!("Bearer {admin_token}"))
+                .json(&body)
+                .send().unwrap();
+            assert_eq!(resp.status().as_u16(), 400, "body={body}");
+        }
+    }
+
+    #[test]
+    fn admin_policy_get_returns_default_when_no_explicit() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        // store_admin_token seeds an active token, so auth_required=true →
+        // default read_scope is `ancestors`.
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let got: serde_json::Value = client
+            .post(format!("{}/admin/policy/get", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "tier": "user" }))
+            .send().unwrap().json().unwrap();
+        assert!(got["explicit"].is_null());
+        assert_eq!(got["effective"]["activate_scope"], "mapped");
+        assert_eq!(got["effective"]["read_scope"], "ancestors");
+        assert_eq!(got["effective"]["write_scope"], "own");
+    }
+
+    #[test]
+    fn admin_policy_get_rejects_unknown_tier() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/policy/get", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "tier": "nope" }))
+            .send().unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn admin_policy_list_covers_all_tiers_with_source() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        // Seed an explicit policy for `user` only.
+        store_tier_policy(dir.path(), "user", "all", "all", "own");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let listed: serde_json::Value = client
+            .post(format!("{}/admin/policy/list", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send().unwrap().json().unwrap();
+
+        let rows = listed["policies"].as_array().unwrap();
+        // Hierarchy is ["shared", "user"]; output preserves that order.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["tier"], "shared");
+        assert!(rows[0]["explicit"].is_null());
+        assert_eq!(rows[0]["effective"]["write_scope"], "service-only");
+
+        assert_eq!(rows[1]["tier"], "user");
+        assert_eq!(rows[1]["explicit"]["read_scope"], "all");
+        assert_eq!(rows[1]["effective"]["read_scope"], "all");
+    }
+
+    #[test]
+    fn admin_policy_delete_returns_true_then_false() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+        store_tier_policy(dir.path(), "user", "all", "all", "own");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let auth = format!("Bearer {admin_token}");
+
+        let first: serde_json::Value = client
+            .post(format!("{}/admin/policy/delete", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "tier": "user" }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(first["deleted"], true);
+
+        let second: serde_json::Value = client
+            .post(format!("{}/admin/policy/delete", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "tier": "user" }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(second["deleted"], false);
+
+        // Get now reports no explicit policy.
+        let got: serde_json::Value = client
+            .post(format!("{}/admin/policy/get", server.base_url))
+            .header("Authorization", &auth)
+            .json(&serde_json::json!({ "tier": "user" }))
+            .send().unwrap().json().unwrap();
+        assert!(got["explicit"].is_null());
+    }
+
+    #[test]
+    fn admin_policy_delete_unknown_tier_returns_false() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // `valid-tier-name` is parseable; the registry simply finds no match.
+        let resp: serde_json::Value = client
+            .post(format!("{}/admin/policy/delete", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({ "tier": "shared" }))
+            .send().unwrap().json().unwrap();
+        assert_eq!(resp["deleted"], false);
+    }
+
+    #[test]
+    fn admin_policy_endpoints_require_admin() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let interactive_token = store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let endpoints = [
+            ("/admin/policy/set", serde_json::json!({ "tier": "user", "read_scope": "all" })),
+            ("/admin/policy/get", serde_json::json!({ "tier": "user" })),
+            ("/admin/policy/list", serde_json::json!({})),
+            ("/admin/policy/delete", serde_json::json!({ "tier": "user" })),
+        ];
+
+        for (path, body) in &endpoints {
+            let unauth = client
+                .post(format!("{}{}", server.base_url, path))
+                .json(body)
+                .send().unwrap();
+            assert_eq!(unauth.status().as_u16(), 401, "expected 401 for {path}");
+
+            let forbidden = client
+                .post(format!("{}{}", server.base_url, path))
+                .header("Authorization", format!("Bearer {interactive_token}"))
+                .json(body)
+                .send().unwrap();
+            assert_eq!(forbidden.status().as_u16(), 403, "expected 403 for {path}");
+        }
     }
 
     // ── Access control tests ─────────────────────────────────────────
