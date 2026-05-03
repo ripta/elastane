@@ -1,3 +1,9 @@
+// CliError carries elastane-{core,engine}::Error variants (~128 bytes). Boxing
+// would shave success-path stack copies but the CLI binary returns at most one
+// error per invocation and the server hot path uses its own small error types,
+// so the overhead is irrelevant here.
+#![allow(clippy::result_large_err)]
+
 mod connect;
 mod credential;
 mod hooks;
@@ -436,6 +442,7 @@ enum CredentialAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[allow(clippy::enum_variant_names)]
 enum SyncConflictArg {
     #[value(name = "source-wins")]
     SourceWins,
@@ -955,7 +962,7 @@ fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
     let layers: Vec<&LayerRegistration> = state
         .layers
         .iter()
-        .filter(|l| tier_filter.as_ref().map_or(true, |t| l.tier == *t))
+        .filter(|l| tier_filter.as_ref().is_none_or(|t| l.tier == *t))
         .collect();
 
     if layers.is_empty() {
@@ -964,8 +971,8 @@ fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
     }
 
     println!(
-        "{:<20} {:<16} {:<12} {:<20} {}",
-        "Layer ID", "Name", "Tier", "Parent", "Selectors"
+        "{:<20} {:<16} {:<12} {:<20} Selectors",
+        "Layer ID", "Name", "Tier", "Parent"
     );
     for layer in &layers {
         let parent = layer.parent_layer_id.as_ref().map(|id| id.as_str()).unwrap_or("-");
@@ -1126,8 +1133,8 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
     }
 
     // Open the database and iterate all layers.
-    let state = load_registry_state(&db_dir)?;
-    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let state = load_registry_state(db_dir)?;
+    let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
     let stack = manager.build_layer_stack()?;
 
     let mut total_stamped: u64 = 0;

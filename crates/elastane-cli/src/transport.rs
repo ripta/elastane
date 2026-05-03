@@ -58,6 +58,7 @@ pub(crate) fn build_unix_client(sock_path: &Path) -> UnixClient {
     })
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Transport {
     Unix {
         client: UnixClient,
@@ -419,6 +420,7 @@ pub(crate) const BOOTSTRAP_TOKEN_ENV: &str = "ELASTANE_BOOTSTRAP_TOKEN";
 /// Where an admin command should send its operations. Local instances bypass
 /// HTTP entirely and use direct DB access; remote instances build a session-
 /// less HTTP transport carrying a bearer token.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AdminTarget {
     Local { db_dir: PathBuf },
     Remote(Transport),

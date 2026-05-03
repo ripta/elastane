@@ -35,6 +35,7 @@ struct SyncEndpointFile {
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
+#[allow(clippy::enum_variant_names)]
 enum SyncConflictArgFile {
     SourceWins,
     TargetWins,

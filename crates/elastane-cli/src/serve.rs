@@ -2172,13 +2172,12 @@ async fn memory_delete_all(
         // Only delete nodes with label "Memory".
         if let Some(_qr) = layer.node_by_canonical_id(cid).map_err(map_core_error)? {
             let subgraph = layer.export_subgraph(cid).map_err(map_core_error)?;
-            if subgraph.label == "Memory" {
-                if stack
+            if subgraph.label == "Memory"
+                && stack
                     .remove_node(&target_layer_id, cid, &request.actor)
                     .map_err(map_error)?
-                {
-                    deleted_count += 1;
-                }
+            {
+                deleted_count += 1;
             }
         }
     }
@@ -2304,13 +2303,12 @@ async fn memory_add_batch(
     // Pre-embed all content in one batch call.
     let texts: Vec<&str> = request.items.iter().map(|item| item.content.as_str()).collect();
     let embeddings = if let Some(provider) = &state.embedding_provider {
-        let vectors = provider.embed(&texts, None).await.map_err(|e| {
+        provider.embed(&texts, None).await.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("batch embedding failed: {e}"),
             )
-        })?;
-        vectors
+        })?
     } else {
         Vec::new()
     };

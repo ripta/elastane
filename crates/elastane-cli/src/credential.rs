@@ -10,7 +10,7 @@ const ENV_VAR_NAME: &str = "ELASTANE_API_KEY";
 pub(crate) fn resolve_remote_credential(server_url: &str) -> Option<Credential> {
     let env_val = std::env::var(ENV_VAR_NAME).ok();
     let normalized = normalize_server_url(server_url);
-    resolve_credential(&normalized, env_val.as_deref(), |url| keychain_get(url))
+    resolve_credential(&normalized, env_val.as_deref(), keychain_get)
 }
 
 /// Store a credential in the system keychain, keyed by normalized server URL.

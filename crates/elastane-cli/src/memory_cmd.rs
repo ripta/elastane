@@ -699,6 +699,7 @@ async fn cmd_get(transport: &Transport, session_id: Option<&str>, id: &str, outp
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_search(
     transport: &Transport,
     session_id: Option<&str>,
@@ -758,13 +759,10 @@ async fn cmd_search(
         }
     };
 
-    let diversity = match diversity_lambda {
-        Some(lambda) => Some(DiversityPolicyDto {
-            lambda,
-            fetch_k: diversity_fetch_k,
-        }),
-        None => None,
-    };
+    let diversity = diversity_lambda.map(|lambda| DiversityPolicyDto {
+        lambda,
+        fetch_k: diversity_fetch_k,
+    });
 
     let request = MemorySearchRequest {
         label: "Memory".to_string(),

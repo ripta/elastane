@@ -299,7 +299,7 @@ fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
         let id_tier = identity_tier.as_ref().unwrap_or(tier_name);
         let effective = resolve_effective_policy(tier_name, explicit, id_tier, auth_required);
         print_policy_list_row(
-            &tier_name.to_string(),
+            tier_name.as_ref(),
             &effective.activate_scope.to_string(),
             &effective.read_scope.to_string(),
             &effective.write_scope.to_string(),
@@ -423,8 +423,8 @@ fn print_policy_get(tier: &str, has_explicit: bool, activate: &str, read: &str, 
 
 fn print_policy_list_header() {
     println!(
-        "{:<20} {:<12} {:<12} {:<14} {}",
-        "TIER", "ACTIVATE", "READ", "WRITE", "SOURCE"
+        "{:<20} {:<12} {:<12} {:<14} SOURCE",
+        "TIER", "ACTIVATE", "READ", "WRITE"
     );
 }
 

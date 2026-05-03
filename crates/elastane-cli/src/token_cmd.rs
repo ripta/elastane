@@ -303,8 +303,8 @@ fn print_token_table<I: IntoIterator<Item = TokenRow>>(rows: I) {
     }
 
     println!(
-        "{:<14} {:<20} {:<30} {:<24} {}",
-        "HASH PREFIX", "LABEL", "IDENTITY", "CREATED", "STATUS"
+        "{:<14} {:<20} {:<30} {:<24} STATUS",
+        "HASH PREFIX", "LABEL", "IDENTITY", "CREATED"
     );
     for t in &rows {
         let hash_prefix = &t.token_hash[..t.token_hash.len().min(12)];
