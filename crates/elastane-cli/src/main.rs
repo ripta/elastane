@@ -322,6 +322,17 @@ enum DbAction {
         force: bool,
     },
 
+    /// Backfill embedding_config_id on existing Memory nodes.
+    MigrateMetadata {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Preview what would change without modifying nodes.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+
     /// Inspect or trigger consensus materialization.
     Materialize {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
@@ -811,6 +822,7 @@ fn run(cli: Cli) -> CliResult<()> {
             DbAction::Embedding { name, provider, model, dimensions, api_key_env, force } => {
                 cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force)
             }
+            DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status { canonical_id, trigger_layer } => {
                     cmd_materialize_status(&name, &canonical_id, &trigger_layer)
@@ -1208,6 +1220,106 @@ fn cmd_db_embedding(
     println!("  Dimensions:  {dimensions}");
     println!("  API key env: {api_key_env}");
     println!("  Config ID:   {config_id}");
+
+    Ok(())
+}
+
+fn cmd_db_migrate_metadata(name: &str, dry_run: bool) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    db_migrate_metadata_at(&db_dir, dry_run)
+}
+
+fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
+    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
+
+    // Require an embedding config to be set.
+    let config_id = registry
+        .current_embedding_config_id()?
+        .ok_or_else(|| CliError::Validation {
+            reason: "no embedding config set for this database; run `db embedding` first".to_string(),
+        })?;
+
+    // Warn if the database has had prior --force config changes.
+    let entries = registry.load_embedding_config_entries()?;
+    let current_entry = entries.iter().find(|e| e.id == config_id);
+    if entries.len() > 1 {
+        let (provider, model) = current_entry
+            .map(|e| (e.provider.as_str(), e.model.as_str()))
+            .unwrap_or(("unknown", "unknown"));
+        eprintln!(
+            "WARNING: This database has had {} embedding config change(s).\n\
+             The backfill assumes all existing vectors match the current config\n\
+             (ID {config_id}, provider={provider}, model={model}).\n\
+             If an earlier config was used to embed some nodes, those nodes will\n\
+             be mislabeled. Use `db re-embed` after backfill to correct them.",
+            entries.len() - 1,
+        );
+    }
+
+    // Open the database and iterate all layers.
+    let state = load_registry_state(&db_dir)?;
+    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let stack = manager.build_layer_stack()?;
+
+    let mut total_stamped: u64 = 0;
+
+    for layer_reg in &state.layers {
+        let layer = match stack.get_layer(layer_reg.layer_id.as_str()) {
+            Some(l) => l,
+            None => continue,
+        };
+
+        // Find Memory nodes missing embedding_config_id.
+        let result = layer.execute_query(
+            "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id IS NULL RETURN n.canonical_id",
+        )?;
+
+        let cids: Vec<String> = result
+            .rows()
+            .iter()
+            .filter_map(|row| match row.first() {
+                Some(grafeo::Value::String(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+
+        if cids.is_empty() {
+            println!("Layer {}: 0 nodes to stamp", layer_reg.layer_id);
+            continue;
+        }
+
+        if dry_run {
+            println!(
+                "Layer {}: {} node(s) would be stamped with config ID {config_id}",
+                layer_reg.layer_id,
+                cids.len(),
+            );
+            continue;
+        }
+
+        for cid in &cids {
+            let mut params = HashMap::new();
+            params.insert("cid".to_owned(), grafeo::Value::String(cid.clone().into()));
+            params.insert("config_id".to_owned(), grafeo::Value::Int64(config_id));
+            layer.execute_query_with_params(
+                "MATCH (n:Memory WHERE n.canonical_id = $cid) SET n.embedding_config_id = $config_id",
+                params,
+            )?;
+        }
+
+        let count = cids.len() as u64;
+        total_stamped += count;
+        println!(
+            "Layer {}: stamped {count} node(s) with config ID {config_id}",
+            layer_reg.layer_id,
+        );
+    }
+
+    if dry_run {
+        println!("\nDry run complete. No nodes were modified.");
+    } else {
+        println!("\nBackfill complete: stamped {total_stamped} node(s) across all layers.");
+    }
 
     Ok(())
 }
@@ -3777,6 +3889,234 @@ new_parent_layer_id = "shared"
             api_key_env: "OPENAI_API_KEY".to_string(),
         };
         let result = check_embedding_lock(Some(&existing), &new, false);
+        assert!(result.is_err());
+    }
+
+    // ── Migrate-metadata tests ──────────────────────────────────────
+
+    #[test]
+    fn migrate_metadata_stamps_nodes_missing_config_id() {
+        use elastane_core::{EmbeddingConfig, Layer, Priority};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let h = hierarchy(&["base"]);
+        let configs = TierConfigMap::new();
+
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+        manager.registry().unwrap().store_hierarchy(&h, &configs).unwrap();
+
+        manager
+            .create_layer(
+                &LayerId::new("layer1").unwrap(),
+                "Layer1",
+                &TierName::new("base").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        // Store embedding config to get a config ID.
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let config_id = manager.registry().unwrap().store_embedding_config(&config).unwrap();
+
+        // Insert Memory nodes WITHOUT embedding_config_id.
+        let layer_db = manager.get_or_open_layer(&LayerId::new("layer1").unwrap()).unwrap();
+        let layer = elastane_layer::SeparateDbLayer::from_db(
+            layer_db,
+            LayerId::new("layer1").unwrap(),
+            Priority::new(10),
+        );
+        for i in 0..3 {
+            let mut props = HashMap::new();
+            props.insert("canonical_id".to_owned(), grafeo::Value::String(format!("node-{i}").into()));
+            props.insert("body".to_owned(), grafeo::Value::String("test content".into()));
+            layer.insert_node("Memory", props).unwrap();
+        }
+
+        drop(manager);
+
+        // Run migrate-metadata (non-dry-run).
+        db_migrate_metadata_at(db_dir, false).unwrap();
+
+        // Verify all nodes now have embedding_config_id.
+        let state = load_registry_state(db_dir).unwrap();
+        let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("layer1").unwrap();
+
+        let result = layer
+            .execute_query(
+                "MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.embedding_config_id",
+            )
+            .unwrap();
+
+        assert_eq!(result.rows().len(), 3);
+        for row in result.rows() {
+            match &row[1] {
+                grafeo::Value::Int64(id) => assert_eq!(*id, config_id),
+                other => panic!("expected Int64, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn migrate_metadata_dry_run_does_not_modify() {
+        use elastane_core::{EmbeddingConfig, Layer, Priority};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let h = hierarchy(&["base"]);
+        let configs = TierConfigMap::new();
+
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+        manager.registry().unwrap().store_hierarchy(&h, &configs).unwrap();
+
+        manager
+            .create_layer(
+                &LayerId::new("layer1").unwrap(),
+                "Layer1",
+                &TierName::new("base").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        manager.registry().unwrap().store_embedding_config(&config).unwrap();
+
+        let layer_db = manager.get_or_open_layer(&LayerId::new("layer1").unwrap()).unwrap();
+        let layer = elastane_layer::SeparateDbLayer::from_db(
+            layer_db,
+            LayerId::new("layer1").unwrap(),
+            Priority::new(10),
+        );
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), grafeo::Value::String("node-0".into()));
+        props.insert("body".to_owned(), grafeo::Value::String("test".into()));
+        layer.insert_node("Memory", props).unwrap();
+
+        drop(manager);
+
+        // Run dry-run.
+        db_migrate_metadata_at(db_dir, true).unwrap();
+
+        // Verify node still has no embedding_config_id.
+        let state = load_registry_state(db_dir).unwrap();
+        let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("layer1").unwrap();
+
+        let result = layer
+            .execute_query(
+                "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id IS NULL RETURN n.canonical_id",
+            )
+            .unwrap();
+        assert_eq!(result.rows().len(), 1);
+    }
+
+    #[test]
+    fn migrate_metadata_skips_already_stamped_nodes() {
+        use elastane_core::{EmbeddingConfig, Layer, Priority};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let h = hierarchy(&["base"]);
+        let configs = TierConfigMap::new();
+
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+        manager.registry().unwrap().store_hierarchy(&h, &configs).unwrap();
+
+        manager
+            .create_layer(
+                &LayerId::new("layer1").unwrap(),
+                "Layer1",
+                &TierName::new("base").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+        };
+        let config_id = manager.registry().unwrap().store_embedding_config(&config).unwrap();
+
+        let layer_db = manager.get_or_open_layer(&LayerId::new("layer1").unwrap()).unwrap();
+        let layer = elastane_layer::SeparateDbLayer::from_db(
+            layer_db,
+            LayerId::new("layer1").unwrap(),
+            Priority::new(10),
+        );
+
+        // Insert one node WITH config_id and one WITHOUT.
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), grafeo::Value::String("stamped".into()));
+        props.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
+        layer.insert_node("Memory", props).unwrap();
+
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), grafeo::Value::String("unstamped".into()));
+        layer.insert_node("Memory", props).unwrap();
+
+        drop(manager);
+
+        db_migrate_metadata_at(db_dir, false).unwrap();
+
+        // Verify both nodes now have config_id, and total stamped was 1.
+        let state = load_registry_state(db_dir).unwrap();
+        let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("layer1").unwrap();
+
+        let result = layer
+            .execute_query(
+                "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id IS NULL RETURN n.canonical_id",
+            )
+            .unwrap();
+        assert_eq!(result.rows().len(), 0, "no nodes should remain without config_id");
+    }
+
+    #[test]
+    fn migrate_metadata_errors_without_embedding_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let h = hierarchy(&["base"]);
+        let configs = TierConfigMap::new();
+
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+        manager.registry().unwrap().store_hierarchy(&h, &configs).unwrap();
+
+        manager
+            .create_layer(
+                &LayerId::new("layer1").unwrap(),
+                "Layer1",
+                &TierName::new("base").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        drop(manager);
+
+        let result = db_migrate_metadata_at(db_dir, false);
         assert!(result.is_err());
     }
 
