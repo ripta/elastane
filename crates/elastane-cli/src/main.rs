@@ -1,6 +1,7 @@
 mod connect;
 mod credential;
 mod hooks;
+mod identity_cmd;
 mod ingest_commits;
 mod ingest_docs;
 mod init;
@@ -244,7 +245,7 @@ enum Command {
     /// Manage identity-to-layer selector mappings.
     Identity {
         #[command(subcommand)]
-        action: IdentityAction,
+        action: identity_cmd::IdentityAction,
     },
 
     /// Manage tier-level authorization policies.
@@ -430,65 +431,6 @@ enum CredentialAction {
         /// Remote server URL.
         #[arg(long)]
         server: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum IdentityAction {
-    /// Map an identity to a layer selector override (e.g., `alice@corp.com user=alice`).
-    Map {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// Identity string (e.g., "alice@corp.com").
-        identity: String,
-
-        /// Selector in key=value format (e.g., "user=alice").
-        selector: String,
-    },
-
-    /// Map an auth attribute to a selector key (e.g., `groups team`).
-    MapAttribute {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// Auth attribute name (e.g., "groups").
-        attribute: String,
-
-        /// Selector key to map to (e.g., "team").
-        selector_key: String,
-    },
-
-    /// List all identity and attribute mappings.
-    List {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-    },
-
-    /// Delete an identity-to-selector mapping.
-    DeleteMap {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// Identity string.
-        identity: String,
-
-        /// Selector key to remove.
-        selector_key: String,
-    },
-
-    /// Delete an attribute-to-selector mapping.
-    DeleteAttribute {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// Attribute name to remove.
-        attribute: String,
     },
 }
 
@@ -914,25 +856,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 Ok(())
             }
         },
-        Command::Identity { action } => match action {
-            IdentityAction::Map {
-                db_dir,
-                identity,
-                selector,
-            } => cmd_identity_map(&db_dir, &identity, &selector),
-            IdentityAction::MapAttribute {
-                db_dir,
-                attribute,
-                selector_key,
-            } => cmd_identity_map_attribute(&db_dir, &attribute, &selector_key),
-            IdentityAction::List { db_dir } => cmd_identity_list(&db_dir),
-            IdentityAction::DeleteMap {
-                db_dir,
-                identity,
-                selector_key,
-            } => cmd_identity_delete_map(&db_dir, &identity, &selector_key),
-            IdentityAction::DeleteAttribute { db_dir, attribute } => cmd_identity_delete_attribute(&db_dir, &attribute),
-        },
+        Command::Identity { action } => identity_cmd::run_identity(action),
         Command::Policy { action } => match action {
             PolicyAction::Set { db_dir, tier, scopes } => cmd_policy_set(&db_dir, &tier, &scopes),
             PolicyAction::Get { db_dir, tier } => cmd_policy_get(&db_dir, &tier),
@@ -2045,118 +1969,6 @@ fn cmd_serve(db_dir: &Path, bind: &str, socket: bool) -> CliResult<()> {
             .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string()))
             .map_err(|reason| CliError::Server { reason })
     }
-}
-
-// ── Identity mapping commands ─────────────────────────────────────
-
-fn cmd_identity_map(db_dir: &Path, identity: &str, selector: &str) -> CliResult<()> {
-    let (key, value) = selector.split_once('=').ok_or_else(|| CliError::Validation {
-        reason: "selector must be in key=value format (e.g., user=alice)".to_string(),
-    })?;
-    if key.is_empty() || value.is_empty() {
-        return Err(CliError::Validation {
-            reason: "selector key and value must not be empty".to_string(),
-        });
-    }
-
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    registry
-        .store_identity_mapping(identity, key, value)
-        .map_err(|e| CliError::Core(e))?;
-    eprintln!("Mapped identity `{identity}` → {key}={value}");
-    Ok(())
-}
-
-fn cmd_identity_map_attribute(db_dir: &Path, attribute: &str, selector_key: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    registry
-        .store_attribute_mapping(attribute, selector_key)
-        .map_err(|e| CliError::Core(e))?;
-    eprintln!("Mapped attribute `{attribute}` → selector `{selector_key}`");
-    Ok(())
-}
-
-fn cmd_identity_list(db_dir: &Path) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let id_mappings = registry.list_all_identity_mappings().map_err(|e| CliError::Core(e))?;
-    let attr_mappings = registry.list_attribute_mappings().map_err(|e| CliError::Core(e))?;
-
-    if id_mappings.is_empty() && attr_mappings.is_empty() {
-        println!("No identity or attribute mappings configured.");
-        return Ok(());
-    }
-
-    if !id_mappings.is_empty() {
-        println!("Identity mappings:");
-        for m in &id_mappings {
-            println!("  {} → {}={}", m.identity, m.selector_key, m.selector_value);
-        }
-    }
-
-    if !attr_mappings.is_empty() {
-        if !id_mappings.is_empty() {
-            println!();
-        }
-        println!("Attribute mappings:");
-        for m in &attr_mappings {
-            println!("  {} → {}", m.attribute_name, m.selector_key);
-        }
-    }
-
-    Ok(())
-}
-
-fn cmd_identity_delete_map(db_dir: &Path, identity: &str, selector_key: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let deleted = registry
-        .delete_identity_mapping(identity, selector_key)
-        .map_err(|e| CliError::Core(e))?;
-    if deleted {
-        eprintln!("Deleted mapping for identity `{identity}`, selector `{selector_key}`.");
-    } else {
-        eprintln!("No mapping found for identity `{identity}`, selector `{selector_key}`.");
-        std::process::exit(1);
-    }
-    Ok(())
-}
-
-fn cmd_identity_delete_attribute(db_dir: &Path, attribute: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let deleted = registry
-        .delete_attribute_mapping(attribute)
-        .map_err(|e| CliError::Core(e))?;
-    if deleted {
-        eprintln!("Deleted attribute mapping for `{attribute}`.");
-    } else {
-        eprintln!("No attribute mapping found for `{attribute}`.");
-        std::process::exit(1);
-    }
-    Ok(())
 }
 
 // ── Policy commands ─────────────────────────────────────────────
