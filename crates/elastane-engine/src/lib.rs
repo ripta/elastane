@@ -1,7 +1,7 @@
 mod database_manager;
 mod error;
 mod layer_stack;
-pub mod re_embed;
+pub mod reembed;
 mod sync;
 
 pub use database_manager::DatabaseManager;

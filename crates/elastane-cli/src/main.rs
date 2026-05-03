@@ -333,6 +333,33 @@ enum DbAction {
         dry_run: bool,
     },
 
+    /// Reembed Memory nodes after an embedding model change.
+    Reembed {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Reembed a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Reembed every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Drop and rebuild the HNSW index after migration.
+        #[arg(long, default_value_t = false)]
+        rebuild_index: bool,
+
+        /// Preview what would change without modifying nodes.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Override sync source ordering warnings.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+
     /// Inspect or trigger consensus materialization.
     Materialize {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
@@ -823,6 +850,9 @@ fn run(cli: Cli) -> CliResult<()> {
                 cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force)
             }
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
+            DbAction::Reembed { name, layer, all_layers, rebuild_index, dry_run, force } => {
+                cmd_db_reembed(&name, layer.as_deref(), all_layers, rebuild_index, dry_run, force)
+            }
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status { canonical_id, trigger_layer } => {
                     cmd_materialize_status(&name, &canonical_id, &trigger_layer)
@@ -1251,7 +1281,7 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
              The backfill assumes all existing vectors match the current config\n\
              (ID {config_id}, provider={provider}, model={model}).\n\
              If an earlier config was used to embed some nodes, those nodes will\n\
-             be mislabeled. Use `db re-embed` after backfill to correct them.",
+             be mislabeled. Use `db reembed` after backfill to correct them.",
             entries.len() - 1,
         );
     }
@@ -1319,6 +1349,123 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
         println!("\nDry run complete. No nodes were modified.");
     } else {
         println!("\nBackfill complete: stamped {total_stamped} node(s) across all layers.");
+    }
+
+    Ok(())
+}
+
+fn cmd_db_reembed(
+    name: &str,
+    layer_filter: Option<&str>,
+    all_layers: bool,
+    rebuild_index: bool,
+    dry_run: bool,
+    _force: bool,
+) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
+
+    let target_config_id = registry
+        .current_embedding_config_id()?
+        .ok_or_else(|| CliError::Validation {
+            reason: "no embedding config set for this database; run `db embedding` first".to_string(),
+        })?;
+
+    let current_config = registry
+        .load_embedding_config()?
+        .ok_or_else(|| CliError::Validation {
+            reason: "embedding config missing despite a config ID; database is inconsistent".to_string(),
+        })?;
+    let old_dimensions = Some(current_config.dimensions);
+
+    let provider = serve::build_embedding_provider(&registry)
+        .map_err(|reason| CliError::Validation { reason })?
+        .ok_or_else(|| CliError::Validation {
+            reason: "embedding provider unavailable".to_string(),
+        })?;
+
+    let state = load_registry_state(&db_dir)?;
+    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let stack = manager.build_layer_stack()?;
+
+    let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
+        let reg = state
+            .layers
+            .iter()
+            .find(|l| l.layer_id.as_str() == id)
+            .ok_or_else(|| CliError::Validation {
+                reason: format!("layer `{id}` not found in database `{name}`"),
+            })?;
+        vec![reg]
+    } else {
+        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
+        state.layers.iter().collect()
+    };
+
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    let cfg = elastane_engine::reembed::ReembedConfig {
+        target_config_id,
+        rebuild_index,
+        dry_run,
+    };
+
+    let mut total_pending: u64 = 0;
+    let mut total_migrated: u64 = 0;
+    let mut layers_processed: u64 = 0;
+
+    for layer_reg in targets {
+        let layer = match stack.get_layer(layer_reg.layer_id.as_str()) {
+            Some(l) => l,
+            None => {
+                eprintln!("Layer {}: skipped (not accessible)", layer_reg.layer_id);
+                continue;
+            }
+        };
+
+        let result = runtime.block_on(elastane_engine::reembed::reembed_layer(
+            layer,
+            provider.as_ref(),
+            &cfg,
+            old_dimensions,
+            None,
+        ))?;
+
+        layers_processed += 1;
+        total_pending += result.nodes_pending;
+        total_migrated += result.nodes_migrated;
+
+        if dry_run {
+            println!(
+                "Layer {}: {} node(s) would be reembedded, {} already at config ID {target_config_id}",
+                layer_reg.layer_id, result.nodes_pending, result.nodes_skipped,
+            );
+            if result.dimension_change {
+                println!("  (dimension change detected; index would be rebuilt)");
+            }
+        } else {
+            print!(
+                "Layer {}: reembedded {} node(s), {} already at config ID {target_config_id}",
+                layer_reg.layer_id, result.nodes_migrated, result.nodes_skipped,
+            );
+            if result.dimension_change {
+                print!(" [dimension change → index rebuilt]");
+            } else if result.index_rebuilt {
+                print!(" [index rebuilt]");
+            }
+            println!();
+        }
+    }
+
+    if dry_run {
+        println!(
+            "\nDry run complete. {total_pending} node(s) would be reembedded across {layers_processed} layer(s)."
+        );
+    } else {
+        println!(
+            "\nReembedding complete: {total_migrated} node(s) reembedded across {layers_processed} layer(s)."
+        );
     }
 
     Ok(())
@@ -4136,5 +4283,99 @@ new_parent_layer_id = "shared"
         };
         let result = check_embedding_lock(Some(&existing), &new, false);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn clap_parses_db_reembed_with_layer() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "reembed",
+            "mydb",
+            "--layer",
+            "L1",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Reembed { name, layer, all_layers, rebuild_index, dry_run, force },
+            } => {
+                assert_eq!(name, "mydb");
+                assert_eq!(layer.as_deref(), Some("L1"));
+                assert!(!all_layers);
+                assert!(!rebuild_index);
+                assert!(!dry_run);
+                assert!(!force);
+            }
+            other => panic!("expected db reembed command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_reembed_all_layers() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "reembed",
+            "mydb",
+            "--all-layers",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Reembed { name, layer, all_layers, .. },
+            } => {
+                assert_eq!(name, "mydb");
+                assert!(layer.is_none());
+                assert!(all_layers);
+            }
+            other => panic!("expected db reembed command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_reembed_full_flags() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "reembed",
+            "mydb",
+            "--all-layers",
+            "--rebuild-index",
+            "--dry-run",
+            "--force",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Reembed { all_layers, rebuild_index, dry_run, force, .. },
+            } => {
+                assert!(all_layers);
+                assert!(rebuild_index);
+                assert!(dry_run);
+                assert!(force);
+            }
+            other => panic!("expected db reembed command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_db_reembed_without_target() {
+        let result = Cli::try_parse_from(["elastane", "db", "reembed", "mydb"]);
+        assert!(result.is_err(), "expected parse error when neither --layer nor --all-layers given");
+    }
+
+    #[test]
+    fn clap_rejects_db_reembed_layer_with_all_layers() {
+        let result = Cli::try_parse_from([
+            "elastane",
+            "db",
+            "reembed",
+            "mydb",
+            "--layer",
+            "L1",
+            "--all-layers",
+        ]);
+        assert!(result.is_err(), "expected parse error when --layer and --all-layers both given");
     }
 }

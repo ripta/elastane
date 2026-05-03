@@ -77,7 +77,7 @@ pub(crate) async fn run_server_unix(db_dir: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("server error: {e}"))
 }
 
-fn build_embedding_provider(
+pub(crate) fn build_embedding_provider(
     registry: &LayerRegistry,
 ) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
     let config = registry

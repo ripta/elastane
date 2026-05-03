@@ -6,8 +6,8 @@ use grafeo::Value;
 
 use crate::Result;
 
-/// Configuration for a re-embedding operation.
-pub struct ReEmbedConfig {
+/// Configuration for a reembedding operation.
+pub struct ReembedConfig {
     /// The target embedding config ID that nodes should be migrated to.
     pub target_config_id: i64,
     /// Whether to rebuild the HNSW index after migration completes.
@@ -16,11 +16,15 @@ pub struct ReEmbedConfig {
     pub dry_run: bool,
 }
 
-/// Result of re-embedding a single layer.
+/// Result of reembedding a single layer.
 #[derive(Debug)]
-pub struct ReEmbedLayerResult {
+pub struct ReembedLayerResult {
     /// The layer that was processed.
     pub layer_id: LayerId,
+    /// Number of nodes that needed reembedding (regardless of whether they were
+    /// actually updated). In dry-run mode this is the would-be count; otherwise
+    /// it equals `nodes_migrated`.
+    pub nodes_pending: u64,
     /// Number of nodes whose embeddings were updated.
     pub nodes_migrated: u64,
     /// Number of nodes already at the target config (skipped).
@@ -31,13 +35,13 @@ pub struct ReEmbedLayerResult {
     pub dimension_change: bool,
 }
 
-/// A node that needs re-embedding.
+/// A node that needs reembedding.
 struct PendingNode {
     canonical_id: String,
     body: String,
 }
 
-/// Re-embeds all Memory nodes in `layer` whose `embedding_config_id` differs
+/// Reembeds all Memory nodes in `layer` whose `embedding_config_id` differs
 /// from `config.target_config_id`.
 ///
 /// Each node update is atomic: the new embedding vector and updated
@@ -48,13 +52,13 @@ struct PendingNode {
 /// index is automatically dropped and recreated (dimension changes make the
 /// existing index invalid). The `rebuild_index` flag triggers a rebuild even
 /// when dimensions match, producing a cleaner index after bulk updates.
-pub async fn re_embed_layer(
+pub async fn reembed_layer(
     layer: &dyn Layer,
     provider: &dyn EmbeddingProvider,
-    config: &ReEmbedConfig,
+    config: &ReembedConfig,
     old_dimensions: Option<usize>,
     progress: Option<&ProgressCallback>,
-) -> Result<ReEmbedLayerResult> {
+) -> Result<ReembedLayerResult> {
     let layer_id = layer.id().clone();
     let new_dimensions = provider.dimensions();
 
@@ -66,11 +70,13 @@ pub async fn re_embed_layer(
 
     // Find nodes needing migration.
     let pending = scan_pending_nodes(layer, config.target_config_id)?;
-    let nodes_skipped = total_count.saturating_sub(pending.len() as u64);
+    let nodes_pending = pending.len() as u64;
+    let nodes_skipped = total_count.saturating_sub(nodes_pending);
 
     if config.dry_run {
-        return Ok(ReEmbedLayerResult {
+        return Ok(ReembedLayerResult {
             layer_id,
+            nodes_pending,
             nodes_migrated: 0,
             nodes_skipped,
             index_rebuilt: false,
@@ -79,8 +85,9 @@ pub async fn re_embed_layer(
     }
 
     if pending.is_empty() {
-        return Ok(ReEmbedLayerResult {
+        return Ok(ReembedLayerResult {
             layer_id,
+            nodes_pending: 0,
             nodes_migrated: 0,
             nodes_skipped,
             index_rebuilt: false,
@@ -93,11 +100,11 @@ pub async fn re_embed_layer(
 
     // Call embedding provider.
     let embeddings = provider.embed(&texts, progress).await.map_err(|e| {
-        crate::Error::ReEmbed(format!("embedding provider failed: {e}"))
+        crate::Error::Reembed(format!("embedding provider failed: {e}"))
     })?;
 
     if embeddings.len() != pending.len() {
-        return Err(crate::Error::ReEmbed(format!(
+        return Err(crate::Error::Reembed(format!(
             "embedding provider returned {} vectors for {} texts",
             embeddings.len(),
             pending.len(),
@@ -133,8 +140,9 @@ pub async fn re_embed_layer(
         false
     };
 
-    Ok(ReEmbedLayerResult {
+    Ok(ReembedLayerResult {
         layer_id,
+        nodes_pending,
         nodes_migrated,
         nodes_skipped,
         index_rebuilt,

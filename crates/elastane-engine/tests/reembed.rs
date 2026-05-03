@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_engine::re_embed::{ReEmbedConfig, re_embed_layer};
+use elastane_engine::reembed::{ReembedConfig, reembed_layer};
 use elastane_inference::{EmbedProgress, EmbeddingProvider, ProgressCallback};
 use elastane_layer::SeparateDbLayer;
 
@@ -109,7 +109,7 @@ impl EmbeddingProvider for MockProvider {
 // ── basic migration ──────────────────────────────────────────
 
 #[tokio::test]
-async fn re_embed_migrates_nodes_with_mismatched_config() {
+async fn reembed_migrates_nodes_with_mismatched_config() {
     let l = layer("re_basic", 0);
     // Old config ID = 1, target = 2.
     insert_memory(&l, "m-1", "hello world", &[1.0, 0.0, 0.0], 1);
@@ -119,16 +119,17 @@ async fn re_embed_migrates_nodes_with_mismatched_config() {
         .unwrap();
 
     let provider = MockProvider::new(3);
-    let config = ReEmbedConfig {
+    let config = ReembedConfig {
         target_config_id: 2,
         rebuild_index: false,
         dry_run: false,
     };
 
-    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+    let result = reembed_layer(&l, &provider, &config, Some(3), None)
         .await
         .unwrap();
 
+    assert_eq!(result.nodes_pending, 2);
     assert_eq!(result.nodes_migrated, 2);
     assert_eq!(result.nodes_skipped, 0);
     assert!(!result.index_rebuilt);
@@ -148,22 +149,23 @@ async fn re_embed_migrates_nodes_with_mismatched_config() {
 // ── skips already-migrated nodes ─────────────────────────────
 
 #[tokio::test]
-async fn re_embed_skips_already_migrated_nodes() {
+async fn reembed_skips_already_migrated_nodes() {
     let l = layer("re_skip", 0);
     insert_memory(&l, "m-1", "old node", &[1.0, 0.0, 0.0], 1);
     insert_memory(&l, "m-2", "new node", &[0.0, 1.0, 0.0], 2); // already at target
 
     let provider = MockProvider::new(3);
-    let config = ReEmbedConfig {
+    let config = ReembedConfig {
         target_config_id: 2,
         rebuild_index: false,
         dry_run: false,
     };
 
-    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+    let result = reembed_layer(&l, &provider, &config, Some(3), None)
         .await
         .unwrap();
 
+    assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
     assert_eq!(result.nodes_skipped, 1);
 
@@ -179,7 +181,7 @@ async fn re_embed_skips_already_migrated_nodes() {
 // ── resumption after partial migration ───────────────────────
 
 #[tokio::test]
-async fn re_embed_resumes_after_partial_migration() {
+async fn reembed_resumes_after_partial_migration() {
     let l = layer("re_resume", 0);
     insert_memory(&l, "m-1", "first", &[1.0, 0.0, 0.0], 1);
     insert_memory(&l, "m-2", "second", &[0.0, 1.0, 0.0], 1);
@@ -199,17 +201,18 @@ async fn re_embed_resumes_after_partial_migration() {
         .unwrap();
     }
 
-    let config = ReEmbedConfig {
+    let config = ReembedConfig {
         target_config_id: 2,
         rebuild_index: false,
         dry_run: false,
     };
 
-    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+    let result = reembed_layer(&l, &provider, &config, Some(3), None)
         .await
         .unwrap();
 
     // Only m-2 and m-3 should be migrated.
+    assert_eq!(result.nodes_pending, 2);
     assert_eq!(result.nodes_migrated, 2);
     assert_eq!(result.nodes_skipped, 1);
 }
@@ -217,21 +220,23 @@ async fn re_embed_resumes_after_partial_migration() {
 // ── dry run ──────────────────────────────────────────────────
 
 #[tokio::test]
-async fn re_embed_dry_run_does_not_modify() {
+async fn reembed_dry_run_does_not_modify() {
     let l = layer("re_dry", 0);
     insert_memory(&l, "m-1", "hello", &[1.0, 0.0, 0.0], 1);
 
     let provider = MockProvider::new(3);
-    let config = ReEmbedConfig {
+    let config = ReembedConfig {
         target_config_id: 2,
         rebuild_index: false,
         dry_run: true,
     };
 
-    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+    let result = reembed_layer(&l, &provider, &config, Some(3), None)
         .await
         .unwrap();
 
+    // Dry run reports the would-be count via nodes_pending.
+    assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 0);
     assert_eq!(result.nodes_skipped, 0);
     assert!(!result.index_rebuilt);
@@ -247,7 +252,7 @@ async fn re_embed_dry_run_does_not_modify() {
 // ── dimension change triggers auto-rebuild ───────────────────
 
 #[tokio::test]
-async fn re_embed_dimension_change_triggers_index_rebuild() {
+async fn reembed_dimension_change_triggers_index_rebuild() {
     let l = layer("re_dim", 0);
     insert_memory(&l, "m-1", "hello", &[1.0, 0.0, 0.0], 1);
     l.create_vector_index("Memory", "embedding", Some(3), Some("cosine"))
@@ -255,16 +260,17 @@ async fn re_embed_dimension_change_triggers_index_rebuild() {
 
     // New provider has 4 dimensions (was 3).
     let provider = MockProvider::new(4);
-    let config = ReEmbedConfig {
+    let config = ReembedConfig {
         target_config_id: 2,
         rebuild_index: false, // not requested, but should auto-rebuild
         dry_run: false,
     };
 
-    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+    let result = reembed_layer(&l, &provider, &config, Some(3), None)
         .await
         .unwrap();
 
+    assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
     assert!(result.index_rebuilt);
     assert!(result.dimension_change);
@@ -277,23 +283,24 @@ async fn re_embed_dimension_change_triggers_index_rebuild() {
 // ── rebuild-index flag ───────────────────────────────────────
 
 #[tokio::test]
-async fn re_embed_rebuild_index_flag() {
+async fn reembed_rebuild_index_flag() {
     let l = layer("re_rebuild", 0);
     insert_memory(&l, "m-1", "hello", &[1.0, 0.0, 0.0], 1);
     l.create_vector_index("Memory", "embedding", Some(3), Some("cosine"))
         .unwrap();
 
     let provider = MockProvider::new(3);
-    let config = ReEmbedConfig {
+    let config = ReembedConfig {
         target_config_id: 2,
         rebuild_index: true,
         dry_run: false,
     };
 
-    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+    let result = reembed_layer(&l, &provider, &config, Some(3), None)
         .await
         .unwrap();
 
+    assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
     assert!(result.index_rebuilt);
     assert!(!result.dimension_change);
@@ -309,13 +316,13 @@ async fn re_embed_rebuild_index_flag() {
 // ── progress callback ────────────────────────────────────────
 
 #[tokio::test]
-async fn re_embed_invokes_progress_callback() {
+async fn reembed_invokes_progress_callback() {
     let l = layer("re_progress", 0);
     insert_memory(&l, "m-1", "alpha", &[1.0, 0.0, 0.0], 1);
     insert_memory(&l, "m-2", "beta", &[0.0, 1.0, 0.0], 1);
 
     let provider = MockProvider::new(3);
-    let config = ReEmbedConfig {
+    let config = ReembedConfig {
         target_config_id: 2,
         rebuild_index: false,
         dry_run: false,
@@ -328,10 +335,11 @@ async fn re_embed_invokes_progress_callback() {
         ControlFlow::Continue(())
     };
 
-    let result = re_embed_layer(&l, &provider, &config, Some(3), Some(&callback))
+    let result = reembed_layer(&l, &provider, &config, Some(3), Some(&callback))
         .await
         .unwrap();
 
+    assert_eq!(result.nodes_pending, 2);
     assert_eq!(result.nodes_migrated, 2);
     assert!(progress_count.load(Ordering::SeqCst) > 0);
 }
@@ -339,22 +347,23 @@ async fn re_embed_invokes_progress_callback() {
 // ── no-op when all nodes already migrated ────────────────────
 
 #[tokio::test]
-async fn re_embed_no_op_when_all_migrated() {
+async fn reembed_no_op_when_all_migrated() {
     let l = layer("re_noop", 0);
     insert_memory(&l, "m-1", "hello", &[1.0, 0.0, 0.0], 2);
     insert_memory(&l, "m-2", "world", &[0.0, 1.0, 0.0], 2);
 
     let provider = MockProvider::new(3);
-    let config = ReEmbedConfig {
+    let config = ReembedConfig {
         target_config_id: 2,
         rebuild_index: false,
         dry_run: false,
     };
 
-    let result = re_embed_layer(&l, &provider, &config, Some(3), None)
+    let result = reembed_layer(&l, &provider, &config, Some(3), None)
         .await
         .unwrap();
 
+    assert_eq!(result.nodes_pending, 0);
     assert_eq!(result.nodes_migrated, 0);
     assert_eq!(result.nodes_skipped, 2);
     assert!(!result.index_rebuilt);
