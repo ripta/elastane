@@ -288,20 +288,44 @@ enum DbAction {
 
     /// Show the tier hierarchy and summary for a database.
     Info {
-        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
-        #[arg(default_value = "default")]
-        name: String,
+        /// Database slug name (sugar for --instance local://NAME). Mutually exclusive with --instance.
+        #[arg(conflicts_with = "instance")]
+        name: Option<String>,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Emit structured JSON instead of the default table.
+        #[arg(long)]
+        json: bool,
     },
 
     /// List all registered layers in a database.
     Layers {
-        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
-        #[arg(default_value = "default")]
-        name: String,
+        /// Database slug name (sugar for --instance local://NAME). Mutually exclusive with --instance.
+        #[arg(conflicts_with = "instance")]
+        name: Option<String>,
 
         /// Filter layers to a specific tier.
         #[arg(long)]
         tier: Option<String>,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Emit structured JSON instead of the default table.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Configure the embedding provider for a database.
@@ -718,8 +742,19 @@ fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Db { action } => match action {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
-            DbAction::Info { name } => cmd_db_info(&name),
-            DbAction::Layers { name, tier } => cmd_db_layers(&name, tier.as_deref()),
+            DbAction::Info {
+                name,
+                instance,
+                project,
+                json,
+            } => cmd_db_info(name, instance, project, json),
+            DbAction::Layers {
+                name,
+                tier,
+                instance,
+                project,
+                json,
+            } => cmd_db_layers(name, tier, instance, project, json),
             DbAction::Embedding {
                 name,
                 provider,
@@ -922,48 +957,178 @@ fn cmd_db_create(name: &str, custom_tiers: Option<&str>, template_name: &str) ->
     Ok(())
 }
 
-fn cmd_db_info(name: &str) -> CliResult<()> {
-    let db_dir = instance::resolve_local_db_dir(name);
-    let state = load_registry_state(&db_dir)?;
+fn cmd_db_info(name: Option<String>, instance: Option<String>, project: Option<PathBuf>, json: bool) -> CliResult<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
+        reason: format!("failed to create tokio runtime: {e}"),
+    })?;
+    runtime.block_on(cmd_db_info_async(name, instance, project, json))
+}
 
-    println!("Database: {}", db_dir.display());
-    println!("Hierarchy: {}", tier_names(&state.hierarchy).join(" > "));
+fn cmd_db_layers(
+    name: Option<String>,
+    tier: Option<String>,
+    instance: Option<String>,
+    project: Option<PathBuf>,
+    json: bool,
+) -> CliResult<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
+        reason: format!("failed to create tokio runtime: {e}"),
+    })?;
+    runtime.block_on(cmd_db_layers_async(name, tier, instance, project, json))
+}
+
+/// Compose the instance override string from the (`name`, `--instance`) pair.
+/// `name` is sugar for `local://NAME`; `--instance` passes through verbatim.
+/// Both being set is rejected by clap's `conflicts_with`.
+fn db_instance_override(name: Option<String>, instance: Option<String>) -> Option<String> {
+    if let Some(slug) = name {
+        Some(format!("local://{slug}"))
+    } else {
+        instance
+    }
+}
+
+async fn cmd_db_info_async(
+    name: Option<String>,
+    instance: Option<String>,
+    project: Option<PathBuf>,
+    json: bool,
+) -> CliResult<()> {
+    use elastane_protocol::{ListTiersRequest, ListTiersResponse};
+
+    let override_str = db_instance_override(name, instance);
+    let (transport, session_id) =
+        transport::connect_transport_with_instance(project.as_deref(), override_str.as_deref()).await?;
+
+    let result: CliResult<()> = async {
+        let bytes = transport::post_json(
+            &transport,
+            "/elastane/list-tiers",
+            &ListTiersRequest {},
+            session_id.as_deref(),
+        )
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+        let response: ListTiersResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
+            reason: format!("failed to parse list-tiers response: {e}"),
+        })?;
+        render_db_info(&response, json)
+    }
+    .await;
+
+    if let Some(sid) = &session_id {
+        transport::destroy_session(&transport, sid).await;
+    }
+    result
+}
+
+async fn cmd_db_layers_async(
+    name: Option<String>,
+    tier_filter: Option<String>,
+    instance: Option<String>,
+    project: Option<PathBuf>,
+    json: bool,
+) -> CliResult<()> {
+    use elastane_protocol::{ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse};
+
+    if let Some(ref t) = tier_filter {
+        TierName::new(t.clone())?;
+    }
+
+    let override_str = db_instance_override(name, instance);
+    let (transport, session_id) =
+        transport::connect_transport_with_instance(project.as_deref(), override_str.as_deref()).await?;
+
+    let result: CliResult<()> = async {
+        if let Some(ref t) = tier_filter {
+            let tiers_bytes = transport::post_json(
+                &transport,
+                "/elastane/list-tiers",
+                &ListTiersRequest {},
+                session_id.as_deref(),
+            )
+            .await
+            .map_err(|msg| CliError::Server { reason: msg })?;
+            let tiers: ListTiersResponse = serde_json::from_slice(&tiers_bytes).map_err(|e| CliError::Server {
+                reason: format!("failed to parse list-tiers response: {e}"),
+            })?;
+            if !tiers.tiers.iter().any(|info| info.name == *t) {
+                return Err(CliError::Validation {
+                    reason: format!("tier `{t}` is not in the hierarchy"),
+                });
+            }
+        }
+
+        let bytes = transport::post_json(
+            &transport,
+            "/elastane/list-layers",
+            &ListLayersRequest {},
+            session_id.as_deref(),
+        )
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+        let response: ListLayersResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
+            reason: format!("failed to parse list-layers response: {e}"),
+        })?;
+        render_db_layers(&response, tier_filter.as_deref(), json)
+    }
+    .await;
+
+    if let Some(sid) = &session_id {
+        transport::destroy_session(&transport, sid).await;
+    }
+    result
+}
+
+fn render_db_info(response: &elastane_protocol::ListTiersResponse, json: bool) -> CliResult<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(response).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize tiers as JSON: {e}"),
+            })?,
+        );
+        return Ok(());
+    }
+
+    let hierarchy: Vec<&str> = response.tiers.iter().map(|t| t.name.as_str()).collect();
+    println!("Hierarchy: {}", hierarchy.join(" > "));
 
     println!("\nTiers:");
-    for tier in state.hierarchy.iter() {
-        let config = state.tier_configs.get(tier);
-        let count = state.layers.iter().filter(|l| l.tier == *tier).count();
-        let layer_word = if count == 1 { "layer" } else { "layers" };
+    for tier in &response.tiers {
+        let layer_word = if tier.layer_count == 1 { "layer" } else { "layers" };
         println!(
             "  {:<16} (consensus_threshold: {})  {} {}",
-            tier.as_str(),
-            config.consensus_threshold,
-            count,
-            layer_word,
+            tier.name, tier.consensus_threshold, tier.layer_count, layer_word,
         );
     }
 
     Ok(())
 }
 
-fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
-    let db_dir = instance::resolve_local_db_dir(name);
-    let state = load_registry_state(&db_dir)?;
-
-    let tier_filter = tier_filter.map(TierName::new).transpose()?;
-    if let Some(ref t) = tier_filter {
-        if !state.hierarchy.contains(t) {
-            return Err(CliError::Validation {
-                reason: format!("tier `{}` is not in the hierarchy", t),
-            });
-        }
-    }
-
-    let layers: Vec<&LayerRegistration> = state
+fn render_db_layers(
+    response: &elastane_protocol::ListLayersResponse,
+    tier_filter: Option<&str>,
+    json: bool,
+) -> CliResult<()> {
+    let layers: Vec<&elastane_protocol::LayerInfoDto> = response
         .layers
         .iter()
-        .filter(|l| tier_filter.as_ref().is_none_or(|t| l.tier == *t))
+        .filter(|l| tier_filter.is_none_or(|t| l.tier == t))
         .collect();
+
+    if json {
+        let filtered = elastane_protocol::ListLayersResponse {
+            layers: layers.iter().map(|l| (*l).clone()).collect(),
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&filtered).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize layers as JSON: {e}"),
+            })?,
+        );
+        return Ok(());
+    }
 
     if layers.is_empty() {
         println!("No layers registered.");
@@ -990,7 +1155,7 @@ fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
             "{:<20} {:<16} {:<12} {:<20} {}",
             layer.layer_id.as_str(),
             layer.name,
-            layer.tier.as_str(),
+            layer.tier,
             parent,
             selectors,
         );
@@ -3022,9 +3187,18 @@ new_parent_layer_id = "shared"
 
         match cli.command {
             Command::Db {
-                action: DbAction::Info { name },
+                action:
+                    DbAction::Info {
+                        name,
+                        instance,
+                        project,
+                        json,
+                    },
             } => {
-                assert_eq!(name, "default");
+                assert_eq!(name, None);
+                assert_eq!(instance, None);
+                assert_eq!(project, None);
+                assert!(!json);
             }
             other => panic!("expected db info command, got {other:?}"),
         }
@@ -3036,12 +3210,48 @@ new_parent_layer_id = "shared"
 
         match cli.command {
             Command::Db {
-                action: DbAction::Info { name },
+                action: DbAction::Info { name, instance, .. },
             } => {
-                assert_eq!(name, "my-db");
+                assert_eq!(name.as_deref(), Some("my-db"));
+                assert_eq!(instance, None);
             }
             other => panic!("expected db info command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_db_info_with_instance_flag() {
+        let cli = Cli::parse_from(["elastane", "db", "info", "--instance", "https://host:8080"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Info { name, instance, .. },
+            } => {
+                assert_eq!(name, None);
+                assert_eq!(instance.as_deref(), Some("https://host:8080"));
+            }
+            other => panic!("expected db info command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_info_with_json_flag() {
+        let cli = Cli::parse_from(["elastane", "db", "info", "--json"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Info { json, .. },
+            } => {
+                assert!(json);
+            }
+            other => panic!("expected db info command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_db_info_name_and_instance() {
+        let result = Cli::try_parse_from(["elastane", "db", "info", "my-db", "--instance", "https://host"]);
+        assert!(result.is_err(), "expected clap to reject NAME with --instance");
     }
 
     #[test]
@@ -3050,10 +3260,20 @@ new_parent_layer_id = "shared"
 
         match cli.command {
             Command::Db {
-                action: DbAction::Layers { name, tier },
+                action:
+                    DbAction::Layers {
+                        name,
+                        tier,
+                        instance,
+                        project,
+                        json,
+                    },
             } => {
-                assert_eq!(name, "default");
+                assert_eq!(name, None);
                 assert_eq!(tier, None);
+                assert_eq!(instance, None);
+                assert_eq!(project, None);
+                assert!(!json);
             }
             other => panic!("expected db layers command, got {other:?}"),
         }
@@ -3065,13 +3285,110 @@ new_parent_layer_id = "shared"
 
         match cli.command {
             Command::Db {
-                action: DbAction::Layers { name, tier },
+                action: DbAction::Layers { name, tier, .. },
             } => {
-                assert_eq!(name, "my-db");
+                assert_eq!(name.as_deref(), Some("my-db"));
                 assert_eq!(tier.as_deref(), Some("user"));
             }
             other => panic!("expected db layers command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_db_layers_with_instance_and_json() {
+        let cli = Cli::parse_from(["elastane", "db", "layers", "--instance", "https://host", "--json"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Layers {
+                    name, instance, json, ..
+                },
+            } => {
+                assert_eq!(name, None);
+                assert_eq!(instance.as_deref(), Some("https://host"));
+                assert!(json);
+            }
+            other => panic!("expected db layers command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_db_layers_name_and_instance() {
+        let result = Cli::try_parse_from(["elastane", "db", "layers", "my-db", "--instance", "https://host"]);
+        assert!(result.is_err(), "expected clap to reject NAME with --instance");
+    }
+
+    #[test]
+    fn db_instance_override_prefers_name_as_local_slug() {
+        assert_eq!(
+            db_instance_override(Some("my-db".to_string()), None),
+            Some("local://my-db".to_string()),
+        );
+    }
+
+    #[test]
+    fn db_instance_override_passes_instance_through() {
+        assert_eq!(
+            db_instance_override(None, Some("https://host:8080".to_string())),
+            Some("https://host:8080".to_string()),
+        );
+    }
+
+    #[test]
+    fn db_instance_override_returns_none_when_neither_set() {
+        assert_eq!(db_instance_override(None, None), None);
+    }
+
+    #[test]
+    fn render_db_info_json_outputs_response_shape() {
+        use elastane_protocol::{ListTiersResponse, TierInfoDto};
+
+        let response = ListTiersResponse {
+            tiers: vec![TierInfoDto {
+                name: "shared".to_string(),
+                priority: 0,
+                layer_count: 2,
+                consensus_threshold: 1,
+            }],
+        };
+        // Render should succeed; we don't capture stdout, but a successful
+        // serialization confirms the JSON path works.
+        render_db_info(&response, true).unwrap();
+        render_db_info(&response, false).unwrap();
+    }
+
+    #[test]
+    fn render_db_layers_filters_by_tier() {
+        use elastane_protocol::{LayerInfoDto, ListLayersResponse};
+
+        let response = ListLayersResponse {
+            layers: vec![
+                LayerInfoDto {
+                    layer_id: LayerId::new("shared").unwrap(),
+                    name: "Shared".to_string(),
+                    tier: "shared".to_string(),
+                    priority: 0,
+                    selectors: BTreeMap::new(),
+                    writable: false,
+                    parent_layer_id: None,
+                },
+                LayerInfoDto {
+                    layer_id: LayerId::new("alice").unwrap(),
+                    name: "Alice".to_string(),
+                    tier: "user".to_string(),
+                    priority: 1,
+                    selectors: BTreeMap::new(),
+                    writable: true,
+                    parent_layer_id: Some(LayerId::new("shared").unwrap()),
+                },
+            ],
+        };
+        // Filter that matches only one layer.
+        render_db_layers(&response, Some("user"), false).unwrap();
+        // Filter that matches none — exercises the empty branch.
+        render_db_layers(&response, Some("nonexistent"), false).unwrap();
+        // JSON path.
+        render_db_layers(&response, None, true).unwrap();
     }
 
     #[test]

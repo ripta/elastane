@@ -1666,6 +1666,7 @@ async fn elastane_list_layers(
                 priority,
                 selectors: reg.selectors,
                 writable,
+                parent_layer_id: reg.parent_layer_id,
             }
         })
         .collect();

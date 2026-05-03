@@ -396,6 +396,8 @@ pub struct LayerInfoDto {
     pub priority: u32,
     pub selectors: BTreeMap<String, String>,
     pub writable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_layer_id: Option<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -875,4 +877,63 @@ pub struct AdminPolicyDeleteRequest {
 #[serde(deny_unknown_fields)]
 pub struct AdminPolicyDeleteResponse {
     pub deleted: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_info_dto_omits_parent_when_none() {
+        let dto = LayerInfoDto {
+            layer_id: LayerId::new("alice").unwrap(),
+            name: "Alice".to_string(),
+            tier: "user".to_string(),
+            priority: 0,
+            selectors: BTreeMap::new(),
+            writable: false,
+            parent_layer_id: None,
+        };
+
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(
+            !json.contains("parent_layer_id"),
+            "expected parent_layer_id to be omitted when None, got {json}"
+        );
+    }
+
+    #[test]
+    fn layer_info_dto_serializes_parent_when_some() {
+        let dto = LayerInfoDto {
+            layer_id: LayerId::new("alice").unwrap(),
+            name: "Alice".to_string(),
+            tier: "user".to_string(),
+            priority: 0,
+            selectors: BTreeMap::new(),
+            writable: false,
+            parent_layer_id: Some(LayerId::new("shared").unwrap()),
+        };
+
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(json.contains("\"parent_layer_id\":\"shared\""), "got {json}");
+
+        let round_trip: LayerInfoDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, dto);
+    }
+
+    #[test]
+    fn layer_info_dto_accepts_missing_parent_for_back_compat() {
+        let json = r#"{
+            "layer_id": "alice",
+            "name": "Alice",
+            "tier": "user",
+            "priority": 0,
+            "selectors": {},
+            "writable": false
+        }"#;
+
+        let dto: LayerInfoDto = serde_json::from_str(json).unwrap();
+        assert_eq!(dto.parent_layer_id, None);
+        assert_eq!(dto.name, "Alice");
+    }
 }
