@@ -8,11 +8,10 @@ use grafeo_core::index::vector::{DistanceMetric, compute_distance, mmr_select};
 use rayon::prelude::*;
 
 use elastane_core::{
-    AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver,
-    ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, DiversityPolicy,
-    ImportMetadata,
-    ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority,
-    Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
+    AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
+    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, DiversityPolicy, ImportMetadata, ImportResult,
+    Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance,
+    RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -133,11 +132,7 @@ impl LayerStack {
         let dominated: Vec<String> = self
             .layers
             .keys()
-            .filter(|id| {
-                self.layer_tier_map
-                    .get(*id)
-                    .map_or(true, |t| !tiers.contains(t))
-            })
+            .filter(|id| self.layer_tier_map.get(*id).map_or(true, |t| !tiers.contains(t)))
             .cloned()
             .collect();
         for id in dominated {
@@ -693,11 +688,7 @@ impl LayerStack {
     /// context tree. Returns the ancestor [`LayerId`], or an error if the
     /// layers have no shared ancestor (different roots in a forest) or if the
     /// ancestor is one of the agreeing layers themselves.
-    pub fn resolve_materialization_target(
-        &self,
-        canonical_id: &str,
-        agreeing_layers: &[LayerId],
-    ) -> Result<LayerId> {
+    pub fn resolve_materialization_target(&self, canonical_id: &str, agreeing_layers: &[LayerId]) -> Result<LayerId> {
         let tree = self.require_context_tree()?;
         let refs: Vec<&LayerId> = agreeing_layers.iter().collect();
         let ancestor = tree
@@ -895,8 +886,7 @@ impl LayerStack {
         };
 
         let mut tiers = vec![(first_decision.clone(), first_import)];
-        let mut current_trigger =
-            self.resolve_materialization_target(canonical_id, &first_decision.agreeing_layers)?;
+        let mut current_trigger = self.resolve_materialization_target(canonical_id, &first_decision.agreeing_layers)?;
 
         // Cascade upward: the target of the previous materialization becomes
         // the trigger for consensus detection at the next tier up.
@@ -910,11 +900,8 @@ impl LayerStack {
             let cascade_tier_config = self.tier_configs.get(cascade_tier);
             let cascade_config = cascade_tier_config.to_consensus_config();
 
-            let cascade_decision = self.evaluate_consensus_in_context(
-                canonical_id,
-                current_trigger.as_str(),
-                cascade_config,
-            )?;
+            let cascade_decision =
+                self.evaluate_consensus_in_context(canonical_id, current_trigger.as_str(), cascade_config)?;
             if !cascade_decision.quorum_met {
                 break;
             }
@@ -943,8 +930,7 @@ impl LayerStack {
 
             match cascade_result? {
                 Some((dec, imp)) => {
-                    let next_target =
-                        self.resolve_materialization_target(canonical_id, &dec.agreeing_layers)?;
+                    let next_target = self.resolve_materialization_target(canonical_id, &dec.agreeing_layers)?;
                     tiers.push((dec, imp));
                     current_trigger = next_target;
                 }
@@ -992,12 +978,9 @@ impl LayerStack {
                 let synth = synthesizer.ok_or(Error::SynthesizerRequired)?;
                 let mut source_subgraphs = Vec::new();
                 for layer_id in &decision.agreeing_layers {
-                    let layer = self
-                        .layers
-                        .get(layer_id.as_str())
-                        .ok_or_else(|| Error::LayerNotFound {
-                            id: layer_id.as_str().to_owned(),
-                        })?;
+                    let layer = self.layers.get(layer_id.as_str()).ok_or_else(|| Error::LayerNotFound {
+                        id: layer_id.as_str().to_owned(),
+                    })?;
                     let sg = layer.export_subgraph(canonical_id).map_err(|e| match e {
                         elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
                             canonical_id: canonical_id.to_owned(),
@@ -1117,8 +1100,7 @@ impl LayerStack {
             let tier_config = self.tier_configs.get(tier);
             let config = tier_config.to_consensus_config();
 
-            let decision =
-                self.evaluate_consensus_in_context(canonical_id, current_lid.as_str(), config)?;
+            let decision = self.evaluate_consensus_in_context(canonical_id, current_lid.as_str(), config)?;
 
             if decision.quorum_met {
                 // Consensus still holds — replace the materialized entity with
@@ -1152,10 +1134,8 @@ impl LayerStack {
                 };
 
                 let mut tiers = vec![(first_decision.clone(), first_import)];
-                let mut cascade_trigger = self.resolve_materialization_target(
-                    canonical_id,
-                    &first_decision.agreeing_layers,
-                )?;
+                let mut cascade_trigger =
+                    self.resolve_materialization_target(canonical_id, &first_decision.agreeing_layers)?;
 
                 // Cascade upward through parent tiers.
                 loop {
@@ -1179,17 +1159,13 @@ impl LayerStack {
                     let cascade_tier_config = self.tier_configs.get(cascade_tier);
                     let cascade_config = cascade_tier_config.to_consensus_config();
 
-                    let cascade_decision = self.evaluate_consensus_in_context(
-                        canonical_id,
-                        cascade_trigger.as_str(),
-                        cascade_config,
-                    )?;
+                    let cascade_decision =
+                        self.evaluate_consensus_in_context(canonical_id, cascade_trigger.as_str(), cascade_config)?;
                     if !cascade_decision.quorum_met {
                         break;
                     }
 
-                    let cascade_guard_key =
-                        (canonical_id.to_owned(), cascade_tier.as_str().to_owned());
+                    let cascade_guard_key = (canonical_id.to_owned(), cascade_tier.as_str().to_owned());
                     {
                         let mut guards = self.materialization_guards.lock().unwrap();
                         if !guards.insert(cascade_guard_key.clone()) {
@@ -1212,10 +1188,8 @@ impl LayerStack {
 
                     match cascade_result? {
                         Some((dec, imp)) => {
-                            let next_target = self.resolve_materialization_target(
-                                canonical_id,
-                                &dec.agreeing_layers,
-                            )?;
+                            let next_target =
+                                self.resolve_materialization_target(canonical_id, &dec.agreeing_layers)?;
                             tiers.push((dec, imp));
                             cascade_trigger = next_target;
                         }
@@ -1223,9 +1197,9 @@ impl LayerStack {
                     }
                 }
 
-                return Ok(RematerializationOutcome::Updated(
-                    CascadeMaterializationResult { tiers },
-                ));
+                return Ok(RematerializationOutcome::Updated(CascadeMaterializationResult {
+                    tiers,
+                }));
             } else {
                 // Consensus broke — retire the materialized entity and continue
                 // checking upward (retirement may cascade).
@@ -2117,10 +2091,7 @@ fn search_most_recent_wins(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Vec<SearchHit
                             // entities (multi-tier cascading), prefer higher authority.
                             let cmp = is_mat
                                 .cmp(&existing_mat)
-                                .then_with(|| {
-                                    ts.unwrap_or(i64::MIN)
-                                        .cmp(&existing_ts.unwrap_or(i64::MIN))
-                                })
+                                .then_with(|| ts.unwrap_or(i64::MIN).cmp(&existing_ts.unwrap_or(i64::MIN)))
                                 .then_with(|| existing_priority.cmp(&priority));
                             if cmp == std::cmp::Ordering::Greater {
                                 e.insert((priority, hit));
@@ -2155,22 +2126,39 @@ fn extract_updated_at_from_properties(properties: &HashMap<String, Value>) -> Op
 /// treated as a separate source. Scores are fused via Grafeo's
 /// [`fuse_results`], then deduplicated by `canonical_id`.
 #[doc(hidden)]
-pub fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingPolicy, k: usize, include_derivations: bool) -> Vec<RankedHit> {
+pub fn fuse_cross_layer(
+    layer_results: Vec<LayerSearchResult>,
+    policy: &RankingPolicy,
+    k: usize,
+    include_derivations: bool,
+) -> Vec<RankedHit> {
     if layer_results.is_empty() {
         return Vec::new();
     }
 
     match policy {
-        RankingPolicy::Rrf { k: rrf_k } => fuse_with_method(layer_results, &FusionMethod::Rrf { k: *rrf_k }, k, include_derivations),
+        RankingPolicy::Rrf { k: rrf_k } => {
+            fuse_with_method(layer_results, &FusionMethod::Rrf { k: *rrf_k }, k, include_derivations)
+        }
         RankingPolicy::PriorityWeighted { base_weight } => {
             let weights = priority_weights(&layer_results, *base_weight);
-            fuse_with_method(layer_results, &FusionMethod::Weighted { weights }, k, include_derivations)
+            fuse_with_method(
+                layer_results,
+                &FusionMethod::Weighted { weights },
+                k,
+                include_derivations,
+            )
         }
         RankingPolicy::RelevanceOnly => {
             let n = layer_results.len();
             let weight = 1.0 / n as f64;
             let weights = vec![weight; n];
-            fuse_with_method(layer_results, &FusionMethod::Weighted { weights }, k, include_derivations)
+            fuse_with_method(
+                layer_results,
+                &FusionMethod::Weighted { weights },
+                k,
+                include_derivations,
+            )
         }
         RankingPolicy::ConflictPolicy(cp) => fuse_with_conflict_policy(layer_results, cp, k, include_derivations),
     }
@@ -2190,7 +2178,12 @@ pub fn fuse_cross_layer(layer_results: Vec<LayerSearchResult>, policy: &RankingP
 /// so they map to the same synthetic ID. The `best_hit` tracking keeps the
 /// highest-priority (most-authoritative) version, which is the materialized
 /// entity in the ancestor layer.
-fn fuse_with_method(layer_results: Vec<LayerSearchResult>, method: &FusionMethod, k: usize, include_derivations: bool) -> Vec<RankedHit> {
+fn fuse_with_method(
+    layer_results: Vec<LayerSearchResult>,
+    method: &FusionMethod,
+    k: usize,
+    include_derivations: bool,
+) -> Vec<RankedHit> {
     // Map canonical_id → synthetic NodeId so fuse_results can merge the
     // same entity across layers. Hits without canonical_id get unique IDs.
     // When include_derivations is true, every hit gets a unique synthetic ID
@@ -2320,10 +2313,7 @@ fn rerank_mmr(
 
     // Map selected NodeIds (which encode original indices) back to RankedHit.
     // We need to move out of candidates by index, so collect into an indexed vec.
-    let mut candidates_by_idx: HashMap<usize, RankedHit> = candidates
-        .into_iter()
-        .enumerate()
-        .collect();
+    let mut candidates_by_idx: HashMap<usize, RankedHit> = candidates.into_iter().enumerate().collect();
 
     selected
         .into_iter()
@@ -2336,7 +2326,12 @@ fn rerank_mmr(
 /// NodeIds can collide across separate-database layers, so hits are remapped
 /// to globally-unique synthetic IDs before dedup. A reverse map resolves
 /// each surviving hit back to its original (node_id, layer) pair.
-fn fuse_with_conflict_policy(layer_results: Vec<LayerSearchResult>, cp: &ConflictPolicy, k: usize, include_derivations: bool) -> Vec<RankedHit> {
+fn fuse_with_conflict_policy(
+    layer_results: Vec<LayerSearchResult>,
+    cp: &ConflictPolicy,
+    k: usize,
+    include_derivations: bool,
+) -> Vec<RankedHit> {
     // Build a map from priority to (LayerId, Priority) for resolution.
     let layer_meta: HashMap<i32, (&LayerId, Priority)> = layer_results
         .iter()
@@ -2463,8 +2458,7 @@ fn dedup_by_canonical_id(hits: Vec<RankedHit>) -> Vec<RankedHit> {
                 }
                 std::collections::hash_map::Entry::Occupied(mut e) => {
                     let dominated = hit.source_priority < e.get().source_priority
-                        || (hit.source_priority == e.get().source_priority
-                            && hit.score > e.get().score);
+                        || (hit.source_priority == e.get().source_priority && hit.score > e.get().score);
                     if dominated {
                         e.insert(hit);
                     }
@@ -2489,9 +2483,8 @@ mod tests {
     use grafeo::Value;
 
     use super::{
-        LayerSearchResult, consensus_properties, dedup_by_canonical_id, effective_k_for_request,
-        fuse_cross_layer, priority_weights, rerank_mmr, search_higher_priority_wins,
-        search_most_recent_wins, search_return_all,
+        LayerSearchResult, consensus_properties, dedup_by_canonical_id, effective_k_for_request, fuse_cross_layer,
+        priority_weights, rerank_mmr, search_higher_priority_wins, search_most_recent_wins, search_return_all,
     };
     use elastane_core::{DiversityPolicy, LayerId, Priority, RankedHit, RankingPolicy, SearchHit, SearchRequest};
 
@@ -3042,7 +3035,11 @@ mod tests {
         // team-foo (priority 0) has a materialized entity; alice (10) and bob (20)
         // are source entities with the same canonical_id.
         let layer_results = vec![
-            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                0,
+                vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.9)]),
             layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.85)]),
         ];
@@ -3056,7 +3053,11 @@ mod tests {
     #[test]
     fn provenance_dedup_priority_weighted_collapses_to_materialized() {
         let layer_results = vec![
-            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.7, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                0,
+                vec![materialized_hit("fact-1", 1, 0.7, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.95)]),
             layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.9)]),
         ];
@@ -3076,7 +3077,11 @@ mod tests {
     fn provenance_dedup_conflict_higher_priority_wins() {
         use elastane_core::ConflictPolicy;
         let layer_results = vec![
-            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                0,
+                vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.95)]),
         ];
 
@@ -3097,7 +3102,9 @@ mod tests {
         // Source entity has a more recent updated_at, but the materialized
         // entity should still win because it is the authoritative version.
         let mut source_hit = search_hit(Some("fact-1"), 2, 0.9);
-        source_hit.properties.insert("updated_at".to_owned(), Value::Int64(2000));
+        source_hit
+            .properties
+            .insert("updated_at".to_owned(), Value::Int64(2000));
 
         let mut mat_hit = materialized_hit("fact-1", 1, 0.8, &["alice"]);
         mat_hit.properties.insert("updated_at".to_owned(), Value::Int64(1000));
@@ -3157,7 +3164,11 @@ mod tests {
         // alice (priority 10) has the original source.
         let layer_results = vec![
             layer_result("org", 0, vec![materialized_hit("fact-1", 1, 0.7, &["team-foo"])]),
-            layer_result("team-foo", 5, vec![materialized_hit("fact-1", 2, 0.8, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                5,
+                vec![materialized_hit("fact-1", 2, 0.8, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 3, 0.9)]),
         ];
 
@@ -3172,7 +3183,11 @@ mod tests {
     #[test]
     fn include_derivations_bypasses_rrf_dedup() {
         let layer_results = vec![
-            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                0,
+                vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.9)]),
             layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.85)]),
         ];
@@ -3185,7 +3200,11 @@ mod tests {
     #[test]
     fn include_derivations_bypasses_priority_weighted_dedup() {
         let layer_results = vec![
-            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.7, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                0,
+                vec![materialized_hit("fact-1", 1, 0.7, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.95)]),
             layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.9)]),
         ];
@@ -3204,7 +3223,11 @@ mod tests {
     fn include_derivations_bypasses_conflict_policy_dedup() {
         use elastane_core::ConflictPolicy;
         let layer_results = vec![
-            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                0,
+                vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.95)]),
         ];
 
@@ -3215,26 +3238,42 @@ mod tests {
             true,
         );
 
-        assert_eq!(ranked.len(), 2, "include_derivations should bypass conflict policy dedup");
+        assert_eq!(
+            ranked.len(),
+            2,
+            "include_derivations should bypass conflict policy dedup"
+        );
     }
 
     #[test]
     fn include_derivations_multi_tier_returns_all_levels() {
         let layer_results = vec![
             layer_result("org", 0, vec![materialized_hit("fact-1", 1, 0.7, &["team-foo"])]),
-            layer_result("team-foo", 5, vec![materialized_hit("fact-1", 2, 0.8, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                5,
+                vec![materialized_hit("fact-1", 2, 0.8, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 3, 0.9)]),
         ];
 
         let ranked = fuse_cross_layer(layer_results, &RankingPolicy::Rrf { k: 60 }, 10, true);
 
-        assert_eq!(ranked.len(), 3, "include_derivations should return all authority levels");
+        assert_eq!(
+            ranked.len(),
+            3,
+            "include_derivations should return all authority levels"
+        );
     }
 
     #[test]
     fn include_derivations_false_still_deduplicates() {
         let layer_results = vec![
-            layer_result("team-foo", 0, vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])]),
+            layer_result(
+                "team-foo",
+                0,
+                vec![materialized_hit("fact-1", 1, 0.8, &["alice", "bob"])],
+            ),
             layer_result("alice", 10, vec![search_hit(Some("fact-1"), 2, 0.9)]),
             layer_result("bob", 20, vec![search_hit(Some("fact-1"), 3, 0.85)]),
         ];
@@ -3303,7 +3342,14 @@ mod tests {
         }
     }
 
-    fn ranked_hit_with_vector(cid: Option<&str>, score: f64, layer: &str, priority: i32, vec_prop: &str, vec: Vec<f32>) -> RankedHit {
+    fn ranked_hit_with_vector(
+        cid: Option<&str>,
+        score: f64,
+        layer: &str,
+        priority: i32,
+        vec_prop: &str,
+        vec: Vec<f32>,
+    ) -> RankedHit {
         let mut props = HashMap::new();
         props.insert(vec_prop.to_owned(), Value::from(vec.as_slice()));
         RankedHit {
@@ -3335,7 +3381,10 @@ mod tests {
         ];
 
         let query = vec![1.0, 0.0, 0.0];
-        let policy = DiversityPolicy { lambda: 0.5, fetch_k: None };
+        let policy = DiversityPolicy {
+            lambda: 0.5,
+            fetch_k: None,
+        };
         let result = rerank_mmr(candidates, &policy, "emb", &query, 3);
 
         assert_eq!(result.len(), 3);
@@ -3355,7 +3404,10 @@ mod tests {
         ];
 
         let query = vec![1.0, 0.0, 0.0];
-        let policy = DiversityPolicy { lambda: 1.0, fetch_k: None };
+        let policy = DiversityPolicy {
+            lambda: 1.0,
+            fetch_k: None,
+        };
         let result = rerank_mmr(candidates, &policy, "emb", &query, 3);
 
         assert_eq!(result.len(), 3);
@@ -3389,10 +3441,7 @@ mod tests {
 
     #[test]
     fn mmr_rerank_all_missing_vectors_returns_original() {
-        let candidates = vec![
-            ranked_hit(Some("a"), 0.9, "l1", 0),
-            ranked_hit(Some("b"), 0.8, "l1", 0),
-        ];
+        let candidates = vec![ranked_hit(Some("a"), 0.9, "l1", 0), ranked_hit(Some("b"), 0.8, "l1", 0)];
 
         let query = vec![1.0, 0.0, 0.0];
         let policy = DiversityPolicy::default();
@@ -3420,22 +3469,23 @@ mod tests {
     #[test]
     fn search_with_diversity_applies_mmr_through_fusion() {
         // Integration: fuse_cross_layer + rerank_mmr pipeline.
-        let layers = vec![
-            LayerSearchResult {
-                layer_id: LayerId::new("shared").unwrap(),
-                priority: Priority::new(0),
-                hits: vec![
-                    search_hit_with_vector(Some("a"), 1, 0.9, "emb", vec![1.0, 0.0, 0.0]),
-                    search_hit_with_vector(Some("b"), 2, 0.85, "emb", vec![0.99, 0.1, 0.0]),
-                    search_hit_with_vector(Some("c"), 3, 0.8, "emb", vec![0.0, 1.0, 0.0]),
-                ],
-            },
-        ];
+        let layers = vec![LayerSearchResult {
+            layer_id: LayerId::new("shared").unwrap(),
+            priority: Priority::new(0),
+            hits: vec![
+                search_hit_with_vector(Some("a"), 1, 0.9, "emb", vec![1.0, 0.0, 0.0]),
+                search_hit_with_vector(Some("b"), 2, 0.85, "emb", vec![0.99, 0.1, 0.0]),
+                search_hit_with_vector(Some("c"), 3, 0.8, "emb", vec![0.0, 1.0, 0.0]),
+            ],
+        }];
 
         let fused = fuse_cross_layer(layers, &RankingPolicy::Rrf { k: 60 }, 10, false);
         assert_eq!(fused.len(), 3);
 
-        let policy = DiversityPolicy { lambda: 0.5, fetch_k: None };
+        let policy = DiversityPolicy {
+            lambda: 0.5,
+            fetch_k: None,
+        };
         let query = vec![1.0, 0.0, 0.0];
         let result = rerank_mmr(fused, &policy, "emb", &query, 3);
 
@@ -3473,13 +3523,25 @@ mod tests {
 
     #[test]
     fn effective_k_diversity_defaults_to_k_times_4() {
-        let req = minimal_search_request(5, Some(DiversityPolicy { lambda: 0.5, fetch_k: None }));
+        let req = minimal_search_request(
+            5,
+            Some(DiversityPolicy {
+                lambda: 0.5,
+                fetch_k: None,
+            }),
+        );
         assert_eq!(effective_k_for_request(&req), 20);
     }
 
     #[test]
     fn effective_k_diversity_uses_explicit_fetch_k() {
-        let req = minimal_search_request(5, Some(DiversityPolicy { lambda: 0.5, fetch_k: Some(30) }));
+        let req = minimal_search_request(
+            5,
+            Some(DiversityPolicy {
+                lambda: 0.5,
+                fetch_k: Some(30),
+            }),
+        );
         assert_eq!(effective_k_for_request(&req), 30);
     }
 

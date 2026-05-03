@@ -3939,8 +3939,8 @@ fn search_per_layer_fusion_weighted() {
                 text_weight: 0.9,
                 vector_weight: 0.1,
             }),
-        include_derivations: false,
-        diversity: None,
+            include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -4072,8 +4072,8 @@ fn search_per_layer_fusion_ignored_for_text_only() {
                 text_weight: 0.8,
                 vector_weight: 0.2,
             }),
-        include_derivations: false,
-        diversity: None,
+            include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -4177,8 +4177,8 @@ fn search_per_layer_fusion_weighted_across_layers() {
                 text_weight: 0.9,
                 vector_weight: 0.1,
             }),
-        include_derivations: false,
-        diversity: None,
+            include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -4295,8 +4295,8 @@ fn search_per_layer_fusion_weighted_with_priority_weighted_ranking() {
                 text_weight: 0.5,
                 vector_weight: 0.5,
             }),
-        include_derivations: false,
-        diversity: None,
+            include_derivations: false,
+            diversity: None,
         })
         .unwrap();
 
@@ -4428,7 +4428,13 @@ fn evaluate_consensus_for_tier_falls_back_to_default() {
 fn promote_by_consensus_for_tier_promotes_with_k2() {
     let mut stack = LayerStack::new();
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
     stack.set_tier_configs(configs);
 
     stack.add_layer_with_tier(Box::new(cdc_layer("shared", 0)), tier("shared"));
@@ -4458,7 +4464,13 @@ fn promote_by_consensus_for_tier_promotes_with_k2() {
 fn promote_by_consensus_for_tier_skips_with_insufficient_agreement() {
     let mut stack = LayerStack::new();
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 3, ..TierConfig::default() });
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 3,
+            ..TierConfig::default()
+        },
+    );
     stack.set_tier_configs(configs);
 
     stack.add_layer_with_tier(Box::new(cdc_layer("shared", 0)), tier("shared"));
@@ -4553,8 +4565,20 @@ fn build_context_stack() -> LayerStack {
     stack.set_context_tree(tree);
 
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
-    configs.insert(tier("team"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
+    configs.insert(
+        tier("team"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
     stack.set_tier_configs(configs);
 
     stack
@@ -4599,7 +4623,10 @@ fn evaluate_consensus_in_context_quorum_met_with_siblings() {
         insert_node(l, "ctx-3", "Concept");
     }
 
-    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
     let decision = stack.evaluate_consensus_in_context("ctx-3", "alice", config).unwrap();
 
     assert!(decision.quorum_met);
@@ -4615,7 +4642,10 @@ fn evaluate_consensus_in_context_quorum_not_met_without_cross_context() {
     let charlie = stack.get_layer("charlie").unwrap();
     insert_node(charlie, "ctx-4", "Concept");
 
-    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
     let decision = stack.evaluate_consensus_in_context("ctx-4", "alice", config).unwrap();
 
     assert!(!decision.quorum_met);
@@ -4648,7 +4678,10 @@ fn report_conflicts_in_context_groups_only_siblings() {
     let charlie = stack.get_layer("charlie").unwrap();
     insert_named_node(charlie, "ctx-6", "Concept", "version-c");
 
-    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
     let report = stack.report_conflicts_in_context("ctx-6", "alice", config).unwrap();
 
     assert!(!report.quorum_met);
@@ -4672,7 +4705,10 @@ fn promote_in_context_targets_parent() {
         insert_node(l, "ctx-7", "Concept");
     }
 
-    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
     let result = stack
         .promote_by_consensus_in_context("ctx-7", "alice", config, "test-actor")
         .unwrap();
@@ -4695,7 +4731,10 @@ fn promote_in_context_errors_for_root_layer() {
     let global = stack.get_layer("global").unwrap();
     insert_node(global, "ctx-8", "Concept");
 
-    let config = ConsensusConfig { quorum_k: 1, min_layers: 1 };
+    let config = ConsensusConfig {
+        quorum_k: 1,
+        min_layers: 1,
+    };
     let err = stack
         .promote_by_consensus_in_context("ctx-8", "global", config, "test-actor")
         .unwrap_err();
@@ -4707,9 +4746,7 @@ fn promote_in_context_errors_for_root_layer() {
 fn context_consensus_errors_without_context_tree() {
     let stack = build_stack();
 
-    let err = stack
-        .scan_consensus_candidates_in_context("x", "private")
-        .unwrap_err();
+    let err = stack.scan_consensus_candidates_in_context("x", "private").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("context tree not configured"), "got: {msg}");
 }
@@ -4722,7 +4759,10 @@ fn context_consensus_errors_for_unknown_trigger_layer() {
         .scan_consensus_candidates_in_context("x", "unknown-layer")
         .unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("not found in the context tree") || msg.contains("not in"), "got: {msg}");
+    assert!(
+        msg.contains("not found in the context tree") || msg.contains("not in"),
+        "got: {msg}"
+    );
 }
 
 #[test]
@@ -4747,7 +4787,10 @@ fn promote_in_context_records_provenance() {
         insert_node(l, "ctx-11", "Concept");
     }
 
-    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
     stack
         .promote_by_consensus_in_context("ctx-11", "alice", config, "test-actor")
         .unwrap();
@@ -4796,9 +4839,7 @@ fn resolve_target_returns_parent_for_siblings() {
     let alice = LayerId::new("alice").unwrap();
     let bob = LayerId::new("bob").unwrap();
 
-    let target = stack
-        .resolve_materialization_target("anc-1", &[alice, bob])
-        .unwrap();
+    let target = stack.resolve_materialization_target("anc-1", &[alice, bob]).unwrap();
     assert_eq!(target.as_str(), "team-foo");
 }
 
@@ -4881,7 +4922,10 @@ fn promote_in_context_uses_ancestry_target() {
     insert_node(team_bar, "anc-6", "Concept");
 
     // Use team-foo as the trigger; the two team layers are siblings under global.
-    let config = ConsensusConfig { quorum_k: 2, min_layers: 2 };
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
     let result = stack
         .promote_by_consensus_in_context("anc-6", "team-foo", config, "test-actor")
         .unwrap();
@@ -5040,7 +5084,13 @@ fn materialize_llm_synthesis_calls_synthesizer() {
             materialization_strategy: MaterializationStrategy::LlmSynthesis,
         },
     );
-    configs.insert(tier("team"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(
+        tier("team"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
     stack.set_tier_configs(configs);
 
     // Both layers agree on name (consensus match), differ on updated_at (system field).
@@ -5049,14 +5099,20 @@ fn materialize_llm_synthesis_calls_synthesizer() {
         alice,
         "mat-4",
         "Concept",
-        &[("name", Value::String("shared".into())), ("updated_at", Value::Int64(100))],
+        &[
+            ("name", Value::String("shared".into())),
+            ("updated_at", Value::Int64(100)),
+        ],
     );
     let bob = stack.get_layer("bob").unwrap();
     insert_node_with_properties(
         bob,
         "mat-4",
         "Concept",
-        &[("name", Value::String("shared".into())), ("updated_at", Value::Int64(200))],
+        &[
+            ("name", Value::String("shared".into())),
+            ("updated_at", Value::Int64(200)),
+        ],
     );
 
     let synth = MockSynthesizer;
@@ -5181,8 +5237,20 @@ fn build_cascade_context_stack() -> LayerStack {
     stack.set_context_tree(tree);
 
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
-    configs.insert(tier("team"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
+    configs.insert(
+        tier("team"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
     stack.set_tier_configs(configs);
 
     stack
@@ -5303,7 +5371,13 @@ fn cascade_stops_at_root() {
     stack.set_context_tree(tree);
 
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
     stack.set_tier_configs(configs);
 
     let u1 = stack.get_layer("u1").unwrap();
@@ -5317,7 +5391,11 @@ fn cascade_stops_at_root() {
 
     assert!(result.is_some());
     let cascade = result.unwrap();
-    assert_eq!(cascade.tiers.len(), 1, "only user tier materializes (root has no parent)");
+    assert_eq!(
+        cascade.tiers.len(),
+        1,
+        "only user tier materializes (root has no parent)"
+    );
 
     let root = stack.get_layer("root").unwrap();
     assert!(root.node_by_canonical_id("casc-4").unwrap().is_some());
@@ -5329,7 +5407,13 @@ fn cascade_different_strategies_per_tier() {
 
     // user tier: CopyWinner (default), team tier: LlmSynthesis.
     let mut configs = TierConfigMap::new();
-    configs.insert(tier("user"), TierConfig { consensus_threshold: 2, ..TierConfig::default() });
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
     configs.insert(
         tier("team"),
         TierConfig {
@@ -5345,14 +5429,20 @@ fn cascade_different_strategies_per_tier() {
         team_foo,
         "casc-5",
         "Concept",
-        &[("name", Value::String("shared".into())), ("updated_at", Value::Int64(100))],
+        &[
+            ("name", Value::String("shared".into())),
+            ("updated_at", Value::Int64(100)),
+        ],
     );
     let team_bar = stack.get_layer("team-bar").unwrap();
     insert_node_with_properties(
         team_bar,
         "casc-5",
         "Concept",
-        &[("name", Value::String("shared".into())), ("updated_at", Value::Int64(200))],
+        &[
+            ("name", Value::String("shared".into())),
+            ("updated_at", Value::Int64(200)),
+        ],
     );
 
     let synth = MockSynthesizer;
@@ -5407,19 +5497,9 @@ fn rematerialize_updates_content_when_consensus_holds() {
     let stack = build_context_stack();
 
     let alice = stack.get_layer("alice").unwrap();
-    insert_node_with_properties(
-        alice,
-        "remat-1",
-        "Concept",
-        &[("name", Value::String("v1".into()))],
-    );
+    insert_node_with_properties(alice, "remat-1", "Concept", &[("name", Value::String("v1".into()))]);
     let bob = stack.get_layer("bob").unwrap();
-    insert_node_with_properties(
-        bob,
-        "remat-1",
-        "Concept",
-        &[("name", Value::String("v1".into()))],
-    );
+    insert_node_with_properties(bob, "remat-1", "Concept", &[("name", Value::String("v1".into()))]);
 
     // Initial materialization.
     stack
@@ -5433,10 +5513,7 @@ fn rematerialize_updates_content_when_consensus_holds() {
         alice,
         "remat-1",
         "Concept",
-        &[
-            ("name", Value::String("v1".into())),
-            ("updated_at", Value::Int64(999)),
-        ],
+        &[("name", Value::String("v1".into())), ("updated_at", Value::Int64(999))],
     );
 
     let outcome = stack
@@ -5532,7 +5609,11 @@ fn retirement_cascades_upward() {
         elastane_core::RematerializationOutcome::Retired(layers) => {
             // team-foo retired (user-tier consensus broke), global retired
             // (team-tier consensus broke because team-foo no longer has entity).
-            assert!(layers.len() >= 2, "expected at least 2 retirements, got {}", layers.len());
+            assert!(
+                layers.len() >= 2,
+                "expected at least 2 retirements, got {}",
+                layers.len()
+            );
             let layer_strs: Vec<&str> = layers.iter().map(|l| l.as_str()).collect();
             assert!(layer_strs.contains(&"team-foo"));
             assert!(layer_strs.contains(&"global"));
@@ -5579,7 +5660,11 @@ fn internalize_does_not_modify_source() {
         Some(&Value::String("original text".into()))
     );
     // Source has no internalization provenance.
-    assert!(!source_sg.properties.contains_key("_provenance_internalized_from_entity"));
+    assert!(
+        !source_sg
+            .properties
+            .contains_key("_provenance_internalized_from_entity")
+    );
 }
 
 #[test]
@@ -5687,7 +5772,9 @@ fn internalize_records_changelog_entry() {
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "int-tl1", "Concept");
 
-    stack.internalize("int-tl1", "shared", "private", "carol", None).unwrap();
+    stack
+        .internalize("int-tl1", "shared", "private", "carol", None)
+        .unwrap();
 
     let entries = timeline.query_entity("int-tl1").unwrap();
     assert_eq!(entries.len(), 1);

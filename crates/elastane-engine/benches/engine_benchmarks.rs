@@ -323,7 +323,12 @@ fn build_provenance_layer_results(nodes_per_layer: usize, materialization_densit
         .map(|i| {
             let id = next_id;
             next_id += 1;
-            materialized_bench_hit(&format!("shared-{i}"), id, 0.8 - (i as f64 * 0.001), &["child-a", "child-b"])
+            materialized_bench_hit(
+                &format!("shared-{i}"),
+                id,
+                0.8 - (i as f64 * 0.001),
+                &["child-a", "child-b"],
+            )
         })
         .collect();
 

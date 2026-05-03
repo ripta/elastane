@@ -42,8 +42,13 @@ pub enum SyncMode {
 /// A sync endpoint, either a local database directory or a remote `elastane serve`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncEndpoint {
-    Local { db_dir: PathBuf },
-    Remote { base_url: String, bearer_token: Option<String> },
+    Local {
+        db_dir: PathBuf,
+    },
+    Remote {
+        base_url: String,
+        bearer_token: Option<String>,
+    },
 }
 
 /// General sync request between two endpoints.

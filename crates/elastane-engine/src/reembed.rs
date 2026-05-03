@@ -63,9 +63,7 @@ pub async fn reembed_layer(
     let new_dimensions = provider.dimensions();
 
     // Count nodes already at the target config.
-    let total_result = layer.execute_query(
-        "MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN count(n)",
-    )?;
+    let total_result = layer.execute_query("MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN count(n)")?;
     let total_count = extract_count(&total_result);
 
     // Find nodes needing migration.
@@ -99,9 +97,10 @@ pub async fn reembed_layer(
     let texts: Vec<&str> = pending.iter().map(|n| n.body.as_str()).collect();
 
     // Call embedding provider.
-    let embeddings = provider.embed(&texts, progress).await.map_err(|e| {
-        crate::Error::Reembed(format!("embedding provider failed: {e}"))
-    })?;
+    let embeddings = provider
+        .embed(&texts, progress)
+        .await
+        .map_err(|e| crate::Error::Reembed(format!("embedding provider failed: {e}")))?;
 
     if embeddings.len() != pending.len() {
         return Err(crate::Error::Reembed(format!(
@@ -178,7 +177,10 @@ fn scan_pending_nodes(layer: &dyn Layer, target_config_id: i64) -> Result<Vec<Pe
                 Some(Value::String(s)) => s.to_string(),
                 _ => return None,
             };
-            Some(PendingNode { canonical_id: cid, body })
+            Some(PendingNode {
+                canonical_id: cid,
+                body,
+            })
         })
         .collect();
 
@@ -204,10 +206,7 @@ mod tests {
 
     #[test]
     fn extract_count_from_int64() {
-        let result = grafeo::QueryResult::from_rows(
-            vec!["count(n)".to_owned()],
-            vec![vec![Value::Int64(42)]],
-        );
+        let result = grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![vec![Value::Int64(42)]]);
         assert_eq!(extract_count(&result), 42);
     }
 

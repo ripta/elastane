@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use grafeo::Value;
@@ -125,9 +125,7 @@ async fn reembed_migrates_nodes_with_mismatched_config() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None)
-        .await
-        .unwrap();
+    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 2);
     assert_eq!(result.nodes_migrated, 2);
@@ -161,9 +159,7 @@ async fn reembed_skips_already_migrated_nodes() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None)
-        .await
-        .unwrap();
+    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
@@ -207,9 +203,7 @@ async fn reembed_resumes_after_partial_migration() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None)
-        .await
-        .unwrap();
+    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
 
     // Only m-2 and m-3 should be migrated.
     assert_eq!(result.nodes_pending, 2);
@@ -231,9 +225,7 @@ async fn reembed_dry_run_does_not_modify() {
         dry_run: true,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None)
-        .await
-        .unwrap();
+    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
 
     // Dry run reports the would-be count via nodes_pending.
     assert_eq!(result.nodes_pending, 1);
@@ -266,9 +258,7 @@ async fn reembed_dimension_change_triggers_index_rebuild() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None)
-        .await
-        .unwrap();
+    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
@@ -296,9 +286,7 @@ async fn reembed_rebuild_index_flag() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None)
-        .await
-        .unwrap();
+    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
@@ -307,9 +295,7 @@ async fn reembed_rebuild_index_flag() {
 
     // Search should still work after rebuild.
     let emb = read_embedding(&l, "m-1").unwrap();
-    let hits = l
-        .vector_search("Memory", "embedding", &emb, 1, None, None)
-        .unwrap();
+    let hits = l.vector_search("Memory", "embedding", &emb, 1, None, None).unwrap();
     assert_eq!(hits.len(), 1);
 }
 
@@ -359,9 +345,7 @@ async fn reembed_no_op_when_all_migrated() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None)
-        .await
-        .unwrap();
+    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 0);
     assert_eq!(result.nodes_migrated, 0);
