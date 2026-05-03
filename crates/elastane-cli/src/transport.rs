@@ -5,8 +5,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
 use hyper::Uri;
+use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde::Serialize;
@@ -59,8 +59,14 @@ pub(crate) fn build_unix_client(sock_path: &Path) -> UnixClient {
 }
 
 pub(crate) enum Transport {
-    Unix { client: UnixClient },
-    Remote { client: reqwest::Client, base_url: String, bearer_token: Option<String> },
+    Unix {
+        client: UnixClient,
+    },
+    Remote {
+        client: reqwest::Client,
+        base_url: String,
+        bearer_token: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -220,7 +226,10 @@ pub(crate) async fn post_json(
                 .body(Full::new(Bytes::from(body_bytes)))
                 .map_err(|e| format!("build request: {e}"))?;
 
-            let response = client.request(request).await.map_err(|e| format!("request failed: {e}"))?;
+            let response = client
+                .request(request)
+                .await
+                .map_err(|e| format!("request failed: {e}"))?;
 
             let status = response.status();
             let body = response
@@ -237,12 +246,14 @@ pub(crate) async fn post_json(
 
             Ok(body)
         }
-        Transport::Remote { client, base_url, bearer_token } => {
+        Transport::Remote {
+            client,
+            base_url,
+            bearer_token,
+        } => {
             let url = format!("{base_url}{path}");
 
-            let mut request = client
-                .post(&url)
-                .header(http::header::CONTENT_TYPE, "application/json");
+            let mut request = client.post(&url).header(http::header::CONTENT_TYPE, "application/json");
 
             if let Some(token) = bearer_token {
                 request = request.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
@@ -292,15 +303,16 @@ pub(crate) fn resolve_user_identity() -> Option<String> {
     }
 }
 
-pub(crate) async fn create_session(transport: &Transport, project_config_path: Option<&Path>) -> CliResult<Option<String>> {
+pub(crate) async fn create_session(
+    transport: &Transport,
+    project_config_path: Option<&Path>,
+) -> CliResult<Option<String>> {
     let (selectors, project_config, identity) = match project_config_path {
         Some(path) if path.exists() => {
             let (sel, cfg) = project_config::load_full_project_config(path)?;
             (sel, cfg, resolve_user_identity())
         }
-        _ => {
-            (Default::default(), Default::default(), resolve_user_identity())
-        }
+        _ => (Default::default(), Default::default(), resolve_user_identity()),
     };
 
     // Merge user identity into selectors if present and not already set.
@@ -324,10 +336,8 @@ pub(crate) async fn create_session(transport: &Transport, project_config_path: O
             reason: format!("failed to create session: {msg}"),
         })?;
 
-    let response: SessionCreateResponse = serde_json::from_slice(&response_bytes).map_err(|e| {
-        CliError::Server {
-            reason: format!("failed to parse session response: {e}"),
-        }
+    let response: SessionCreateResponse = serde_json::from_slice(&response_bytes).map_err(|e| CliError::Server {
+        reason: format!("failed to parse session response: {e}"),
     })?;
 
     eprintln!(
@@ -347,9 +357,7 @@ pub(crate) async fn create_session(transport: &Transport, project_config_path: O
 /// auto-launch the server if needed, build the transport, and create a session.
 ///
 /// Returns `(Transport, Option<session_id>)`.
-pub(crate) async fn connect_transport(
-    project_config_path: Option<&Path>,
-) -> CliResult<(Transport, Option<String>)> {
+pub(crate) async fn connect_transport(project_config_path: Option<&Path>) -> CliResult<(Transport, Option<String>)> {
     connect_transport_with_instance(project_config_path, None).await
 }
 
@@ -398,6 +406,77 @@ pub(crate) async fn connect_transport_with_instance(
     Ok((transport, session_id))
 }
 
+// ---------------------------------------------------------------------------
+// Admin transport — session-less variant for `/admin/*` endpoints
+// ---------------------------------------------------------------------------
+
+/// Env var carrying the one-shot bootstrap token. Mirrors the server-side
+/// constant in `serve.rs`. When no normal credential is available, the admin
+/// transport falls back to this so a fresh remote deployment can create its
+/// first admin token without the user having to also set `ELASTANE_API_KEY`.
+pub(crate) const BOOTSTRAP_TOKEN_ENV: &str = "ELASTANE_BOOTSTRAP_TOKEN";
+
+/// Where an admin command should send its operations. Local instances bypass
+/// HTTP entirely and use direct DB access; remote instances build a session-
+/// less HTTP transport carrying a bearer token.
+pub(crate) enum AdminTarget {
+    Local { db_dir: PathBuf },
+    Remote(Transport),
+}
+
+/// Resolve the instance for an admin command.
+///
+/// For `local://` URIs this returns `AdminTarget::Local` with the resolved DB
+/// directory and ensures the directory exists; it does not start a server,
+/// since admin commands hitting a local DB use direct access.
+///
+/// For `http(s)://` URIs this builds a `Transport::Remote` with a bearer token
+/// resolved from (in order): `ELASTANE_API_KEY`, the system keychain, and
+/// finally `ELASTANE_BOOTSTRAP_TOKEN`. No session is created — admin endpoints
+/// take only `State` + `Json`.
+pub(crate) async fn connect_admin_transport(
+    project_config_path: Option<&Path>,
+    instance_override: Option<&str>,
+) -> CliResult<AdminTarget> {
+    let instance_str = match instance_override {
+        Some(inst) => inst.to_string(),
+        None => resolve_instance(project_config_path)?,
+    };
+    let target = resolve_instance_target(&instance_str)?;
+
+    match target {
+        ResolvedInstance::Local { db_dir } => {
+            ensure_database_exists(&db_dir)?;
+            Ok(AdminTarget::Local { db_dir })
+        }
+        ResolvedInstance::Remote { base_url } => {
+            eprintln!("elastane: connecting to remote instance {base_url}");
+            let credential = crate::credential::resolve_remote_credential(&base_url);
+            let bearer_token = match credential {
+                Some(elastane_core::Credential::BearerToken(t)) => {
+                    eprintln!("elastane: using credential for {base_url}");
+                    Some(t)
+                }
+                None => match std::env::var(BOOTSTRAP_TOKEN_ENV) {
+                    Ok(boot) if !boot.is_empty() => {
+                        eprintln!(
+                            "elastane: using {BOOTSTRAP_TOKEN_ENV} (server accepts only at \
+                             /admin/token/create when no active tokens exist)"
+                        );
+                        Some(boot)
+                    }
+                    _ => None,
+                },
+            };
+            Ok(AdminTarget::Remote(Transport::Remote {
+                client: reqwest::Client::new(),
+                base_url,
+                bearer_token,
+            }))
+        }
+    }
+}
+
 /// Destroy an ephemeral session. Errors are silently ignored since this is
 /// best-effort cleanup.
 pub(crate) async fn destroy_session(transport: &Transport, session_id: &str) {
@@ -411,12 +490,24 @@ pub(crate) async fn destroy_session(transport: &Transport, session_id: &str) {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Helpers shared between this module's tests and other modules' tests
+/// (e.g. `token_cmd::tests`) that mutate the same environment variables.
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// Serializes tests that mutate the env vars consulted by `transport`
+    /// (`ELASTANE_INSTANCE`, `ELASTANE_API_KEY`, `ELASTANE_BOOTSTRAP_TOKEN`)
+    /// so they don't race against each other.
+    pub(crate) static TRANSPORT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::TRANSPORT_ENV_LOCK;
     use super::*;
 
     #[test]
     fn resolve_instance_env_var_takes_precedence() {
+        let _lock = TRANSPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let original = std::env::var("ELASTANE_INSTANCE").ok();
         unsafe { std::env::set_var("ELASTANE_INSTANCE", "local://from-env") };
         let result = resolve_instance(None).unwrap();
@@ -429,6 +520,7 @@ mod tests {
 
     #[test]
     fn resolve_instance_falls_back_to_default() {
+        let _lock = TRANSPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let original = std::env::var("ELASTANE_INSTANCE").ok();
         unsafe { std::env::remove_var("ELASTANE_INSTANCE") };
         let result = resolve_instance(None).unwrap();
@@ -440,6 +532,7 @@ mod tests {
 
     #[test]
     fn resolve_instance_reads_project_config() {
+        let _lock = TRANSPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let original = std::env::var("ELASTANE_INSTANCE").ok();
         unsafe { std::env::remove_var("ELASTANE_INSTANCE") };
 
@@ -516,5 +609,96 @@ instance = "local://from-config"
     fn resolve_instance_target_rejects_unknown_scheme() {
         let err = resolve_instance_target("ftp://example.com").unwrap_err();
         assert!(err.to_string().contains("unsupported instance URI scheme"));
+    }
+
+    /// RAII helper: snapshot a set of env vars on construction, apply the
+    /// requested mutations, restore the snapshot on drop. The lock guard keeps
+    /// these mutations serialized across tests in this module.
+    struct AdminEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl AdminEnv {
+        fn new() -> Self {
+            let lock = TRANSPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let keys = ["ELASTANE_API_KEY", BOOTSTRAP_TOKEN_ENV];
+            let prior = keys
+                .into_iter()
+                .map(|k| {
+                    let v = std::env::var(k).ok();
+                    unsafe { std::env::remove_var(k) };
+                    (k, v)
+                })
+                .collect();
+            Self { _lock: lock, prior }
+        }
+
+        fn set(self, key: &'static str, value: &str) -> Self {
+            unsafe { std::env::set_var(key, value) };
+            self
+        }
+    }
+
+    impl Drop for AdminEnv {
+        fn drop(&mut self) {
+            for (k, v) in self.prior.drain(..) {
+                match v {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
+    fn extract_remote_bearer(target: AdminTarget) -> (String, Option<String>) {
+        match target {
+            AdminTarget::Remote(Transport::Remote {
+                base_url, bearer_token, ..
+            }) => (base_url, bearer_token),
+            AdminTarget::Remote(_) => panic!("AdminTarget::Remote must hold Transport::Remote"),
+            AdminTarget::Local { .. } => panic!("expected AdminTarget::Remote, got Local"),
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_transport_remote_uses_api_key_when_set() {
+        let _env = AdminEnv::new().set("ELASTANE_API_KEY", "api-key-value");
+        let target = connect_admin_transport(None, Some("https://admin.example.test"))
+            .await
+            .unwrap();
+        let (base_url, bearer) = extract_remote_bearer(target);
+        assert_eq!(base_url, "https://admin.example.test");
+        assert_eq!(bearer.as_deref(), Some("api-key-value"));
+    }
+
+    #[tokio::test]
+    async fn admin_transport_remote_falls_back_to_bootstrap_token() {
+        let _env = AdminEnv::new().set(BOOTSTRAP_TOKEN_ENV, "boot-secret");
+        let target = connect_admin_transport(None, Some("https://admin.example.test"))
+            .await
+            .unwrap();
+        let (_, bearer) = extract_remote_bearer(target);
+        assert_eq!(bearer.as_deref(), Some("boot-secret"));
+    }
+
+    #[tokio::test]
+    async fn admin_transport_remote_no_credential_yields_none() {
+        let _env = AdminEnv::new();
+        let target = connect_admin_transport(None, Some("https://admin.example.test"))
+            .await
+            .unwrap();
+        let (_, bearer) = extract_remote_bearer(target);
+        assert!(bearer.is_none());
+    }
+
+    #[tokio::test]
+    async fn admin_transport_remote_strips_trailing_slash_in_base_url() {
+        let _env = AdminEnv::new();
+        let target = connect_admin_transport(None, Some("https://admin.example.test/"))
+            .await
+            .unwrap();
+        let (base_url, _) = extract_remote_bearer(target);
+        assert_eq!(base_url, "https://admin.example.test");
     }
 }

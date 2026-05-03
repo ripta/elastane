@@ -10,29 +10,33 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, PrincipalType, ProjectActivationConfig, ReadScope, TierHierarchy, TierName, TierPolicy, WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors};
+use elastane_core::{
+    ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, PrincipalType,
+    ProjectActivationConfig, ReadScope, TierHierarchy, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
+    filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
+};
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
     AckResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
     AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
     AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
-    AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse,
-    AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse,
-    AdminPolicySetRequest, AdminPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
-    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AttributeMappingDto,
-    CanonicalIdsResponse, IdentityMappingDto, InsertEdgeRequest, InternalizeRequest, TierPolicyDto,
-    InternalizeResponse, LayerInfoDto, LayerStatsDto, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
-    LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse,
-    ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
-    MemoryAddResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
-    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryListItem,
-    MemoryListRequest, MemoryListResponse, MemoryConfigRequest, MemoryConfigResponse, MemorySearchRequest,
-    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemoryExportRequest, MemoryExportResponse,
-    MemoryImportRequest, MemoryImportResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
-    MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
-    FilteredLayer, SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
-    TierInfoDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest,
+    AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
+    AdminPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
+    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AttributeMappingDto, CanonicalIdsResponse, FilteredLayer,
+    IdentityMappingDto, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
+    LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
+    LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
+    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
+    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
+    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
+    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
+    OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_timeline::Timeline;
 
@@ -88,9 +92,7 @@ pub(crate) async fn run_server_unix(db_dir: PathBuf) -> Result<(), String> {
         .map_err(|e| format!("server error: {e}"))
 }
 
-pub(crate) fn build_embedding_provider(
-    registry: &LayerRegistry,
-) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
+pub(crate) fn build_embedding_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
     let config = registry
         .load_embedding_config()
         .map_err(|e| format!("failed to load embedding config: {e}"))?;
@@ -98,37 +100,21 @@ pub(crate) fn build_embedding_provider(
         return Ok(None);
     };
 
-    let api_key = std::env::var(&config.api_key_env).map_err(|_| {
-        format!(
-            "embedding API key env var `{}` not set",
-            config.api_key_env
-        )
-    })?;
+    let api_key = std::env::var(&config.api_key_env)
+        .map_err(|_| format!("embedding API key env var `{}` not set", config.api_key_env))?;
 
     let provider: Arc<dyn EmbeddingProvider> = match config.provider.as_str() {
         "openai" => Arc::new(
-            elastane_inference::openai::OpenAiEmbeddingProvider::new(
-                api_key,
-                &config.model,
-                config.dimensions,
-            )
-            .map_err(|e| format!("failed to create OpenAI embedding provider: {e}"))?,
+            elastane_inference::openai::OpenAiEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+                .map_err(|e| format!("failed to create OpenAI embedding provider: {e}"))?,
         ),
         "mistral" => Arc::new(
-            elastane_inference::mistral::MistralEmbeddingProvider::new(
-                api_key,
-                &config.model,
-                config.dimensions,
-            )
-            .map_err(|e| format!("failed to create Mistral embedding provider: {e}"))?,
+            elastane_inference::mistral::MistralEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+                .map_err(|e| format!("failed to create Mistral embedding provider: {e}"))?,
         ),
         "voyage" => Arc::new(
-            elastane_inference::voyage::VoyageEmbeddingProvider::new(
-                api_key,
-                &config.model,
-                config.dimensions,
-            )
-            .map_err(|e| format!("failed to create Voyage embedding provider: {e}"))?,
+            elastane_inference::voyage::VoyageEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+                .map_err(|e| format!("failed to create Voyage embedding provider: {e}"))?,
         ),
         other => return Err(format!("unknown embedding provider: {other}")),
     };
@@ -136,9 +122,7 @@ pub(crate) fn build_embedding_provider(
     Ok(Some(provider))
 }
 
-fn build_extraction_provider(
-    registry: &LayerRegistry,
-) -> Result<Option<Arc<dyn ExtractionProvider>>, String> {
+fn build_extraction_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn ExtractionProvider>>, String> {
     let config = registry
         .load_extraction_config()
         .map_err(|e| format!("failed to load extraction config: {e}"))?;
@@ -146,12 +130,8 @@ fn build_extraction_provider(
         return Ok(None);
     };
 
-    let api_key = std::env::var(&config.api_key_env).map_err(|_| {
-        format!(
-            "extraction API key env var `{}` not set",
-            config.api_key_env
-        )
-    })?;
+    let api_key = std::env::var(&config.api_key_env)
+        .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))?;
 
     let provider: Arc<dyn ExtractionProvider> = match config.provider.as_str() {
         "openai" => Arc::new(
@@ -263,11 +243,7 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
 /// When `auth_required` is true (at least one active token in the registry),
 /// requests without a valid bearer token receive 401. When false, requests
 /// pass through without authentication.
-async fn auth_middleware(
-    State(state): State<AppState>,
-    mut request: Request,
-    next: Next,
-) -> axum::response::Response {
+async fn auth_middleware(State(state): State<AppState>, mut request: Request, next: Next) -> axum::response::Response {
     if !state.auth_required.load(Ordering::Acquire) {
         return next.run(request).await;
     }
@@ -305,9 +281,7 @@ async fn auth_middleware(
             request.extensions_mut().insert(user);
             next.run(request).await
         }
-        None => {
-            (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response()
-        }
+        None => (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response(),
     }
 }
 
@@ -424,12 +398,18 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/identity/map-attribute", post(admin_identity_map_attribute))
         .route("/admin/identity/list", post(admin_identity_list))
         .route("/admin/identity/delete-map", post(admin_identity_delete_map))
-        .route("/admin/identity/delete-attribute", post(admin_identity_delete_attribute))
+        .route(
+            "/admin/identity/delete-attribute",
+            post(admin_identity_delete_attribute),
+        )
         .route("/admin/policy/set", post(admin_policy_set))
         .route("/admin/policy/get", post(admin_policy_get))
         .route("/admin/policy/list", post(admin_policy_list))
         .route("/admin/policy/delete", post(admin_policy_delete))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin_auth_middleware,
+        ))
         .with_state(state)
 }
 
@@ -462,9 +442,9 @@ async fn admin_token_create(
 
     {
         let manager = lock_manager(&state)?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         registry
             .store_token(&token_hash, label, identity, principal_type)
             .map_err(map_core_error)?;
@@ -482,13 +462,11 @@ async fn admin_token_create(
     }))
 }
 
-async fn admin_token_list(
-    State(state): State<AppState>,
-) -> ApiResult<AdminTokenListResponse> {
+async fn admin_token_list(State(state): State<AppState>) -> ApiResult<AdminTokenListResponse> {
     let manager = lock_manager(&state)?;
-    let registry = manager.registry().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-    })?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
     let records = registry.list_tokens().map_err(map_core_error)?;
     let tokens = records
         .into_iter()
@@ -518,9 +496,9 @@ async fn admin_token_revoke(
     // and the revoke call.
     let (revoked, token_hash) = {
         let manager = lock_manager(&state)?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         let candidates: Vec<_> = registry
             .list_tokens()
             .map_err(map_core_error)?
@@ -576,9 +554,9 @@ async fn admin_identity_map(
 
     {
         let manager = lock_manager(&state)?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         registry
             .store_identity_mapping(identity, selector_key, selector_value)
             .map_err(map_core_error)?;
@@ -606,9 +584,9 @@ async fn admin_identity_map_attribute(
 
     {
         let manager = lock_manager(&state)?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         registry
             .store_attribute_mapping(attribute_name, selector_key)
             .map_err(map_core_error)?;
@@ -620,13 +598,11 @@ async fn admin_identity_map_attribute(
     }))
 }
 
-async fn admin_identity_list(
-    State(state): State<AppState>,
-) -> ApiResult<AdminIdentityListResponse> {
+async fn admin_identity_list(State(state): State<AppState>) -> ApiResult<AdminIdentityListResponse> {
     let manager = lock_manager(&state)?;
-    let registry = manager.registry().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-    })?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
     let identity_mappings = registry
         .list_all_identity_mappings()
         .map_err(map_core_error)?
@@ -667,9 +643,9 @@ async fn admin_identity_delete_map(
 
     let deleted = {
         let manager = lock_manager(&state)?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         registry
             .delete_identity_mapping(identity, selector_key)
             .map_err(map_core_error)?
@@ -689,9 +665,9 @@ async fn admin_identity_delete_attribute(
 
     let deleted = {
         let manager = lock_manager(&state)?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         registry
             .delete_attribute_mapping(attribute_name)
             .map_err(map_core_error)?
@@ -725,9 +701,9 @@ async fn admin_policy_set(
 
     let policy = {
         let manager = lock_manager(&state)?;
-        let hierarchy = manager.hierarchy().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-        })?;
+        let hierarchy = manager
+            .hierarchy()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
         if !hierarchy.contains(&tier_name) {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -735,19 +711,14 @@ async fn admin_policy_set(
             ));
         }
 
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
 
         let identity_tier = hierarchy.tiers().last().cloned().unwrap_or_else(|| tier_name.clone());
         let auth_required = registry.has_active_tokens().map_err(map_core_error)?;
         let existing = registry.load_tier_policy(&tier_name).map_err(map_core_error)?;
-        let mut policy = resolve_effective_policy(
-            &tier_name,
-            existing.as_ref(),
-            &identity_tier,
-            auth_required,
-        );
+        let mut policy = resolve_effective_policy(&tier_name, existing.as_ref(), &identity_tier, auth_required);
 
         if let Some(value) = req.activate_scope.as_deref() {
             policy.activate_scope = value
@@ -781,9 +752,9 @@ async fn admin_policy_get(
     let tier_name = parse_tier_400(&req.tier)?;
 
     let manager = lock_manager(&state)?;
-    let hierarchy = manager.hierarchy().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-    })?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
     if !hierarchy.contains(&tier_name) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -791,19 +762,14 @@ async fn admin_policy_get(
         ));
     }
 
-    let registry = manager.registry().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-    })?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
 
     let explicit = registry.load_tier_policy(&tier_name).map_err(map_core_error)?;
     let identity_tier = hierarchy.tiers().last().cloned().unwrap_or_else(|| tier_name.clone());
     let auth_required = registry.has_active_tokens().map_err(map_core_error)?;
-    let effective = resolve_effective_policy(
-        &tier_name,
-        explicit.as_ref(),
-        &identity_tier,
-        auth_required,
-    );
+    let effective = resolve_effective_policy(&tier_name, explicit.as_ref(), &identity_tier, auth_required);
 
     Ok(Json(AdminPolicyGetResponse {
         tier: tier_name.to_string(),
@@ -812,16 +778,14 @@ async fn admin_policy_get(
     }))
 }
 
-async fn admin_policy_list(
-    State(state): State<AppState>,
-) -> ApiResult<AdminPolicyListResponse> {
+async fn admin_policy_list(State(state): State<AppState>) -> ApiResult<AdminPolicyListResponse> {
     let manager = lock_manager(&state)?;
-    let hierarchy = manager.hierarchy().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-    })?;
-    let registry = manager.registry().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-    })?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
 
     let explicit_policies = registry.load_all_tier_policies().map_err(map_core_error)?;
     let explicit_map: HashMap<TierName, TierPolicy> = explicit_policies
@@ -857,9 +821,9 @@ async fn admin_policy_delete(
 
     let deleted = {
         let manager = lock_manager(&state)?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         registry.delete_tier_policy(&tier_name).map_err(map_core_error)?
     };
 
@@ -872,9 +836,7 @@ async fn admin_policy_delete(
 fn ensure_indexes(manager: &DatabaseManager, embedding_dims: Option<usize>) -> Result<(), String> {
     let stack = manager.build_layer_stack().map_err(|e| e.to_string())?;
     for id in manager.layer_ids() {
-        let layer = stack
-            .get_layer(id)
-            .ok_or_else(|| format!("layer not found: {id}"))?;
+        let layer = stack.get_layer(id).ok_or_else(|| format!("layer not found: {id}"))?;
         layer
             .create_text_index("Memory", "body")
             .map_err(|e| format!("text index on {id}: {e}"))?;
@@ -918,9 +880,9 @@ fn lookup_session<'a>(
     sessions: &'a std::sync::RwLockReadGuard<'_, HashMap<String, SessionState>>,
     session_id: &str,
 ) -> HandlerResult<&'a SessionState> {
-    sessions.get(session_id).ok_or_else(|| {
-        (StatusCode::NOT_FOUND, format!("session not found: {session_id}"))
-    })
+    sessions
+        .get(session_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("session not found: {session_id}")))
 }
 
 /// Resolves the writable target layer from an explicit layer ID, session, or
@@ -933,9 +895,10 @@ fn resolve_writable_layer(
 ) -> HandlerResult<LayerId> {
     if let Some(explicit) = explicit {
         if let Some(sid) = extract_session_id(headers) {
-            let sessions = state.sessions.read().map_err(|e| {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-            })?;
+            let sessions = state
+                .sessions
+                .read()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
             let session = lookup_session(&sessions, &sid)?;
             if !session.active_layer_ids.contains(&explicit) {
                 return Err((
@@ -946,29 +909,29 @@ fn resolve_writable_layer(
         }
         Ok(explicit)
     } else if let Some(sid) = extract_session_id(headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        session.writable_layer_id.clone().ok_or_else(|| {
-            (StatusCode::BAD_REQUEST, "no writable layer in session".to_string())
-        })
+        session
+            .writable_layer_id
+            .clone()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer in session".to_string()))
     } else {
-        let hierarchy = manager.hierarchy().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-        })?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let hierarchy = manager
+            .hierarchy()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         let layers = registry.list_layers().map_err(map_core_error)?;
         layers
             .into_iter()
             .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
             .max_by_key(|(_, p)| p.value())
             .map(|(id, _)| id)
-            .ok_or_else(|| {
-                (StatusCode::BAD_REQUEST, "no writable layer available".to_string())
-            })
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer available".to_string()))
     }
 }
 
@@ -977,32 +940,28 @@ fn resolve_writable_layer(
 /// Reuses the same identity-mapping logic as session creation: resolve identity
 /// selectors, build an activation context, resolve active layers, and pick the
 /// least-authoritative (highest priority value) layer.
-fn resolve_identity_writable_layer(
-    user: &AuthenticatedUser,
-    manager: &DatabaseManager,
-) -> HandlerResult<LayerId> {
-    let hierarchy = manager.hierarchy().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-    })?;
-    let identity_tier = hierarchy.tiers().last().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string())
-    })?.clone();
+fn resolve_identity_writable_layer(user: &AuthenticatedUser, manager: &DatabaseManager) -> HandlerResult<LayerId> {
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+    let identity_tier = hierarchy
+        .tiers()
+        .last()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string()))?
+        .clone();
 
     let (identity_overrides, attribute_mappings) = match manager.registry() {
         Some(registry) => {
-            let overrides = registry.load_identity_mappings(&user.identity).map_err(map_core_error)?;
+            let overrides = registry
+                .load_identity_mappings(&user.identity)
+                .map_err(map_core_error)?;
             let attrs = registry.load_attribute_mappings().map_err(map_core_error)?;
             (overrides, attrs)
         }
         None => (Default::default(), Default::default()),
     };
 
-    let identity_selectors = resolve_identity_selectors(
-        user,
-        &identity_tier,
-        &identity_overrides,
-        &attribute_mappings,
-    );
+    let identity_selectors = resolve_identity_selectors(user, &identity_tier, &identity_overrides, &attribute_mappings);
 
     let mut activation = ActivationContext::default();
     for (key, values) in identity_selectors {
@@ -1020,7 +979,10 @@ fn resolve_identity_writable_layer(
         .max_by_key(|(_, p)| p.value())
         .map(|(id, _)| id)
         .ok_or_else(|| {
-            (StatusCode::FORBIDDEN, format!("no writable layer for identity `{}`", user.identity))
+            (
+                StatusCode::FORBIDDEN,
+                format!("no writable layer for identity `{}`", user.identity),
+            )
         })
 }
 
@@ -1051,13 +1013,15 @@ fn check_write_authorization(
 
     // Session path: use pre-computed writable_layer_id.
     if let Some(sid) = extract_session_id(headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        let writable = session.writable_layer_id.as_ref().ok_or_else(|| {
-            (StatusCode::FORBIDDEN, "no writable layer in session".to_string())
-        })?;
+        let writable = session
+            .writable_layer_id
+            .as_ref()
+            .ok_or_else(|| (StatusCode::FORBIDDEN, "no writable layer in session".to_string()))?;
         if writable.as_str() != target_layer_id {
             return Err((
                 StatusCode::FORBIDDEN,
@@ -1104,9 +1068,8 @@ fn check_write_scope_policy(
         None => return Ok(()),
     };
 
-    let target_lid = LayerId::new(target_layer_id).map_err(|e| {
-        (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}"))
-    })?;
+    let target_lid =
+        LayerId::new(target_layer_id).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}")))?;
     let layer_reg = registry.get_layer(&target_lid).map_err(map_core_error)?;
     let target_tier = match layer_reg {
         Some(reg) => reg.tier,
@@ -1118,9 +1081,7 @@ fn check_write_scope_policy(
         None => return Ok(()),
     };
 
-    let explicit_policy = registry
-        .load_tier_policy(&target_tier)
-        .map_err(map_core_error)?;
+    let explicit_policy = registry.load_tier_policy(&target_tier).map_err(map_core_error)?;
     let effective = resolve_effective_policy(
         &target_tier,
         explicit_policy.as_ref(),
@@ -1164,9 +1125,10 @@ fn build_stack_for_request(
     manager: &DatabaseManager,
 ) -> HandlerResult<elastane_engine::LayerStack> {
     if let Some(sid) = extract_session_id(headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         manager
             .build_active_layer_stack(&session.activation, &session.project)
@@ -1199,18 +1161,22 @@ async fn session_create(
 
     let identity = if let Some(axum::Extension(ref user)) = auth_user {
         let manager = lock_manager(&state)?;
-        let hierarchy = manager.hierarchy().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-        })?;
+        let hierarchy = manager
+            .hierarchy()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
 
         // Identity tier defaults to least-authoritative (last) tier.
-        let identity_tier = hierarchy.tiers().last().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string())
-        })?.clone();
+        let identity_tier = hierarchy
+            .tiers()
+            .last()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string()))?
+            .clone();
 
         let (identity_overrides, attribute_mappings, tier_policies) = match manager.registry() {
             Some(registry) => {
-                let overrides = registry.load_identity_mappings(&user.identity).map_err(map_core_error)?;
+                let overrides = registry
+                    .load_identity_mappings(&user.identity)
+                    .map_err(map_core_error)?;
                 let attrs = registry.load_attribute_mappings().map_err(map_core_error)?;
                 let policies = registry.load_all_tier_policies().map_err(map_core_error)?;
                 (overrides, attrs, policies)
@@ -1218,27 +1184,17 @@ async fn session_create(
             None => (Default::default(), Default::default(), Default::default()),
         };
 
-        let identity_selectors = resolve_identity_selectors(
-            user,
-            &identity_tier,
-            &identity_overrides,
-            &attribute_mappings,
-        );
+        let identity_selectors =
+            resolve_identity_selectors(user, &identity_tier, &identity_overrides, &attribute_mappings);
 
         // Evaluate activate_scope: validate requested selectors against
         // identity-derived selectors using per-tier policy.
-        let policy_map: std::collections::HashMap<_, _> = tier_policies
-            .into_iter()
-            .map(|p| (p.tier_name.clone(), p))
-            .collect();
+        let policy_map: std::collections::HashMap<_, _> =
+            tier_policies.into_iter().map(|p| (p.tier_name.clone(), p)).collect();
 
-        let merged_selectors = evaluate_activation_selectors(
-            &identity_selectors,
-            &requested_selectors,
-            &policy_map,
-            hierarchy,
-        )
-        .map_err(map_core_error)?;
+        let merged_selectors =
+            evaluate_activation_selectors(&identity_selectors, &requested_selectors, &policy_map, hierarchy)
+                .map_err(map_core_error)?;
 
         // Save the identity-derived selectors for writable-layer resolution.
         derived_identity_selectors = Some(identity_selectors);
@@ -1268,9 +1224,9 @@ async fn session_create(
 
     let (active_layer_ids, writable_layer_id, filtered_layers) = {
         let manager = lock_manager(&state)?;
-        let hierarchy = manager.hierarchy().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-        })?;
+        let hierarchy = manager
+            .hierarchy()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
         let resolved = manager
             .resolve_active_layers(&activation, &project)
             .map_err(map_error)?;
@@ -1290,9 +1246,10 @@ async fn session_create(
                     // Match the identity-tier layer whose selector values
                     // intersect with the identity-derived selectors.
                     identity_tier.as_ref() == Some(&reg.tier)
-                        && reg.selectors.iter().all(|(k, v)| {
-                            id_sel.get(k).map(|vs| vs.contains(v)).unwrap_or(false)
-                        })
+                        && reg
+                            .selectors
+                            .iter()
+                            .all(|(k, v)| id_sel.get(k).map(|vs| vs.contains(v)).unwrap_or(false))
                 })
                 .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
                 .max_by_key(|(_, p)| p.value())
@@ -1309,9 +1266,11 @@ async fn session_create(
         // Apply read_scope filtering when auth is enabled.
         let auth_required = state.auth_required.load(Ordering::Acquire);
         let (kept_layers, filtered) = if auth_required {
-            let identity_tier = hierarchy.tiers().last().ok_or_else(|| {
-                (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string())
-            })?.clone();
+            let identity_tier = hierarchy
+                .tiers()
+                .last()
+                .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string()))?
+                .clone();
 
             let tier_policies: std::collections::HashMap<_, _> = match manager.registry() {
                 Some(registry) => registry
@@ -1383,7 +1342,10 @@ async fn session_destroy(
         .is_some();
 
     if !removed {
-        return Err((StatusCode::NOT_FOUND, format!("session not found: {}", request.session_id)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("session not found: {}", request.session_id),
+        ));
     }
 
     Ok(Json(AckResponse { ok: true }))
@@ -1410,7 +1372,10 @@ async fn list_canonical_ids(
     let manager = lock_manager(&state)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", request.layer_id.as_str()),
+        )
     })?;
     let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
     Ok(Json(CanonicalIdsResponse { canonical_ids }))
@@ -1423,9 +1388,15 @@ async fn export_subgraph(
     let manager = lock_manager(&state)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", request.layer_id.as_str()),
+        )
     })?;
-    let subgraph = match layer.node_by_canonical_id(&request.canonical_id).map_err(map_core_error)? {
+    let subgraph = match layer
+        .node_by_canonical_id(&request.canonical_id)
+        .map_err(map_core_error)?
+    {
         Some(_) => Some(layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?),
         None => None,
     };
@@ -1469,7 +1440,10 @@ async fn import_subgraph(
     check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", request.layer_id.as_str()),
+        )
     })?;
     layer
         .import_subgraph(&request.subgraph, &request.metadata)
@@ -1488,7 +1462,10 @@ async fn insert_edge(
     check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", request.layer_id.as_str()),
+        )
     })?;
     layer
         .insert_edge(
@@ -1512,7 +1489,10 @@ async fn remove_node(
     check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id.as_str()))
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", request.layer_id.as_str()),
+        )
     })?;
     let removed = layer.remove_node(&request.canonical_id).map_err(map_core_error)?;
     Ok(Json(RemovedNodeResponse { removed }))
@@ -1556,32 +1536,39 @@ async fn internalize(
 
     // Validate source and target layers are in session's active set if session present.
     if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         if !session.active_layer_ids.contains(&request.source_layer_id) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!("source layer `{}` is not active in this session", request.source_layer_id.as_str()),
+                format!(
+                    "source layer `{}` is not active in this session",
+                    request.source_layer_id.as_str()
+                ),
             ));
         }
         if !session.active_layer_ids.contains(&request.target_layer_id) {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!("target layer `{}` is not active in this session", request.target_layer_id.as_str()),
+                format!(
+                    "target layer `{}` is not active in this session",
+                    request.target_layer_id.as_str()
+                ),
             ));
         }
     }
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         manager
             .build_active_layer_stack(&session.activation, &session.project)
@@ -1611,12 +1598,12 @@ async fn elastane_list_tiers(
     Json(_request): Json<ListTiersRequest>,
 ) -> ApiResult<ListTiersResponse> {
     let manager = lock_manager(&state)?;
-    let hierarchy = manager.hierarchy().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-    })?;
-    let registry = manager.registry().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-    })?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
     let tier_configs = manager.tier_configs();
 
     let mut tiers = Vec::with_capacity(hierarchy.len());
@@ -1640,17 +1627,18 @@ async fn elastane_list_layers(
     Json(_request): Json<ListLayersRequest>,
 ) -> ApiResult<ListLayersResponse> {
     let manager = lock_manager(&state)?;
-    let hierarchy = manager.hierarchy().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-    })?;
-    let registry = manager.registry().ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-    })?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
 
     let (registrations, writable_id) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         let all_layers = registry.list_layers().map_err(map_core_error)?;
         let active: Vec<_> = all_layers
@@ -1692,18 +1680,13 @@ async fn memory_search(
 ) -> ApiResult<MemorySearchResponse> {
     // Auto-embed query text for hybrid search when an embedding provider is
     // available and no explicit vector was supplied.
-    if let (Some(provider), Some(text), None) =
-        (&state.embedding_provider, &request.text, &request.vector)
-    {
-        let vectors = provider
-            .embed(&[text.query_text.as_str()], None)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("query embedding failed: {e}"),
-                )
-            })?;
+    if let (Some(provider), Some(text), None) = (&state.embedding_provider, &request.text, &request.vector) {
+        let vectors = provider.embed(&[text.query_text.as_str()], None).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("query embedding failed: {e}"),
+            )
+        })?;
         if let Some(vec) = vectors.into_iter().next() {
             request.vector = Some(VectorQueryDto {
                 property: "embedding".to_string(),
@@ -1721,9 +1704,10 @@ async fn memory_search(
     let manager = lock_manager(&state)?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         manager
             .build_active_layer_stack(&session.activation, &session.project)
@@ -1733,10 +1717,7 @@ async fn memory_search(
     };
 
     if let Some(names) = tier_names {
-        let tiers: HashSet<TierName> = names
-            .into_iter()
-            .filter_map(|n| TierName::new(&n).ok())
-            .collect();
+        let tiers: HashSet<TierName> = names.into_iter().filter_map(|n| TierName::new(&n).ok()).collect();
         stack.retain_tiers(&tiers);
     }
 
@@ -1773,13 +1754,17 @@ async fn memory_add(
     // avoid holding a sync mutex across async await points.
     let extraction_result = if use_infer {
         let provider = state.extraction_provider.as_ref().ok_or_else(|| {
-            (StatusCode::BAD_REQUEST, "extraction provider not configured; cannot use infer: true".to_string())
+            (
+                StatusCode::BAD_REQUEST,
+                "extraction provider not configured; cannot use infer: true".to_string(),
+            )
         })?;
         let memory_type = parse_memory_type(request.memory_type.as_deref());
         let context = ExtractionContext::new(memory_type);
-        let result = provider.extract(&request.content, &context).await.map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("extraction failed: {e}"))
-        })?;
+        let result = provider
+            .extract(&request.content, &context)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("extraction failed: {e}")))?;
         Some(result)
     } else {
         None
@@ -1793,12 +1778,12 @@ async fn memory_add(
     };
 
     let embeddings = if let Some(provider) = &state.embedding_provider {
-        provider
-            .embed(&texts_to_embed, None)
-            .await
-            .map_err(|e| {
-                (StatusCode::INTERNAL_SERVER_ERROR, format!("content embedding failed: {e}"))
-            })?
+        provider.embed(&texts_to_embed, None).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("content embedding failed: {e}"),
+            )
+        })?
     } else {
         Vec::new()
     };
@@ -1812,8 +1797,7 @@ async fn memory_add(
     check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
     let mut stack = build_stack_for_request(&headers, &state, &manager)?;
     stack.set_timeline(Arc::new(timeline));
@@ -1828,7 +1812,10 @@ async fn memory_add(
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
             properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
             properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
-            properties.insert("extraction_group".to_owned(), grafeo::Value::String(group_id.clone().into()));
+            properties.insert(
+                "extraction_group".to_owned(),
+                grafeo::Value::String(group_id.clone().into()),
+            );
             if let Some(ref mt) = request.memory_type {
                 properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
             }
@@ -1861,7 +1848,10 @@ async fn memory_add(
         let canonical_id = uuid::Uuid::new_v4().to_string();
 
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-        properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.clone().into()));
+        properties.insert(
+            "canonical_id".to_owned(),
+            grafeo::Value::String(canonical_id.clone().into()),
+        );
         properties.insert("body".to_owned(), grafeo::Value::String(request.content.into()));
         if let Some(ref mt) = request.memory_type {
             properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
@@ -1884,7 +1874,11 @@ async fn memory_add(
             .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
             .map_err(map_error)?;
 
-        Ok(Json(MemoryAddResponse { canonical_id, layer_id, extracted_facts: None }))
+        Ok(Json(MemoryAddResponse {
+            canonical_id,
+            layer_id,
+            extracted_facts: None,
+        }))
     }
 }
 
@@ -1896,11 +1890,16 @@ async fn memory_extract(
     let manager = lock_manager(&state)?;
 
     let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
         let s = manager
             .build_active_layer_stack(&session.activation, &session.project)
             .map_err(map_error)?;
@@ -1914,9 +1913,15 @@ async fn memory_extract(
     // Search layers by priority (most authoritative first) for the entity.
     for layer_id in &search_layer_ids {
         let layer = stack.get_layer(layer_id).ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {layer_id}"),
+            )
         })?;
-        if let Some(_qr) = layer.node_by_canonical_id(&request.canonical_id).map_err(map_core_error)? {
+        if let Some(_qr) = layer
+            .node_by_canonical_id(&request.canonical_id)
+            .map_err(map_core_error)?
+        {
             let subgraph = layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?;
             let content = subgraph
                 .properties
@@ -1940,7 +1945,10 @@ async fn memory_extract(
         }
     }
 
-    Err((StatusCode::NOT_FOUND, format!("memory not found: {}", request.canonical_id)))
+    Err((
+        StatusCode::NOT_FOUND,
+        format!("memory not found: {}", request.canonical_id),
+    ))
 }
 
 async fn memory_update(
@@ -1951,15 +1959,12 @@ async fn memory_update(
 ) -> ApiResult<MemoryUpdateResponse> {
     // Pre-embed new content before acquiring the lock.
     let content_embedding = if let Some(provider) = &state.embedding_provider {
-        let vectors = provider
-            .embed(&[request.content.as_str()], None)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("content embedding failed: {e}"),
-                )
-            })?;
+        let vectors = provider.embed(&[request.content.as_str()], None).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("content embedding failed: {e}"),
+            )
+        })?;
         vectors.into_iter().next()
     } else {
         None
@@ -1968,11 +1973,16 @@ async fn memory_update(
     let mut manager = lock_manager(&state)?;
 
     let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
         let s = manager
             .build_active_layer_stack(&session.activation, &session.project)
             .map_err(map_error)?;
@@ -1990,13 +2000,13 @@ async fn memory_update(
     check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         manager
             .build_active_layer_stack(&session.activation, &session.project)
@@ -2038,9 +2048,8 @@ async fn memory_update(
         .insert_node(&owning_layer_id, "Memory", properties, &request.actor)
         .map_err(map_error)?;
 
-    let layer_id = LayerId::new(&owning_layer_id).map_err(|e| {
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}"))
-    })?;
+    let layer_id = LayerId::new(&owning_layer_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
     Ok(Json(MemoryUpdateResponse {
         canonical_id: request.canonical_id,
         layer_id,
@@ -2056,11 +2065,16 @@ async fn memory_delete(
     let mut manager = lock_manager(&state)?;
 
     let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
         let s = manager
             .build_active_layer_stack(&session.activation, &session.project)
             .map_err(map_error)?;
@@ -2078,13 +2092,13 @@ async fn memory_delete(
     check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         manager
             .build_active_layer_stack(&session.activation, &session.project)
@@ -2113,9 +2127,10 @@ async fn memory_delete_all(
     let target_layer_id = if let Some(explicit) = request.layer_id {
         explicit.as_str().to_owned()
     } else if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         session
             .writable_layer_id
@@ -2130,13 +2145,13 @@ async fn memory_delete_all(
     check_write_authorization(&state, &headers, &manager, &target_layer_id, auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         manager
             .build_active_layer_stack(&session.activation, &session.project)
@@ -2146,9 +2161,9 @@ async fn memory_delete_all(
     };
     stack.set_timeline(Arc::new(timeline));
 
-    let layer = stack.get_layer(&target_layer_id).ok_or_else(|| {
-        (StatusCode::NOT_FOUND, format!("layer not found: {target_layer_id}"))
-    })?;
+    let layer = stack
+        .get_layer(&target_layer_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("layer not found: {target_layer_id}")))?;
 
     // Collect Memory node canonical IDs, then delete each.
     let all_ids = layer.list_canonical_ids().map_err(map_core_error)?;
@@ -2182,11 +2197,16 @@ async fn memory_list(
         let s = manager.build_layer_stack().map_err(map_error)?;
         (s, vec![explicit.as_str().to_owned()])
     } else if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
         let s = manager
             .build_active_layer_stack(&session.activation, &session.project)
             .map_err(map_error)?;
@@ -2200,7 +2220,10 @@ async fn memory_list(
     let mut memories = Vec::new();
     for layer_id in &layer_ids {
         let layer = stack.get_layer(layer_id).ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {layer_id}"),
+            )
         })?;
         let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
         for cid in canonical_ids {
@@ -2217,13 +2240,10 @@ async fn memory_list(
                         _ => None,
                     })
                     .unwrap_or_default();
-                let memory_type = subgraph
-                    .properties
-                    .get("memory_type")
-                    .and_then(|v| match v {
-                        grafeo::Value::String(s) => Some(s.to_string()),
-                        _ => None,
-                    });
+                let memory_type = subgraph.properties.get("memory_type").and_then(|v| match v {
+                    grafeo::Value::String(s) => Some(s.to_string()),
+                    _ => None,
+                });
                 let properties: HashMap<String, serde_json::Value> = subgraph
                     .properties
                     .into_iter()
@@ -2256,10 +2276,7 @@ async fn memory_list(
     const HARD_MAX: usize = 1000;
     if let Some(limit) = request.limit {
         if limit > HARD_MAX {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("limit must not exceed {HARD_MAX}"),
-            ));
+            return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
         }
     }
 
@@ -2287,15 +2304,12 @@ async fn memory_add_batch(
     // Pre-embed all content in one batch call.
     let texts: Vec<&str> = request.items.iter().map(|item| item.content.as_str()).collect();
     let embeddings = if let Some(provider) = &state.embedding_provider {
-        let vectors = provider
-            .embed(&texts, None)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("batch embedding failed: {e}"),
-                )
-            })?;
+        let vectors = provider.embed(&texts, None).await.map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("batch embedding failed: {e}"),
+            )
+        })?;
         vectors
     } else {
         Vec::new()
@@ -2305,20 +2319,22 @@ async fn memory_add_batch(
 
     // Resolve target layer (same logic as memory_add).
     let default_layer_id = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        session.writable_layer_id.clone().ok_or_else(|| {
-            (StatusCode::BAD_REQUEST, "no writable layer in session".to_string())
-        })?
+        session
+            .writable_layer_id
+            .clone()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer in session".to_string()))?
     } else {
-        let hierarchy = manager.hierarchy().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string())
-        })?;
-        let registry = manager.registry().ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string())
-        })?;
+        let hierarchy = manager
+            .hierarchy()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         let layers = registry.list_layers().map_err(map_core_error)?;
         layers
             .into_iter()
@@ -2341,13 +2357,13 @@ async fn memory_add_batch(
     }
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         manager
             .build_active_layer_stack(&session.activation, &session.project)
@@ -2363,7 +2379,10 @@ async fn memory_add_batch(
         let canonical_id = uuid::Uuid::new_v4().to_string();
 
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-        properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.clone().into()));
+        properties.insert(
+            "canonical_id".to_owned(),
+            grafeo::Value::String(canonical_id.clone().into()),
+        );
         properties.insert("body".to_owned(), grafeo::Value::String(item.content.into()));
         if let Some(ref mt) = item.memory_type {
             properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
@@ -2386,7 +2405,11 @@ async fn memory_add_batch(
             .insert_node(layer_id.as_str(), "Memory", properties, &item.actor)
             .map_err(map_error)?;
 
-        results.push(MemoryAddResponse { canonical_id, layer_id, extracted_facts: None });
+        results.push(MemoryAddResponse {
+            canonical_id,
+            layer_id,
+            extracted_facts: None,
+        });
     }
 
     Ok(Json(MemoryAddBatchResponse { results }))
@@ -2398,8 +2421,7 @@ async fn memory_history(
 ) -> ApiResult<MemoryHistoryResponse> {
     let mut manager = lock_manager(&state)?;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let entries = timeline
         .query_entity(&request.canonical_id)
         .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
@@ -2414,17 +2436,15 @@ async fn memory_config(
     let manager = lock_manager(&state)?;
     let db_path = Some(manager.base_dir().display().to_string());
 
-    let embedding_model = state
-        .embedding_provider
-        .as_ref()
-        .map(|p| p.model_id().to_owned());
+    let embedding_model = state.embedding_provider.as_ref().map(|p| p.model_id().to_owned());
 
     let extraction_model = state.extraction_provider.as_ref().map(|_| "configured".to_owned());
 
     let (active_layers, writable_layer, user) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
         (
             session.active_layer_ids.clone(),
@@ -2458,11 +2478,16 @@ async fn memory_stats(
     let manager = lock_manager(&state)?;
 
     let (stack, layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
         let s = manager
             .build_active_layer_stack(&session.activation, &session.project)
             .map_err(map_error)?;
@@ -2477,13 +2502,15 @@ async fn memory_stats(
     let mut per_layer = Vec::with_capacity(layer_ids.len());
     for layer_id in &layer_ids {
         let layer = stack.get_layer(layer_id).ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {layer_id}"),
+            )
         })?;
         let count = layer.node_count().map_err(map_core_error)?;
         total_memories += count;
-        let lid = LayerId::new(layer_id).map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}"))
-        })?;
+        let lid = LayerId::new(layer_id)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
         per_layer.push(LayerStatsDto { layer_id: lid, count });
     }
 
@@ -2500,7 +2527,10 @@ async fn memory_summarize(
     Json(request): Json<MemorySummarizeRequest>,
 ) -> ApiResult<MemorySummarizeResponse> {
     let extraction_provider = state.extraction_provider.as_ref().ok_or_else(|| {
-        (StatusCode::BAD_REQUEST, "extraction provider not configured; cannot summarize".to_string())
+        (
+            StatusCode::BAD_REQUEST,
+            "extraction provider not configured; cannot summarize".to_string(),
+        )
     })?;
 
     // Step 1: Read existing memories (under lock), then release lock.
@@ -2513,7 +2543,10 @@ async fn memory_summarize(
 
         let stack = build_stack_for_request(&headers, &state, &manager)?;
         let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {}", layer_id.as_str()))
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {}", layer_id.as_str()),
+            )
         })?;
 
         let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
@@ -2550,9 +2583,15 @@ async fn memory_summarize(
     // Step 2: Extract consolidated facts (no lock held).
     let combined_text = memory_entries.iter().map(|(_, body)| body.as_str()).collect::<Vec<_>>().join("\n\n");
     let context = ExtractionContext::new(MemoryType::Semantic);
-    let result = extraction_provider.extract(&combined_text, &context).await.map_err(|e| {
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("summarization extraction failed: {e}"))
-    })?;
+    let result = extraction_provider
+        .extract(&combined_text, &context)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("summarization extraction failed: {e}"),
+            )
+        })?;
 
     // Embed the new facts.
     let fact_texts: Vec<&str> = result.facts.iter().map(|f| f.text.as_str()).collect();
@@ -2568,8 +2607,7 @@ async fn memory_summarize(
     // Step 3: Delete originals and insert summarized (under lock).
     let mut manager = lock_manager(&state)?;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
     let mut stack = build_stack_for_request(&headers, &state, &manager)?;
     stack.set_timeline(Arc::new(timeline));
@@ -2616,11 +2654,16 @@ async fn memory_export(
     let manager = lock_manager(&state)?;
 
     let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state.sessions.read().map_err(|e| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}"))
-        })?;
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
         let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session.active_layer_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
         let s = manager
             .build_active_layer_stack(&session.activation, &session.project)
             .map_err(map_error)?;
@@ -2633,7 +2676,10 @@ async fn memory_export(
 
     let layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
     let layer = stack.get_layer(&layer_id).ok_or_else(|| {
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("layer not found: {layer_id}"),
+        )
     })?;
     let subgraph = layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?;
     Ok(Json(MemoryExportResponse { subgraph }))
@@ -2653,7 +2699,10 @@ async fn memory_import(
 
     let stack = build_stack_for_request(&headers, &state, &manager)?;
     let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
-        (StatusCode::NOT_FOUND, format!("layer `{}` not found", layer_id.as_str()))
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", layer_id.as_str()),
+        )
     })?;
 
     let canonical_id = request.subgraph.canonical_id.clone();
@@ -2661,10 +2710,7 @@ async fn memory_import(
         .import_subgraph(&request.subgraph, &ImportMetadata::empty())
         .map_err(map_core_error)?;
 
-    Ok(Json(MemoryImportResponse {
-        canonical_id,
-        layer_id,
-    }))
+    Ok(Json(MemoryImportResponse { canonical_id, layer_id }))
 }
 
 /// Find which layer owns a node by scanning active layers.
@@ -2675,9 +2721,16 @@ fn find_node_layer(
 ) -> HandlerResult<String> {
     for layer_id in search_layer_ids {
         let layer = stack.get_layer(layer_id).ok_or_else(|| {
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {layer_id}"))
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {layer_id}"),
+            )
         })?;
-        if layer.node_by_canonical_id(canonical_id).map_err(map_core_error)?.is_some() {
+        if layer
+            .node_by_canonical_id(canonical_id)
+            .map_err(map_core_error)?
+            .is_some()
+        {
             return Ok(layer_id.clone());
         }
     }
@@ -2707,12 +2760,18 @@ fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
             StatusCode::CONFLICT
         }
         elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
-        elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => {
-            StatusCode::FORBIDDEN
-        }
+        elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, error.to_string())
+}
+
+/// Re-exports of in-test helpers from `serve::tests` so other modules' tests
+/// (e.g. `token_cmd::tests`) can spawn a real server without duplicating the
+/// fixture.
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use super::tests::spawn_server_with_setup;
 }
 
 #[cfg(test)]
@@ -2793,8 +2852,8 @@ mod tests {
         stack.insert_node(layer_id, "Memory", props, "system").unwrap();
     }
 
-    struct TestServer {
-        base_url: String,
+    pub(crate) struct TestServer {
+        pub(crate) base_url: String,
         shutdown: Option<oneshot::Sender<()>>,
         handle: Option<thread::JoinHandle<()>>,
     }
@@ -2810,7 +2869,7 @@ mod tests {
         }
     }
 
-    fn spawn_server(db_dir: PathBuf) -> TestServer {
+    pub(crate) fn spawn_server(db_dir: PathBuf) -> TestServer {
         spawn_server_with_setup(db_dir, |_| {})
     }
 
@@ -2838,17 +2897,23 @@ mod tests {
             .route("/admin/identity/map-attribute", post(admin_identity_map_attribute))
             .route("/admin/identity/list", post(admin_identity_list))
             .route("/admin/identity/delete-map", post(admin_identity_delete_map))
-            .route("/admin/identity/delete-attribute", post(admin_identity_delete_attribute))
+            .route(
+                "/admin/identity/delete-attribute",
+                post(admin_identity_delete_attribute),
+            )
             .route("/admin/policy/set", post(admin_policy_set))
             .route("/admin/policy/get", post(admin_policy_get))
             .route("/admin/policy/list", post(admin_policy_list))
             .route("/admin/policy/delete", post(admin_policy_delete))
             .route("/admin/_ping", post(admin_test_ping))
-            .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                admin_auth_middleware,
+            ))
             .with_state(state)
     }
 
-    fn spawn_server_with_setup<F>(db_dir: PathBuf, setup: F) -> TestServer
+    pub(crate) fn spawn_server_with_setup<F>(db_dir: PathBuf, setup: F) -> TestServer
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
@@ -3014,11 +3079,23 @@ mod tests {
         let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
         let shared_id = LayerId::new("shared").unwrap();
         manager
-            .create_layer(&shared_id, "shared", &TierName::new("shared").unwrap(), None, &BTreeMap::new())
+            .create_layer(
+                &shared_id,
+                "shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
             .unwrap();
         let alice_id = LayerId::new("alice").unwrap();
         manager
-            .create_layer(&alice_id, "alice", &TierName::new("user").unwrap(), None, &BTreeMap::new())
+            .create_layer(
+                &alice_id,
+                "alice",
+                &TierName::new("user").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
             .unwrap();
     }
 
@@ -3201,11 +3278,23 @@ mod tests {
         let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
         let shared_id = LayerId::new("shared").unwrap();
         manager
-            .create_layer(&shared_id, "shared", &TierName::new("shared").unwrap(), None, &BTreeMap::new())
+            .create_layer(
+                &shared_id,
+                "shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
             .unwrap();
         let user_id = LayerId::new("alice").unwrap();
         manager
-            .create_layer(&user_id, "alice", &TierName::new("user").unwrap(), None, &BTreeMap::new())
+            .create_layer(
+                &user_id,
+                "alice",
+                &TierName::new("user").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
             .unwrap();
     }
 
@@ -3392,7 +3481,10 @@ mod tests {
         let body: serde_json::Value = resp.json().unwrap();
         assert_eq!(status, 200, "extract failed: {body}");
         assert_eq!(body["canonical_id"].as_str().unwrap(), canonical_id);
-        assert_eq!(body["content"].as_str().unwrap(), "Rust is great for systems programming");
+        assert_eq!(
+            body["content"].as_str().unwrap(),
+            "Rust is great for systems programming"
+        );
         // grafeo::Value::String serializes as {"String": "value"}.
         assert_eq!(body["properties"]["memory_type"]["String"], "semantic");
     }
@@ -3649,7 +3741,6 @@ mod tests {
                 &bob_sel,
             )
             .unwrap();
-
     }
 
     #[test]
@@ -3842,17 +3933,11 @@ mod tests {
         assert_eq!(status, 200, "search failed: {text}");
         let body: serde_json::Value = serde_json::from_str(&text).unwrap();
         let hits = body["hits"].as_array().unwrap();
-        let hit_layers: Vec<&str> = hits
-            .iter()
-            .map(|h| h["source_layer"].as_str().unwrap())
-            .collect();
+        let hit_layers: Vec<&str> = hits.iter().map(|h| h["source_layer"].as_str().unwrap()).collect();
 
         // Without a session, search covers all layers. Both inserted nodes
         // should be reachable.
-        assert!(
-            hit_layers.contains(&"shared"),
-            "expected 'shared' in {hit_layers:?}"
-        );
+        assert!(hit_layers.contains(&"shared"), "expected 'shared' in {hit_layers:?}");
         assert!(
             hit_layers.contains(&"typescript"),
             "expected 'typescript' in {hit_layers:?}, hits: {hits:?}"
@@ -3961,7 +4046,9 @@ mod tests {
         let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
-        registry.store_token(&hash, "test-token", "alice@test.com", Default::default()).unwrap();
+        registry
+            .store_token(&hash, "test-token", "alice@test.com", Default::default())
+            .unwrap();
         raw_token
     }
 
@@ -4066,12 +4153,10 @@ mod tests {
 
     // ── Admin middleware tests ────────────────────────────────────────
 
-    /// Serializes tests that mutate `ELASTANE_BOOTSTRAP_TOKEN` so they don't
-    /// race against each other.
-    static BOOTSTRAP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// RAII guard that sets `ELASTANE_BOOTSTRAP_TOKEN` for the lifetime of the
-    /// guard and restores the prior value on drop.
+    /// guard and restores the prior value on drop. Serializes against any other
+    /// test in the crate that mutates env vars consulted by the transport
+    /// layer (which includes `ELASTANE_BOOTSTRAP_TOKEN`).
     struct BootstrapEnvGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         prior: Option<String>,
@@ -4079,7 +4164,7 @@ mod tests {
 
     impl BootstrapEnvGuard {
         fn set(value: Option<&str>) -> Self {
-            let lock = BOOTSTRAP_ENV_LOCK
+            let lock = crate::transport::test_support::TRANSPORT_ENV_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let prior = std::env::var(BOOTSTRAP_TOKEN_ENV).ok();
@@ -4410,11 +4495,15 @@ mod tests {
             let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
             let raw = elastane_core::generate_token();
             let hash = elastane_core::hash_token(&raw);
-            registry.store_token(&hash, "active-extra", "user-a", PrincipalType::Interactive).unwrap();
+            registry
+                .store_token(&hash, "active-extra", "user-a", PrincipalType::Interactive)
+                .unwrap();
 
             let raw2 = elastane_core::generate_token();
             let hash2 = elastane_core::hash_token(&raw2);
-            registry.store_token(&hash2, "to-revoke", "user-b", PrincipalType::Service).unwrap();
+            registry
+                .store_token(&hash2, "to-revoke", "user-b", PrincipalType::Service)
+                .unwrap();
             registry.revoke_token(&hash2).unwrap();
         }
 
@@ -4458,7 +4547,9 @@ mod tests {
             let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
             let raw = elastane_core::generate_token();
             let hash = elastane_core::hash_token(&raw);
-            registry.store_token(&hash, "doomed", "victim", PrincipalType::Interactive).unwrap();
+            registry
+                .store_token(&hash, "doomed", "victim", PrincipalType::Interactive)
+                .unwrap();
             hash
         };
 
@@ -4501,7 +4592,9 @@ mod tests {
             let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
             let raw = elastane_core::generate_token();
             let hash = elastane_core::hash_token(&raw);
-            registry.store_token(&hash, "doomed", "victim", PrincipalType::Interactive).unwrap();
+            registry
+                .store_token(&hash, "doomed", "victim", PrincipalType::Interactive)
+                .unwrap();
             hash
         };
 
@@ -4533,14 +4626,22 @@ mod tests {
         {
             let registry_path = dir.path().join("_registry.db");
             let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
-            registry.store_token(
-                "aaaa1111000000000000000000000000000000000000000000000000000000aa",
-                "twin-a", "twin-a", PrincipalType::Interactive,
-            ).unwrap();
-            registry.store_token(
-                "aaaa2222000000000000000000000000000000000000000000000000000000bb",
-                "twin-b", "twin-b", PrincipalType::Interactive,
-            ).unwrap();
+            registry
+                .store_token(
+                    "aaaa1111000000000000000000000000000000000000000000000000000000aa",
+                    "twin-a",
+                    "twin-a",
+                    PrincipalType::Interactive,
+                )
+                .unwrap();
+            registry
+                .store_token(
+                    "aaaa2222000000000000000000000000000000000000000000000000000000bb",
+                    "twin-b",
+                    "twin-b",
+                    PrincipalType::Interactive,
+                )
+                .unwrap();
         }
 
         let server = spawn_server(dir.path().to_path_buf());
@@ -4602,7 +4703,11 @@ mod tests {
             .json(&serde_json::json!({ "layer_id": "alice" }))
             .send()
             .unwrap();
-        assert_ne!(before.status().as_u16(), 401, "expected data plane open before bootstrap");
+        assert_ne!(
+            before.status().as_u16(),
+            401,
+            "expected data plane open before bootstrap"
+        );
 
         // Bootstrap-create the first admin token.
         let create = client
@@ -4624,7 +4729,11 @@ mod tests {
             .json(&serde_json::json!({ "layer_id": "alice" }))
             .send()
             .unwrap();
-        assert_eq!(after.status().as_u16(), 401, "expected auth_required to refresh after token create");
+        assert_eq!(
+            after.status().as_u16(),
+            401,
+            "expected auth_required to refresh after token create"
+        );
     }
 
     // ── Admin identity endpoint tests ────────────────────────────────
@@ -5004,19 +5113,31 @@ mod tests {
         let client = reqwest::blocking::Client::new();
 
         let endpoints = [
-            ("/admin/identity/map", serde_json::json!({
-                "identity": "x", "selector_key": "y", "selector_value": "z",
-            })),
-            ("/admin/identity/map-attribute", serde_json::json!({
-                "attribute_name": "x", "selector_key": "y",
-            })),
+            (
+                "/admin/identity/map",
+                serde_json::json!({
+                    "identity": "x", "selector_key": "y", "selector_value": "z",
+                }),
+            ),
+            (
+                "/admin/identity/map-attribute",
+                serde_json::json!({
+                    "attribute_name": "x", "selector_key": "y",
+                }),
+            ),
             ("/admin/identity/list", serde_json::json!({})),
-            ("/admin/identity/delete-map", serde_json::json!({
-                "identity": "x", "selector_key": "y",
-            })),
-            ("/admin/identity/delete-attribute", serde_json::json!({
-                "attribute_name": "x",
-            })),
+            (
+                "/admin/identity/delete-map",
+                serde_json::json!({
+                    "identity": "x", "selector_key": "y",
+                }),
+            ),
+            (
+                "/admin/identity/delete-attribute",
+                serde_json::json!({
+                    "attribute_name": "x",
+                }),
+            ),
         ];
 
         for (path, body) in &endpoints {
@@ -5057,7 +5178,10 @@ mod tests {
             .post(format!("{}/admin/identity/list", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({}))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert!(listed["identity_mappings"].as_array().unwrap().is_empty());
         assert!(listed["attribute_mappings"].as_array().unwrap().is_empty());
 
@@ -5068,7 +5192,8 @@ mod tests {
             .json(&serde_json::json!({
                 "identity": "alice@x", "selector_key": "user", "selector_value": "alice",
             }))
-            .send().unwrap();
+            .send()
+            .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
 
         // 3. Map alice@x → team=platform (second selector_key for same identity).
@@ -5078,7 +5203,8 @@ mod tests {
             .json(&serde_json::json!({
                 "identity": "alice@x", "selector_key": "team", "selector_value": "platform",
             }))
-            .send().unwrap();
+            .send()
+            .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
 
         // 4. Map attribute groups → team.
@@ -5088,7 +5214,8 @@ mod tests {
             .json(&serde_json::json!({
                 "attribute_name": "groups", "selector_key": "team",
             }))
-            .send().unwrap();
+            .send()
+            .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
 
         // 5. List shows both kinds, identity rows ordered by (identity, selector_key).
@@ -5096,7 +5223,10 @@ mod tests {
             .post(format!("{}/admin/identity/list", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({}))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         let id_rows = listed["identity_mappings"].as_array().unwrap();
         assert_eq!(id_rows.len(), 2);
         assert_eq!(id_rows[0]["selector_key"], "team");
@@ -5112,13 +5242,17 @@ mod tests {
             .json(&serde_json::json!({
                 "identity": "alice@x", "selector_key": "user", "selector_value": "alice-v2",
             }))
-            .send().unwrap();
+            .send()
+            .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
         let listed: serde_json::Value = client
             .post(format!("{}/admin/identity/list", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({}))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         let id_rows = listed["identity_mappings"].as_array().unwrap();
         assert_eq!(id_rows.len(), 2, "upsert should not create a duplicate row");
         let user_row = id_rows.iter().find(|r| r["selector_key"] == "user").unwrap();
@@ -5129,7 +5263,10 @@ mod tests {
             .post(format!("{}/admin/identity/delete-map", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "identity": "alice@x", "selector_key": "user" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(resp["deleted"], true);
 
         // 8. Idempotent delete returns false.
@@ -5137,7 +5274,10 @@ mod tests {
             .post(format!("{}/admin/identity/delete-map", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "identity": "alice@x", "selector_key": "user" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(resp["deleted"], false);
 
         // 9. Delete the attribute mapping.
@@ -5145,7 +5285,10 @@ mod tests {
             .post(format!("{}/admin/identity/delete-attribute", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "attribute_name": "groups" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(resp["deleted"], true);
 
         // 10. Final list: only alice@x team=platform remains; no attribute mappings.
@@ -5153,7 +5296,10 @@ mod tests {
             .post(format!("{}/admin/identity/list", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({}))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         let id_rows = listed["identity_mappings"].as_array().unwrap();
         assert_eq!(id_rows.len(), 1);
         assert_eq!(id_rows[0]["identity"], "alice@x");
@@ -5180,7 +5326,10 @@ mod tests {
                 "identity": "ops@test.com",
                 "principal_type": "admin",
             }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         let admin_raw = create["raw_token"].as_str().unwrap().to_string();
         let admin_auth = format!("Bearer {admin_raw}");
 
@@ -5193,7 +5342,8 @@ mod tests {
                 "identity": "ops2@test.com",
                 "principal_type": "admin",
             }))
-            .send().unwrap();
+            .send()
+            .unwrap();
         assert_eq!(inert.status().as_u16(), 401);
 
         // Use the freshly minted admin token to map an identity.
@@ -5205,7 +5355,8 @@ mod tests {
                 "selector_key": "user",
                 "selector_value": "alice",
             }))
-            .send().unwrap();
+            .send()
+            .unwrap();
         assert_eq!(mapped.status().as_u16(), 200);
 
         // List confirms persistence under the same admin credential.
@@ -5213,7 +5364,10 @@ mod tests {
             .post(format!("{}/admin/identity/list", server.base_url))
             .header("Authorization", &admin_auth)
             .json(&serde_json::json!({}))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         let rows = listed["identity_mappings"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["identity"], "alice@corp.com");
@@ -5242,7 +5396,10 @@ mod tests {
                 "read_scope": "all",
                 "write_scope": "own",
             }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(set["policy"]["tier_name"], "user");
         assert_eq!(set["policy"]["activate_scope"], "all");
         assert_eq!(set["policy"]["read_scope"], "all");
@@ -5252,7 +5409,10 @@ mod tests {
             .post(format!("{}/admin/policy/get", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "tier": "user" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(got["explicit"]["activate_scope"], "all");
         assert_eq!(got["explicit"]["read_scope"], "all");
         assert_eq!(got["explicit"]["write_scope"], "own");
@@ -5275,14 +5435,18 @@ mod tests {
             .post(format!("{}/admin/policy/set", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "tier": "user", "read_scope": "all" }))
-            .send().unwrap();
+            .send()
+            .unwrap();
 
         // Then update only write_scope; read should remain `all`.
         let updated: serde_json::Value = client
             .post(format!("{}/admin/policy/set", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "tier": "user", "write_scope": "service-only" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(updated["policy"]["read_scope"], "all");
         assert_eq!(updated["policy"]["write_scope"], "service-only");
     }
@@ -5301,7 +5465,8 @@ mod tests {
             .post(format!("{}/admin/policy/set", server.base_url))
             .header("Authorization", format!("Bearer {admin_token}"))
             .json(&serde_json::json!({ "tier": "nope", "read_scope": "all" }))
-            .send().unwrap();
+            .send()
+            .unwrap();
         assert_eq!(resp.status().as_u16(), 400);
     }
 
@@ -5324,7 +5489,8 @@ mod tests {
                 .post(format!("{}/admin/policy/set", server.base_url))
                 .header("Authorization", format!("Bearer {admin_token}"))
                 .json(&body)
-                .send().unwrap();
+                .send()
+                .unwrap();
             assert_eq!(resp.status().as_u16(), 400, "body={body}");
         }
     }
@@ -5345,7 +5511,10 @@ mod tests {
             .post(format!("{}/admin/policy/get", server.base_url))
             .header("Authorization", format!("Bearer {admin_token}"))
             .json(&serde_json::json!({ "tier": "user" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert!(got["explicit"].is_null());
         assert_eq!(got["effective"]["activate_scope"], "mapped");
         assert_eq!(got["effective"]["read_scope"], "ancestors");
@@ -5366,7 +5535,8 @@ mod tests {
             .post(format!("{}/admin/policy/get", server.base_url))
             .header("Authorization", format!("Bearer {admin_token}"))
             .json(&serde_json::json!({ "tier": "nope" }))
-            .send().unwrap();
+            .send()
+            .unwrap();
         assert_eq!(resp.status().as_u16(), 400);
     }
 
@@ -5387,7 +5557,10 @@ mod tests {
             .post(format!("{}/admin/policy/list", server.base_url))
             .header("Authorization", format!("Bearer {admin_token}"))
             .json(&serde_json::json!({}))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
 
         let rows = listed["policies"].as_array().unwrap();
         // Hierarchy is ["shared", "user"]; output preserves that order.
@@ -5417,14 +5590,20 @@ mod tests {
             .post(format!("{}/admin/policy/delete", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "tier": "user" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(first["deleted"], true);
 
         let second: serde_json::Value = client
             .post(format!("{}/admin/policy/delete", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "tier": "user" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(second["deleted"], false);
 
         // Get now reports no explicit policy.
@@ -5432,7 +5611,10 @@ mod tests {
             .post(format!("{}/admin/policy/get", server.base_url))
             .header("Authorization", &auth)
             .json(&serde_json::json!({ "tier": "user" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert!(got["explicit"].is_null());
     }
 
@@ -5451,7 +5633,10 @@ mod tests {
             .post(format!("{}/admin/policy/delete", server.base_url))
             .header("Authorization", format!("Bearer {admin_token}"))
             .json(&serde_json::json!({ "tier": "shared" }))
-            .send().unwrap().json().unwrap();
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
         assert_eq!(resp["deleted"], false);
     }
 
@@ -5466,7 +5651,10 @@ mod tests {
         let client = reqwest::blocking::Client::new();
 
         let endpoints = [
-            ("/admin/policy/set", serde_json::json!({ "tier": "user", "read_scope": "all" })),
+            (
+                "/admin/policy/set",
+                serde_json::json!({ "tier": "user", "read_scope": "all" }),
+            ),
             ("/admin/policy/get", serde_json::json!({ "tier": "user" })),
             ("/admin/policy/list", serde_json::json!({})),
             ("/admin/policy/delete", serde_json::json!({ "tier": "user" })),
@@ -5476,14 +5664,16 @@ mod tests {
             let unauth = client
                 .post(format!("{}{}", server.base_url, path))
                 .json(body)
-                .send().unwrap();
+                .send()
+                .unwrap();
             assert_eq!(unauth.status().as_u16(), 401, "expected 401 for {path}");
 
             let forbidden = client
                 .post(format!("{}{}", server.base_url, path))
                 .header("Authorization", format!("Bearer {interactive_token}"))
                 .json(body)
-                .send().unwrap();
+                .send()
+                .unwrap();
             assert_eq!(forbidden.status().as_u16(), 403, "expected 403 for {path}");
         }
     }
@@ -5495,7 +5685,9 @@ mod tests {
         let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
-        registry.store_token(&hash, &format!("token-{identity}"), identity, Default::default()).unwrap();
+        registry
+            .store_token(&hash, &format!("token-{identity}"), identity, Default::default())
+            .unwrap();
         raw_token
     }
 
@@ -5775,7 +5967,10 @@ mod tests {
             .unwrap();
         let del_status = resp.status().as_u16();
         let del_body: String = resp.text().unwrap();
-        assert_eq!(del_status, 200, "alice should be able to delete her own node: {del_body}");
+        assert_eq!(
+            del_status, 200,
+            "alice should be able to delete her own node: {del_body}"
+        );
     }
 
     #[test]
@@ -5827,7 +6022,11 @@ mod tests {
             }))
             .send()
             .unwrap();
-        assert_eq!(resp.status().as_u16(), 200, "alice should be able to update her own node");
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "alice should be able to update her own node"
+        );
     }
 
     #[test]
@@ -5896,7 +6095,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 403);
         let body: String = resp.text().unwrap();
-        assert!(body.contains("identity mismatch"), "expected identity mismatch error, got: {body}");
+        assert!(
+            body.contains("identity mismatch"),
+            "expected identity mismatch error, got: {body}"
+        );
     }
 
     #[test]
@@ -6002,7 +6204,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 403);
         let body: String = resp.text().unwrap();
-        assert!(body.contains("bob@test.com"), "expected disallowed selector in error: {body}");
+        assert!(
+            body.contains("bob@test.com"),
+            "expected disallowed selector in error: {body}"
+        );
     }
 
     #[test]

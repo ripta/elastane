@@ -10,6 +10,7 @@ mod project_config;
 mod serve;
 mod sync_check;
 mod sync_config;
+mod token_cmd;
 mod transport;
 
 use std::collections::{HashMap, HashSet};
@@ -24,13 +25,12 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use elastane_core::{
-    ActivateScope, ContextTree, EmbeddingConfig, LayerId, LayerRegistration, LayerRegistry,
-    ReadScope, StarterTemplate, TierConfigMap, TierHierarchy, TierName, TierPolicy, WriteScope,
-    resolve_effective_policy,
+    ActivateScope, ContextTree, EmbeddingConfig, LayerId, LayerRegistration, LayerRegistry, ReadScope, StarterTemplate,
+    TierConfigMap, TierHierarchy, TierName, TierPolicy, WriteScope, resolve_effective_policy,
 };
 use elastane_engine::{
-    DatabaseManager, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, lookup_sync_cursor,
-    sync_layers, sync_local_layers,
+    DatabaseManager, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, lookup_sync_cursor, sync_layers,
+    sync_local_layers,
 };
 use sync_config::{SyncRule, default_sync_config_path, load_sync_rules};
 
@@ -232,7 +232,7 @@ enum Command {
     /// Manage API tokens for server authentication.
     Token {
         #[command(subcommand)]
-        action: TokenAction,
+        action: token_cmd::TokenAction,
     },
 
     /// Manage credentials for remote server authentication.
@@ -406,45 +406,6 @@ enum MaterializeAction {
         /// Actor name recorded in the timeline entry.
         #[arg(long, default_value = "cli")]
         actor: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum TokenAction {
-    /// Create a new API token and print it (the token is only shown once).
-    Create {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// Human-readable label for this token.
-        #[arg(long)]
-        label: String,
-
-        /// Identity string associated with this token (e.g., email or username).
-        #[arg(long)]
-        identity: String,
-
-        /// Principal type: "interactive" (default), "service", or "admin".
-        #[arg(long, default_value = "interactive")]
-        principal_type: String,
-    },
-
-    /// List all tokens (active and revoked) without showing key material.
-    List {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-    },
-
-    /// Revoke a token identified by its hash prefix.
-    Revoke {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// SHA-256 hash prefix of the token to revoke.
-        hash_prefix: String,
     },
 }
 
@@ -780,7 +741,12 @@ fn main() {
 fn run(cli: Cli) -> CliResult<()> {
     match cli.command {
         Command::Init { agent, project_dir } => cmd_init(agent.as_deref(), project_dir.as_deref()),
-        Command::Migrate { db_dir, plan, apply, list } => cmd_migrate(&db_dir, plan.as_deref(), apply, list),
+        Command::Migrate {
+            db_dir,
+            plan,
+            apply,
+            list,
+        } => cmd_migrate(&db_dir, plan.as_deref(), apply, list),
         Command::MigrateTier { db_dir, plan, apply } => cmd_migrate_tier(&db_dir, &plan, apply),
         Command::Sync {
             run_config,
@@ -847,23 +813,37 @@ fn run(cli: Cli) -> CliResult<()> {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
             DbAction::Info { name } => cmd_db_info(&name),
             DbAction::Layers { name, tier } => cmd_db_layers(&name, tier.as_deref()),
-            DbAction::Embedding { name, provider, model, dimensions, api_key_env, force } => {
-                cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force)
-            }
+            DbAction::Embedding {
+                name,
+                provider,
+                model,
+                dimensions,
+                api_key_env,
+                force,
+            } => cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force),
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
-            DbAction::Reembed { name, layer, all_layers, rebuild_index, dry_run, force } => {
-                cmd_db_reembed(&name, layer.as_deref(), all_layers, rebuild_index, dry_run, force)
-            }
+            DbAction::Reembed {
+                name,
+                layer,
+                all_layers,
+                rebuild_index,
+                dry_run,
+                force,
+            } => cmd_db_reembed(&name, layer.as_deref(), all_layers, rebuild_index, dry_run, force),
             DbAction::Materialize { name, action } => match action {
-                MaterializeAction::Status { canonical_id, trigger_layer } => {
-                    cmd_materialize_status(&name, &canonical_id, &trigger_layer)
-                }
-                MaterializeAction::DryRun { canonical_id, trigger_layer } => {
-                    cmd_materialize_dry_run(&name, &canonical_id, &trigger_layer)
-                }
-                MaterializeAction::Trigger { canonical_id, trigger_layer, actor } => {
-                    cmd_materialize_trigger(&name, &canonical_id, &trigger_layer, &actor)
-                }
+                MaterializeAction::Status {
+                    canonical_id,
+                    trigger_layer,
+                } => cmd_materialize_status(&name, &canonical_id, &trigger_layer),
+                MaterializeAction::DryRun {
+                    canonical_id,
+                    trigger_layer,
+                } => cmd_materialize_dry_run(&name, &canonical_id, &trigger_layer),
+                MaterializeAction::Trigger {
+                    canonical_id,
+                    trigger_layer,
+                    actor,
+                } => cmd_materialize_trigger(&name, &canonical_id, &trigger_layer, &actor),
             },
         },
         Command::InstallHook { repo } => {
@@ -904,18 +884,13 @@ fn run(cli: Cli) -> CliResult<()> {
             }
             Ok(())
         }
-        Command::Token { action } => match action {
-            TokenAction::Create { db_dir, label, identity, principal_type } => cmd_token_create(&db_dir, &label, &identity, &principal_type),
-            TokenAction::List { db_dir } => cmd_token_list(&db_dir),
-            TokenAction::Revoke { db_dir, hash_prefix } => cmd_token_revoke(&db_dir, &hash_prefix),
-        },
+        Command::Token { action } => token_cmd::run_token(action),
         Command::Credential { action } => match action {
             CredentialAction::Store { server } => {
-                let token = rpassword::read_password_from_tty(Some("API token: ")).map_err(|e| {
-                    CliError::Validation {
+                let token =
+                    rpassword::read_password_from_tty(Some("API token: ")).map_err(|e| CliError::Validation {
                         reason: format!("failed to read token: {e}"),
-                    }
-                })?;
+                    })?;
                 let token = token.trim();
                 if token.is_empty() {
                     return Err(CliError::Validation {
@@ -940,19 +915,23 @@ fn run(cli: Cli) -> CliResult<()> {
             }
         },
         Command::Identity { action } => match action {
-            IdentityAction::Map { db_dir, identity, selector } => {
-                cmd_identity_map(&db_dir, &identity, &selector)
-            }
-            IdentityAction::MapAttribute { db_dir, attribute, selector_key } => {
-                cmd_identity_map_attribute(&db_dir, &attribute, &selector_key)
-            }
+            IdentityAction::Map {
+                db_dir,
+                identity,
+                selector,
+            } => cmd_identity_map(&db_dir, &identity, &selector),
+            IdentityAction::MapAttribute {
+                db_dir,
+                attribute,
+                selector_key,
+            } => cmd_identity_map_attribute(&db_dir, &attribute, &selector_key),
             IdentityAction::List { db_dir } => cmd_identity_list(&db_dir),
-            IdentityAction::DeleteMap { db_dir, identity, selector_key } => {
-                cmd_identity_delete_map(&db_dir, &identity, &selector_key)
-            }
-            IdentityAction::DeleteAttribute { db_dir, attribute } => {
-                cmd_identity_delete_attribute(&db_dir, &attribute)
-            }
+            IdentityAction::DeleteMap {
+                db_dir,
+                identity,
+                selector_key,
+            } => cmd_identity_delete_map(&db_dir, &identity, &selector_key),
+            IdentityAction::DeleteAttribute { db_dir, attribute } => cmd_identity_delete_attribute(&db_dir, &attribute),
         },
         Command::Policy { action } => match action {
             PolicyAction::Set { db_dir, tier, scopes } => cmd_policy_set(&db_dir, &tier, &scopes),
@@ -1064,10 +1043,7 @@ fn cmd_db_info(name: &str) -> CliResult<()> {
     let state = load_registry_state(&db_dir)?;
 
     println!("Database: {}", db_dir.display());
-    println!(
-        "Hierarchy: {}",
-        tier_names(&state.hierarchy).join(" > ")
-    );
+    println!("Hierarchy: {}", tier_names(&state.hierarchy).join(" > "));
 
     println!("\nTiers:");
     for tier in state.hierarchy.iter() {
@@ -1115,11 +1091,7 @@ fn cmd_db_layers(name: &str, tier_filter: Option<&str>) -> CliResult<()> {
         "Layer ID", "Name", "Tier", "Parent", "Selectors"
     );
     for layer in &layers {
-        let parent = layer
-            .parent_layer_id
-            .as_ref()
-            .map(|id| id.as_str())
-            .unwrap_or("-");
+        let parent = layer.parent_layer_id.as_ref().map(|id| id.as_str()).unwrap_or("-");
         let selectors = if layer.selectors.is_empty() {
             "-".to_string()
         } else {
@@ -1158,9 +1130,8 @@ fn check_embedding_lock(
         return Ok(None);
     };
 
-    let model_fields_changed = existing.provider != new.provider
-        || existing.model != new.model
-        || existing.dimensions != new.dimensions;
+    let model_fields_changed =
+        existing.provider != new.provider || existing.model != new.model || existing.dimensions != new.dimensions;
 
     if !model_fields_changed {
         return Ok(None);
@@ -1172,12 +1143,7 @@ fn check_embedding_lock(
                 "existing config (provider={}, model={}, dimensions={}) differs from \
                  new config (provider={}, model={}, dimensions={}). \
                  Use --force to override",
-                existing.provider,
-                existing.model,
-                existing.dimensions,
-                new.provider,
-                new.model,
-                new.dimensions,
+                existing.provider, existing.model, existing.dimensions, new.provider, new.model, new.dimensions,
             ),
         });
     }
@@ -1197,12 +1163,7 @@ fn check_embedding_lock(
          \n\
          Existing vectors are incompatible with the new model.\n\
          Search quality will degrade until affected data is re-ingested.",
-        existing.provider,
-        existing.model,
-        existing.dimensions,
-        new.provider,
-        new.model,
-        new.dimensions,
+        existing.provider, existing.model, existing.dimensions, new.provider, new.model, new.dimensions,
     );
     Ok(Some(warning))
 }
@@ -1372,11 +1333,9 @@ fn cmd_db_reembed(
             reason: "no embedding config set for this database; run `db embedding` first".to_string(),
         })?;
 
-    let current_config = registry
-        .load_embedding_config()?
-        .ok_or_else(|| CliError::Validation {
-            reason: "embedding config missing despite a config ID; database is inconsistent".to_string(),
-        })?;
+    let current_config = registry.load_embedding_config()?.ok_or_else(|| CliError::Validation {
+        reason: "embedding config missing despite a config ID; database is inconsistent".to_string(),
+    })?;
     let old_dimensions = Some(current_config.dimensions);
 
     let provider = serve::build_embedding_provider(&registry)
@@ -1426,7 +1385,11 @@ fn cmd_db_reembed(
 
     if !all_warnings.is_empty() {
         for w in &all_warnings {
-            let suffix = if !dry_run && force { " [overridden by --force]" } else { "" };
+            let suffix = if !dry_run && force {
+                " [overridden by --force]"
+            } else {
+                ""
+            };
             eprintln!("Layer {}: {}{}", w.target_layer, w.render(), suffix);
         }
         if !dry_run && !force {
@@ -1434,8 +1397,7 @@ fn cmd_db_reembed(
         }
     }
 
-    let runtime = tokio::runtime::Runtime::new()
-        .map_err(|e| CliError::Server { reason: e.to_string() })?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
 
     let cfg = elastane_engine::reembed::ReembedConfig {
         target_config_id,
@@ -1491,13 +1453,9 @@ fn cmd_db_reembed(
     }
 
     if dry_run {
-        println!(
-            "\nDry run complete. {total_pending} node(s) would be reembedded across {layers_processed} layer(s)."
-        );
+        println!("\nDry run complete. {total_pending} node(s) would be reembedded across {layers_processed} layer(s).");
     } else {
-        println!(
-            "\nReembedding complete: {total_migrated} node(s) reembedded across {layers_processed} layer(s)."
-        );
+        println!("\nReembedding complete: {total_migrated} node(s) reembedded across {layers_processed} layer(s).");
     }
 
     Ok(())
@@ -1605,13 +1563,15 @@ fn cmd_materialize_dry_run(name: &str, canonical_id: &str, trigger_layer: &str) 
     println!("Tier:          {}", tier);
 
     if decision.quorum_met {
-        println!("Quorum:        MET ({}/{} agree, k={})",
+        println!(
+            "Quorum:        MET ({}/{} agree, k={})",
             decision.agreeing_layers.len(),
             decision.total_layers,
             decision.quorum_k,
         );
     } else {
-        println!("Quorum:        NOT MET ({}/{} agree, k={})",
+        println!(
+            "Quorum:        NOT MET ({}/{} agree, k={})",
             decision.agreeing_layers.len(),
             decision.total_layers,
             decision.quorum_k,
@@ -1643,12 +1603,7 @@ fn cmd_materialize_dry_run(name: &str, canonical_id: &str, trigger_layer: &str) 
     Ok(())
 }
 
-fn cmd_materialize_trigger(
-    name: &str,
-    canonical_id: &str,
-    trigger_layer: &str,
-    actor: &str,
-) -> CliResult<()> {
+fn cmd_materialize_trigger(name: &str, canonical_id: &str, trigger_layer: &str, actor: &str) -> CliResult<()> {
     let (stack, _state) = open_db_with_context(name)?;
 
     match stack.materialize_by_consensus(canonical_id, trigger_layer, actor, None) {
@@ -1670,17 +1625,17 @@ fn cmd_materialize_trigger(
             Ok(())
         }
         Ok(None) => {
-            println!("Quorum not met for {} in context of layer {}. No materialization performed.",
-                canonical_id, trigger_layer);
+            println!(
+                "Quorum not met for {} in context of layer {}. No materialization performed.",
+                canonical_id, trigger_layer
+            );
             Ok(())
         }
-        Err(elastane_engine::Error::SynthesizerRequired) => {
-            Err(CliError::Materialize {
-                reason: "tier is configured for LLM synthesis, which requires a running server. \
+        Err(elastane_engine::Error::SynthesizerRequired) => Err(CliError::Materialize {
+            reason: "tier is configured for LLM synthesis, which requires a running server. \
                          Reconfigure the tier to use copy-winner or use the server API."
-                    .to_owned(),
-            })
-        }
+                .to_owned(),
+        }),
         Err(e) => Err(e.into()),
     }
 }
@@ -1688,15 +1643,10 @@ fn cmd_materialize_trigger(
 fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool) -> CliResult<()> {
     let state = load_registry_state(db_dir)?;
 
-    let legacy_tier = TierName::new("legacy").map_err(|e| CliError::Validation {
-        reason: e.to_string(),
-    })?;
+    let legacy_tier = TierName::new("legacy").map_err(|e| CliError::Validation { reason: e.to_string() })?;
 
-    let legacy_layers: Vec<&LayerRegistration> = state
-        .layers
-        .iter()
-        .filter(|layer| layer.tier == legacy_tier)
-        .collect();
+    let legacy_layers: Vec<&LayerRegistration> =
+        state.layers.iter().filter(|layer| layer.tier == legacy_tier).collect();
 
     if list {
         if legacy_layers.is_empty() {
@@ -1704,13 +1654,13 @@ fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool)
         } else {
             println!("Legacy layers ({}):", legacy_layers.len());
             for layer in &legacy_layers {
-                println!("  {} (layer_id: {}, created: {})", layer.name, layer.layer_id, layer.created_at);
+                println!(
+                    "  {} (layer_id: {}, created: {})",
+                    layer.name, layer.layer_id, layer.created_at
+                );
             }
         }
-        println!(
-            "\nCurrent hierarchy: {}",
-            tier_names(&state.hierarchy).join(" > ")
-        );
+        println!("\nCurrent hierarchy: {}", tier_names(&state.hierarchy).join(" > "));
         return Ok(());
     }
 
@@ -1740,12 +1690,7 @@ fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool)
         .collect();
 
     if remaining_legacy.is_empty() && state.hierarchy.contains(&legacy_tier) {
-        let new_tiers: Vec<TierName> = state
-            .hierarchy
-            .iter()
-            .filter(|t| **t != legacy_tier)
-            .cloned()
-            .collect();
+        let new_tiers: Vec<TierName> = state.hierarchy.iter().filter(|t| **t != legacy_tier).cloned().collect();
         if !new_tiers.is_empty() {
             let new_hierarchy = TierHierarchy::new(new_tiers)?;
             let mut new_configs = TierConfigMap::new();
@@ -1757,7 +1702,10 @@ fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool)
         }
     }
 
-    println!("Migration applied successfully. {} layer(s) reclassified.", validated.len());
+    println!(
+        "Migration applied successfully. {} layer(s) reclassified.",
+        validated.len()
+    );
     Ok(())
 }
 
@@ -1853,12 +1801,15 @@ fn validate_migrate_plan(
                 });
             }
         } else {
-            let parent_id = action.new_parent_layer_id.as_ref().ok_or_else(|| CliError::Validation {
-                reason: format!(
-                    "layer `{}` targets non-root tier `{}` and must specify `new_parent_layer_id`",
-                    action.layer_id, action.new_tier
-                ),
-            })?;
+            let parent_id = action
+                .new_parent_layer_id
+                .as_ref()
+                .ok_or_else(|| CliError::Validation {
+                    reason: format!(
+                        "layer `{}` targets non-root tier `{}` and must specify `new_parent_layer_id`",
+                        action.layer_id, action.new_tier
+                    ),
+                })?;
 
             let parent = layers_by_id
                 .get(parent_id.as_str())
@@ -1869,21 +1820,26 @@ fn validate_migrate_plan(
                     ),
                 })?;
 
-            let parent_priority = state.hierarchy.priority_of(&parent.tier).ok_or_else(|| {
-                CliError::Validation {
+            let parent_priority = state
+                .hierarchy
+                .priority_of(&parent.tier)
+                .ok_or_else(|| CliError::Validation {
                     reason: format!(
                         "parent layer `{}` is in tier `{}` which is not in the hierarchy",
                         parent_id, parent.tier
                     ),
-                }
-            })?;
+                })?;
 
             if parent_priority.value() != target_priority.value() - 1 {
                 return Err(CliError::Validation {
                     reason: format!(
                         "layer `{}` targets tier `{}` (priority {}) but parent `{}` is in tier `{}` (priority {}) — parent must be in the adjacent more-authoritative tier",
-                        action.layer_id, action.new_tier, target_priority.value(),
-                        parent_id, parent.tier, parent_priority.value()
+                        action.layer_id,
+                        action.new_tier,
+                        target_priority.value(),
+                        parent_id,
+                        parent.tier,
+                        parent_priority.value()
                     ),
                 });
             }
@@ -2075,9 +2031,7 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
     runtime
         .block_on(connect::run_connect(project))
-        .map_err(|e| CliError::Server {
-            reason: e.to_string(),
-        })
+        .map_err(|e| CliError::Server { reason: e.to_string() })
 }
 
 fn cmd_serve(db_dir: &Path, bind: &str, socket: bool) -> CliResult<()> {
@@ -2091,81 +2045,6 @@ fn cmd_serve(db_dir: &Path, bind: &str, socket: bool) -> CliResult<()> {
             .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string()))
             .map_err(|reason| CliError::Server { reason })
     }
-}
-
-fn cmd_token_create(db_dir: &Path, label: &str, identity: &str, principal_type_str: &str) -> CliResult<()> {
-    let principal_type: elastane_core::PrincipalType = principal_type_str.parse().map_err(|e| {
-        CliError::Core(e)
-    })?;
-    if principal_type == elastane_core::PrincipalType::EngineAutonomous {
-        return Err(CliError::Server {
-            reason: "engine-autonomous tokens cannot be created manually".to_string(),
-        });
-    }
-
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let raw_token = elastane_core::generate_token();
-    let token_hash = elastane_core::hash_token(&raw_token);
-
-    registry.store_token(&token_hash, label, identity, principal_type).map_err(|e| CliError::Core(e))?;
-
-    println!("{raw_token}");
-    eprintln!("Token created. This is the only time the token will be shown.");
-    eprintln!("Hash prefix: {}", &token_hash[..12]);
-    eprintln!("Label:       {label}");
-    eprintln!("Identity:    {identity}");
-    eprintln!("Principal:   {principal_type}");
-
-    Ok(())
-}
-
-fn cmd_token_list(db_dir: &Path) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let tokens = registry.list_tokens().map_err(|e| CliError::Core(e))?;
-
-    if tokens.is_empty() {
-        println!("No tokens.");
-        return Ok(());
-    }
-
-    println!("{:<14} {:<20} {:<30} {:<24} {}", "HASH PREFIX", "LABEL", "IDENTITY", "CREATED", "STATUS");
-    for t in &tokens {
-        let hash_prefix = &t.token_hash[..t.token_hash.len().min(12)];
-        let status = if t.revoked { "revoked" } else { "active" };
-        let created = format_epoch(t.created_at);
-        println!("{:<14} {:<20} {:<30} {:<24} {}", hash_prefix, t.label, t.identity, created, status);
-    }
-
-    Ok(())
-}
-
-fn cmd_token_revoke(db_dir: &Path, hash_prefix: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let revoked = registry.revoke_token(hash_prefix).map_err(|e| CliError::Core(e))?;
-
-    if revoked {
-        println!("Token revoked.");
-    } else {
-        eprintln!("No active token found matching prefix `{hash_prefix}`.");
-        std::process::exit(1);
-    }
-
-    Ok(())
 }
 
 // ── Identity mapping commands ─────────────────────────────────────
@@ -2186,7 +2065,9 @@ fn cmd_identity_map(db_dir: &Path, identity: &str, selector: &str) -> CliResult<
         reason: "database has no registry".to_string(),
     })?;
 
-    registry.store_identity_mapping(identity, key, value).map_err(|e| CliError::Core(e))?;
+    registry
+        .store_identity_mapping(identity, key, value)
+        .map_err(|e| CliError::Core(e))?;
     eprintln!("Mapped identity `{identity}` → {key}={value}");
     Ok(())
 }
@@ -2198,7 +2079,9 @@ fn cmd_identity_map_attribute(db_dir: &Path, attribute: &str, selector_key: &str
         reason: "database has no registry".to_string(),
     })?;
 
-    registry.store_attribute_mapping(attribute, selector_key).map_err(|e| CliError::Core(e))?;
+    registry
+        .store_attribute_mapping(attribute, selector_key)
+        .map_err(|e| CliError::Core(e))?;
     eprintln!("Mapped attribute `{attribute}` → selector `{selector_key}`");
     Ok(())
 }
@@ -2245,7 +2128,9 @@ fn cmd_identity_delete_map(db_dir: &Path, identity: &str, selector_key: &str) ->
         reason: "database has no registry".to_string(),
     })?;
 
-    let deleted = registry.delete_identity_mapping(identity, selector_key).map_err(|e| CliError::Core(e))?;
+    let deleted = registry
+        .delete_identity_mapping(identity, selector_key)
+        .map_err(|e| CliError::Core(e))?;
     if deleted {
         eprintln!("Deleted mapping for identity `{identity}`, selector `{selector_key}`.");
     } else {
@@ -2262,7 +2147,9 @@ fn cmd_identity_delete_attribute(db_dir: &Path, attribute: &str) -> CliResult<()
         reason: "database has no registry".to_string(),
     })?;
 
-    let deleted = registry.delete_attribute_mapping(attribute).map_err(|e| CliError::Core(e))?;
+    let deleted = registry
+        .delete_attribute_mapping(attribute)
+        .map_err(|e| CliError::Core(e))?;
     if deleted {
         eprintln!("Deleted attribute mapping for `{attribute}`.");
     } else {
@@ -2299,12 +2186,7 @@ fn cmd_policy_set(db_dir: &Path, tier: &str, scopes: &[String]) -> CliResult<()>
     let identity_tier = hierarchy.iter().last().cloned().unwrap_or_else(|| tier_name.clone());
     let auth_required = registry.has_active_tokens().map_err(|e| CliError::Core(e))?;
     let existing = registry.load_tier_policy(&tier_name).map_err(|e| CliError::Core(e))?;
-    let mut policy = resolve_effective_policy(
-        &tier_name,
-        existing.as_ref(),
-        &identity_tier,
-        auth_required,
-    );
+    let mut policy = resolve_effective_policy(&tier_name, existing.as_ref(), &identity_tier, auth_required);
 
     for scope in scopes {
         let (key, value) = scope.split_once('=').ok_or_else(|| CliError::Validation {
@@ -2356,12 +2238,7 @@ fn cmd_policy_get(db_dir: &Path, tier: &str) -> CliResult<()> {
     let explicit = registry.load_tier_policy(&tier_name).map_err(|e| CliError::Core(e))?;
     let identity_tier = hierarchy.iter().last().cloned().unwrap_or_else(|| tier_name.clone());
     let auth_required = registry.has_active_tokens().map_err(|e| CliError::Core(e))?;
-    let effective = resolve_effective_policy(
-        &tier_name,
-        explicit.as_ref(),
-        &identity_tier,
-        auth_required,
-    );
+    let effective = resolve_effective_policy(&tier_name, explicit.as_ref(), &identity_tier, auth_required);
 
     let source = if explicit.is_some() { "explicit" } else { "default" };
     println!("Tier:     {tier}");
@@ -2389,7 +2266,10 @@ fn cmd_policy_list(db_dir: &Path) -> CliResult<()> {
     let identity_tier = hierarchy.iter().last().cloned();
     let auth_required = registry.has_active_tokens().map_err(|e| CliError::Core(e))?;
 
-    println!("{:<20} {:<12} {:<12} {:<14} {}", "TIER", "ACTIVATE", "READ", "WRITE", "SOURCE");
+    println!(
+        "{:<20} {:<12} {:<12} {:<14} {}",
+        "TIER", "ACTIVATE", "READ", "WRITE", "SOURCE"
+    );
     for tier_name in hierarchy.iter() {
         let explicit = explicit_map.get(tier_name);
         let id_tier = identity_tier.as_ref().unwrap_or(tier_name);
@@ -2421,34 +2301,6 @@ fn cmd_policy_delete(db_dir: &Path, tier: &str) -> CliResult<()> {
         std::process::exit(1);
     }
     Ok(())
-}
-
-fn format_epoch(epoch_secs: i64) -> String {
-    let d = Duration::from_secs(epoch_secs as u64);
-    let secs = d.as_secs();
-    let days = secs / 86400;
-    let remaining = secs % 86400;
-    let hours = remaining / 3600;
-    let minutes = (remaining % 3600) / 60;
-
-    // Approximate date from epoch days (good enough for display).
-    let (year, month, day) = epoch_days_to_date(days as i64);
-    format!("{year:04}-{month:02}-{day:02} {hours:02}:{minutes:02} UTC")
-}
-
-fn epoch_days_to_date(days: i64) -> (i64, i64, i64) {
-    // Civil date from days since Unix epoch (Algorithms by Howard Hinnant).
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
 }
 
 fn now_millis() -> i64 {
@@ -3047,7 +2899,12 @@ mod tests {
 
         match cli.command {
             Command::Db {
-                action: DbAction::Create { name, tiers, template: _ },
+                action:
+                    DbAction::Create {
+                        name,
+                        tiers,
+                        template: _,
+                    },
             } => {
                 assert_eq!(name, "my-db");
                 assert_eq!(tiers.as_deref(), Some("org,team,user"));
@@ -3058,15 +2915,7 @@ mod tests {
 
     #[test]
     fn clap_rejects_tiers_and_template_together() {
-        let result = Cli::try_parse_from([
-            "elastane",
-            "db",
-            "create",
-            "--tiers",
-            "a,b",
-            "--template",
-            "simple",
-        ]);
+        let result = Cli::try_parse_from(["elastane", "db", "create", "--tiers", "a,b", "--template", "simple"]);
         assert!(result.is_err());
     }
 
@@ -3120,10 +2969,7 @@ mod tests {
 
         let registry = LayerRegistry::open(&db_dir.join("_registry.db")).unwrap();
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
-        assert_eq!(
-            tier_names(&loaded_hierarchy),
-            vec!["org", "team", "user"]
-        );
+        assert_eq!(tier_names(&loaded_hierarchy), vec!["org", "team", "user"]);
     }
 
     #[test]
@@ -3287,7 +3133,12 @@ new_parent_layer_id = "shared"
         ]);
 
         match cli.command {
-            Command::Migrate { db_dir, plan, apply, list } => {
+            Command::Migrate {
+                db_dir,
+                plan,
+                apply,
+                list,
+            } => {
                 assert_eq!(db_dir, PathBuf::from("/tmp/db"));
                 assert_eq!(plan, Some(PathBuf::from("/tmp/plan.toml")));
                 assert!(apply);
@@ -3302,7 +3153,12 @@ new_parent_layer_id = "shared"
         let cli = Cli::parse_from(["elastane", "migrate", "--db-dir", "/tmp/db", "--list"]);
 
         match cli.command {
-            Command::Migrate { db_dir, plan, apply, list } => {
+            Command::Migrate {
+                db_dir,
+                plan,
+                apply,
+                list,
+            } => {
                 assert_eq!(db_dir, PathBuf::from("/tmp/db"));
                 assert_eq!(plan, None);
                 assert!(!apply);
@@ -3325,9 +3181,7 @@ new_parent_layer_id = "shared"
         let state = RegistryState {
             hierarchy: hierarchy(&["shared", "user", "legacy"]),
             tier_configs: TierConfigMap::new(),
-            layers: vec![
-                layer("shared", "Shared", "shared", None),
-            ],
+            layers: vec![layer("shared", "Shared", "shared", None)],
         };
 
         let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
@@ -3347,9 +3201,7 @@ new_parent_layer_id = "shared"
         let state = RegistryState {
             hierarchy: hierarchy(&["shared", "user", "legacy"]),
             tier_configs: TierConfigMap::new(),
-            layers: vec![
-                layer("old-notes", "Old Notes", "legacy", None),
-            ],
+            layers: vec![layer("old-notes", "Old Notes", "legacy", None)],
         };
 
         let err = validate_migrate_plan(&plan, &state, &legacy_tier).unwrap_err();
@@ -3525,9 +3377,7 @@ new_parent_layer_id = "shared"
     #[test]
     fn migrate_rejects_database_without_legacy_tier() {
         let legacy_tier = TierName::new("legacy").unwrap();
-        let plan = MigratePlan {
-            actions: vec![],
-        };
+        let plan = MigratePlan { actions: vec![] };
         let state = RegistryState {
             hierarchy: hierarchy(&["shared", "user"]),
             tier_configs: TierConfigMap::new(),
@@ -3685,13 +3535,27 @@ new_parent_layer_id = "shared"
     #[test]
     fn clap_parses_db_materialize_status() {
         let cli = Cli::parse_from([
-            "elastane", "db", "materialize", "my-db", "status",
-            "mem::setup-guide", "--trigger-layer", "alice",
+            "elastane",
+            "db",
+            "materialize",
+            "my-db",
+            "status",
+            "mem::setup-guide",
+            "--trigger-layer",
+            "alice",
         ]);
 
         match cli.command {
             Command::Db {
-                action: DbAction::Materialize { name, action: MaterializeAction::Status { canonical_id, trigger_layer } },
+                action:
+                    DbAction::Materialize {
+                        name,
+                        action:
+                            MaterializeAction::Status {
+                                canonical_id,
+                                trigger_layer,
+                            },
+                    },
             } => {
                 assert_eq!(name, "my-db");
                 assert_eq!(canonical_id, "mem::setup-guide");
@@ -3704,13 +3568,27 @@ new_parent_layer_id = "shared"
     #[test]
     fn clap_parses_db_materialize_dry_run() {
         let cli = Cli::parse_from([
-            "elastane", "db", "materialize", "default", "dry-run",
-            "mem::setup-guide", "--trigger-layer", "bob",
+            "elastane",
+            "db",
+            "materialize",
+            "default",
+            "dry-run",
+            "mem::setup-guide",
+            "--trigger-layer",
+            "bob",
         ]);
 
         match cli.command {
             Command::Db {
-                action: DbAction::Materialize { name, action: MaterializeAction::DryRun { canonical_id, trigger_layer } },
+                action:
+                    DbAction::Materialize {
+                        name,
+                        action:
+                            MaterializeAction::DryRun {
+                                canonical_id,
+                                trigger_layer,
+                            },
+                    },
             } => {
                 assert_eq!(name, "default");
                 assert_eq!(canonical_id, "mem::setup-guide");
@@ -3723,13 +3601,28 @@ new_parent_layer_id = "shared"
     #[test]
     fn clap_parses_db_materialize_trigger_default_actor() {
         let cli = Cli::parse_from([
-            "elastane", "db", "materialize", "default", "trigger",
-            "mem::setup-guide", "--trigger-layer", "alice",
+            "elastane",
+            "db",
+            "materialize",
+            "default",
+            "trigger",
+            "mem::setup-guide",
+            "--trigger-layer",
+            "alice",
         ]);
 
         match cli.command {
             Command::Db {
-                action: DbAction::Materialize { name, action: MaterializeAction::Trigger { canonical_id, trigger_layer, actor } },
+                action:
+                    DbAction::Materialize {
+                        name,
+                        action:
+                            MaterializeAction::Trigger {
+                                canonical_id,
+                                trigger_layer,
+                                actor,
+                            },
+                    },
             } => {
                 assert_eq!(name, "default");
                 assert_eq!(canonical_id, "mem::setup-guide");
@@ -3743,13 +3636,30 @@ new_parent_layer_id = "shared"
     #[test]
     fn clap_parses_db_materialize_trigger_custom_actor() {
         let cli = Cli::parse_from([
-            "elastane", "db", "materialize", "default", "trigger",
-            "mem::setup-guide", "--trigger-layer", "alice", "--actor", "ops-team",
+            "elastane",
+            "db",
+            "materialize",
+            "default",
+            "trigger",
+            "mem::setup-guide",
+            "--trigger-layer",
+            "alice",
+            "--actor",
+            "ops-team",
         ]);
 
         match cli.command {
             Command::Db {
-                action: DbAction::Materialize { name, action: MaterializeAction::Trigger { canonical_id, trigger_layer, actor } },
+                action:
+                    DbAction::Materialize {
+                        name,
+                        action:
+                            MaterializeAction::Trigger {
+                                canonical_id,
+                                trigger_layer,
+                                actor,
+                            },
+                    },
             } => {
                 assert_eq!(name, "default");
                 assert_eq!(canonical_id, "mem::setup-guide");
@@ -3823,14 +3733,19 @@ new_parent_layer_id = "shared"
             },
             edges: vec![],
         };
-        let meta = ImportMetadata { provenance: None, sync: None };
+        let meta = ImportMetadata {
+            provenance: None,
+            sync: None,
+        };
 
         let alice_db = manager.get_or_open_layer(&LayerId::new("alice").unwrap()).unwrap();
-        let alice_layer = elastane_layer::SeparateDbLayer::from_db(alice_db, LayerId::new("alice").unwrap(), Priority::new(20));
+        let alice_layer =
+            elastane_layer::SeparateDbLayer::from_db(alice_db, LayerId::new("alice").unwrap(), Priority::new(20));
         alice_layer.import_subgraph(&subgraph, &meta).unwrap();
 
         let bob_db = manager.get_or_open_layer(&LayerId::new("bob").unwrap()).unwrap();
-        let bob_layer = elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
+        let bob_layer =
+            elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
         bob_layer.import_subgraph(&subgraph, &meta).unwrap();
 
         drop(manager);
@@ -3842,7 +3757,9 @@ new_parent_layer_id = "shared"
         let tree = ContextTree::build(&state.layers, &state.hierarchy).unwrap();
         stack.set_context_tree(tree);
 
-        let report = stack.report_conflicts_in_context_for_tier("mem::setup-guide", "alice").unwrap();
+        let report = stack
+            .report_conflicts_in_context_for_tier("mem::setup-guide", "alice")
+            .unwrap();
         assert!(report.quorum_met);
         assert_eq!(report.groups.len(), 1);
         assert_eq!(report.groups[0].layer_count, 2);
@@ -3911,14 +3828,19 @@ new_parent_layer_id = "shared"
             },
             edges: vec![],
         };
-        let meta = ImportMetadata { provenance: None, sync: None };
+        let meta = ImportMetadata {
+            provenance: None,
+            sync: None,
+        };
 
         let alice_db = manager.get_or_open_layer(&LayerId::new("alice").unwrap()).unwrap();
-        let alice_layer = elastane_layer::SeparateDbLayer::from_db(alice_db, LayerId::new("alice").unwrap(), Priority::new(20));
+        let alice_layer =
+            elastane_layer::SeparateDbLayer::from_db(alice_db, LayerId::new("alice").unwrap(), Priority::new(20));
         alice_layer.import_subgraph(&subgraph, &meta).unwrap();
 
         let bob_db = manager.get_or_open_layer(&LayerId::new("bob").unwrap()).unwrap();
-        let bob_layer = elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
+        let bob_layer =
+            elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
         bob_layer.import_subgraph(&subgraph, &meta).unwrap();
 
         drop(manager);
@@ -3930,14 +3852,17 @@ new_parent_layer_id = "shared"
         let tree = ContextTree::build(&state.layers, &state.hierarchy).unwrap();
         stack.set_context_tree(tree);
 
-        let result = stack.materialize_by_consensus("mem::setup-guide", "alice", "test", None).unwrap();
+        let result = stack
+            .materialize_by_consensus("mem::setup-guide", "alice", "test", None)
+            .unwrap();
         assert!(result.is_some());
         let cascade = result.unwrap();
         assert_eq!(cascade.tiers.len(), 1);
 
         // Verify the entity exists in the shared layer.
         let shared_db = manager.get_layer(&LayerId::new("shared").unwrap()).unwrap();
-        let shared_layer = elastane_layer::SeparateDbLayer::from_db(shared_db, LayerId::new("shared").unwrap(), Priority::new(10));
+        let shared_layer =
+            elastane_layer::SeparateDbLayer::from_db(shared_db, LayerId::new("shared").unwrap(), Priority::new(10));
         let node = shared_layer.node_by_canonical_id("mem::setup-guide").unwrap();
         assert!(node.is_some());
     }
@@ -3947,11 +3872,17 @@ new_parent_layer_id = "shared"
     #[test]
     fn clap_parses_db_embedding_force_flag() {
         let cli = Cli::parse_from([
-            "elastane", "db", "embedding",
-            "--provider", "openai",
-            "--model", "text-embedding-3-small",
-            "--dimensions", "1536",
-            "--api-key-env", "OPENAI_API_KEY",
+            "elastane",
+            "db",
+            "embedding",
+            "--provider",
+            "openai",
+            "--model",
+            "text-embedding-3-small",
+            "--dimensions",
+            "1536",
+            "--api-key-env",
+            "OPENAI_API_KEY",
             "--force",
         ]);
 
@@ -3968,11 +3899,17 @@ new_parent_layer_id = "shared"
     #[test]
     fn clap_db_embedding_force_defaults_false() {
         let cli = Cli::parse_from([
-            "elastane", "db", "embedding",
-            "--provider", "openai",
-            "--model", "text-embedding-3-small",
-            "--dimensions", "1536",
-            "--api-key-env", "OPENAI_API_KEY",
+            "elastane",
+            "db",
+            "embedding",
+            "--provider",
+            "openai",
+            "--model",
+            "text-embedding-3-small",
+            "--dimensions",
+            "1536",
+            "--api-key-env",
+            "OPENAI_API_KEY",
         ]);
 
         match cli.command {
@@ -3987,12 +3924,16 @@ new_parent_layer_id = "shared"
 
     #[test]
     fn embedding_lock_no_existing_config() {
-        let result = check_embedding_lock(None, &EmbeddingConfig {
-            provider: "openai".to_string(),
-            model: "text-embedding-3-small".to_string(),
-            dimensions: 1536,
-            api_key_env: "OPENAI_API_KEY".to_string(),
-        }, false);
+        let result = check_embedding_lock(
+            None,
+            &EmbeddingConfig {
+                provider: "openai".to_string(),
+                model: "text-embedding-3-small".to_string(),
+                dimensions: 1536,
+                api_key_env: "OPENAI_API_KEY".to_string(),
+            },
+            false,
+        );
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
     }
@@ -4068,7 +4009,10 @@ new_parent_layer_id = "shared"
         assert!(result.is_ok());
         let warning = result.unwrap().expect("expected warning string");
         assert!(warning.contains("WARNING"), "expected WARNING header, got: {warning}");
-        assert!(warning.contains("re-ingested"), "expected re-ingestion note, got: {warning}");
+        assert!(
+            warning.contains("re-ingested"),
+            "expected re-ingestion note, got: {warning}"
+        );
         assert!(warning.contains("openai"), "expected old provider in warning");
         assert!(warning.contains("voyage"), "expected new provider in warning");
     }
@@ -4127,14 +4071,14 @@ new_parent_layer_id = "shared"
 
         // Insert Memory nodes WITHOUT embedding_config_id.
         let layer_db = manager.get_or_open_layer(&LayerId::new("layer1").unwrap()).unwrap();
-        let layer = elastane_layer::SeparateDbLayer::from_db(
-            layer_db,
-            LayerId::new("layer1").unwrap(),
-            Priority::new(10),
-        );
+        let layer =
+            elastane_layer::SeparateDbLayer::from_db(layer_db, LayerId::new("layer1").unwrap(), Priority::new(10));
         for i in 0..3 {
             let mut props = HashMap::new();
-            props.insert("canonical_id".to_owned(), grafeo::Value::String(format!("node-{i}").into()));
+            props.insert(
+                "canonical_id".to_owned(),
+                grafeo::Value::String(format!("node-{i}").into()),
+            );
             props.insert("body".to_owned(), grafeo::Value::String("test content".into()));
             layer.insert_node("Memory", props).unwrap();
         }
@@ -4151,9 +4095,7 @@ new_parent_layer_id = "shared"
         let layer = stack.get_layer("layer1").unwrap();
 
         let result = layer
-            .execute_query(
-                "MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.embedding_config_id",
-            )
+            .execute_query("MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.embedding_config_id")
             .unwrap();
 
         assert_eq!(result.rows().len(), 3);
@@ -4197,11 +4139,8 @@ new_parent_layer_id = "shared"
         manager.registry().unwrap().store_embedding_config(&config).unwrap();
 
         let layer_db = manager.get_or_open_layer(&LayerId::new("layer1").unwrap()).unwrap();
-        let layer = elastane_layer::SeparateDbLayer::from_db(
-            layer_db,
-            LayerId::new("layer1").unwrap(),
-            Priority::new(10),
-        );
+        let layer =
+            elastane_layer::SeparateDbLayer::from_db(layer_db, LayerId::new("layer1").unwrap(), Priority::new(10));
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), grafeo::Value::String("node-0".into()));
         props.insert("body".to_owned(), grafeo::Value::String("test".into()));
@@ -4258,11 +4197,8 @@ new_parent_layer_id = "shared"
         let config_id = manager.registry().unwrap().store_embedding_config(&config).unwrap();
 
         let layer_db = manager.get_or_open_layer(&LayerId::new("layer1").unwrap()).unwrap();
-        let layer = elastane_layer::SeparateDbLayer::from_db(
-            layer_db,
-            LayerId::new("layer1").unwrap(),
-            Priority::new(10),
-        );
+        let layer =
+            elastane_layer::SeparateDbLayer::from_db(layer_db, LayerId::new("layer1").unwrap(), Priority::new(10));
 
         // Insert one node WITH config_id and one WITHOUT.
         let mut props = HashMap::new();
@@ -4339,18 +4275,19 @@ new_parent_layer_id = "shared"
 
     #[test]
     fn clap_parses_db_reembed_with_layer() {
-        let cli = Cli::parse_from([
-            "elastane",
-            "db",
-            "reembed",
-            "mydb",
-            "--layer",
-            "L1",
-        ]);
+        let cli = Cli::parse_from(["elastane", "db", "reembed", "mydb", "--layer", "L1"]);
 
         match cli.command {
             Command::Db {
-                action: DbAction::Reembed { name, layer, all_layers, rebuild_index, dry_run, force },
+                action:
+                    DbAction::Reembed {
+                        name,
+                        layer,
+                        all_layers,
+                        rebuild_index,
+                        dry_run,
+                        force,
+                    },
             } => {
                 assert_eq!(name, "mydb");
                 assert_eq!(layer.as_deref(), Some("L1"));
@@ -4365,17 +4302,17 @@ new_parent_layer_id = "shared"
 
     #[test]
     fn clap_parses_db_reembed_all_layers() {
-        let cli = Cli::parse_from([
-            "elastane",
-            "db",
-            "reembed",
-            "mydb",
-            "--all-layers",
-        ]);
+        let cli = Cli::parse_from(["elastane", "db", "reembed", "mydb", "--all-layers"]);
 
         match cli.command {
             Command::Db {
-                action: DbAction::Reembed { name, layer, all_layers, .. },
+                action:
+                    DbAction::Reembed {
+                        name,
+                        layer,
+                        all_layers,
+                        ..
+                    },
             } => {
                 assert_eq!(name, "mydb");
                 assert!(layer.is_none());
@@ -4400,7 +4337,14 @@ new_parent_layer_id = "shared"
 
         match cli.command {
             Command::Db {
-                action: DbAction::Reembed { all_layers, rebuild_index, dry_run, force, .. },
+                action:
+                    DbAction::Reembed {
+                        all_layers,
+                        rebuild_index,
+                        dry_run,
+                        force,
+                        ..
+                    },
             } => {
                 assert!(all_layers);
                 assert!(rebuild_index);
@@ -4414,20 +4358,18 @@ new_parent_layer_id = "shared"
     #[test]
     fn clap_rejects_db_reembed_without_target() {
         let result = Cli::try_parse_from(["elastane", "db", "reembed", "mydb"]);
-        assert!(result.is_err(), "expected parse error when neither --layer nor --all-layers given");
+        assert!(
+            result.is_err(),
+            "expected parse error when neither --layer nor --all-layers given"
+        );
     }
 
     #[test]
     fn clap_rejects_db_reembed_layer_with_all_layers() {
-        let result = Cli::try_parse_from([
-            "elastane",
-            "db",
-            "reembed",
-            "mydb",
-            "--layer",
-            "L1",
-            "--all-layers",
-        ]);
-        assert!(result.is_err(), "expected parse error when --layer and --all-layers both given");
+        let result = Cli::try_parse_from(["elastane", "db", "reembed", "mydb", "--layer", "L1", "--all-layers"]);
+        assert!(
+            result.is_err(),
+            "expected parse error when --layer and --all-layers both given"
+        );
     }
 }
