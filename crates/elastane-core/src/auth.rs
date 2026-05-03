@@ -18,6 +18,9 @@ pub enum PrincipalType {
     Service,
     /// Engine-internal operation (materialization, cascading, retirement).
     EngineAutonomous,
+    /// Operator with access to administrative API endpoints (token, identity,
+    /// and policy management).
+    Admin,
 }
 
 impl fmt::Display for PrincipalType {
@@ -26,6 +29,7 @@ impl fmt::Display for PrincipalType {
             Self::Interactive => f.write_str("interactive"),
             Self::Service => f.write_str("service"),
             Self::EngineAutonomous => f.write_str("engine-autonomous"),
+            Self::Admin => f.write_str("admin"),
         }
     }
 }
@@ -38,6 +42,7 @@ impl FromStr for PrincipalType {
             "interactive" => Ok(Self::Interactive),
             "service" => Ok(Self::Service),
             "engine-autonomous" => Ok(Self::EngineAutonomous),
+            "admin" => Ok(Self::Admin),
             _ => Err(Error::InvalidPrincipalType(s.to_string())),
         }
     }
@@ -47,6 +52,11 @@ impl PrincipalType {
     /// Returns true if this principal is allowed to write to `ServiceOnly` tiers.
     pub fn is_service_or_engine(&self) -> bool {
         matches!(self, Self::Service | Self::EngineAutonomous)
+    }
+
+    /// Returns true if this principal can access administrative API endpoints.
+    pub fn is_admin(&self) -> bool {
+        matches!(self, Self::Admin)
     }
 }
 
@@ -211,7 +221,12 @@ mod tests {
 
     #[test]
     fn principal_type_display_fromstr_roundtrip() {
-        for variant in [PrincipalType::Interactive, PrincipalType::Service, PrincipalType::EngineAutonomous] {
+        for variant in [
+            PrincipalType::Interactive,
+            PrincipalType::Service,
+            PrincipalType::EngineAutonomous,
+            PrincipalType::Admin,
+        ] {
             let s = variant.to_string();
             let parsed: PrincipalType = s.parse().unwrap();
             assert_eq!(parsed, variant);
@@ -228,6 +243,15 @@ mod tests {
         assert!(!PrincipalType::Interactive.is_service_or_engine());
         assert!(PrincipalType::Service.is_service_or_engine());
         assert!(PrincipalType::EngineAutonomous.is_service_or_engine());
+        assert!(!PrincipalType::Admin.is_service_or_engine());
+    }
+
+    #[test]
+    fn principal_type_is_admin() {
+        assert!(!PrincipalType::Interactive.is_admin());
+        assert!(!PrincipalType::Service.is_admin());
+        assert!(!PrincipalType::EngineAutonomous.is_admin());
+        assert!(PrincipalType::Admin.is_admin());
     }
 
     #[test]

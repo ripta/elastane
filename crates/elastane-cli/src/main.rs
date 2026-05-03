@@ -425,7 +425,7 @@ enum TokenAction {
         #[arg(long)]
         identity: String,
 
-        /// Principal type: "interactive" (default) or "service".
+        /// Principal type: "interactive" (default), "service", or "admin".
         #[arg(long, default_value = "interactive")]
         principal_type: String,
     },

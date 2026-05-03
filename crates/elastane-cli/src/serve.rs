@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
-use elastane_core::{ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, ProjectActivationConfig, TierHierarchy, TierName, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors};
+use elastane_core::{ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, PrincipalType, ProjectActivationConfig, TierHierarchy, TierName, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors};
 use elastane_engine::DatabaseManager;
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
@@ -243,7 +243,8 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         .route("/memory/import", post(memory_import))
         .route("/search", post(memory_search))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
-        .with_state(state))
+        .with_state(state.clone())
+        .merge(admin_router(state)))
 }
 
 /// Auth middleware that validates `Authorization: Bearer <token>` headers.
@@ -297,6 +298,119 @@ async fn auth_middleware(
             (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response()
         }
     }
+}
+
+/// Environment variable carrying the one-shot bootstrap token used to create
+/// the first admin token on a remote server. Becomes inert once any active
+/// token exists in the registry.
+const BOOTSTRAP_TOKEN_ENV: &str = "ELASTANE_BOOTSTRAP_TOKEN";
+
+/// The single admin endpoint that the bootstrap token may invoke.
+const BOOTSTRAP_ADMIN_PATH: &str = "/admin/token/create";
+
+/// The synthetic identity recorded on requests authenticated by the bootstrap
+/// token. Distinct from any real identity so audit logs make the source clear.
+const BOOTSTRAP_IDENTITY: &str = "_bootstrap";
+
+/// Auth middleware for `/admin/*` endpoints.
+///
+/// Unlike [`auth_middleware`], this middleware always requires authentication —
+/// admin endpoints are never accessible without a credential, even when the
+/// data plane has no active tokens.
+///
+/// Order of checks:
+/// 1. **Bootstrap path:** if the request path is exactly `/admin/token/create`,
+///    the `ELASTANE_BOOTSTRAP_TOKEN` env var is set, the bearer token matches,
+///    and no active tokens exist in the registry, the request is allowed under
+///    a synthetic admin identity (`_bootstrap`).
+/// 2. **Normal path:** otherwise the bearer token must hash to a non-revoked
+///    token entry whose `principal_type` is [`PrincipalType::Admin`].
+///
+/// Failure responses: 401 for missing/invalid token, 403 for a valid token
+/// whose principal type is not admin.
+async fn admin_auth_middleware(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> axum::response::Response {
+    let bearer = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(|s| s.to_string());
+
+    let token = match bearer {
+        Some(t) if !t.is_empty() => t,
+        _ => {
+            return (StatusCode::UNAUTHORIZED, "missing or invalid Authorization header").into_response();
+        }
+    };
+
+    let path = request.uri().path();
+
+    // Bootstrap escape hatch: only honored at the token-create path, only when
+    // the env var is set, only when no active tokens exist yet.
+    if path == BOOTSTRAP_ADMIN_PATH {
+        if let Ok(boot) = std::env::var(BOOTSTRAP_TOKEN_ENV) {
+            if !boot.is_empty() && boot == token {
+                let no_active_tokens = {
+                    let manager = state.manager.lock().unwrap();
+                    match manager.registry() {
+                        Some(registry) => !registry.has_active_tokens().unwrap_or(true),
+                        None => false,
+                    }
+                };
+                if no_active_tokens {
+                    let user = AuthenticatedUser {
+                        identity: BOOTSTRAP_IDENTITY.to_string(),
+                        principal_type: PrincipalType::Admin,
+                        attributes: HashMap::new(),
+                    };
+                    request.extensions_mut().insert(user);
+                    return next.run(request).await;
+                }
+            }
+        }
+    }
+
+    let token_hash = hash_token(&token);
+    let record = {
+        let manager = state.manager.lock().unwrap();
+        match manager.registry() {
+            Some(registry) => registry.lookup_token_by_hash(&token_hash).ok().flatten(),
+            None => None,
+        }
+    };
+
+    let rec = match record {
+        Some(r) => r,
+        None => {
+            return (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response();
+        }
+    };
+
+    if !rec.principal_type.is_admin() {
+        return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
+    }
+
+    let user = AuthenticatedUser {
+        identity: rec.identity,
+        principal_type: rec.principal_type,
+        attributes: HashMap::new(),
+    };
+    request.extensions_mut().insert(user);
+    next.run(request).await
+}
+
+/// Constructs the admin sub-router with the admin auth middleware applied.
+///
+/// Currently exposes no routes; subsequent milestones will register
+/// `/admin/token/*`, `/admin/identity/*`, and `/admin/policy/*` here.
+fn admin_router(state: AppState) -> Router {
+    Router::new()
+        .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
+        .with_state(state)
 }
 
 /// Creates text and vector indexes on all layers for `Memory` nodes.
@@ -2233,6 +2347,31 @@ mod tests {
         spawn_server_with_setup(db_dir, |_| {})
     }
 
+    /// Test-only handler that echoes the authenticated user back as JSON. Used
+    /// to drive the admin middleware in tests without depending on the real
+    /// admin endpoints.
+    async fn admin_test_ping(
+        axum::Extension(user): axum::Extension<AuthenticatedUser>,
+    ) -> Json<serde_json::Value> {
+        Json(serde_json::json!({
+            "identity": user.identity,
+            "principal_type": user.principal_type.to_string(),
+        }))
+    }
+
+    /// Builds an admin sub-router with two test-only routes wired through
+    /// `admin_auth_middleware`:
+    ///
+    /// - `/admin/token/create` — same path the bootstrap flow recognizes.
+    /// - `/admin/_ping` — a generic admin path that bootstrap must not honor.
+    fn test_admin_router(state: AppState) -> Router {
+        Router::new()
+            .route("/admin/token/create", post(admin_test_ping))
+            .route("/admin/_ping", post(admin_test_ping))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), admin_auth_middleware))
+            .with_state(state)
+    }
+
     fn spawn_server_with_setup<F>(db_dir: PathBuf, setup: F) -> TestServer
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
@@ -2288,7 +2427,8 @@ mod tests {
                     .route("/memory/import", post(memory_import))
                     .route("/search", post(memory_search))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
-                    .with_state(state);
+                    .with_state(state.clone())
+                    .merge(test_admin_router(state));
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
                         let _ = shutdown_rx.await;
@@ -3442,6 +3582,206 @@ mod tests {
         let resp = client
             .post(format!("{}/session/create", server.base_url))
             .header("Authorization", format!("Bearer {raw_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    // ── Admin middleware tests ────────────────────────────────────────
+
+    /// Serializes tests that mutate `ELASTANE_BOOTSTRAP_TOKEN` so they don't
+    /// race against each other.
+    static BOOTSTRAP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// RAII guard that sets `ELASTANE_BOOTSTRAP_TOKEN` for the lifetime of the
+    /// guard and restores the prior value on drop.
+    struct BootstrapEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior: Option<String>,
+    }
+
+    impl BootstrapEnvGuard {
+        fn set(value: Option<&str>) -> Self {
+            let lock = BOOTSTRAP_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prior = std::env::var(BOOTSTRAP_TOKEN_ENV).ok();
+            match value {
+                Some(v) => unsafe { std::env::set_var(BOOTSTRAP_TOKEN_ENV, v) },
+                None => unsafe { std::env::remove_var(BOOTSTRAP_TOKEN_ENV) },
+            }
+            Self { _lock: lock, prior }
+        }
+    }
+
+    impl Drop for BootstrapEnvGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(v) => unsafe { std::env::set_var(BOOTSTRAP_TOKEN_ENV, v) },
+                None => unsafe { std::env::remove_var(BOOTSTRAP_TOKEN_ENV) },
+            }
+        }
+    }
+
+    fn store_admin_token(dir: &Path, identity: &str) -> String {
+        let registry_path = dir.join("_registry.db");
+        let registry = elastane_core::LayerRegistry::open(&registry_path).unwrap();
+        let raw_token = elastane_core::generate_token();
+        let hash = elastane_core::hash_token(&raw_token);
+        registry
+            .store_token(&hash, &format!("admin-{identity}"), identity, PrincipalType::Admin)
+            .unwrap();
+        raw_token
+    }
+
+    #[test]
+    fn admin_missing_auth_returns_401() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/_ping", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn admin_invalid_token_returns_401() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/_ping", server.base_url))
+            .header("Authorization", "Bearer not-a-real-token")
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn admin_non_admin_token_returns_403() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let interactive_token = store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/_ping", server.base_url))
+            .header("Authorization", format!("Bearer {interactive_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+    }
+
+    #[test]
+    fn admin_admin_token_succeeds() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/_ping", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["identity"].as_str().unwrap(), "ops@test.com");
+        assert_eq!(body["principal_type"].as_str().unwrap(), "admin");
+    }
+
+    #[test]
+    fn admin_bootstrap_creates_first_admin_when_no_tokens() {
+        let _guard = BootstrapEnvGuard::set(Some("boot-secret-1"));
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", "Bearer boot-secret-1")
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["identity"].as_str().unwrap(), BOOTSTRAP_IDENTITY);
+        assert_eq!(body["principal_type"].as_str().unwrap(), "admin");
+    }
+
+    #[test]
+    fn admin_bootstrap_inert_after_first_token_exists() {
+        let _guard = BootstrapEnvGuard::set(Some("boot-secret-2"));
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        // Any active token disables the bootstrap path, even a non-admin one.
+        let _existing = store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", "Bearer boot-secret-2")
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn admin_bootstrap_ignored_when_env_var_unset() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", "Bearer anything-goes")
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn admin_bootstrap_does_not_apply_to_other_admin_paths() {
+        let _guard = BootstrapEnvGuard::set(Some("boot-secret-3"));
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/_ping", server.base_url))
+            .header("Authorization", "Bearer boot-secret-3")
             .json(&serde_json::json!({}))
             .send()
             .unwrap();
