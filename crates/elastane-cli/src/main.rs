@@ -7,6 +7,7 @@ mod ingest_docs;
 mod init;
 mod instance;
 mod memory_cmd;
+mod policy_cmd;
 mod project_config;
 mod serve;
 mod sync_check;
@@ -26,8 +27,8 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use elastane_core::{
-    ActivateScope, ContextTree, EmbeddingConfig, LayerId, LayerRegistration, LayerRegistry, ReadScope, StarterTemplate,
-    TierConfigMap, TierHierarchy, TierName, TierPolicy, WriteScope, resolve_effective_policy,
+    ContextTree, EmbeddingConfig, LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap,
+    TierHierarchy, TierName,
 };
 use elastane_engine::{
     DatabaseManager, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, lookup_sync_cursor, sync_layers,
@@ -251,7 +252,7 @@ enum Command {
     /// Manage tier-level authorization policies.
     Policy {
         #[command(subcommand)]
-        action: PolicyAction,
+        action: policy_cmd::PolicyAction,
     },
 
     /// Read-only memory inspection commands.
@@ -431,49 +432,6 @@ enum CredentialAction {
         /// Remote server URL.
         #[arg(long)]
         server: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum PolicyAction {
-    /// Set tier-level authorization policy (e.g., `policy set --db-dir <path> contributor read=all write=own`).
-    Set {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// Tier name (must exist in the database hierarchy).
-        tier: String,
-
-        /// Scope assignments in key=value format (read=all, write=own, activate=mapped).
-        scopes: Vec<String>,
-    },
-
-    /// Show the current authorization policy for a tier.
-    Get {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// Tier name.
-        tier: String,
-    },
-
-    /// List all tier authorization policies.
-    List {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-    },
-
-    /// Remove a tier-level authorization policy (reverts to defaults).
-    Delete {
-        /// Database directory path.
-        #[arg(long)]
-        db_dir: PathBuf,
-
-        /// Tier name.
-        tier: String,
     },
 }
 
@@ -857,12 +815,7 @@ fn run(cli: Cli) -> CliResult<()> {
             }
         },
         Command::Identity { action } => identity_cmd::run_identity(action),
-        Command::Policy { action } => match action {
-            PolicyAction::Set { db_dir, tier, scopes } => cmd_policy_set(&db_dir, &tier, &scopes),
-            PolicyAction::Get { db_dir, tier } => cmd_policy_get(&db_dir, &tier),
-            PolicyAction::List { db_dir } => cmd_policy_list(&db_dir),
-            PolicyAction::Delete { db_dir, tier } => cmd_policy_delete(&db_dir, &tier),
-        },
+        Command::Policy { action } => policy_cmd::run_policy(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
     }
 }
@@ -1969,150 +1922,6 @@ fn cmd_serve(db_dir: &Path, bind: &str, socket: bool) -> CliResult<()> {
             .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string()))
             .map_err(|reason| CliError::Server { reason })
     }
-}
-
-// ── Policy commands ─────────────────────────────────────────────
-
-fn cmd_policy_set(db_dir: &Path, tier: &str, scopes: &[String]) -> CliResult<()> {
-    if scopes.is_empty() {
-        return Err(CliError::Validation {
-            reason: "at least one scope assignment required (e.g., read=all)".to_string(),
-        });
-    }
-
-    let tier_name = TierName::new(tier).map_err(|e| CliError::Core(e))?;
-
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    if !hierarchy.contains(&tier_name) {
-        return Err(CliError::Validation {
-            reason: format!("tier `{tier}` does not exist in the database hierarchy"),
-        });
-    }
-
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    // Start from existing policy or compute defaults.
-    let identity_tier = hierarchy.iter().last().cloned().unwrap_or_else(|| tier_name.clone());
-    let auth_required = registry.has_active_tokens().map_err(|e| CliError::Core(e))?;
-    let existing = registry.load_tier_policy(&tier_name).map_err(|e| CliError::Core(e))?;
-    let mut policy = resolve_effective_policy(&tier_name, existing.as_ref(), &identity_tier, auth_required);
-
-    for scope in scopes {
-        let (key, value) = scope.split_once('=').ok_or_else(|| CliError::Validation {
-            reason: format!("scope must be in key=value format (e.g., read=all), got `{scope}`"),
-        })?;
-        match key {
-            "read" => {
-                policy.read_scope = value.parse::<ReadScope>().map_err(|e| CliError::Core(e))?;
-            }
-            "write" => {
-                policy.write_scope = value.parse::<WriteScope>().map_err(|e| CliError::Core(e))?;
-            }
-            "activate" => {
-                policy.activate_scope = value.parse::<ActivateScope>().map_err(|e| CliError::Core(e))?;
-            }
-            _ => {
-                return Err(CliError::Validation {
-                    reason: format!("unknown scope key `{key}` (expected: read, write, activate)"),
-                });
-            }
-        }
-    }
-
-    registry.store_tier_policy(&policy).map_err(|e| CliError::Core(e))?;
-
-    eprintln!("Policy set for tier `{tier}`:");
-    eprintln!("  activate: {}", policy.activate_scope);
-    eprintln!("  read:     {}", policy.read_scope);
-    eprintln!("  write:    {}", policy.write_scope);
-
-    Ok(())
-}
-
-fn cmd_policy_get(db_dir: &Path, tier: &str) -> CliResult<()> {
-    let tier_name = TierName::new(tier).map_err(|e| CliError::Core(e))?;
-
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    if !hierarchy.contains(&tier_name) {
-        return Err(CliError::Validation {
-            reason: format!("tier `{tier}` does not exist in the database hierarchy"),
-        });
-    }
-
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let explicit = registry.load_tier_policy(&tier_name).map_err(|e| CliError::Core(e))?;
-    let identity_tier = hierarchy.iter().last().cloned().unwrap_or_else(|| tier_name.clone());
-    let auth_required = registry.has_active_tokens().map_err(|e| CliError::Core(e))?;
-    let effective = resolve_effective_policy(&tier_name, explicit.as_ref(), &identity_tier, auth_required);
-
-    let source = if explicit.is_some() { "explicit" } else { "default" };
-    println!("Tier:     {tier}");
-    println!("Source:   {source}");
-    println!("Activate: {}", effective.activate_scope);
-    println!("Read:     {}", effective.read_scope);
-    println!("Write:    {}", effective.write_scope);
-
-    Ok(())
-}
-
-fn cmd_policy_list(db_dir: &Path) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let explicit_policies = registry.load_all_tier_policies().map_err(|e| CliError::Core(e))?;
-    let explicit_map: HashMap<TierName, TierPolicy> = explicit_policies
-        .into_iter()
-        .map(|p| (p.tier_name.clone(), p))
-        .collect();
-
-    let identity_tier = hierarchy.iter().last().cloned();
-    let auth_required = registry.has_active_tokens().map_err(|e| CliError::Core(e))?;
-
-    println!(
-        "{:<20} {:<12} {:<12} {:<14} {}",
-        "TIER", "ACTIVATE", "READ", "WRITE", "SOURCE"
-    );
-    for tier_name in hierarchy.iter() {
-        let explicit = explicit_map.get(tier_name);
-        let id_tier = identity_tier.as_ref().unwrap_or(tier_name);
-        let effective = resolve_effective_policy(tier_name, explicit, id_tier, auth_required);
-        let source = if explicit.is_some() { "explicit" } else { "default" };
-        println!(
-            "{:<20} {:<12} {:<12} {:<14} {}",
-            tier_name, effective.activate_scope, effective.read_scope, effective.write_scope, source,
-        );
-    }
-
-    Ok(())
-}
-
-fn cmd_policy_delete(db_dir: &Path, tier: &str) -> CliResult<()> {
-    let tier_name = TierName::new(tier).map_err(|e| CliError::Core(e))?;
-
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Server {
-        reason: "database has no registry".to_string(),
-    })?;
-
-    let deleted = registry.delete_tier_policy(&tier_name).map_err(|e| CliError::Core(e))?;
-    if deleted {
-        eprintln!("Deleted policy for tier `{tier}` (reverted to defaults).");
-    } else {
-        eprintln!("No explicit policy found for tier `{tier}`.");
-        std::process::exit(1);
-    }
-    Ok(())
 }
 
 fn now_millis() -> i64 {
