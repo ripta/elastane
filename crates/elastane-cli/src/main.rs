@@ -515,6 +515,13 @@ enum CliError {
     #[error("database already exists at `{path}`")]
     DatabaseAlreadyExists { path: String },
 
+    #[error(
+        "another process is using local database `{path}`: {reason}\n\
+         hint: if an elastane server is already running on this database, \
+         query it remotely with `--instance http(s)://...` instead."
+    )]
+    LocalDbLocked { path: String, reason: String },
+
     #[error("git command failed: {reason}")]
     GitCommand { reason: String },
 

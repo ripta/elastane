@@ -125,6 +125,18 @@ pub(crate) fn resolve_instance_target(instance_str: &str) -> CliResult<ResolvedI
 // Database auto-creation
 // ---------------------------------------------------------------------------
 
+/// Translate `LockAcquisitionFailed` raised during a local-instance open into a
+/// `LocalDbLocked` error carrying an actionable hint that points the user at
+/// `--instance http(s)://...`. All other errors pass through.
+pub(crate) fn map_local_open_error(err: CliError) -> CliError {
+    match err {
+        CliError::Engine(elastane_engine::Error::LockAcquisitionFailed { path, reason }) => {
+            CliError::LocalDbLocked { path, reason }
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn ensure_database_exists(db_dir: &Path) -> CliResult<()> {
     if db_dir.join("_registry.db").exists() {
         return Ok(());
@@ -376,7 +388,7 @@ pub(crate) async fn connect_transport_with_instance(
 
     let transport = match target {
         ResolvedInstance::Local { db_dir } => {
-            ensure_database_exists(&db_dir)?;
+            ensure_database_exists(&db_dir).map_err(map_local_open_error)?;
             let sock_path = db_dir.join(".elastane.sock");
             if !is_server_running(&sock_path).await {
                 launch_server(&db_dir)?;
@@ -448,7 +460,7 @@ pub(crate) async fn connect_admin_transport(
 
     match target {
         ResolvedInstance::Local { db_dir } => {
-            ensure_database_exists(&db_dir)?;
+            ensure_database_exists(&db_dir).map_err(map_local_open_error)?;
             Ok(AdminTarget::Local { db_dir })
         }
         ResolvedInstance::Remote { base_url } => {
@@ -702,5 +714,52 @@ instance = "local://from-config"
             .unwrap();
         let (base_url, _) = extract_remote_bearer(target);
         assert_eq!(base_url, "https://admin.example.test");
+    }
+
+    #[test]
+    fn map_local_open_error_translates_lock_failure() {
+        let engine_err = elastane_engine::Error::LockAcquisitionFailed {
+            path: "/tmp/elastane-locked/.lock".to_string(),
+            reason: "Resource temporarily unavailable (os error 35)".to_string(),
+        };
+        let mapped = map_local_open_error(CliError::Engine(engine_err));
+        match &mapped {
+            CliError::LocalDbLocked { path, reason } => {
+                assert_eq!(path, "/tmp/elastane-locked/.lock");
+                assert!(reason.contains("Resource temporarily unavailable"));
+            }
+            other => panic!("expected LocalDbLocked, got {other:?}"),
+        }
+        let display = mapped.to_string();
+        assert!(display.contains("--instance"), "display missing --instance hint: {display}");
+        assert!(display.contains("/tmp/elastane-locked/.lock"), "display missing path: {display}");
+    }
+
+    #[test]
+    fn map_local_open_error_passes_through_other_errors() {
+        let original = CliError::Validation {
+            reason: "unrelated".to_string(),
+        };
+        let mapped = map_local_open_error(original);
+        match mapped {
+            CliError::Validation { reason } => assert_eq!(reason, "unrelated"),
+            other => panic!("expected pass-through Validation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_credential_lookup_uses_api_key_env() {
+        // Locks in the wiring at `connect_transport_with_instance`'s Remote arm,
+        // which feeds the bearer token to authenticated `db info`/`db layers`
+        // queries. Mirrors the admin-transport coverage above for the non-admin
+        // chokepoint.
+        let _env = AdminEnv::new().set("ELASTANE_API_KEY", "api-key-value");
+        let credential = crate::credential::resolve_remote_credential("https://example.test");
+        match credential {
+            Some(elastane_core::Credential::BearerToken(token)) => {
+                assert_eq!(token, "api-key-value");
+            }
+            None => panic!("expected BearerToken, got None"),
+        }
     }
 }
