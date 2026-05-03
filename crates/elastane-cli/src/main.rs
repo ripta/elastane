@@ -8,6 +8,7 @@ mod instance;
 mod memory_cmd;
 mod project_config;
 mod serve;
+mod sync_check;
 mod sync_config;
 mod transport;
 
@@ -1360,7 +1361,7 @@ fn cmd_db_reembed(
     all_layers: bool,
     rebuild_index: bool,
     dry_run: bool,
-    _force: bool,
+    force: bool,
 ) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
     let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
@@ -1401,6 +1402,37 @@ fn cmd_db_reembed(
         debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
         state.layers.iter().collect()
     };
+
+    let sync_rules = load_sync_rules_best_effort();
+
+    // Pass 1: collect sync-source warnings for each accessible target layer.
+    // Inaccessible layers are skipped here and again in pass 2 (with the same
+    // stderr message).
+    let mut all_warnings: Vec<sync_check::SourceWarning> = Vec::new();
+    for layer_reg in &targets {
+        if stack.get_layer(layer_reg.layer_id.as_str()).is_none() {
+            continue;
+        }
+        let warnings = sync_check::check_sync_sources_for_layer(
+            &sync_rules,
+            &db_dir,
+            &layer_reg.layer_id,
+            &current_config,
+            &stack,
+            &registry,
+        )?;
+        all_warnings.extend(warnings);
+    }
+
+    if !all_warnings.is_empty() {
+        for w in &all_warnings {
+            let suffix = if !dry_run && force { " [overridden by --force]" } else { "" };
+            eprintln!("Layer {}: {}{}", w.target_layer, w.render(), suffix);
+        }
+        if !dry_run && !force {
+            return Err(sync_check::warnings_to_validation_error(&all_warnings));
+        }
+    }
 
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|e| CliError::Server { reason: e.to_string() })?;
@@ -1469,6 +1501,26 @@ fn cmd_db_reembed(
     }
 
     Ok(())
+}
+
+/// Loads sync rules from the default config path. Missing or malformed
+/// configs are treated as "no rules" so the reembed tool stays usable on
+/// systems without sync configured.
+fn load_sync_rules_best_effort() -> Vec<SyncRule> {
+    let path = default_sync_config_path();
+    if !path.exists() {
+        return Vec::new();
+    }
+    match load_sync_rules(&path) {
+        Ok(rules) => rules,
+        Err(e) => {
+            eprintln!(
+                "warning: could not load sync rules from `{}`: {e}; skipping sync source verification",
+                path.display()
+            );
+            Vec::new()
+        }
+    }
 }
 
 fn open_db_with_context(name: &str) -> CliResult<(LayerStack, RegistryState)> {
