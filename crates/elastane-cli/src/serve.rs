@@ -2018,11 +2018,6 @@ async fn memory_update(
     };
     stack.set_timeline(Arc::new(timeline));
 
-    // Remove old node, then re-insert with updated content.
-    stack
-        .remove_node(&owning_layer_id, &request.canonical_id, &request.actor)
-        .map_err(map_error)?;
-
     let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
     properties.insert(
         "canonical_id".to_owned(),
@@ -2046,9 +2041,29 @@ async fn memory_update(
         properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
     }
 
-    stack
-        .insert_node(&owning_layer_id, "Memory", properties, &request.actor)
+    let (_returned_cid, outcome) = stack
+        .upsert_node(
+            &owning_layer_id,
+            "Memory",
+            properties,
+            &["embedding"],
+            &request.actor,
+        )
         .map_err(map_error)?;
+
+    // Strict-update: the pre-check above already rejects missing nodes with
+    // 404, and the manager mutex prevents a concurrent delete
+    // racing with this handler. A `Created` outcome here would mean one of
+    // those invariants broke.
+    if matches!(outcome, UpsertOutcome::Created) {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "strict-update violated: upsert created a new node for canonical_id {}",
+                request.canonical_id
+            ),
+        ));
+    }
 
     let layer_id = LayerId::new(&owning_layer_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
@@ -3790,6 +3805,182 @@ mod tests {
             entries.len(),
             1,
             "no-op upsert must not append a timeline entry; got entries: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn memory_update_records_single_update_timeline_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Pin a stable canonical_id via the metadata pass-through so the
+        // history lookup has something to query against.
+        let cid = "memory-update-timeline-cid";
+        let add_resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "original body",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(add_resp.status(), 200);
+
+        let initial_history: serde_json::Value = client
+            .post(format!("{}/memory/history", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(
+            initial_history["entries"].as_array().unwrap().len(),
+            1,
+            "fixture should start with a single Create entry"
+        );
+
+        let update_resp = client
+            .post(format!("{}/memory/update", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": cid,
+                "content": "updated body",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(update_resp.status(), 200);
+
+        let history: serde_json::Value = client
+            .post(format!("{}/memory/history", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "update must record exactly one new timeline entry; got entries: {entries:?}"
+        );
+
+        let actions: Vec<&str> = entries
+            .iter()
+            .map(|e| e["action"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actions,
+            vec!["Create", "Update"],
+            "update must produce a single Update entry, not Delete+Create"
+        );
+        assert!(
+            !actions.contains(&"Delete"),
+            "update must not emit a Delete entry"
+        );
+
+        let update_entry = &entries[1];
+        let before = update_entry["before"]
+            .as_object()
+            .expect("Update entry must populate before");
+        let after = update_entry["after"]
+            .as_object()
+            .expect("Update entry must populate after");
+        assert_eq!(
+            before["body"]["String"].as_str(),
+            Some("original body"),
+            "before snapshot must hold the prior body"
+        );
+        assert_eq!(
+            after["body"]["String"].as_str(),
+            Some("updated body"),
+            "after snapshot must hold the new body"
+        );
+    }
+
+    #[test]
+    fn memory_update_noop_on_unchanged_content_succeeds_without_timeline_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Seed via /memory/add rather than /memory/add-batch: the latter
+        // writes ingestion-flavored properties (`created_at`,
+        // `last_ingested_at`) that /memory/update is not authoritative for
+        // and therefore wipes on full overwrite, which would defeat the
+        // no-op detection. Strictly user-authored seeds make the no-op
+        // semantic observable.
+        let cid = "memory-update-noop-cid";
+        let add_resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "stable body",
+                "actor": "alice",
+                "metadata": { "canonical_id": cid }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(add_resp.status(), 200);
+
+        let update_resp = client
+            .post(format!("{}/memory/update", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": cid,
+                "content": "stable body",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            update_resp.status(),
+            200,
+            "no-op update must succeed (strict-update only requires existence)"
+        );
+
+        let history: serde_json::Value = client
+            .post(format!("{}/memory/history", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "no-op update must not append a timeline entry; got entries: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn memory_update_returns_404_for_missing_canonical_id() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/update", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": "does-not-exist",
+                "content": "anything",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(
+            resp.status(),
+            404,
+            "strict-update must reject missing canonical_id with 404"
         );
     }
 
