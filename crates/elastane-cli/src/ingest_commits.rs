@@ -425,9 +425,7 @@ fn normalize_origin_url(raw: &str) -> Result<String, String> {
             None => authority,
         };
         let host = match authority.rsplit_once(':') {
-            Some((host_part, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-                host_part
-            }
+            Some((host_part, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host_part,
             _ => authority,
         };
         if host.is_empty() {
@@ -534,9 +532,7 @@ fn extract_normalized_origin(repo_path: &Path) -> CliResult<Option<String>> {
     let raw = raw_stdout.trim();
 
     let normalized = normalize_origin_url(raw).map_err(|reason| CliError::IngestCommits {
-        reason: format!(
-            "failed to normalize origin URL `{raw}`: {reason}. Pass --repo-name <value> to override"
-        ),
+        reason: format!("failed to normalize origin URL `{raw}`: {reason}. Pass --repo-name <value> to override"),
     })?;
 
     if normalized.len() > NORMALIZED_ORIGIN_BYTE_CAP {
@@ -754,9 +750,7 @@ pub(crate) fn run(
     let state_path = commit_state_path(&db_dir, &repo_name);
     save_commit_state(&state_path, &latest_sha)?;
 
-    println!(
-        "\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped"
-    );
+    println!("\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped");
     if !errors.is_empty() {
         eprintln!("{} error(s):", errors.len());
         for err in &errors {

@@ -731,8 +731,14 @@ instance = "local://from-config"
             other => panic!("expected LocalDbLocked, got {other:?}"),
         }
         let display = mapped.to_string();
-        assert!(display.contains("--instance"), "display missing --instance hint: {display}");
-        assert!(display.contains("/tmp/elastane-locked/.lock"), "display missing path: {display}");
+        assert!(
+            display.contains("--instance"),
+            "display missing --instance hint: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane-locked/.lock"),
+            "display missing path: {display}"
+        );
     }
 
     #[test]

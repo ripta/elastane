@@ -145,6 +145,8 @@ pub struct MemoryAddResponse {
     pub layer_id: LayerId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extracted_facts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upsert_outcome: Option<UpsertOutcome>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,10 +245,37 @@ pub struct MemoryListResponse {
     pub has_more: bool,
 }
 
+/// Outcome of an upsert operation against a single canonical_id.
+///
+/// Populated on `MemoryAddResponse::upsert_outcome` only when the request
+/// carried `dry_run: true`; on real writes the field is `None` because the
+/// node has actually been written and the rest of the response carries the
+/// resulting `canonical_id` directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpsertOutcome {
+    /// No node existed for the supplied `canonical_id`; a fresh node would be
+    /// inserted on a real write.
+    Created,
+    /// A node existed and the diff against the supplied properties was
+    /// non-empty; the existing node would be retired and replaced on a real
+    /// write.
+    Updated,
+    /// A node existed and was identical to the supplied properties (after
+    /// excluding `canonical_id` and the caller's `non_diffable` keys); a real
+    /// write would be a no-op.
+    Unchanged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddBatchRequest {
     pub items: Vec<MemoryAddRequest>,
+    /// When `true`, the server runs the read-compare step for each item and
+    /// returns the predicted [`UpsertOutcome`] without writing nodes,
+    /// generating embeddings, or recording timeline entries.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,6 +13,7 @@ use elastane_core::{
     Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance,
     RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
 };
+use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
 use crate::error::{Error, Result};
@@ -49,20 +50,6 @@ pub struct LayerSearchResult {
     pub layer_id: LayerId,
     pub priority: Priority,
     pub hits: Vec<SearchHit>,
-}
-
-/// Outcome of a [`LayerStack::upsert_node`] call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpsertOutcome {
-    /// No node existed for the supplied `canonical_id`; a fresh node was inserted.
-    Created,
-    /// A node existed and the diff against the supplied properties was non-empty;
-    /// the existing node was retired and replaced.
-    Updated,
-    /// A node existed and was identical to the supplied properties (after
-    /// excluding `canonical_id` and the caller's `non_diffable` keys); no write
-    /// was performed.
-    Unchanged,
 }
 
 impl Default for LayerStack {
@@ -253,20 +240,52 @@ impl LayerStack {
         let before = serde_json::to_value(&existing.properties).ok();
         layer.remove_node(&canonical_id)?;
         layer.insert_node(label, properties)?;
-        self.record_timeline_entry(
-            actor,
-            layer.id(),
-            ChangeAction::Update,
-            &canonical_id,
-            before,
-            || {
-                layer
-                    .export_subgraph(&canonical_id)
-                    .ok()
-                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-            },
-        );
+        self.record_timeline_entry(actor, layer.id(), ChangeAction::Update, &canonical_id, before, || {
+            layer
+                .export_subgraph(&canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+        });
         Ok((canonical_id, UpsertOutcome::Updated))
+    }
+
+    /// Predicts the [`UpsertOutcome`] of a hypothetical [`Self::upsert_node`]
+    /// call against `(layer_id, canonical_id)` without writing anything.
+    ///
+    /// Runs the same read-compare logic that distinguishes the three outcomes
+    /// in `upsert_node` itself, so a caller that hands matching `properties`
+    /// and `non_diffable` to both methods is guaranteed to see the same
+    /// classification. No node is inserted or replaced; no timeline entry is
+    /// recorded.
+    pub fn predict_upsert_outcome(
+        &self,
+        layer_id: &str,
+        properties: &HashMap<String, Value>,
+        non_diffable: &[&str],
+    ) -> Result<(String, UpsertOutcome)> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let canonical_id = match properties.get("canonical_id") {
+            Some(Value::String(s)) => s.to_string(),
+            _ => {
+                return Err(Error::Core(elastane_core::Error::InvalidCanonicalId(
+                    "missing canonical_id property".to_string(),
+                )));
+            }
+        };
+
+        if layer.node_by_canonical_id(&canonical_id)?.is_none() {
+            return Ok((canonical_id, UpsertOutcome::Created));
+        }
+
+        let existing = layer.export_subgraph(&canonical_id)?;
+        if diff_properties_match(&existing.properties, properties, non_diffable) {
+            Ok((canonical_id, UpsertOutcome::Unchanged))
+        } else {
+            Ok((canonical_id, UpsertOutcome::Updated))
+        }
     }
 
     /// Inserts an edge and records a node update entry for the source node.

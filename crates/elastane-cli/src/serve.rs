@@ -1844,6 +1844,7 @@ async fn memory_add(
             canonical_id: group_id,
             layer_id,
             extracted_facts: Some(fact_texts),
+            upsert_outcome: None,
         }))
     } else {
         // Store content as-is (original behavior).
@@ -1880,6 +1881,7 @@ async fn memory_add(
             canonical_id,
             layer_id,
             extracted_facts: None,
+            upsert_outcome: None,
         }))
     }
 }
@@ -2042,13 +2044,7 @@ async fn memory_update(
     }
 
     let (_returned_cid, outcome) = stack
-        .upsert_node(
-            &owning_layer_id,
-            "Memory",
-            properties,
-            &["embedding"],
-            &request.actor,
-        )
+        .upsert_node(&owning_layer_id, "Memory", properties, &["embedding"], &request.actor)
         .map_err(map_error)?;
 
     // Strict-update: the pre-check above already rejects missing nodes with
@@ -2317,9 +2313,16 @@ async fn memory_add_batch(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryAddBatchRequest>,
 ) -> ApiResult<MemoryAddBatchResponse> {
-    // Pre-embed all content in one batch call.
+    let dry_run = request.dry_run;
+
+    // Pre-embed all content in one batch call. Skipped in dry-run because the
+    // prediction is independent of embedding values (they're in non_diffable),
+    // so a provider call would burn quota and produce no signal the caller can
+    // observe.
     let texts: Vec<&str> = request.items.iter().map(|item| item.content.as_str()).collect();
-    let embeddings = if let Some(provider) = &state.embedding_provider {
+    let embeddings = if dry_run {
+        Vec::new()
+    } else if let Some(provider) = &state.embedding_provider {
         provider.embed(&texts, None).await.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2434,16 +2437,31 @@ async fn memory_add_batch(
             )
         })?;
 
-        let preserved_created_at: Option<i64> = layer_ref
-            .export_subgraph(&canonical_id)
-            .ok()
-            .and_then(|sg| match sg.properties.get("created_at") {
-                Some(grafeo::Value::Int64(ts)) => Some(*ts),
-                _ => None,
-            });
+        let preserved_created_at: Option<i64> =
+            layer_ref
+                .export_subgraph(&canonical_id)
+                .ok()
+                .and_then(|sg| match sg.properties.get("created_at") {
+                    Some(grafeo::Value::Int64(ts)) => Some(*ts),
+                    _ => None,
+                });
         let created_at = preserved_created_at.unwrap_or(now_ms);
         properties.insert("created_at".to_owned(), grafeo::Value::Int64(created_at));
         properties.insert("last_ingested_at".to_owned(), grafeo::Value::Int64(now_ms));
+
+        if dry_run {
+            let (returned_cid, outcome) = stack
+                .predict_upsert_outcome(layer_id.as_str(), &properties, &["embedding", "last_ingested_at"])
+                .map_err(map_error)?;
+
+            results.push(MemoryAddResponse {
+                canonical_id: returned_cid,
+                layer_id,
+                extracted_facts: None,
+                upsert_outcome: Some(outcome),
+            });
+            continue;
+        }
 
         let (returned_cid, outcome) = stack
             .upsert_node(
@@ -2466,16 +2484,10 @@ async fn memory_add_batch(
                 )
             })?;
             let mut params = HashMap::new();
-            params.insert(
-                "cid".to_owned(),
-                grafeo::Value::String(returned_cid.clone().into()),
-            );
+            params.insert("cid".to_owned(), grafeo::Value::String(returned_cid.clone().into()));
             params.insert("now".to_owned(), grafeo::Value::Int64(now_ms));
             touch_layer
-                .execute_query_with_params(
-                    "MATCH (n {canonical_id: $cid}) SET n.last_ingested_at = $now",
-                    params,
-                )
+                .execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.last_ingested_at = $now", params)
                 .map_err(map_core_error)?;
         }
 
@@ -2483,6 +2495,7 @@ async fn memory_add_batch(
             canonical_id: returned_cid,
             layer_id,
             extracted_facts: None,
+            upsert_outcome: None,
         });
     }
 
@@ -2655,7 +2668,11 @@ async fn memory_summarize(
     }
 
     // Step 2: Extract consolidated facts (no lock held).
-    let combined_text = memory_entries.iter().map(|(_, body)| body.as_str()).collect::<Vec<_>>().join("\n\n");
+    let combined_text = memory_entries
+        .iter()
+        .map(|(_, body)| body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let context = ExtractionContext::new(MemoryType::Semantic);
     let result = extraction_provider
         .extract(&combined_text, &context)
@@ -3669,7 +3686,10 @@ mod tests {
             let created = extract["properties"]["created_at"]["Int64"].as_i64().unwrap();
             let last_ingested = extract["properties"]["last_ingested_at"]["Int64"].as_i64().unwrap();
             assert!(created >= started_ms, "created_at must not predate the test start");
-            assert!(last_ingested >= started_ms, "last_ingested_at must not predate the test start");
+            assert!(
+                last_ingested >= started_ms,
+                "last_ingested_at must not predate the test start"
+            );
             assert_eq!(
                 created, last_ingested,
                 "on first ingest the two timestamps share now_ms"
@@ -3741,9 +3761,7 @@ mod tests {
             .json()
             .unwrap();
         let created_first = extract_one["properties"]["created_at"]["Int64"].as_i64().unwrap();
-        let ingested_first = extract_one["properties"]["last_ingested_at"]["Int64"]
-            .as_i64()
-            .unwrap();
+        let ingested_first = extract_one["properties"]["last_ingested_at"]["Int64"].as_i64().unwrap();
 
         std::thread::sleep(std::time::Duration::from_millis(5));
 
@@ -3762,9 +3780,7 @@ mod tests {
             .json()
             .unwrap();
         let created_second = extract_two["properties"]["created_at"]["Int64"].as_i64().unwrap();
-        let ingested_second = extract_two["properties"]["last_ingested_at"]["Int64"]
-            .as_i64()
-            .unwrap();
+        let ingested_second = extract_two["properties"]["last_ingested_at"]["Int64"].as_i64().unwrap();
 
         assert_eq!(
             created_first, created_second,
@@ -3805,6 +3821,208 @@ mod tests {
             entries.len(),
             1,
             "no-op upsert must not append a timeline entry; got entries: {entries:?}"
+        );
+    }
+
+    #[test]
+    fn memory_add_batch_dry_run_predicts_created_for_new_content() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "dry-run-created-cid";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "fresh body",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }],
+                "dry_run": true
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let result = &body["results"][0];
+        assert_eq!(result["canonical_id"].as_str().unwrap(), cid);
+        assert_eq!(
+            result["upsert_outcome"].as_str().unwrap(),
+            "created",
+            "fresh canonical_id must predict Created"
+        );
+
+        // Persistence must be a no-op: no node, no timeline entry.
+        let list: serde_json::Value = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let matching: Vec<&serde_json::Value> = list["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["canonical_id"].as_str() == Some(cid))
+            .collect();
+        assert!(matching.is_empty(), "dry-run must not persist the predicted node");
+
+        let history: serde_json::Value = client
+            .post(format!("{}/memory/history", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        assert!(entries.is_empty(), "dry-run must not append timeline entries");
+    }
+
+    #[test]
+    fn memory_add_batch_dry_run_predicts_unchanged_for_identical_content() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "dry-run-unchanged-cid";
+        let payload = serde_json::json!({
+            "items": [{
+                "content": "stable body",
+                "actor": "alice",
+                "metadata": { "canonical_id": cid }
+            }]
+        });
+
+        // Real write to seed the node.
+        let first = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(first.status(), 200);
+
+        let extract_one: serde_json::Value = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let ingested_first = extract_one["properties"]["last_ingested_at"]["Int64"].as_i64().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        // Dry-run with identical body must predict Unchanged.
+        let dry = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": payload["items"],
+                "dry_run": true
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(dry.status(), 200);
+        let dry_body: serde_json::Value = dry.json().unwrap();
+        assert_eq!(dry_body["results"][0]["upsert_outcome"].as_str().unwrap(), "unchanged");
+
+        // Side-effect proof: the dry-run must not bump last_ingested_at, since
+        // the real-write Unchanged path explicitly touches it (serve.rs no-op
+        // freshness fix-up) and the dry-run path must skip that touch.
+        let extract_two: serde_json::Value = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let ingested_second = extract_two["properties"]["last_ingested_at"]["Int64"].as_i64().unwrap();
+        assert_eq!(
+            ingested_first, ingested_second,
+            "dry-run must not touch last_ingested_at"
+        );
+    }
+
+    #[test]
+    fn memory_add_batch_dry_run_predicts_updated_for_changed_content() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "dry-run-updated-cid";
+
+        let first = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "original body",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(first.status(), 200);
+
+        let dry = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "rewritten body",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }],
+                "dry_run": true
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(dry.status(), 200);
+        let dry_body: serde_json::Value = dry.json().unwrap();
+        assert_eq!(dry_body["results"][0]["upsert_outcome"].as_str().unwrap(), "updated");
+
+        // The persisted node must still carry the original body — a dry-run
+        // prediction of Updated must not actually overwrite anything.
+        let extract: serde_json::Value = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(
+            extract["properties"]["body"]["String"].as_str().unwrap(),
+            "original body",
+            "dry-run Updated prediction must not write the new body"
+        );
+    }
+
+    #[test]
+    fn memory_add_batch_real_write_omits_upsert_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{ "content": "real-write body", "actor": "alice" }]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert!(
+            body["results"][0].get("upsert_outcome").is_none() || body["results"][0]["upsert_outcome"].is_null(),
+            "real writes must omit upsert_outcome from the response"
         );
     }
 
@@ -3870,19 +4088,13 @@ mod tests {
             "update must record exactly one new timeline entry; got entries: {entries:?}"
         );
 
-        let actions: Vec<&str> = entries
-            .iter()
-            .map(|e| e["action"].as_str().unwrap())
-            .collect();
+        let actions: Vec<&str> = entries.iter().map(|e| e["action"].as_str().unwrap()).collect();
         assert_eq!(
             actions,
             vec!["Create", "Update"],
             "update must produce a single Update entry, not Delete+Create"
         );
-        assert!(
-            !actions.contains(&"Delete"),
-            "update must not emit a Delete entry"
-        );
+        assert!(!actions.contains(&"Delete"), "update must not emit a Delete entry");
 
         let update_entry = &entries[1];
         let before = update_entry["before"]

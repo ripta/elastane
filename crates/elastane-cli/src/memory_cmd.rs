@@ -1270,7 +1270,7 @@ async fn cmd_add_batch(
         })
         .collect::<CliResult<Vec<_>>>()?;
 
-    let request = MemoryAddBatchRequest { items };
+    let request = MemoryAddBatchRequest { items, dry_run: false };
     let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
         .await
         .map_err(|msg| CliError::Server { reason: msg })?;
