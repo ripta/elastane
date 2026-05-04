@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -15,7 +16,7 @@ use elastane_core::{
     ProjectActivationConfig, ReadScope, TierHierarchy, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
 };
-use elastane_engine::DatabaseManager;
+use elastane_engine::{DatabaseManager, UpsertOutcome};
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
     AckResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
@@ -2372,10 +2373,15 @@ async fn memory_add_batch(
     };
     stack.set_timeline(Arc::new(timeline));
 
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_millis() as i64;
+
     let mut results = Vec::with_capacity(request.items.len());
     for (i, item) in request.items.into_iter().enumerate() {
         let layer_id = item.layer_id.unwrap_or_else(|| default_layer_id.clone());
-        let canonical_id = uuid::Uuid::new_v4().to_string();
+        let mut canonical_id = uuid::Uuid::new_v4().to_string();
 
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
         properties.insert(
@@ -2400,12 +2406,66 @@ async fn memory_add_batch(
             properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
         }
 
-        stack
-            .insert_node(layer_id.as_str(), "Memory", properties, &item.actor)
+        // Re-read the canonical_id from properties because metadata may have
+        // overridden the UUID with a client-supplied value.
+        if let Some(grafeo::Value::String(s)) = properties.get("canonical_id") {
+            canonical_id = s.to_string();
+        }
+
+        let layer_ref = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer missing from stack: {layer_id}"),
+            )
+        })?;
+
+        let preserved_created_at: Option<i64> = layer_ref
+            .export_subgraph(&canonical_id)
+            .ok()
+            .and_then(|sg| match sg.properties.get("created_at") {
+                Some(grafeo::Value::Int64(ts)) => Some(*ts),
+                _ => None,
+            });
+        let created_at = preserved_created_at.unwrap_or(now_ms);
+        properties.insert("created_at".to_owned(), grafeo::Value::Int64(created_at));
+        properties.insert("last_ingested_at".to_owned(), grafeo::Value::Int64(now_ms));
+
+        let (returned_cid, outcome) = stack
+            .upsert_node(
+                layer_id.as_str(),
+                "Memory",
+                properties,
+                &["embedding", "last_ingested_at"],
+                &item.actor,
+            )
             .map_err(map_error)?;
 
+        // The primitive returns Unchanged without writing, so the bumped
+        // last_ingested_at value never reaches storage. Touch the property
+        // directly to satisfy the freshness contract.
+        if matches!(outcome, UpsertOutcome::Unchanged) {
+            let touch_layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("layer missing from stack: {layer_id}"),
+                )
+            })?;
+            let mut params = HashMap::new();
+            params.insert(
+                "cid".to_owned(),
+                grafeo::Value::String(returned_cid.clone().into()),
+            );
+            params.insert("now".to_owned(), grafeo::Value::Int64(now_ms));
+            touch_layer
+                .execute_query_with_params(
+                    "MATCH (n {canonical_id: $cid}) SET n.last_ingested_at = $now",
+                    params,
+                )
+                .map_err(map_core_error)?;
+        }
+
         results.push(MemoryAddResponse {
-            canonical_id,
+            canonical_id: returned_cid,
             layer_id,
             extracted_facts: None,
         });
@@ -2963,6 +3023,7 @@ mod tests {
                     .route("/memory/delete", post(memory_delete))
                     .route("/memory/delete-all", post(memory_delete_all))
                     .route("/memory/list", post(memory_list))
+                    .route("/memory/history", post(memory_history))
                     .route("/memory/export", post(memory_export))
                     .route("/memory/import", post(memory_import))
                     .route("/search", post(memory_search))
@@ -3552,6 +3613,184 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), 422);
+    }
+
+    #[test]
+    fn memory_add_batch_sets_created_and_last_ingested_at() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let started_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [
+                    { "content": "first batch item", "actor": "alice" },
+                    { "content": "second batch item", "actor": "alice" }
+                ]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+
+        for entry in results {
+            let cid = entry["canonical_id"].as_str().unwrap();
+            let extract: serde_json::Value = client
+                .post(format!("{}/memory/extract", server.base_url))
+                .json(&serde_json::json!({ "canonical_id": cid }))
+                .send()
+                .unwrap()
+                .json()
+                .unwrap();
+            let created = extract["properties"]["created_at"]["Int64"].as_i64().unwrap();
+            let last_ingested = extract["properties"]["last_ingested_at"]["Int64"].as_i64().unwrap();
+            assert!(created >= started_ms, "created_at must not predate the test start");
+            assert!(last_ingested >= started_ms, "last_ingested_at must not predate the test start");
+            assert_eq!(
+                created, last_ingested,
+                "on first ingest the two timestamps share now_ms"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_add_batch_handles_per_item_layer_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [
+                    { "content": "default-layer item", "actor": "alice" },
+                    { "content": "shared-layer item", "actor": "alice", "layer_id": "shared" }
+                ]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["layer_id"].as_str().unwrap(), "alice");
+        assert_eq!(results[1]["layer_id"].as_str().unwrap(), "shared");
+    }
+
+    #[test]
+    fn memory_add_batch_upsert_is_noop_for_unchanged_content() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // The handler's metadata loop forwards string metadata as direct node
+        // properties, including a `canonical_id` value that overrides the
+        // server-generated UUID. This gives the test a stable canonical_id to
+        // re-ingest against without changing the protocol.
+        let cid = "noop-fixed-cid-1";
+        let payload = serde_json::json!({
+            "items": [{
+                "content": "stable body",
+                "actor": "alice",
+                "metadata": { "canonical_id": cid }
+            }]
+        });
+
+        let first = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        let first_body: serde_json::Value = first.json().unwrap();
+        assert_eq!(first_body["results"][0]["canonical_id"].as_str().unwrap(), cid);
+
+        let extract_one: serde_json::Value = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let created_first = extract_one["properties"]["created_at"]["Int64"].as_i64().unwrap();
+        let ingested_first = extract_one["properties"]["last_ingested_at"]["Int64"]
+            .as_i64()
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let second = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(second.status(), 200);
+
+        let extract_two: serde_json::Value = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let created_second = extract_two["properties"]["created_at"]["Int64"].as_i64().unwrap();
+        let ingested_second = extract_two["properties"]["last_ingested_at"]["Int64"]
+            .as_i64()
+            .unwrap();
+
+        assert_eq!(
+            created_first, created_second,
+            "created_at must be preserved across re-ingestion"
+        );
+        assert!(
+            ingested_second > ingested_first,
+            "last_ingested_at must strictly increase on re-ingest \
+             (first={ingested_first}, second={ingested_second})"
+        );
+
+        // Confirm there's still exactly one (live) node and no Update entry
+        // in the timeline — the no-op path must skip both writes.
+        let list: serde_json::Value = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let matching: Vec<&serde_json::Value> = list["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["canonical_id"].as_str() == Some(cid))
+            .collect();
+        assert_eq!(matching.len(), 1, "no-op upsert must not create a sibling");
+
+        let history: serde_json::Value = client
+            .post(format!("{}/memory/history", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "no-op upsert must not append a timeline entry; got entries: {entries:?}"
+        );
     }
 
     #[test]
