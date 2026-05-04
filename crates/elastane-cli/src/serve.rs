@@ -12,10 +12,10 @@ use axum::routing::post;
 use axum::{Json, Router};
 
 use elastane_core::{
-    ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, PrincipalType,
-    ProjectActivationConfig, ReadScope, TierHierarchy, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
-    filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
-    resolve_operator_identity,
+    ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, OperatorIdentity,
+    OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope, TierHierarchy, TierName, TierPolicy,
+    WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy,
+    resolve_identity_selectors, resolve_operator_identity,
 };
 use elastane_engine::{DatabaseManager, UpsertOutcome};
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
@@ -27,8 +27,9 @@ use elastane_protocol::{
     AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
     AdminPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
     AdminTokenRevokeRequest, AdminTokenRevokeResponse, AttributeMappingDto, CanonicalIdsResponse, FilteredLayer,
-    IdentityMappingDto, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
-    LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
+    IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
+    LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
+    LayerStatsDto,
     LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
     MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
     MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
@@ -2308,6 +2309,67 @@ async fn memory_list(
     }))
 }
 
+/// Deterministic canonical_id for an `IngestionRun` node, scoped to one layer.
+///
+/// Mirrors the `ingest:doc:` / `ingest:commit:` prefix scheme so the run nodes
+/// sit alongside the rest of the ingestion-derived graph.
+fn ingestion_run_canonical_id(run_uuid: &str, layer_id: &LayerId) -> String {
+    format!("ingest:run:{}:{}", run_uuid, layer_id.as_str())
+}
+
+/// Builds the property map for an `IngestionRun` node.
+///
+/// `argv` is JSON-encoded into a single string property because the codebase's
+/// `grafeo::Value` usage is restricted to scalars (`String`, `Int64`) plus the
+/// embedding-vector form; encoding into JSON keeps the values machine-readable
+/// without inventing a new representation.
+fn build_ingestion_run_properties(
+    meta: &IngestionRunMeta,
+    operator: &OperatorIdentity,
+    layer_id: &LayerId,
+    started_at_ms: i64,
+) -> HandlerResult<HashMap<String, grafeo::Value>> {
+    let mut props: HashMap<String, grafeo::Value> = HashMap::new();
+    props.insert(
+        "canonical_id".to_owned(),
+        grafeo::Value::String(ingestion_run_canonical_id(&meta.run_uuid, layer_id).into()),
+    );
+    props.insert("run_uuid".to_owned(), grafeo::Value::String(meta.run_uuid.clone().into()));
+    let argv_json = serde_json::to_string(&meta.argv).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to encode ingestion_run.argv: {e}"),
+        )
+    })?;
+    props.insert("argv".to_owned(), grafeo::Value::String(argv_json.into()));
+    if let Some(ref rev) = meta.source_repo_revision {
+        props.insert(
+            "source_repo_revision".to_owned(),
+            grafeo::Value::String(rev.clone().into()),
+        );
+    }
+    props.insert(
+        "operator_identity".to_owned(),
+        grafeo::Value::String(operator.identity.clone().into()),
+    );
+    if let Some(ref host) = operator.hostname {
+        props.insert(
+            "operator_hostname".to_owned(),
+            grafeo::Value::String(host.clone().into()),
+        );
+    }
+    let source = match operator.source {
+        OperatorIdentitySource::Authenticated => "authenticated",
+        OperatorIdentitySource::LocalOs => "local_os",
+    };
+    props.insert(
+        "operator_identity_source".to_owned(),
+        grafeo::Value::String(source.to_owned().into()),
+    );
+    props.insert("started_at".to_owned(), grafeo::Value::Int64(started_at_ms));
+    Ok(props)
+}
+
 async fn memory_add_batch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2373,10 +2435,8 @@ async fn memory_add_batch(
     check_write_authorization(&state, &headers, &manager, default_layer_id.as_str(), auth)?;
 
     // Resolve operator identity for the run when invocation provenance is
-    // attached. The result is consumed by the next milestone, which creates
-    // the IngestionRun node; resolving it here exercises the local/remote
-    // branches under test and proves the wiring is correct.
-    let _operator = request.ingestion_run.as_ref().map(|_| resolve_operator_identity(auth));
+    // attached. Consumed below to populate the IngestionRun node.
+    let operator = request.ingestion_run.as_ref().map(|_| resolve_operator_identity(auth));
 
     // Validate all per-item layer overrides before writing anything (fail-fast).
     for item in &request.items {
@@ -2410,6 +2470,10 @@ async fn memory_add_batch(
         .as_millis() as i64;
 
     let mut results = Vec::with_capacity(request.items.len());
+    // Tracks layers in which the IngestionRun node has already been considered
+    // (created or confirmed pre-existing) within this batch, so subsequent
+    // items targeting the same layer skip the existence lookup.
+    let mut runs_created: HashSet<LayerId> = HashSet::new();
     for (i, item) in request.items.into_iter().enumerate() {
         let layer_id = item.layer_id.unwrap_or_else(|| default_layer_id.clone());
         let mut canonical_id = uuid::Uuid::new_v4().to_string();
@@ -2501,6 +2565,46 @@ async fn memory_add_batch(
             params.insert("now".to_owned(), grafeo::Value::Int64(now_ms));
             touch_layer
                 .execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.last_ingested_at = $now", params)
+                .map_err(map_core_error)?;
+        }
+
+        // Attach invocation provenance: ensure the layer-local IngestionRun
+        // node exists and link the just-written Memory to it. The PRODUCED_BY
+        // edge is written for every item — including no-op upserts — because
+        // the question this models is "what did the run touch", not "what did
+        // it change".
+        if let (Some(meta), Some(op)) = (request.ingestion_run.as_ref(), operator.as_ref()) {
+            let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
+            if !runs_created.contains(&layer_id) {
+                let run_layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("layer missing from stack: {layer_id}"),
+                    )
+                })?;
+                if run_layer.node_by_canonical_id(&run_cid).map_err(map_core_error)?.is_none() {
+                    let run_props = build_ingestion_run_properties(meta, op, &layer_id, now_ms)?;
+                    stack
+                        .insert_node(layer_id.as_str(), "IngestionRun", run_props, &item.actor)
+                        .map_err(map_error)?;
+                }
+                runs_created.insert(layer_id.clone());
+            }
+
+            // Bypass `stack.insert_edge` deliberately: it records a node-Update
+            // timeline entry on the source Memory for every edge, which would
+            // add one Update entry per item (including no-op upserts) just for
+            // edge attachment and undo the timeline-collapse. The provenance
+            // signal lives on the IngestionRun node and its outgoing structure;
+            // it should not pollute Memory-node history.
+            let edge_layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("layer missing from stack: {layer_id}"),
+                )
+            })?;
+            edge_layer
+                .insert_edge(&returned_cid, &run_cid, "PRODUCED_BY", HashMap::new())
                 .map_err(map_core_error)?;
         }
 
@@ -4215,6 +4319,337 @@ mod tests {
             .iter()
             .any(|m| m["canonical_id"].as_str() == Some(cid));
         assert!(found);
+    }
+
+    #[test]
+    fn memory_add_batch_creates_ingestion_run_node_on_first_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let memory_cid = "ingestion-run-create-mem-cid";
+        let run_uuid = "11111111-2222-3333-4444-555555555555";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "ingested via run",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": memory_cid }
+                }],
+                "ingestion_run": {
+                    "run_uuid": run_uuid,
+                    "source_repo_revision": "deadbeef",
+                    "argv": ["--directory", "docs"]
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        drop(server);
+
+        // Default writable layer is "alice" (user tier — least authoritative).
+        let run_cid = format!("ingest:run:{run_uuid}:alice");
+        with_layer(dir.path(), "alice", |layer| {
+            let run_sg = layer
+                .export_subgraph(&run_cid)
+                .expect("IngestionRun node must exist after first batch");
+            assert_eq!(run_sg.label, "IngestionRun");
+            assert_eq!(
+                run_sg.properties.get("run_uuid").and_then(|v| match v {
+                    Value::String(s) => Some(s.to_string()),
+                    _ => None,
+                }),
+                Some(run_uuid.to_owned())
+            );
+            let argv_json = run_sg
+                .properties
+                .get("argv")
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.to_string()),
+                    _ => None,
+                })
+                .expect("argv must be present as a JSON-encoded string");
+            let argv: Vec<String> = serde_json::from_str(&argv_json).unwrap();
+            assert_eq!(argv, vec!["--directory".to_owned(), "docs".to_owned()]);
+            assert!(
+                run_sg.properties.contains_key("operator_identity"),
+                "operator_identity must be populated server-side"
+            );
+
+            let mem_sg = layer.export_subgraph(memory_cid).unwrap();
+            let produced_by_targets: Vec<&str> = mem_sg
+                .edges
+                .iter()
+                .filter(|e| e.edge_type == "PRODUCED_BY")
+                .map(|e| e.target_canonical_id.as_str())
+                .collect();
+            assert_eq!(
+                produced_by_targets,
+                vec![run_cid.as_str()],
+                "Memory must have exactly one PRODUCED_BY edge to its run"
+            );
+        });
+    }
+
+    #[test]
+    fn memory_add_batch_subsequent_batch_reuses_ingestion_run_node() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let run_uuid = "22222222-3333-4444-5555-666666666666";
+        let mem_first = "ingestion-run-reuse-mem-1";
+        let mem_second = "ingestion-run-reuse-mem-2";
+
+        for cid in [mem_first, mem_second] {
+            let resp = client
+                .post(format!("{}/memory/add-batch", server.base_url))
+                .json(&serde_json::json!({
+                    "items": [{
+                        "content": format!("body for {cid}"),
+                        "actor": "alice",
+                        "metadata": { "canonical_id": cid }
+                    }],
+                    "ingestion_run": {
+                        "run_uuid": run_uuid,
+                        "argv": []
+                    }
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+        }
+
+        drop(server);
+
+        let run_cid = format!("ingest:run:{run_uuid}:alice");
+        with_layer(dir.path(), "alice", |layer| {
+            // The IngestionRun node persists exactly once. The two batches
+            // both attached PRODUCED_BY edges from their respective Memory
+            // nodes; node-level idempotency is the contract.
+            assert!(
+                layer.node_by_canonical_id(&run_cid).unwrap().is_some(),
+                "IngestionRun must exist after the second batch"
+            );
+            for cid in [mem_first, mem_second] {
+                let mem_sg = layer.export_subgraph(cid).unwrap();
+                assert!(
+                    mem_sg
+                        .edges
+                        .iter()
+                        .any(|e| e.edge_type == "PRODUCED_BY" && e.target_canonical_id == run_cid),
+                    "Memory {cid} must link to the shared IngestionRun"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn memory_add_batch_writes_produced_by_edge_on_unchanged_upsert() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "ingestion-run-unchanged-mem";
+        let run_a = "33333333-4444-5555-6666-777777777777";
+        let run_b = "44444444-5555-6666-7777-888888888888";
+        let body = serde_json::json!({
+            "items": [{
+                "content": "stable body",
+                "actor": "alice",
+                "metadata": { "canonical_id": cid }
+            }]
+        });
+
+        let mut first = body.clone();
+        first["ingestion_run"] = serde_json::json!({ "run_uuid": run_a, "argv": [] });
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&first)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Re-ingest identical body under a different run; the upsert must be
+        // a no-op (Unchanged) but the PRODUCED_BY edge still attaches.
+        let mut second = body.clone();
+        second["ingestion_run"] = serde_json::json!({ "run_uuid": run_b, "argv": [] });
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&second)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        drop(server);
+
+        let run_a_cid = format!("ingest:run:{run_a}:alice");
+        let run_b_cid = format!("ingest:run:{run_b}:alice");
+        with_layer(dir.path(), "alice", |layer| {
+            let mem_sg = layer.export_subgraph(cid).unwrap();
+            let mut produced_by_targets: Vec<String> = mem_sg
+                .edges
+                .iter()
+                .filter(|e| e.edge_type == "PRODUCED_BY")
+                .map(|e| e.target_canonical_id.clone())
+                .collect();
+            produced_by_targets.sort();
+            let mut expected = vec![run_a_cid, run_b_cid];
+            expected.sort();
+            assert_eq!(
+                produced_by_targets, expected,
+                "no-op upsert must still attach the PRODUCED_BY edge for the second run"
+            );
+        });
+    }
+
+    #[test]
+    fn memory_add_batch_cross_layer_batch_creates_one_run_per_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let run_uuid = "55555555-6666-7777-8888-999999999999";
+        let mem_alice = "cross-layer-alice-mem";
+        let mem_shared = "cross-layer-shared-mem";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [
+                    {
+                        "content": "default-layer item",
+                        "actor": "alice",
+                        "metadata": { "canonical_id": mem_alice }
+                    },
+                    {
+                        "content": "shared-layer item",
+                        "actor": "alice",
+                        "layer_id": "shared",
+                        "metadata": { "canonical_id": mem_shared }
+                    }
+                ],
+                "ingestion_run": { "run_uuid": run_uuid, "argv": [] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        drop(server);
+
+        let run_alice_cid = format!("ingest:run:{run_uuid}:alice");
+        let run_shared_cid = format!("ingest:run:{run_uuid}:shared");
+        with_layer(dir.path(), "alice", |layer| {
+            assert!(
+                layer.node_by_canonical_id(&run_alice_cid).unwrap().is_some(),
+                "alice layer must hold its own IngestionRun"
+            );
+            let mem_sg = layer.export_subgraph(mem_alice).unwrap();
+            assert!(
+                mem_sg
+                    .edges
+                    .iter()
+                    .any(|e| e.edge_type == "PRODUCED_BY" && e.target_canonical_id == run_alice_cid)
+            );
+        });
+        with_layer(dir.path(), "shared", |layer| {
+            assert!(
+                layer.node_by_canonical_id(&run_shared_cid).unwrap().is_some(),
+                "shared layer must hold its own IngestionRun"
+            );
+            assert!(
+                layer.node_by_canonical_id(&run_alice_cid).unwrap().is_none(),
+                "alice's run node must not leak into the shared layer"
+            );
+            let mem_sg = layer.export_subgraph(mem_shared).unwrap();
+            assert!(
+                mem_sg
+                    .edges
+                    .iter()
+                    .any(|e| e.edge_type == "PRODUCED_BY" && e.target_canonical_id == run_shared_cid)
+            );
+        });
+    }
+
+    #[test]
+    fn memory_add_batch_dry_run_creates_no_ingestion_run_node() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let run_uuid = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "dry-run body",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": "dry-run-mem-cid" }
+                }],
+                "ingestion_run": { "run_uuid": run_uuid, "argv": [] },
+                "dry_run": true
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        drop(server);
+
+        let run_cid = format!("ingest:run:{run_uuid}:alice");
+        with_layer(dir.path(), "alice", |layer| {
+            assert!(
+                layer.node_by_canonical_id(&run_cid).unwrap().is_none(),
+                "dry-run must not create an IngestionRun node"
+            );
+            assert!(
+                layer.node_by_canonical_id("dry-run-mem-cid").unwrap().is_none(),
+                "dry-run must not persist the Memory either"
+            );
+        });
+    }
+
+    #[test]
+    fn memory_add_batch_omitted_ingestion_run_creates_no_run_node() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "no-run-mem-cid";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "no provenance",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        drop(server);
+
+        with_layer(dir.path(), "alice", |layer| {
+            let mem_sg = layer.export_subgraph(cid).unwrap();
+            assert!(
+                !mem_sg.edges.iter().any(|e| e.edge_type == "PRODUCED_BY"),
+                "Memory must have no PRODUCED_BY edge when ingestion_run is omitted"
+            );
+        });
     }
 
     #[test]
