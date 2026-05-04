@@ -501,3 +501,12 @@ rm -rf ~/.local/share/elastane/dbs/<slug>
 elastane ingest-docs --bulk --directory .
 elastane ingest-commits --bulk --repo .
 ```
+
+### Duplicate ingest nodes after upgrade
+
+If an upgrade introduced deterministic ingest IDs and the database still
+holds legacy UUID-v4 ingest nodes, re-ingestion will not collide with them
+and duplicates accumulate. See
+[Migrating to deterministic ingest IDs](operations/migrate-to-deterministic-ids.md)
+for the drop-and-re-ingest sequence (pre-flight inventory, contract
+verification, deletion, re-ingest, verification).
