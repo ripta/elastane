@@ -14,6 +14,7 @@ use elastane_protocol::{
 };
 use elastane_timeline::Timeline;
 
+use crate::instance;
 use crate::slug::slug_section_anchor;
 use crate::transport::{
     self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json,
@@ -548,9 +549,20 @@ struct DocState {
     files: BTreeMap<String, String>, // relative path -> SHA-256 hex
 }
 
-/// Path to the doc state file within a database dir.
+/// Path to the doc state file within a database dir (local-mode layout —
+/// preserved for backwards compatibility with existing installations).
 fn doc_state_path(db_dir: &Path, dir_name: &str) -> PathBuf {
     db_dir.join(format!(".doc-state-{dir_name}.json"))
+}
+
+/// Filename for the per-source doc state file in remote mode.
+///
+/// Sits inside the per-instance cache directory, so the basename is sufficient
+/// for isolation. Naming differs from local mode (`.doc-state-{dir}.json`)
+/// because the cache layout uses unhidden, prefix-tagged filenames sharing a
+/// directory with their `instance.json` sidecar.
+fn remote_doc_state_filename(dir_name: &str) -> String {
+    format!("doc-{dir_name}.json")
 }
 
 /// Load doc state from disk.
@@ -700,32 +712,27 @@ pub(crate) fn run(
 
     sort_by_date(&mut all_files);
 
-    // Load state (local mode only) and determine which files to process. In
-    // remote mode the state file is deferred for now, so all
-    // matching files are sent and the server's upsert semantics deduplicate.
-    let local_db_dir = match &target {
-        ResolvedInstance::Local { db_dir } => Some(db_dir.clone()),
-        ResolvedInstance::Remote { .. } => None,
-    };
-    let state_path = local_db_dir.as_ref().map(|d| doc_state_path(d, &source_dir));
-    let mut doc_state = match (&target, mode) {
-        (ResolvedInstance::Local { .. }, IngestMode::CatchUp) => state_path
-            .as_deref()
-            .map(load_doc_state)
-            .unwrap_or_default(),
-        _ => DocState::default(),
+    // Resolve the catch-up state file path once, target-agnostic. Local mode
+    // keeps state in the per-database directory; remote mode keeps it in
+    // `$XDG_CACHE_HOME/elastane/state/{instance-key}/` so two instances stay
+    // isolated.
+    let state_path: PathBuf = match &target {
+        ResolvedInstance::Local { db_dir } => doc_state_path(db_dir, &source_dir),
+        ResolvedInstance::Remote { base_url } => instance::ensure_remote_state_dir(base_url)
+            .map_err(|e| CliError::IngestDocs {
+                reason: format!("failed to prepare remote state cache: {e}"),
+            })?
+            .join(remote_doc_state_filename(&source_dir)),
     };
 
-    if matches!(target, ResolvedInstance::Remote { .. }) && matches!(mode, IngestMode::CatchUp) {
-        println!(
-            "Note: remote-mode catch-up state is not yet wired to a cache file; \
-             sending all matching files (server-side upsert deduplicates)."
-        );
-    }
+    let mut doc_state = match mode {
+        IngestMode::CatchUp => load_doc_state(&state_path),
+        IngestMode::Bulk => DocState::default(),
+    };
 
-    let to_process: Vec<(PathBuf, String, String)> = match (&target, mode) {
-        (ResolvedInstance::Local { .. }, IngestMode::CatchUp) => filter_changed(&all_files, &directory, &doc_state),
-        _ => all_files
+    let to_process: Vec<(PathBuf, String, String)> = match mode {
+        IngestMode::CatchUp => filter_changed(&all_files, &directory, &doc_state),
+        IngestMode::Bulk => all_files
             .iter()
             .filter_map(|p| {
                 let content = fs::read_to_string(p).ok()?;
@@ -802,7 +809,7 @@ pub(crate) fn run(
             &source_dir,
             &prepared,
             &mut doc_state,
-            state_path.as_deref(),
+            &state_path,
             files_skipped,
         ),
         ResolvedInstance::Remote { base_url } => {
@@ -816,6 +823,8 @@ pub(crate) fn run(
                 &source_dir,
                 &prepared,
                 &ingestion_run,
+                &mut doc_state,
+                &state_path,
                 files_skipped,
             ))
         }
@@ -831,7 +840,7 @@ fn run_local(
     source_dir: &str,
     prepared: &[PreparedDoc],
     doc_state: &mut DocState,
-    state_path: Option<&Path>,
+    state_path: &Path,
     files_skipped: usize,
 ) -> CliResult<()> {
     println!(
@@ -918,9 +927,7 @@ fn run_local(
         processed += 1;
     }
 
-    if let Some(path) = state_path {
-        save_doc_state(path, doc_state)?;
-    }
+    save_doc_state(state_path, doc_state)?;
 
     println!(
         "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped",
@@ -940,6 +947,7 @@ fn run_local(
 // Remote (HTTP) ingestion path
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn run_remote(
     instance_str: &str,
     base_url: &str,
@@ -947,6 +955,8 @@ async fn run_remote(
     source_dir: &str,
     prepared: &[PreparedDoc],
     ingestion_run: &IngestionRunMeta,
+    doc_state: &mut DocState,
+    state_path: &Path,
     files_skipped: usize,
 ) -> CliResult<()> {
     let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
@@ -1021,6 +1031,18 @@ async fn run_remote(
     if let Some(sid) = session_id.as_deref() {
         destroy_session(&transport, sid).await;
     }
+
+    // All sub-batches succeeded (any HTTP error would have early-returned via
+    // `?`), so persisting per-doc hashes reflects the actual server state.
+    // The protocol surfaces item-level errors only as batch-level failures
+    // (server returns non-success status), so we don't need per-doc gating
+    // here — local mode's per-doc gate guards against `insert_node`'s
+    // partial-success cases that have no analogue on the wire.
+    for doc in prepared {
+        let rel_key = doc.relative_path.display().to_string();
+        doc_state.files.insert(rel_key, doc.hash.clone());
+    }
+    save_doc_state(state_path, doc_state)?;
 
     println!(
         "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped ({} sub-batches)",
@@ -1209,6 +1231,14 @@ mod tests {
     fn doc_state_path_format() {
         let path = doc_state_path(Path::new("/data/db"), "my-docs");
         assert_eq!(path, PathBuf::from("/data/db/.doc-state-my-docs.json"));
+    }
+
+    #[test]
+    fn remote_doc_state_filename_format() {
+        // Remote-mode filename has no leading dot and no `-state-` infix —
+        // the per-instance directory provides the namespace, and the bare
+        // prefix groups it next to the `instance.json` sidecar.
+        assert_eq!(remote_doc_state_filename("my-docs"), "doc-my-docs.json");
     }
 
     #[test]

@@ -12,6 +12,7 @@ use elastane_protocol::{
 };
 use elastane_timeline::Timeline;
 
+use crate::instance;
 use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
@@ -289,9 +290,21 @@ fn format_enriched_text(commit: &Commit, repo_name: &str) -> String {
 // Commit state management
 // ---------------------------------------------------------------------------
 
-/// Path to the commit state file for a repo within a database dir.
+/// Path to the commit state file for a repo within a database dir
+/// (local-mode layout — preserved for backwards compatibility with existing
+/// installations).
 fn commit_state_path(db_dir: &Path, repo_name: &str) -> PathBuf {
     db_dir.join(format!(".commit-state-{repo_name}.json"))
+}
+
+/// Filename for the per-repo commit state file in remote mode.
+///
+/// Sits inside the per-instance cache directory, so the basename is sufficient
+/// for isolation. Naming differs from local mode (`.commit-state-{repo}.json`)
+/// because the cache layout uses unhidden, prefix-tagged filenames sharing a
+/// directory with their `instance.json` sidecar.
+fn remote_commit_state_filename(repo_name: &str) -> String {
+    format!("commit-{repo_name}.json")
 }
 
 /// Load the last ingested SHA from disk.
@@ -644,32 +657,32 @@ pub(crate) fn run(
         argv: argv_subset,
     };
 
-    // Determine revision range for catch-up mode. Local mode uses the per-DB
-    // state file; remote mode defers state and sends
-    // every commit, relying on server-side upsert dedup.
-    let revision_range = match (&target, mode) {
-        (_, IngestMode::Bulk) => None,
-        (ResolvedInstance::Local { db_dir }, IngestMode::CatchUp) => {
-            let state_path = commit_state_path(db_dir, &repo_name);
-            match load_commit_state(&state_path) {
-                Some(sha) if sha_exists(&repo_path, &sha) => Some(format!("{sha}..HEAD")),
-                Some(sha) => {
-                    eprintln!(
-                        "warning: stored SHA {} not found (rebase?); falling back to bulk",
-                        &sha[..sha.len().min(7)]
-                    );
-                    None
-                }
-                None => None,
+    // Resolve the catch-up state file path once, target-agnostic. Local mode
+    // keeps state in the per-database directory; remote mode keeps it in
+    // `$XDG_CACHE_HOME/elastane/state/{instance-key}/` so two instances stay
+    // isolated.
+    let state_path: PathBuf = match &target {
+        ResolvedInstance::Local { db_dir } => commit_state_path(db_dir, &repo_name),
+        ResolvedInstance::Remote { base_url } => instance::ensure_remote_state_dir(base_url)
+            .map_err(|e| CliError::IngestCommits {
+                reason: format!("failed to prepare remote state cache: {e}"),
+            })?
+            .join(remote_commit_state_filename(&repo_name)),
+    };
+
+    let revision_range = match mode {
+        IngestMode::Bulk => None,
+        IngestMode::CatchUp => match load_commit_state(&state_path) {
+            Some(sha) if sha_exists(&repo_path, &sha) => Some(format!("{sha}..HEAD")),
+            Some(sha) => {
+                eprintln!(
+                    "warning: stored SHA {} not found (rebase?); falling back to bulk",
+                    &sha[..sha.len().min(7)]
+                );
+                None
             }
-        }
-        (ResolvedInstance::Remote { .. }, IngestMode::CatchUp) => {
-            println!(
-                "Note: remote-mode catch-up state is not yet wired to a cache file; \
-                 sending all commits (server-side upsert deduplicates)."
-            );
-            None
-        }
+            None => None,
+        },
     };
 
     // Read commits.
@@ -694,9 +707,15 @@ pub(crate) fn run(
     }
 
     match target {
-        ResolvedInstance::Local { db_dir } => {
-            run_local(&db_dir, &repo_name, &repo_identity, &filtered, &latest_sha, skipped)
-        }
+        ResolvedInstance::Local { db_dir } => run_local(
+            &db_dir,
+            &repo_name,
+            &repo_identity,
+            &filtered,
+            &latest_sha,
+            &state_path,
+            skipped,
+        ),
         ResolvedInstance::Remote { base_url } => {
             let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestCommits {
                 reason: format!("failed to create tokio runtime: {e}"),
@@ -709,6 +728,8 @@ pub(crate) fn run(
                 &repo_identity,
                 &filtered,
                 &ingestion_run,
+                &state_path,
+                &latest_sha,
                 skipped,
             ))
         }
@@ -719,12 +740,14 @@ pub(crate) fn run(
 // Local (direct-DB) ingestion path
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn run_local(
     db_dir: &Path,
     repo_name: &str,
     repo_identity: &str,
     filtered: &[Commit],
     latest_sha: &str,
+    state_path: &Path,
     skipped: usize,
 ) -> CliResult<()> {
     println!(
@@ -812,8 +835,7 @@ fn run_local(
     }
 
     // Save commit state (both bulk and catch-up).
-    let state_path = commit_state_path(db_dir, repo_name);
-    save_commit_state(&state_path, latest_sha)?;
+    save_commit_state(state_path, latest_sha)?;
 
     println!("\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped");
     if !errors.is_empty() {
@@ -839,6 +861,8 @@ async fn run_remote(
     repo_identity: &str,
     filtered: &[Commit],
     ingestion_run: &IngestionRunMeta,
+    state_path: &Path,
+    latest_sha: &str,
     skipped: usize,
 ) -> CliResult<()> {
     let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
@@ -912,6 +936,10 @@ async fn run_remote(
     if let Some(sid) = session_id.as_deref() {
         destroy_session(&transport, sid).await;
     }
+
+    // All sub-batches succeeded (any HTTP error would have early-returned via
+    // `?`), so persisting `latest_sha` reflects the actual server state.
+    save_commit_state(state_path, latest_sha)?;
 
     println!(
         "\nDone: {chunk_count} commits ingested, {already_ingested} already ingested, {skipped} skipped ({sub_batches_sent} sub-batches)"
@@ -1134,6 +1162,14 @@ mod tests {
     fn commit_state_path_format() {
         let path = commit_state_path(Path::new("/data/db"), "my-repo");
         assert_eq!(path, PathBuf::from("/data/db/.commit-state-my-repo.json"));
+    }
+
+    #[test]
+    fn remote_commit_state_filename_format() {
+        // Remote-mode filename has no leading dot and no `-state-` infix —
+        // the per-instance directory provides the namespace, and the bare
+        // prefix groups it next to the `instance.json` sidecar.
+        assert_eq!(remote_commit_state_filename("my-repo"), "commit-my-repo.json");
     }
 
     #[test]
