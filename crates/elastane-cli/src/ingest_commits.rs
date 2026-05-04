@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use elastane_core::LayerId;
 use elastane_engine::DatabaseManager;
+use elastane_protocol::{
+    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
+};
 use elastane_timeline::Timeline;
 
-use crate::instance;
-use crate::project_config;
+use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -327,29 +329,24 @@ fn repo_name(repo_path: &Path) -> String {
     repo_path.file_name().unwrap_or_default().to_string_lossy().to_string()
 }
 
-/// Resolve the database directory from .elastane.toml in the repo.
-fn resolve_db_dir(repo_path: &Path) -> CliResult<PathBuf> {
-    let config_path = repo_path.join(".elastane.toml");
-
-    let instance_uri = if config_path.exists() {
-        project_config::load_project_defaults(&config_path)?.unwrap_or_else(|| "local://default".to_string())
-    } else {
-        "local://default".to_string()
-    };
-
-    if let Some(slug) = instance_uri.strip_prefix("local://") {
-        if slug.is_empty() {
-            return Err(CliError::IngestCommits {
-                reason: format!("empty database slug in instance URI `{instance_uri}`"),
-            });
-        }
-        Ok(instance::resolve_local_db_dir(slug))
-    } else {
-        Err(CliError::IngestCommits {
-            reason: format!("ingest-commits requires a local instance, got `{instance_uri}`"),
-        })
+/// Required `git rev-parse HEAD` for the source repository. Unlike the
+/// document path's best-effort variant, ingest-commits cannot run outside a
+/// git repo, so any failure here is loud.
+fn resolve_head_sha(repo_path: &Path) -> CliResult<String> {
+    let stdout = run_git(repo_path, &["rev-parse", "HEAD"])?;
+    let sha = stdout.trim().to_string();
+    if sha.is_empty() {
+        return Err(CliError::IngestCommits {
+            reason: "git rev-parse HEAD returned empty output (no HEAD ref?)".to_string(),
+        });
     }
+    Ok(sha)
 }
+
+/// Items per HTTP sub-batch when posting to `/memory/add-batch` in remote
+/// mode. Bounds wire payload size and gives the server a chance to release
+/// embedding-pass memory between batches.
+pub(crate) const REMOTE_BATCH_SIZE: usize = 100;
 
 /// Resolve the target layer ID (least-authoritative layer).
 fn resolve_target_layer(manager: &DatabaseManager) -> CliResult<LayerId> {
@@ -619,19 +616,41 @@ pub(crate) fn run(
     no_filter: bool,
     dry_run: bool,
     repo_name_override: Option<&str>,
+    instance_override: Option<&str>,
+    argv_subset: Vec<String>,
 ) -> CliResult<()> {
     let repo_path = repo_path.canonicalize().map_err(|e| CliError::IngestCommits {
         reason: format!("invalid repo path `{}`: {e}", repo_path.display()),
     })?;
     let repo_identity = resolve_repo_identity(&repo_path, repo_name_override)?;
     let repo_name = repo_name(&repo_path);
-    let db_dir = resolve_db_dir(&repo_path)?;
 
-    // Determine revision range for catch-up mode.
-    let revision_range = match mode {
-        IngestMode::Bulk => None,
-        IngestMode::CatchUp => {
-            let state_path = commit_state_path(&db_dir, &repo_name);
+    // Resolve the target instance (--instance flag > ELASTANE_INSTANCE >
+    // .elastane.toml > local://default).
+    let config_path = repo_path.join(".elastane.toml");
+    let instance_str = match instance_override {
+        Some(inst) => inst.to_string(),
+        None => transport::resolve_instance(Some(&config_path))?,
+    };
+    let target = transport::resolve_instance_target(&instance_str)?;
+
+    // Mint a single run UUID per invocation; the same UUID rides on every
+    // sub-batch so the server's idempotent IngestionRun creation kicks in.
+    let run_uuid = uuid::Uuid::new_v4().to_string();
+    let source_repo_revision = resolve_head_sha(&repo_path)?;
+    let ingestion_run = IngestionRunMeta {
+        run_uuid,
+        source_repo_revision: Some(source_repo_revision),
+        argv: argv_subset,
+    };
+
+    // Determine revision range for catch-up mode. Local mode uses the per-DB
+    // state file; remote mode defers state and sends
+    // every commit, relying on server-side upsert dedup.
+    let revision_range = match (&target, mode) {
+        (_, IngestMode::Bulk) => None,
+        (ResolvedInstance::Local { db_dir }, IngestMode::CatchUp) => {
+            let state_path = commit_state_path(db_dir, &repo_name);
             match load_commit_state(&state_path) {
                 Some(sha) if sha_exists(&repo_path, &sha) => Some(format!("{sha}..HEAD")),
                 Some(sha) => {
@@ -643,6 +662,13 @@ pub(crate) fn run(
                 }
                 None => None,
             }
+        }
+        (ResolvedInstance::Remote { .. }, IngestMode::CatchUp) => {
+            println!(
+                "Note: remote-mode catch-up state is not yet wired to a cache file; \
+                 sending all commits (server-side upsert deduplicates)."
+            );
+            None
         }
     };
 
@@ -667,9 +693,47 @@ pub(crate) fn run(
         return Ok(());
     }
 
-    // Open database.
-    let reg_state = crate::load_registry_state(&db_dir)?;
-    let mut manager = DatabaseManager::open_with_registry(&db_dir, reg_state.hierarchy)?;
+    match target {
+        ResolvedInstance::Local { db_dir } => {
+            run_local(&db_dir, &repo_name, &repo_identity, &filtered, &latest_sha, skipped)
+        }
+        ResolvedInstance::Remote { base_url } => {
+            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestCommits {
+                reason: format!("failed to create tokio runtime: {e}"),
+            })?;
+            runtime.block_on(run_remote(
+                &instance_str,
+                &base_url,
+                &config_path,
+                &repo_name,
+                &repo_identity,
+                &filtered,
+                &ingestion_run,
+                skipped,
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local (direct-DB) ingestion path
+// ---------------------------------------------------------------------------
+
+fn run_local(
+    db_dir: &Path,
+    repo_name: &str,
+    repo_identity: &str,
+    filtered: &[Commit],
+    latest_sha: &str,
+    skipped: usize,
+) -> CliResult<()> {
+    println!(
+        "Note: local-mode ingestion does not generate embeddings. \
+         Use --instance http(s)://... or run a separate embedding pass for these memories to be searchable."
+    );
+
+    let reg_state = crate::load_registry_state(db_dir)?;
+    let mut manager = DatabaseManager::open_with_registry(db_dir, reg_state.hierarchy)?;
     let layer_id = resolve_target_layer(&manager)?;
 
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestCommits {
@@ -687,13 +751,14 @@ pub(crate) fn run(
         .registry()
         .and_then(|r| r.current_embedding_config_id().ok().flatten());
 
+    let total = filtered.len();
     let mut processed = 0usize;
     let mut already_ingested = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
     for (idx, commit) in filtered.iter().enumerate() {
-        let enriched = format_enriched_text(commit, &repo_name);
-        let canonical_id = build_commit_canonical_id(&repo_identity, &commit.sha)?;
+        let enriched = format_enriched_text(commit, repo_name);
+        let canonical_id = build_commit_canonical_id(repo_identity, &commit.sha)?;
 
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
         properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
@@ -713,7 +778,7 @@ pub(crate) fn run(
         );
         properties.insert(
             "repository".to_owned(),
-            grafeo::Value::String(repo_identity.clone().into()),
+            grafeo::Value::String(repo_identity.to_owned().into()),
         );
         if let Some(config_id) = embedding_config_id {
             properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
@@ -747,8 +812,8 @@ pub(crate) fn run(
     }
 
     // Save commit state (both bulk and catch-up).
-    let state_path = commit_state_path(&db_dir, &repo_name);
-    save_commit_state(&state_path, &latest_sha)?;
+    let state_path = commit_state_path(db_dir, repo_name);
+    save_commit_state(&state_path, latest_sha)?;
 
     println!("\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped");
     if !errors.is_empty() {
@@ -757,6 +822,100 @@ pub(crate) fn run(
             eprintln!("  {err}");
         }
     }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Remote (HTTP) ingestion path
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote(
+    instance_str: &str,
+    base_url: &str,
+    config_path: &Path,
+    repo_name: &str,
+    repo_identity: &str,
+    filtered: &[Commit],
+    ingestion_run: &IngestionRunMeta,
+    skipped: usize,
+) -> CliResult<()> {
+    let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
+    let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
+
+    let total = filtered.len();
+
+    let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(total);
+    for commit in filtered {
+        let enriched = format_enriched_text(commit, repo_name);
+        let canonical_id = build_commit_canonical_id(repo_identity, &commit.sha)?;
+
+        let mut metadata: HashMap<String, serde_json::Value> = HashMap::new();
+        metadata.insert("canonical_id".to_string(), serde_json::Value::String(canonical_id));
+        metadata.insert("commit_sha".to_string(), serde_json::Value::String(commit.sha.clone()));
+        metadata.insert(
+            "commit_author".to_string(),
+            serde_json::Value::String(commit.author.clone()),
+        );
+        metadata.insert(
+            "commit_date".to_string(),
+            serde_json::Value::String(commit.date.clone()),
+        );
+        metadata.insert(
+            "repository".to_string(),
+            serde_json::Value::String(repo_identity.to_owned()),
+        );
+
+        items.push(MemoryAddRequest {
+            content: enriched,
+            layer_id: None,
+            actor: "ingest-commits".to_string(),
+            memory_type: Some("episodic".to_string()),
+            metadata: Some(metadata),
+            infer: Some(false),
+        });
+    }
+
+    let mut chunk_count = 0usize;
+    let mut already_ingested = 0usize;
+    let mut sub_batches_sent = 0usize;
+
+    eprintln!(
+        "elastane: posting {total} commits to {base_url}/memory/add-batch (run_uuid={})",
+        ingestion_run.run_uuid
+    );
+
+    for batch in items.chunks(REMOTE_BATCH_SIZE) {
+        let request = MemoryAddBatchRequest {
+            items: batch.to_vec(),
+            ingestion_run: Some(ingestion_run.clone()),
+            dry_run: false,
+        };
+        let bytes = post_json(&transport, "/memory/add-batch", &request, session_id.as_deref())
+            .await
+            .map_err(|m| CliError::Server { reason: m })?;
+        let response: MemoryAddBatchResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
+            reason: format!("failed to parse /memory/add-batch response: {e}"),
+        })?;
+
+        for result in &response.results {
+            match result.upsert_outcome {
+                Some(UpsertOutcome::Unchanged) => already_ingested += 1,
+                _ => chunk_count += 1,
+            }
+        }
+
+        sub_batches_sent += 1;
+    }
+
+    if let Some(sid) = session_id.as_deref() {
+        destroy_session(&transport, sid).await;
+    }
+
+    println!(
+        "\nDone: {chunk_count} commits ingested, {already_ingested} already ingested, {skipped} skipped ({sub_batches_sent} sub-batches)"
+    );
 
     Ok(())
 }
@@ -1477,5 +1636,61 @@ mod tests {
         let reason = format!("{err}");
         assert!(reason.contains("git remote add origin"), "got: {reason}");
         assert!(reason.contains("--repo-name"), "got: {reason}");
+    }
+
+    // ── resolve_head_sha ────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_head_sha_returns_sha_in_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        init_test_repo(repo);
+
+        std::fs::write(repo.join("a.txt"), "x").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        let commit = std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        if !commit.status.success() {
+            return;
+        }
+
+        let sha = resolve_head_sha(repo).expect("HEAD must resolve in a repo with one commit");
+        assert_eq!(sha.len(), 40, "git rev-parse HEAD returns a 40-char SHA");
+        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn resolve_head_sha_errors_outside_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        // Tempdir is not a git repo; rev-parse must fail loudly.
+        let err = resolve_head_sha(dir.path()).unwrap_err();
+        let reason = format!("{err}");
+        assert!(reason.contains("git"), "got: {reason}");
+    }
+
+    // ── IngestionRunMeta validation round-trip ──────────────────────────
+
+    #[test]
+    fn minted_run_uuid_is_valid_per_protocol_validation() {
+        // Sanity: a freshly minted UUID + an argv subset shaped like
+        // ingest-commits' whitelist round-trips through the protocol's
+        // validator that the server applies on every batch.
+        let meta = IngestionRunMeta {
+            run_uuid: uuid::Uuid::new_v4().to_string(),
+            source_repo_revision: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            argv: vec![
+                "--catch-up".to_string(),
+                "--instance".to_string(),
+                "https://elastane.example.com".to_string(),
+            ],
+        };
+        meta.validate().expect("freshly minted IngestionRunMeta must validate");
     }
 }

@@ -207,6 +207,10 @@ enum Command {
         /// Process commits but skip memory storage.
         #[arg(long)]
         dry_run: bool,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(long)]
+        instance: Option<String>,
     },
 
     /// Database management commands.
@@ -761,13 +765,30 @@ fn run(cli: Cli) -> CliResult<()> {
             repo_name,
             no_filter,
             dry_run,
+            instance,
         } => {
             let mode = if catch_up {
                 ingest_commits::IngestMode::CatchUp
             } else {
                 ingest_commits::IngestMode::Bulk
             };
-            ingest_commits::run(&repo, mode, no_filter, dry_run, repo_name.as_deref())
+            let mut argv: Vec<String> = Vec::new();
+            if catch_up {
+                argv.push("--catch-up".to_string());
+            }
+            if let Some(inst) = &instance {
+                argv.push("--instance".to_string());
+                argv.push(inst.clone());
+            }
+            ingest_commits::run(
+                &repo,
+                mode,
+                no_filter,
+                dry_run,
+                repo_name.as_deref(),
+                instance.as_deref(),
+                argv,
+            )
         }
         Command::Db { action } => match action {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
