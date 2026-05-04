@@ -764,7 +764,11 @@ async fn handle_memory_add_batch(
         })
         .collect();
 
-    let batch_request = MemoryAddBatchRequest { items, dry_run: false };
+    let batch_request = MemoryAddBatchRequest {
+        items,
+        ingestion_run: None,
+        dry_run: false,
+    };
 
     let response_bytes = post_json(transport, "/memory/add-batch", &batch_request, session_id)
         .await

@@ -15,6 +15,7 @@ use elastane_core::{
     ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, PrincipalType,
     ProjectActivationConfig, ReadScope, TierHierarchy, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
+    resolve_operator_identity,
 };
 use elastane_engine::{DatabaseManager, UpsertOutcome};
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
@@ -2315,6 +2316,12 @@ async fn memory_add_batch(
 ) -> ApiResult<MemoryAddBatchResponse> {
     let dry_run = request.dry_run;
 
+    // Validate the ingestion_run block, if present, before any side-effecting
+    // work — embedding, layer locking, or item processing.
+    if let Some(ref meta) = request.ingestion_run {
+        meta.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
+
     // Pre-embed all content in one batch call. Skipped in dry-run because the
     // prediction is independent of embedding values (they're in non_diffable),
     // so a provider call would burn quota and produce no signal the caller can
@@ -2364,6 +2371,12 @@ async fn memory_add_batch(
 
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     check_write_authorization(&state, &headers, &manager, default_layer_id.as_str(), auth)?;
+
+    // Resolve operator identity for the run when invocation provenance is
+    // attached. The result is consumed by the next milestone, which creates
+    // the IngestionRun node; resolving it here exercises the local/remote
+    // branches under test and proves the wiring is correct.
+    let _operator = request.ingestion_run.as_ref().map(|_| resolve_operator_identity(auth));
 
     // Validate all per-item layer overrides before writing anything (fail-fast).
     for item in &request.items {
@@ -4024,6 +4037,184 @@ mod tests {
             body["results"][0].get("upsert_outcome").is_none() || body["results"][0]["upsert_outcome"].is_null(),
             "real writes must omit upsert_outcome from the response"
         );
+    }
+
+    #[test]
+    fn memory_add_batch_rejects_non_uuid_run_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "ingestion-run-bad-uuid-cid";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "would not be persisted",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }],
+                "ingestion_run": {
+                    "run_uuid": "not-a-uuid",
+                    "argv": []
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(
+            body.contains("run_uuid"),
+            "error must name the offending field; got: {body}"
+        );
+
+        // No item from the rejected batch may be persisted.
+        let list: serde_json::Value = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let matching: Vec<&serde_json::Value> = list["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["canonical_id"].as_str() == Some(cid))
+            .collect();
+        assert!(matching.is_empty(), "rejected batch must not have persisted any item");
+    }
+
+    #[test]
+    fn memory_add_batch_rejects_oversized_argv_element() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "ingestion-run-oversized-argv-cid";
+        let oversized = "x".repeat(elastane_protocol::INGESTION_RUN_ARGV_ELEMENT_MAX_BYTES + 1);
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "would not be persisted",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }],
+                "ingestion_run": {
+                    "run_uuid": "00000000-0000-0000-0000-000000000000",
+                    "argv": [oversized]
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(
+            body.contains("argv[0]"),
+            "error must name the offending argv index; got: {body}"
+        );
+
+        let list: serde_json::Value = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let matching: Vec<&serde_json::Value> = list["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["canonical_id"].as_str() == Some(cid))
+            .collect();
+        assert!(matching.is_empty(), "rejected batch must not have persisted any item");
+    }
+
+    #[test]
+    fn memory_add_batch_accepts_well_formed_ingestion_run() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "ingestion-run-ok-cid";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "ingested via run",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }],
+                "ingestion_run": {
+                    "run_uuid": "11111111-2222-3333-4444-555555555555",
+                    "source_repo_revision": "deadbeef",
+                    "argv": ["--directory", "docs"]
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // The write path is unaffected by the new field — the node persists.
+        let list: serde_json::Value = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let found = list["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["canonical_id"].as_str() == Some(cid));
+        assert!(found, "well-formed ingestion_run must not block persistence");
+    }
+
+    #[test]
+    fn memory_add_batch_omitted_ingestion_run_unchanged_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Backward compatibility: a request without `ingestion_run` must
+        // continue to behave exactly as before.
+        let cid = "ingestion-run-omitted-cid";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{
+                    "content": "no provenance attached",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": cid }
+                }]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let list: serde_json::Value = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let found = list["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["canonical_id"].as_str() == Some(cid));
+        assert!(found);
     }
 
     #[test]

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+gethostname.workspace = true
 grafeo.workspace = true
 md5.workspace = true
 serde.workspace = true

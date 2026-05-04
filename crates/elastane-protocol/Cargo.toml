@@ -10,3 +10,4 @@ elastane-core = { path = "../elastane-core" }
 elastane-timeline = { path = "../elastane-timeline" }
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true

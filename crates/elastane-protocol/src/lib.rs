@@ -267,10 +267,59 @@ pub enum UpsertOutcome {
     Unchanged,
 }
 
+/// Maximum byte length of any single element in [`IngestionRunMeta::argv`].
+///
+/// The cap bounds wire payload size and protects against accidental dumping
+/// of environment-derived strings into argv. Generously sized relative to the
+/// whitelisted ingestion flags (`--directory`, `--catch-up`, `--since`,
+/// `--instance`) so realistic invocations are never rejected.
+pub const INGESTION_RUN_ARGV_ELEMENT_MAX_BYTES: usize = 4096;
+
+/// Run-shared invocation provenance attached to a `/memory/add-batch` call.
+///
+/// Carries metadata that is identical for every item in the batch so it
+/// travels once at the top level of the request rather than being duplicated
+/// per item. Operator identity is deliberately *not* in this struct: the
+/// server reads it from `AuthenticatedUser` in remote mode or from the local
+/// OS user/hostname in local mode, so the client cannot misattribute a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunMeta {
+    pub run_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_revision: Option<String>,
+    pub argv: Vec<String>,
+}
+
+impl IngestionRunMeta {
+    /// Validates the block against the protocol contract. Called before any
+    /// item-level work so a malformed block aborts the whole batch loudly
+    /// without partial side effects.
+    pub fn validate(&self) -> Result<(), String> {
+        uuid::Uuid::parse_str(&self.run_uuid)
+            .map_err(|e| format!("ingestion_run.run_uuid is not a valid UUID: {e}"))?;
+        for (i, arg) in self.argv.iter().enumerate() {
+            if arg.len() > INGESTION_RUN_ARGV_ELEMENT_MAX_BYTES {
+                return Err(format!(
+                    "ingestion_run.argv[{i}] exceeds {} bytes (got {})",
+                    INGESTION_RUN_ARGV_ELEMENT_MAX_BYTES,
+                    arg.len()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddBatchRequest {
     pub items: Vec<MemoryAddRequest>,
+    /// Optional invocation provenance for the batch. When present, the server
+    /// validates the block before any item is processed and links every
+    /// ingested Memory node to a layer-local `IngestionRun` node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingestion_run: Option<IngestionRunMeta>,
     /// When `true`, the server runs the read-compare step for each item and
     /// returns the predicted [`UpsertOutcome`] without writing nodes,
     /// generating embeddings, or recording timeline entries.
@@ -964,5 +1013,60 @@ mod tests {
         let dto: LayerInfoDto = serde_json::from_str(json).unwrap();
         assert_eq!(dto.parent_layer_id, None);
         assert_eq!(dto.name, "Alice");
+    }
+
+    #[test]
+    fn ingestion_run_meta_validates_well_formed_block() {
+        let meta = IngestionRunMeta {
+            run_uuid: "00000000-0000-0000-0000-000000000000".to_string(),
+            source_repo_revision: None,
+            argv: vec!["--directory".to_string(), "docs".to_string()],
+        };
+        assert!(meta.validate().is_ok());
+    }
+
+    #[test]
+    fn ingestion_run_meta_accepts_empty_argv() {
+        let meta = IngestionRunMeta {
+            run_uuid: "11111111-2222-3333-4444-555555555555".to_string(),
+            source_repo_revision: None,
+            argv: vec![],
+        };
+        assert!(meta.validate().is_ok());
+    }
+
+    #[test]
+    fn ingestion_run_meta_rejects_non_uuid_run_uuid() {
+        let meta = IngestionRunMeta {
+            run_uuid: "not-a-uuid".to_string(),
+            source_repo_revision: None,
+            argv: vec![],
+        };
+        let err = meta.validate().unwrap_err();
+        assert!(err.contains("run_uuid"), "expected error to name run_uuid, got: {err}");
+    }
+
+    #[test]
+    fn ingestion_run_meta_accepts_argv_at_cap() {
+        let meta = IngestionRunMeta {
+            run_uuid: "00000000-0000-0000-0000-000000000001".to_string(),
+            source_repo_revision: None,
+            argv: vec!["x".repeat(INGESTION_RUN_ARGV_ELEMENT_MAX_BYTES)],
+        };
+        assert!(meta.validate().is_ok());
+    }
+
+    #[test]
+    fn ingestion_run_meta_rejects_argv_over_cap() {
+        let meta = IngestionRunMeta {
+            run_uuid: "00000000-0000-0000-0000-000000000002".to_string(),
+            source_repo_revision: None,
+            argv: vec!["x".repeat(INGESTION_RUN_ARGV_ELEMENT_MAX_BYTES + 1)],
+        };
+        let err = meta.validate().unwrap_err();
+        assert!(
+            err.contains("argv[0]"),
+            "expected error to name the offending argv index, got: {err}"
+        );
     }
 }

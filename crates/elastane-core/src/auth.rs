@@ -83,6 +83,68 @@ pub fn engine_autonomous_user() -> AuthenticatedUser {
     }
 }
 
+/// Where the operator identity attached to an ingestion run came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorIdentitySource {
+    /// Identity was supplied by the authentication middleware (remote mode).
+    Authenticated,
+    /// Identity was derived from the local OS user/hostname (local mode,
+    /// where there is no `AuthenticatedUser`).
+    LocalOs,
+}
+
+/// Operator identity attached to an `IngestionRun` node. In remote mode the
+/// server reads identity from the authenticated principal; in local mode it
+/// falls back to the OS user (`$ELASTANE_USER` → `$USER`) and the system
+/// hostname. Hostname is local-mode-only because in remote mode it would
+/// describe the *server* host, which is not the audit signal we want.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperatorIdentity {
+    pub identity: String,
+    pub hostname: Option<String>,
+    pub source: OperatorIdentitySource,
+}
+
+/// Resolve the operator identity for the current request.
+///
+/// `Some(auth)` ⇒ remote mode: identity comes from `auth.identity`.
+/// `None`       ⇒ local mode: identity comes from `$ELASTANE_USER` →
+///               `$USER` (Unix), defaulting to `"unknown"` so the field is
+///               always populated; hostname comes from `gethostname` and is
+///               omitted only if the OS returns an empty string.
+pub fn resolve_operator_identity(auth: Option<&AuthenticatedUser>) -> OperatorIdentity {
+    if let Some(user) = auth {
+        return OperatorIdentity {
+            identity: user.identity.clone(),
+            hostname: None,
+            source: OperatorIdentitySource::Authenticated,
+        };
+    }
+
+    let identity = std::env::var("ELASTANE_USER")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            #[cfg(unix)]
+            {
+                std::env::var("USER").ok().filter(|s| !s.is_empty())
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let hostname = gethostname::gethostname().into_string().ok().filter(|s| !s.is_empty());
+
+    OperatorIdentity {
+        identity,
+        hostname,
+        source: OperatorIdentitySource::LocalOs,
+    }
+}
+
 /// A resolved client-side credential for authenticating to a remote server.
 #[derive(Debug, Clone)]
 pub enum Credential {
@@ -463,5 +525,34 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert!(!result.contains_key("team"));
+    }
+
+    // ── resolve_operator_identity tests ──────────────────────────
+
+    #[test]
+    fn resolve_operator_identity_uses_authenticated_user_when_present() {
+        let auth = AuthenticatedUser {
+            identity: "alice@example.com".to_string(),
+            principal_type: PrincipalType::Interactive,
+            attributes: HashMap::new(),
+        };
+
+        let resolved = resolve_operator_identity(Some(&auth));
+
+        assert_eq!(resolved.identity, "alice@example.com");
+        assert_eq!(resolved.source, OperatorIdentitySource::Authenticated);
+        // Hostname is intentionally None in remote mode — it would describe
+        // the server host, not the operator's host.
+        assert_eq!(resolved.hostname, None);
+    }
+
+    #[test]
+    fn resolve_operator_identity_falls_back_to_local_os_when_unauth() {
+        let resolved = resolve_operator_identity(None);
+
+        assert_eq!(resolved.source, OperatorIdentitySource::LocalOs);
+        // Identity must always be populated — the resolver substitutes
+        // `"unknown"` if no env var supplies a username.
+        assert!(!resolved.identity.is_empty());
     }
 }
