@@ -50,6 +50,25 @@ step-by-step onboarding guide.
 - [LLM Providers](docs/llm-providers.md) — supported embedding and extraction
   providers
 
+Architecture:
+
+- [Access Control](docs/architecture/access-control.md) — authentication,
+  per-tier scope policies, and how operations are classified
+- [Admin API](docs/architecture/admin-api.md) — the `/admin/*` surface,
+  principal-type model, and bootstrap flow
+- [MCP Tools](docs/architecture/mcp-tools.md) — catalog of the tools
+  exposed to coding agents
+- [Ingestion](docs/architecture/ingestion.md) — deterministic IDs,
+  invocation provenance, local vs remote modes
+- [Federated Search](docs/architecture/search.md) — per-layer and
+  cross-layer fusion, MMR diversity
+
+Operations:
+
+- [Setting up remote ingestion](docs/operations/remote-ingestion-setup.md)
+- [Migrating to a new embedding model](docs/operations/embedding-migration.md)
+- [Migrating to deterministic ingest IDs](docs/operations/migrate-to-deterministic-ids.md)
+
 ## Architecture
 
 Elastane is a Rust workspace with the following crates:

@@ -75,41 +75,45 @@ Instance URI schemes:
 
 ## Data access patterns
 
-Each CLI command accesses data through one of three mechanisms:
+Each CLI command falls into one of three categories based on how it reaches
+the data it operates on:
 
 | Pattern | Description |
 |---------|-------------|
-| **Direct DB** | Opens the local database directory via `DatabaseManager`. Requires filesystem access to the database. |
-| **Server API** | Communicates with an elastane server over HTTP or Unix socket. Works locally or remotely. |
-| **Filesystem / keychain** | Reads or writes local files or system keychain entries. No database involved. |
+| **Local-only** | Opens the database directory directly via `DatabaseManager`. Must run on the same machine as the database. |
+| **Local-or-remote** | Resolves an instance URI: `local://...` opens the database directly, `http(s)://...` calls an elastane server (the public HTTP API for memory operations or the `/admin/*` API for token/identity/policy). |
+| **Filesystem / keychain** | Reads or writes local files or the system keychain. No database involved. |
 
 | Command | Access pattern |
 |---------|---------------|
-| `init` | Direct DB |
-| `connect` | Server API |
-| `serve` | Direct DB (runs the server that other commands connect to) |
-| `ingest-docs` | Direct DB |
-| `ingest-commits` | Direct DB |
-| `sync` | Direct DB |
-| `migrate` | Direct DB |
-| `migrate-tier` | Direct DB |
-| `db create` | Direct DB |
-| `db info` | Direct DB |
-| `db layers` | Direct DB |
-| `db embedding` | Direct DB |
-| `db materialize` | Direct DB |
-| `token create` | Direct DB |
-| `token list` | Direct DB |
-| `token revoke` | Direct DB |
-| `identity map` | Direct DB |
-| `identity map-attribute` | Direct DB |
-| `identity list` | Direct DB |
-| `identity delete-map` | Direct DB |
-| `identity delete-attribute` | Direct DB |
-| `policy set` | Direct DB |
-| `policy get` | Direct DB |
-| `policy list` | Direct DB |
-| `policy delete` | Direct DB |
+| `init` | Local-only |
+| `serve` | Local-only (runs the server that other commands connect to) |
+| `connect` | Local-or-remote |
+| `ingest-docs` | Local-or-remote |
+| `ingest-commits` | Local-or-remote |
+| `sync` | Local-only |
+| `migrate` | Local-only |
+| `migrate-tier` | Local-only |
+| `db create` | Local-only |
+| `db info` | Local-or-remote |
+| `db layers` | Local-or-remote |
+| `db embedding` | Local-only |
+| `db migrate-metadata` | Local-only |
+| `db reembed` | Local-only |
+| `db materialize` | Local-only |
+| `token create` | Local-or-remote |
+| `token list` | Local-or-remote |
+| `token revoke` | Local-or-remote |
+| `identity map` | Local-or-remote |
+| `identity map-attribute` | Local-or-remote |
+| `identity list` | Local-or-remote |
+| `identity delete-map` | Local-or-remote |
+| `identity delete-attribute` | Local-or-remote |
+| `policy set` | Local-or-remote |
+| `policy get` | Local-or-remote |
+| `policy list` | Local-or-remote |
+| `policy delete` | Local-or-remote |
+| `memory <action>` (all subcommands) | Local-or-remote |
 | `credential store` | Filesystem / keychain |
 | `credential delete` | Filesystem / keychain |
 | `credential show` | Filesystem / keychain |
@@ -118,9 +122,11 @@ Each CLI command accesses data through one of three mechanisms:
 | `install-cron` | Filesystem / keychain |
 | `uninstall-cron` | Filesystem / keychain |
 
-All "Direct DB" commands must be run on the same machine where the database
-directory resides. Only `connect` interacts with the server API (and by
-extension can operate against a remote instance).
+Local-or-remote commands accept `--instance` to override the URI resolved from
+`.elastane.toml` or `ELASTANE_INSTANCE`. When the resolved instance is
+`http(s)://...`, the command authenticates with the credential resolved from
+`ELASTANE_API_KEY` or the OS keychain. Token, identity, and policy commands
+require an `admin`-principal token when targeting a remote instance.
 
 ## Commands
 
@@ -169,7 +175,7 @@ elastane serve --db-dir PATH [--bind ADDR] [--socket]
 Ingest markdown documents into the knowledge base.
 
 ```
-elastane ingest-docs --bulk|--catch-up [--directory PATH] [--dry-run]
+elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--dry-run]
 ```
 
 | Flag | Description |
@@ -177,14 +183,20 @@ elastane ingest-docs --bulk|--catch-up [--directory PATH] [--dry-run]
 | `--bulk` | Full scan of all documents |
 | `--catch-up` | Only documents changed since last ingestion |
 | `--directory` | Root directory to scan (default: `.`) |
+| `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
 | `--dry-run` | Process documents without storing |
+
+A `local://` instance writes nodes directly without embeddings. An `http(s)://`
+instance routes through the server's batch endpoint, which generates
+embeddings as part of the upsert. See
+[operations/remote-ingestion-setup.md](operations/remote-ingestion-setup.md).
 
 ### elastane ingest-commits
 
 Ingest git commit history.
 
 ```
-elastane ingest-commits --bulk|--catch-up [--repo PATH] [--no-filter] [--dry-run]
+elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--instance URI] [--no-filter] [--dry-run]
 ```
 
 | Flag | Description |
@@ -192,8 +204,14 @@ elastane ingest-commits --bulk|--catch-up [--repo PATH] [--no-filter] [--dry-run
 | `--bulk` | Full history from the beginning |
 | `--catch-up` | Only commits since last ingestion |
 | `--repo` | Git repository path (default: `.`) |
+| `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for repos without an `origin` remote |
+| `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
 | `--no-filter` | Disable trivial commit filtering |
 | `--dry-run` | Process commits without storing |
+
+The repo identity (origin URL or `--repo-name` override) is the namespace
+segment of every commit's deterministic canonical ID; keep it stable across
+machines so re-ingestion deduplicates correctly.
 
 ### elastane sync
 
@@ -264,7 +282,7 @@ elastane db layers [NAME] [--tier TIER]
 Configure the embedding provider for a database.
 
 ```
-elastane db embedding [NAME] --provider PROVIDER --model MODEL --dimensions N --api-key-env VAR
+elastane db embedding [NAME] --provider PROVIDER --model MODEL --dimensions N --api-key-env VAR [--force]
 ```
 
 | Flag | Description |
@@ -274,6 +292,48 @@ elastane db embedding [NAME] --provider PROVIDER --model MODEL --dimensions N --
 | `--model` | Model identifier (e.g., `text-embedding-3-small`) |
 | `--dimensions` | Embedding vector dimensions |
 | `--api-key-env` | Environment variable holding the API key |
+| `--force` | Override the embedding model lock when changing provider, model, or dimensions on a database that already holds vectors |
+
+After `--force`-changing the model, run `db migrate-metadata` followed by
+`db reembed` to rewrite stored vectors. Skipping those steps leaves the
+database with vectors that don't match the configured model.
+
+### elastane db migrate-metadata
+
+Backfill `embedding_config_id` on existing Memory nodes that were stored
+before per-node embedding-provenance tracking. Idempotent.
+
+```
+elastane db migrate-metadata [NAME] [--dry-run]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--dry-run` | Report what would change without modifying nodes |
+
+### elastane db reembed
+
+Rewrite stored embeddings under the currently configured model. Used after
+`db embedding --force` to make existing memories searchable under the new
+model.
+
+```
+elastane db reembed [NAME] (--layer ID | --all-layers) [--rebuild-index] [--dry-run] [--force]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | Reembed a single layer by ID (mutually exclusive with `--all-layers`) |
+| `--all-layers` | Reembed every registered layer in sequence |
+| `--rebuild-index` | Drop and rebuild the HNSW vector index after the migration |
+| `--dry-run` | Preview without modifying nodes |
+| `--force` | Override sync source ordering warnings |
+
+The pipeline is resumable: re-running with the same arguments picks up where
+a previous run left off. Re-embedding is the only supported way to switch
+embedding models without dropping the database.
 
 ### elastane db materialize
 
@@ -298,7 +358,7 @@ elastane token create --db-dir PATH --label LABEL --identity IDENTITY [--princip
 | `--db-dir` | Database directory path (required) |
 | `--label` | Human-readable label for this token |
 | `--identity` | Identity string (e.g., email or username) |
-| `--principal-type` | `interactive` (default) or `service` |
+| `--principal-type` | `interactive` (default), `service`, or `admin`. Use `service` for unattended workloads (CI, hooks); `admin` for tokens that operate the `/admin/*` API to manage tokens, identities, and policies. |
 
 ### elastane token list
 
@@ -426,6 +486,169 @@ Remove a tier-level authorization policy (reverts to defaults).
 
 ```
 elastane policy delete --db-dir PATH TIER
+```
+
+### elastane memory
+
+Read and write memories against the resolved instance. All actions accept
+`--instance URI` and `--project PATH` for instance resolution, and
+`--output table|json` for output formatting (JSON is the default for
+`memory export`; table is the default elsewhere).
+
+#### memory list
+
+Paginated list of memories.
+
+```
+elastane memory list [--limit N] [--after CURSOR] [--layer ID]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--limit` | Page size (default: 50) |
+| `--after` | Cursor: canonical ID of the last item on the previous page |
+| `--layer` | Restrict to a specific layer |
+
+#### memory get
+
+Read a single memory by canonical ID.
+
+```
+elastane memory get ID
+```
+
+#### memory search
+
+Search memories by text query. Performs federated text + vector search across
+the active layer set, fused per layer and ranked across layers.
+
+```
+elastane memory search QUERY [flags]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--k N` | Number of results (default: 10) |
+| `--tier T,T...` | Restrict to specific tiers |
+| `--min-score F` | Minimum relevance threshold |
+| `--diversity-lambda F` | MMR lambda (0.0 = max diversity, 1.0 = max relevance) |
+| `--diversity-fetch-k N` | MMR candidate pool size |
+| `--per-layer-fusion S` | `rrf` or `weighted:TEXT_W,VEC_W` |
+| `--include-derivations` | Include materialized memories |
+| `--ranking S` | Cross-layer ranking: `rrf`, `priority-weighted`, `relevance-only` |
+
+#### memory history
+
+Show timeline entries for a memory.
+
+```
+elastane memory history ID
+```
+
+#### memory stats
+
+Per-layer memory counts.
+
+```
+elastane memory stats
+```
+
+#### memory config
+
+Show the active memory configuration (resolved selectors, writable layer,
+embedding model).
+
+```
+elastane memory config
+```
+
+#### memory add
+
+Create a new memory.
+
+```
+elastane memory add CONTENT [--layer ID] [--type TYPE] [--actor NAME] \
+    [--metadata K=V]... [--metadata-json JSON] [--infer]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | Target layer (defaults to the session's writable layer) |
+| `--type` | Memory type (e.g. `note`, `fact`) |
+| `--actor` | Actor recorded on the timeline entry (defaults to system username) |
+| `--metadata K=V` | Repeatable key=value pairs; values parsed as JSON, falling back to string |
+| `--metadata-json` | Full JSON object merged with `--metadata` (key conflicts: `--metadata-json` wins) |
+| `--infer` | Run LLM fact extraction on the content and store the derived facts |
+
+#### memory update
+
+Replace content and metadata of an existing memory.
+
+```
+elastane memory update ID CONTENT [--type TYPE] [--actor NAME] \
+    [--metadata K=V]... [--metadata-json JSON]
+```
+
+#### memory delete
+
+Delete a single memory.
+
+```
+elastane memory delete ID [--actor NAME]
+```
+
+#### memory delete-all
+
+Delete all memories in scope. The dry-run mode (without `--confirm`) reports
+what would be deleted.
+
+```
+elastane memory delete-all [--layer ID] [--actor NAME] [--confirm]
+```
+
+#### memory internalize
+
+Copy a memory across layers, optionally rewriting the text in the destination.
+
+```
+elastane memory internalize ID --source-layer ID --target-layer ID \
+    [--text-override TEXT] [--actor NAME]
+```
+
+#### memory add-batch
+
+Bulk-add memories from stdin (a JSON array or JSONL stream). The defaults
+below apply to items that don't specify their own.
+
+```
+elastane memory add-batch [--layer ID] [--type TYPE] [--actor NAME]
+```
+
+#### memory summarize
+
+Trigger LLM-driven compaction. The engine summarizes recent activity in the
+target layer and writes a derived summary memory.
+
+```
+elastane memory summarize [--layer ID]
+```
+
+#### memory export
+
+Export a memory's subgraph (the memory plus linked nodes and edges) as JSON.
+Output defaults to JSON.
+
+```
+elastane memory export ID
+```
+
+#### memory import
+
+Import a subgraph from stdin or a file. The import is recorded as a single
+timeline entry with the supplied actor.
+
+```
+elastane memory import [--file PATH] [--layer ID] [--actor NAME]
 ```
 
 ### elastane migrate

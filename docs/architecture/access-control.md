@@ -5,14 +5,24 @@ deployments and how operations are classified for AC purposes.
 
 ## Overview
 
-Elastane uses a minimal access control model:
+Elastane's access control model is per-tier, not per-identity:
 
-- **Authenticated users can read all layers.**
-- **Authenticated users can write only to their own layer**, determined by
-  identity-to-layer mapping.
 - **Authentication is optional.** When no API tokens exist in the registry, all
   requests pass through without authentication. When at least one active token
   exists, all requests require a valid `Authorization: Bearer <token>` header.
+- **Reads** are filtered by each tier's `read_scope`. The default is
+  `ancestors` (only the activation chain) when auth is required, and `all`
+  when it is not.
+- **Writes** are gated by each tier's `write_scope`. The default is `own` for
+  the identity tier (writer must own the target layer), and `service-only` for
+  ancestor tiers (only `service` or `engine-autonomous` principals may write).
+- **Session creation** validates requested selectors against each tier's
+  `activate_scope`. The default `mapped` rejects any selector value not
+  derivable from the authenticated identity.
+
+Per-tier policies are stored in `_registry.db` and managed via
+`elastane policy {set,get,list,delete}`. The `Tier-Level AC` section below
+covers the scope dimensions and enforcement points in detail.
 
 Not all operations are user-initiated writes to a layer. Operations are
 classified into categories that determine how access control applies.
@@ -48,18 +58,26 @@ An incoming HTTP request passes through three stages:
 | Type | Crate | File | Purpose |
 |------|-------|------|---------|
 | `AuthenticatedUser` | elastane-core | `src/auth.rs`  | Identity + attributes from auth middleware |
+| `PrincipalType`     | elastane-core | `src/auth.rs`  | `Interactive`, `Service`, `EngineAutonomous`, `Admin`. Determines which scopes a token satisfies. |
 | `Credential`        | elastane-core | `src/auth.rs`  | Client-side credential (bearer token) |
 | `TokenRecord`       | elastane-core | `src/auth.rs`  | Stored token metadata (never raw material) |
 | `SessionState`      | elastane-cli  | `src/serve.rs` | Pre-computed writable layer and activation |
+| `TierPolicy`        | elastane-core | `src/policy.rs` | Per-tier `activate_scope` / `read_scope` / `write_scope` |
+| `_TierPolicyEntry`  | elastane-core | registry | Persisted policy node in `_registry.db` |
 
 ### Key functions
 
 | Function | Crate | File | Purpose |
 |----------|-------|------|---------|
 | `auth_middleware` | elastane-cli | `src/serve.rs` | Validates bearer tokens, inserts `AuthenticatedUser` |
+| `admin_auth_middleware` | elastane-cli | `src/serve.rs` | Gates `/admin/*`. Bootstrap path is `/admin/token/create`, accessible without auth only when the registry holds zero active admin tokens; otherwise requires a token whose principal type is `Admin`. |
 | `resolve_identity_selectors` | elastane-core | `src/auth.rs` | Maps identity to layer selectors (3-level resolution) |
 | `resolve_identity_writable_layer` | elastane-cli | `src/serve.rs` | Picks the writable layer from resolved selectors |
 | `check_write_authorization` | elastane-cli | `src/serve.rs` | Enforces write-to-own-layer on every mutation |
+| `check_write_scope_policy` | elastane-cli | `src/serve.rs` | Enforces the target tier's `write_scope` (own / service-only) |
+| `evaluate_activation_selectors` | elastane-core | `src/policy.rs` | Enforces `activate_scope` during session creation |
+| `filter_layers_by_read_scope` | elastane-core | `src/policy.rs` | Filters the active layer set by each tier's `read_scope` |
+| `resolve_effective_policy` | elastane-core | `src/policy.rs` | Returns explicit policy if set, else computes defaults from tier position + auth state |
 | `hash_token` | elastane-core | `src/auth.rs` | SHA-256 hex digest for token storage/lookup |
 | `resolve_credential` | elastane-core | `src/auth.rs` | Client-side credential resolution (env var + keychain) |
 
@@ -170,38 +188,77 @@ questions in order:
 If an operation does not fit any of these categories, it likely requires a new
 AC mechanism and should be discussed in a proposal before implementing.
 
-## Extending to Tier-Level AC
+## Tier-Level AC
 
-The minimal model is a valid subset of tier-level access control. Upgrading
-does not require changing existing behavior — it adds restrictions on top.
+The minimal write-to-own-layer model is the default for the identity tier; for
+ancestor tiers and other policy decisions, each tier carries an explicit
+`TierPolicy` with three scope dimensions. Policies are stored in
+`_registry.db` and managed via `elastane policy {set,get,list,delete}`.
 
-Tier-level AC would introduce:
+### Scope dimensions
 
-- **Per-tier write permissions.** Contributors can write to their own layer,
-  team leads can write to team layers, admins can write to any layer. The
-  current model is equivalent to a single rule: all authenticated users can
-  write to their identity-tier layer.
+- **`activate_scope`** — which selector values a session may request.
+  - `mapped` (default): requested selectors must be a subset of the identity-
+    derived selectors. Any other value rejects the session at
+    `evaluate_activation_selectors()`.
+  - `all`: any selector value is accepted. Used for tiers that intentionally
+    let users opt into ancestor scopes.
+  - `explicit`: not yet implemented (see below).
 
-- **Per-tier read permissions.** Contractors can read the project tier but not
-  the organization tier. The current model has no read restrictions.
+- **`read_scope`** — which layers are visible during reads.
+  - `ancestors` (default when auth is required): only layers in the
+    activation chain are visible. `filter_layers_by_read_scope()` drops the
+    rest before the search executes.
+  - `all` (default when auth is not required): no read filtering.
+  - `explicit`: not yet implemented.
 
-- **Selector activation rules.** Only members of team X can activate
-  `team = X`. The current model allows any authenticated user to activate any
-  selector; server-side identity mappings set the identity selector, but users
-  can still supply additional selectors.
+- **`write_scope`** — who may write to a layer in this tier.
+  - `own` (default for the identity tier): the writer's identity-derived
+    writable layer must match the target layer.
+  - `service-only` (default for ancestor tiers): only tokens whose
+    `principal_type` is `Service` or `EngineAutonomous` may write here. This
+    is what allows hooks and CI to ingest into project/team/shared layers
+    while still blocking interactive users from writing past their own layer.
+  - `explicit`: not yet implemented.
 
-The integration points are `AuthenticatedUser` and
-`check_write_authorization()`. Tier-level AC would:
+### Default resolution
 
-1. Add a policy store in the registry or config, mapping tiers to permission
-   rules.
-2. Extend `check_write_authorization()` to consult the policy store and check
-   the target layer's tier against the user's permissions.
-3. Add a corresponding `check_read_authorization()` for read operations.
-4. Add selector activation validation in `session_create`.
+`resolve_effective_policy()` returns the explicit policy if one is stored,
+and otherwise computes defaults from the tier's position in the hierarchy and
+whether auth is required:
 
-System-autonomous operations would remain exempt, since they are
-engine-initiated and do not represent user intent. Infrastructure operations
-would remain outside the model, since they do not write to layers. Config-driven
-automation would be subject to the new tier-level rules under its configured
-identity.
+- `activate_scope`: always `mapped`.
+- `read_scope`: `ancestors` when auth is required, `all` when not.
+- `write_scope`: `own` for the identity tier, `service-only` for every other
+  tier.
+
+### Enforcement points
+
+| Stage | What runs |
+|-------|-----------|
+| Session creation | `evaluate_activation_selectors()` checks `activate_scope` against the requested selector set; `filter_layers_by_read_scope()` reduces the activation set before it's stored on `SessionState`. |
+| Reads | The session's pre-filtered layer set is what queries see; no per-request check is needed. |
+| Writes | `check_write_authorization()` resolves the writable layer; `check_write_scope_policy()` then checks the target tier's `write_scope` against the principal type. |
+
+### System-autonomous and infrastructure operations
+
+Tier-level AC applies only to user-initiated writes. The four operation
+classes from above retain their exemptions:
+
+- **System-autonomous operations** are engine-actor writes, exempt from layer
+  AC entirely.
+- **Infrastructure operations** target system databases, not layers, and have
+  no tier.
+- **Config-driven automation** authenticates as a configured identity and is
+  subject to the same policy lookup as a human request — typically with a
+  service-type token that satisfies `service-only` write scopes on ancestor
+  tiers.
+- **Implicit consequences** ride on an already-authorized write and do not
+  re-check.
+
+### Not yet implemented
+
+The `explicit` variant of each scope (allow-list of identities or selectors)
+is parsed but rejected at runtime. Per-identity write/read overrides that
+don't fit the tier model are also out of scope; the policy unit is a tier,
+not an individual user.

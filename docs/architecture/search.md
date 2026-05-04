@@ -1,0 +1,122 @@
+# Federated search
+
+`memory_search` (and the `elastane memory search` CLI) runs a two-stage
+federated search across the active layer set. Stage one fuses text and
+vector hits *within* each layer; stage two fuses the per-layer results
+*across* layers into a single ranked list. An optional MMR diversity
+rerank runs after stage two.
+
+This document describes the algorithm and its tunables. The CLI flags and
+MCP parameters that drive it are documented in
+[the CLI reference](../reference.md) and
+[the MCP tools catalog](mcp-tools.md) respectively.
+
+## Inputs and outputs
+
+A search request carries:
+
+- A query (text and/or vector — vector is automatic when an embedding
+  provider is configured).
+- A `k` requesting the desired number of final results.
+- Optional `tier_names` to restrict the active layer set.
+- Optional `min_score` to drop low-confidence results before MMR.
+- Optional `per_layer_fusion`, `ranking`, `diversity` configuration
+  (defaults below).
+
+The response is a ranked list of memories, each carrying its layer-of-origin
+provenance so the caller can tell where a hit came from.
+
+## Stage 1: per-layer fusion
+
+Each layer in the active set runs both a text query (BM25) and a vector
+query (HNSW kNN), producing two ranked lists per layer. Stage one merges
+those two lists into one per-layer hit list using a configurable
+**`PerLayerFusionDto`**:
+
+| Method | Behavior |
+|--------|----------|
+| `Rrf { k }` | Reciprocal-rank fusion. Ranks each list, scores each hit by `1 / (k + rank)`, and sums across lists. Robust to score-scale differences between BM25 and cosine similarity. |
+| `Weighted { text_weight, vector_weight }` | Linear combination of normalized scores. Useful when one signal is known to be more reliable for a corpus. |
+
+When the request omits `per_layer_fusion`, the engine picks based on the
+layer's configuration. Layers without an embedding provider fall back to
+text-only and skip fusion entirely.
+
+## Stage 2: cross-layer fusion
+
+Stage two takes the per-layer hit lists and fuses them into a single
+ranked list using a **`RankingPolicyDto`**:
+
+| Method | Behavior |
+|--------|----------|
+| `Rrf { k }` (default, `k=60`) | Treats each layer's list as a source. Ranks within each list, scores by `1 / (k + rank)`, sums across layers. |
+| `PriorityWeighted { base_weight }` | Same RRF formula, but each source's contribution is multiplied by a weight derived from its layer's priority. Higher-authority layers contribute more to the final score. |
+| `RelevanceOnly` | Equal weight per layer. Ignores tier authority — the highest-scoring hit wins regardless of where it came from. |
+
+### How dedup interacts with fusion
+
+A memory that exists in multiple layers (e.g., a fact that was
+materialized from a contributor's layer up to a shared ancestor) appears
+in more than one per-layer hit list. Cross-layer fusion uses the memory's
+`canonical_id` as a join key so the multiple appearances merge into one
+synthetic node, with their scores summed (RRF) or weighted-summed
+(priority-weighted). This produces an RRF-style "boost when found in
+multiple sources" effect for memories that have spread across the
+hierarchy.
+
+### `include_derivations`
+
+When materialization produces a derived copy of a memory in a different
+layer, the derived copy carries provenance edges back to the source. By
+default, search collapses these provenance chains: derived copies and
+their sources merge into a single result, and the most-authoritative
+version wins.
+
+`include_derivations: true` disables that collapse — every layer's copy
+gets a unique synthetic ID and shows up as a distinct result. Useful for
+inspection and debugging the materialization pipeline; rarely the right
+choice for end-user search.
+
+## Diversity reranking (MMR)
+
+The optional **`DiversityPolicyDto`** runs after stage two:
+
+```
+diversity = { lambda: 0.7, fetch_k: 30 }
+```
+
+- `lambda` interpolates between maximum diversity (`0.0`) and maximum
+  relevance (`1.0`). At `1.0`, MMR is a no-op and the stage-two ordering
+  is preserved.
+- `fetch_k` is the candidate pool size. The engine fetches `fetch_k` hits
+  from stage two, then reranks them down to the requested `k` using
+  Maximal Marginal Relevance against the query embedding. A reasonable
+  default is `fetch_k = 3 * k`.
+
+MMR requires a vector representation of the query, so it only runs when an
+embedding provider is configured. Text-only searches silently skip MMR
+even when `diversity` is provided.
+
+## `min_score`
+
+A floor on the final post-fusion score. Hits below the threshold are
+dropped before MMR runs. Useful when the caller has calibrated what
+"relevant enough" looks like for a corpus and wants to avoid low-confidence
+filler.
+
+## When to override the defaults
+
+The defaults (`Rrf { k: 60 }` for both stages, no diversity, no
+`min_score`) are tuned to be sensible for typical agent queries. Override
+when:
+
+- Stage-2 RRF over-rewards hits that appear in many layers and you'd
+  rather see the most-authoritative version once.  Switch to
+  `PriorityWeighted` or `RelevanceOnly`.
+- Vector search is dominating but you want BM25 keyword matching to take
+  precedence (e.g. queries with explicit identifiers like file paths or
+  function names). Switch stage-1 to `Weighted` with a higher
+  `text_weight`.
+- Results are too clustered around one document or one chunk. Add
+  `diversity` with `lambda` somewhere around `0.5–0.7`.
+- Searches return mostly noise. Set `min_score` to clip the long tail.

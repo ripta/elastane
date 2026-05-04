@@ -122,8 +122,12 @@ Key considerations:
 - **Dimension size** affects storage and search speed. Smaller dimensions
   (512–1024) are faster; larger dimensions (1536–3072) may improve recall for
   nuanced queries.
-- **Once chosen, the embedding model is locked** for that database. Switching
-  requires deleting the database and re-ingesting all content.
+- **The embedding model is locked** for a database once it holds vectors:
+  changing model/dimensions silently corrupts similarity search until stored
+  vectors are rewritten. The supported migration is `db embedding --force` →
+  `db migrate-metadata` → `db reembed`. See the CLI reference for these
+  commands. Deleting the database and re-ingesting also works as a last
+  resort.
 - **Extraction always uses OpenAI** (chat completions for structured JSON
   output). This is independent of your embedding provider choice.
 

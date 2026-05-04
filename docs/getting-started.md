@@ -114,11 +114,22 @@ You should see `elastane: created database at ...` and
 `elastane: launched server for ...` in the agent's stderr output on the first
 connection.
 
-Your agent now has three MCP tools available:
+Your agent now has the following MCP tools available:
 
-- `memory_search` — search across memory layers
-- `memory_add` — store a new memory
-- `memory_extract` — retrieve a memory by ID
+- `memory_search` — federated search across active layers
+- `memory_add` — store a new memory in the writable layer
+- `memory_add_batch` — bulk add multiple memories in one call
+- `memory_extract` — retrieve a single memory by ID
+- `memory_update` — update content and metadata of an existing memory
+- `memory_delete` — delete a single memory by ID
+- `memory_delete_all` — delete all memories in scope (requires explicit confirm)
+- `memory_list` — paginated list of memories
+- `memory_history` — timeline entries for a memory
+- `memory_stats` — per-layer counts
+- `memory_summarize` — LLM-driven memory compaction
+- `elastane_internalize` — copy a memory across layers
+- `elastane_list_tiers` — show the database's tier hierarchy
+- `elastane_list_layers` — list registered layers
 
 ## Step 6: Ingest existing knowledge
 
@@ -151,6 +162,14 @@ After the initial bulk ingestion, use `--catch-up` for incremental updates:
 elastane ingest-docs --catch-up --directory .
 elastane ingest-commits --catch-up --repo .
 ```
+
+### Remote ingestion
+
+For projects that target a shared server, pass `--instance https://...` (or
+set `ELASTANE_INSTANCE`) to route ingestion through the server's embedding
+pipeline so ingested content is fully searchable. See
+[operations/remote-ingestion-setup.md](operations/remote-ingestion-setup.md)
+for credential setup, the service-token requirement, and CI integration.
 
 ## Step 7: Automate ongoing ingestion
 
@@ -192,10 +211,13 @@ elastane uninstall-cron --repo .
 
 ### Embedding model lock
 
-Once a database contains vectors produced by a specific embedding model,
-changing the model silently corrupts similarity search (vectors from different
-models are incompatible). If you need to change models, delete the database
-and re-ingest:
+Once a database contains vectors produced by a specific embedding model, the
+model is locked: changing it without re-embedding stored vectors silently
+corrupts similarity search (vectors from different models are incompatible).
+The supported migration path is `db embedding --force` to update the
+configuration, then `db migrate-metadata` followed by `db reembed` to rewrite
+existing vectors. As a last resort, deleting the database directory and
+re-ingesting also works:
 
 ```sh
 rm -rf ~/.local/share/elastane/dbs/<slug>
