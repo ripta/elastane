@@ -1137,6 +1137,222 @@ fn demote_reports_dropped_edges() {
     assert_eq!(result.dropped_edges[0].1, "DEPENDS_ON");
 }
 
+// ── Upsert tests ────────────────────────────────────────────────
+
+fn upsert_props(canonical_id: &str, body: &str) -> HashMap<String, Value> {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+    props.insert("body".to_owned(), Value::String(body.into()));
+    props
+}
+
+#[test]
+fn upsert_node_creates_when_absent() {
+    let stack = build_stack();
+
+    let (cid, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("up-1", "first"), &[], "alice")
+        .unwrap();
+
+    assert_eq!(cid, "up-1");
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Created);
+
+    let private = stack.get_layer("private").unwrap();
+    assert!(private.node_by_canonical_id("up-1").unwrap().is_some());
+    let exported = private.export_subgraph("up-1").unwrap();
+    assert_eq!(exported.properties.get("body"), Some(&Value::String("first".into())));
+}
+
+#[test]
+fn upsert_node_returns_unchanged_when_diff_is_empty() {
+    let stack = build_stack();
+
+    stack
+        .upsert_node("private", "Memory", upsert_props("up-2", "same"), &[], "alice")
+        .unwrap();
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("up-2", "same"), &[], "alice")
+        .unwrap();
+
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Unchanged);
+}
+
+#[test]
+fn upsert_node_returns_unchanged_when_only_non_diffable_keys_differ() {
+    let stack = build_stack();
+
+    let mut first = upsert_props("up-3", "stable");
+    first.insert("embedding".to_owned(), Value::from(vec![1.0_f32, 2.0, 3.0].as_slice()));
+    stack
+        .upsert_node("private", "Memory", first, &["embedding"], "alice")
+        .unwrap();
+
+    let mut second = upsert_props("up-3", "stable");
+    second.insert("embedding".to_owned(), Value::from(vec![9.0_f32, 9.0, 9.0].as_slice()));
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", second, &["embedding"], "alice")
+        .unwrap();
+
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Unchanged);
+
+    // No write happened on the no-op path: stored embedding is still the original.
+    let private = stack.get_layer("private").unwrap();
+    let exported = private.export_subgraph("up-3").unwrap();
+    let stored = exported.properties.get("embedding").expect("embedding present");
+    assert_eq!(
+        stored,
+        &Value::from(vec![1.0_f32, 2.0, 3.0].as_slice()),
+        "no-op upsert must not overwrite non_diffable properties"
+    );
+}
+
+#[test]
+fn upsert_node_replaces_properties_on_real_update() {
+    let stack = build_stack();
+
+    stack
+        .upsert_node("private", "Memory", upsert_props("up-4", "old"), &[], "alice")
+        .unwrap();
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("up-4", "new"), &[], "alice")
+        .unwrap();
+
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Updated);
+
+    let private = stack.get_layer("private").unwrap();
+    let exported = private.export_subgraph("up-4").unwrap();
+    assert_eq!(exported.properties.get("body"), Some(&Value::String("new".into())));
+}
+
+#[test]
+fn upsert_node_is_layer_scoped() {
+    let stack = build_stack();
+
+    insert_node_with_properties(
+        stack.get_layer("shared").unwrap(),
+        "up-5",
+        "Memory",
+        &[("body", Value::String("shared-body".into()))],
+    );
+    insert_node_with_properties(
+        stack.get_layer("private").unwrap(),
+        "up-5",
+        "Memory",
+        &[("body", Value::String("private-body".into()))],
+    );
+
+    let (_, outcome) = stack
+        .upsert_node(
+            "private",
+            "Memory",
+            upsert_props("up-5", "private-body-new"),
+            &[],
+            "alice",
+        )
+        .unwrap();
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Updated);
+
+    let shared = stack.get_layer("shared").unwrap();
+    let shared_props = shared.export_subgraph("up-5").unwrap();
+    assert_eq!(
+        shared_props.properties.get("body"),
+        Some(&Value::String("shared-body".into())),
+        "sibling layer's node must not be touched"
+    );
+
+    let private = stack.get_layer("private").unwrap();
+    let private_props = private.export_subgraph("up-5").unwrap();
+    assert_eq!(
+        private_props.properties.get("body"),
+        Some(&Value::String("private-body-new".into())),
+    );
+}
+
+#[test]
+fn upsert_node_returns_layer_not_found_for_unknown_layer() {
+    let stack = build_stack();
+
+    let err = stack
+        .upsert_node("nonexistent", "Memory", upsert_props("up-6", "x"), &[], "alice")
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("layer not found in stack"), "got: {msg}");
+}
+
+#[test]
+fn upsert_node_returns_invalid_canonical_id_when_missing() {
+    let stack = build_stack();
+
+    let mut props = HashMap::new();
+    props.insert("body".to_owned(), Value::String("orphan".into()));
+
+    let err = stack.upsert_node("private", "Memory", props, &[], "alice").unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("missing canonical_id"), "got: {msg}");
+}
+
+#[test]
+fn upsert_node_records_create_timeline_entry_on_first_insert() {
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(cdc_layer("private", 10)));
+    stack.set_timeline(Arc::clone(&timeline));
+
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("up-tl1", "first"), &[], "alice")
+        .unwrap();
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Created);
+
+    let entries = timeline.query_entity("up-tl1").unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].action, ChangeAction::Create);
+    assert_eq!(entries[0].actor, "alice");
+}
+
+#[test]
+fn upsert_node_records_no_timeline_entry_on_unchanged() {
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(cdc_layer("private", 10)));
+    stack.set_timeline(Arc::clone(&timeline));
+
+    stack
+        .upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
+        .unwrap();
+    // Drain the Create entry so the next assertion reflects only the no-op call.
+    let before = timeline.query_entity("up-tl2").unwrap().len();
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
+        .unwrap();
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Unchanged);
+
+    let after = timeline.query_entity("up-tl2").unwrap().len();
+    assert_eq!(before, after, "no-op upsert must not append timeline entries");
+}
+
+#[test]
+fn upsert_node_does_not_yet_record_update_entry() {
+    // Phase 41.1 deliberately omits the Update timeline entry; 41.2 will
+    // add it. This test guards the intermediate state and will be replaced
+    // (or inverted) when 41.2 lands.
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(cdc_layer("private", 10)));
+    stack.set_timeline(Arc::clone(&timeline));
+
+    stack
+        .upsert_node("private", "Memory", upsert_props("up-tl3", "old"), &[], "alice")
+        .unwrap();
+    let create_count = timeline.query_entity("up-tl3").unwrap().len();
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("up-tl3", "new"), &[], "alice")
+        .unwrap();
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Updated);
+
+    let after = timeline.query_entity("up-tl3").unwrap();
+    assert_eq!(after.len(), create_count, "Update entry is added in milestone 41.2");
+}
+
 // ── Transaction safety tests ────────────────────────────────────
 
 #[test]

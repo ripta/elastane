@@ -51,6 +51,20 @@ pub struct LayerSearchResult {
     pub hits: Vec<SearchHit>,
 }
 
+/// Outcome of a [`LayerStack::upsert_node`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertOutcome {
+    /// No node existed for the supplied `canonical_id`; a fresh node was inserted.
+    Created,
+    /// A node existed and the diff against the supplied properties was non-empty;
+    /// the existing node was retired and replaced.
+    Updated,
+    /// A node existed and was identical to the supplied properties (after
+    /// excluding `canonical_id` and the caller's `non_diffable` keys); no write
+    /// was performed.
+    Unchanged,
+}
+
 impl Default for LayerStack {
     fn default() -> Self {
         Self::new()
@@ -181,6 +195,65 @@ impl LayerStack {
                 .and_then(|sg| serde_json::to_value(&sg.properties).ok())
         });
         Ok(inserted)
+    }
+
+    /// Inserts a node when absent or replaces it when present, returning the
+    /// `(canonical_id, outcome)` pair.
+    ///
+    /// Lookup is scoped to `layer_id` only — a node with the same
+    /// `canonical_id` in a sibling layer does not match. The diff that
+    /// distinguishes [`UpsertOutcome::Updated`] from [`UpsertOutcome::Unchanged`]
+    /// excludes `canonical_id` and every key listed in `non_diffable` on both
+    /// sides; this lets callers ping properties (e.g. `last_ingested_at`) or
+    /// regenerate nondeterministic ones (e.g. `embedding`) without defeating
+    /// no-op detection.
+    ///
+    /// Atomicity: the read, diff, and write all run inside this call.
+    /// The caller must hold a per-`(layer_id, canonical_id)` lock for
+    /// the call's lifetime; the server-wide manager mutex satisfies that today.
+    pub fn upsert_node(
+        &self,
+        layer_id: &str,
+        label: &str,
+        properties: HashMap<String, Value>,
+        non_diffable: &[&str],
+        actor: &str,
+    ) -> Result<(String, UpsertOutcome)> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let canonical_id = match properties.get("canonical_id") {
+            Some(Value::String(s)) => s.to_string(),
+            _ => {
+                return Err(Error::Core(elastane_core::Error::InvalidCanonicalId(
+                    "missing canonical_id property".to_string(),
+                )));
+            }
+        };
+
+        if layer.node_by_canonical_id(&canonical_id)?.is_none() {
+            let inserted = layer.insert_node(label, properties)?;
+            self.record_timeline_entry(actor, layer.id(), ChangeAction::Create, &inserted, None, || {
+                layer
+                    .export_subgraph(&inserted)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            });
+            return Ok((inserted, UpsertOutcome::Created));
+        }
+
+        let existing = layer.export_subgraph(&canonical_id)?;
+        if diff_properties_match(&existing.properties, &properties, non_diffable) {
+            return Ok((canonical_id, UpsertOutcome::Unchanged));
+        }
+
+        // Full overwrite: soft-delete the predecessor (sets `retired_at`),
+        // then insert a fresh node carrying the new property map. The
+        // `Update` timeline entry is added in milestone 41.2.
+        layer.remove_node(&canonical_id)?;
+        layer.insert_node(label, properties)?;
+        Ok((canonical_id, UpsertOutcome::Updated))
     }
 
     /// Inserts an edge and records a node update entry for the source node.
@@ -1839,6 +1912,34 @@ struct ConsensusGroup {
     candidates: Vec<ConsensusCandidate>,
     best_priority: elastane_core::Priority,
     best_layer_id: String,
+}
+
+/// Returns `true` when `existing` and `incoming` are equal after dropping
+/// `canonical_id` and every key in `non_diffable` from each side.
+///
+/// `existing` comes from [`Layer::export_subgraph`], which already strips
+/// `canonical_id`; `incoming` is the caller-supplied property map, which
+/// carries it. Stripping it on both sides keeps the helper symmetric and the
+/// caller's `non_diffable` semantics straightforward.
+fn diff_properties_match(
+    existing: &HashMap<String, Value>,
+    incoming: &HashMap<String, Value>,
+    non_diffable: &[&str],
+) -> bool {
+    let is_excluded = |key: &str| key == "canonical_id" || non_diffable.contains(&key);
+
+    let filtered_existing: HashMap<&str, &Value> = existing
+        .iter()
+        .filter(|(k, _)| !is_excluded(k))
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    let filtered_incoming: HashMap<&str, &Value> = incoming
+        .iter()
+        .filter(|(k, _)| !is_excluded(k))
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+
+    filtered_existing == filtered_incoming
 }
 
 /// Builds a [`ConsensusDecision`] from scanned candidates and a config.
