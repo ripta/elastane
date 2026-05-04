@@ -16,6 +16,7 @@ mod memory_cmd;
 mod policy_cmd;
 mod project_config;
 mod serve;
+mod slug;
 mod sync_check;
 mod sync_config;
 mod token_cmd;
