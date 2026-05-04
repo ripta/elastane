@@ -9,11 +9,15 @@ use sha2::{Digest, Sha256};
 
 use elastane_core::LayerId;
 use elastane_engine::DatabaseManager;
+use elastane_protocol::{
+    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
+};
 use elastane_timeline::Timeline;
 
-use crate::instance;
-use crate::project_config;
 use crate::slug::slug_section_anchor;
+use crate::transport::{
+    self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json,
+};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -38,6 +42,12 @@ const ROOT_SECTION_ANCHOR: &str = "_root";
 /// Number of hex characters from the sub-chunk content's sha256 digest used
 /// as the disambiguator suffix when a section is split into N>=2 sub-chunks.
 const SUB_CHUNK_HASH_LEN: usize = 8;
+
+/// Items per HTTP sub-batch when posting to `/memory/add-batch` in remote
+/// mode. Bounds wire payload size and gives the server a chance to release
+/// embedding-pass memory between batches without forcing the client to walk
+/// items one-by-one.
+pub(crate) const REMOTE_BATCH_SIZE: usize = 100;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -591,31 +601,25 @@ fn filter_changed(files: &[PathBuf], directory: &Path, state: &DocState) -> Vec<
 }
 
 // ---------------------------------------------------------------------------
-// Database resolution (shared pattern with ingest_commits)
+// Source-repo HEAD detection (best-effort)
 // ---------------------------------------------------------------------------
 
-/// Resolve the database directory from .elastane.toml in the given directory.
-fn resolve_db_dir(base_dir: &Path) -> CliResult<PathBuf> {
-    let config_path = base_dir.join(".elastane.toml");
-
-    let instance_uri = if config_path.exists() {
-        project_config::load_project_defaults(&config_path)?.unwrap_or_else(|| "local://default".to_string())
-    } else {
-        "local://default".to_string()
-    };
-
-    if let Some(slug) = instance_uri.strip_prefix("local://") {
-        if slug.is_empty() {
-            return Err(CliError::IngestDocs {
-                reason: format!("empty database slug in instance URI `{instance_uri}`"),
-            });
-        }
-        Ok(instance::resolve_local_db_dir(slug))
-    } else {
-        Err(CliError::IngestDocs {
-            reason: format!("ingest-docs requires a local instance, got `{instance_uri}`"),
-        })
+/// Best-effort `git rev-parse HEAD` for the source directory. Returns `None`
+/// when the directory is not in a git repo, when git is unavailable, or when
+/// the command produces no output. Document ingestion must not require a git
+/// repo, so any failure mode is silent.
+fn try_resolve_head_sha(dir: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    let sha = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if sha.is_empty() { None } else { Some(sha) }
 }
 
 /// Resolve the target layer ID (least-authoritative layer).
@@ -644,14 +648,48 @@ fn resolve_target_layer(manager: &DatabaseManager) -> CliResult<LayerId> {
 // Orchestrator
 // ---------------------------------------------------------------------------
 
+struct PreparedChunk {
+    canonical_id: String,
+    enriched_text: String,
+}
+
+struct PreparedDoc {
+    relative_path: PathBuf,
+    chunks: Vec<PreparedChunk>,
+    hash: String,
+}
+
 /// Entry point: run the ingest-docs pipeline.
-pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResult<()> {
+pub(crate) fn run(
+    directory: &Path,
+    mode: IngestMode,
+    dry_run: bool,
+    instance_override: Option<&str>,
+    argv_subset: Vec<String>,
+) -> CliResult<()> {
     let directory = directory.canonicalize().map_err(|e| CliError::IngestDocs {
         reason: format!("invalid directory `{}`: {e}", directory.display()),
     })?;
     let source_dir = derive_source_dir(&directory)?;
 
-    let db_dir = resolve_db_dir(&directory)?;
+    // Resolve the target instance (--instance flag > ELASTANE_INSTANCE >
+    // .elastane.toml > local://default).
+    let config_path = directory.join(".elastane.toml");
+    let instance_str = match instance_override {
+        Some(inst) => inst.to_string(),
+        None => transport::resolve_instance(Some(&config_path))?,
+    };
+    let target = transport::resolve_instance_target(&instance_str)?;
+
+    // Mint a single run UUID per invocation; the same UUID rides on every
+    // sub-batch so the server's idempotent IngestionRun creation kicks in.
+    let run_uuid = uuid::Uuid::new_v4().to_string();
+    let source_repo_revision = try_resolve_head_sha(&directory);
+    let ingestion_run = IngestionRunMeta {
+        run_uuid: run_uuid.clone(),
+        source_repo_revision,
+        argv: argv_subset,
+    };
 
     // Discover documents.
     let mut all_files = discover_documents(&directory, "**/*.md")?;
@@ -662,15 +700,32 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
 
     sort_by_date(&mut all_files);
 
-    // Load state and determine which files to process.
-    let state_path = doc_state_path(&db_dir, &source_dir);
-    let mut doc_state = match mode {
-        IngestMode::Bulk => DocState::default(),
-        IngestMode::CatchUp => load_doc_state(&state_path),
+    // Load state (local mode only) and determine which files to process. In
+    // remote mode the state file is deferred for now, so all
+    // matching files are sent and the server's upsert semantics deduplicate.
+    let local_db_dir = match &target {
+        ResolvedInstance::Local { db_dir } => Some(db_dir.clone()),
+        ResolvedInstance::Remote { .. } => None,
+    };
+    let state_path = local_db_dir.as_ref().map(|d| doc_state_path(d, &source_dir));
+    let mut doc_state = match (&target, mode) {
+        (ResolvedInstance::Local { .. }, IngestMode::CatchUp) => state_path
+            .as_deref()
+            .map(load_doc_state)
+            .unwrap_or_default(),
+        _ => DocState::default(),
     };
 
-    let to_process: Vec<(PathBuf, String, String)> = match mode {
-        IngestMode::Bulk => all_files
+    if matches!(target, ResolvedInstance::Remote { .. }) && matches!(mode, IngestMode::CatchUp) {
+        println!(
+            "Note: remote-mode catch-up state is not yet wired to a cache file; \
+             sending all matching files (server-side upsert deduplicates)."
+        );
+    }
+
+    let to_process: Vec<(PathBuf, String, String)> = match (&target, mode) {
+        (ResolvedInstance::Local { .. }, IngestMode::CatchUp) => filter_changed(&all_files, &directory, &doc_state),
+        _ => all_files
             .iter()
             .filter_map(|p| {
                 let content = fs::read_to_string(p).ok()?;
@@ -678,7 +733,6 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
                 Some((p.clone(), content, hash))
             })
             .collect(),
-        IngestMode::CatchUp => filter_changed(&all_files, &directory, &doc_state),
     };
 
     let files_skipped = all_files.len() - to_process.len();
@@ -695,18 +749,6 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
             files_skipped
         );
         return Ok(());
-    }
-
-    // Parse, chunk, enrich, and assemble canonical IDs for all documents.
-    struct PreparedChunk {
-        canonical_id: String,
-        enriched_text: String,
-    }
-
-    struct PreparedDoc {
-        relative_path: PathBuf,
-        chunks: Vec<PreparedChunk>,
-        hash: String,
     }
 
     let mut prepared: Vec<PreparedDoc> = Vec::new();
@@ -754,9 +796,51 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
         return Ok(());
     }
 
-    // Open database.
-    let reg_state = crate::load_registry_state(&db_dir)?;
-    let mut manager = DatabaseManager::open_with_registry(&db_dir, reg_state.hierarchy)?;
+    match target {
+        ResolvedInstance::Local { db_dir } => run_local(
+            &db_dir,
+            &source_dir,
+            &prepared,
+            &mut doc_state,
+            state_path.as_deref(),
+            files_skipped,
+        ),
+        ResolvedInstance::Remote { base_url } => {
+            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestDocs {
+                reason: format!("failed to create tokio runtime: {e}"),
+            })?;
+            runtime.block_on(run_remote(
+                &instance_str,
+                &base_url,
+                &config_path,
+                &source_dir,
+                &prepared,
+                &ingestion_run,
+                files_skipped,
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local (direct-DB) ingestion path
+// ---------------------------------------------------------------------------
+
+fn run_local(
+    db_dir: &Path,
+    source_dir: &str,
+    prepared: &[PreparedDoc],
+    doc_state: &mut DocState,
+    state_path: Option<&Path>,
+    files_skipped: usize,
+) -> CliResult<()> {
+    println!(
+        "Note: local-mode ingestion does not generate embeddings. \
+         Use --instance http(s)://... or run a separate embedding pass for these memories to be searchable."
+    );
+
+    let reg_state = crate::load_registry_state(db_dir)?;
+    let mut manager = DatabaseManager::open_with_registry(db_dir, reg_state.hierarchy)?;
     let layer_id = resolve_target_layer(&manager)?;
 
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestDocs {
@@ -774,6 +858,7 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
         .registry()
         .and_then(|r| r.current_embedding_config_id().ok().flatten());
 
+    let total = prepared.len();
     let mut processed = 0usize;
     let mut chunk_count = 0usize;
     let mut already_ingested = 0usize;
@@ -798,7 +883,7 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
             );
             properties.insert(
                 "source_directory".to_owned(),
-                grafeo::Value::String(source_dir.clone().into()),
+                grafeo::Value::String(source_dir.to_owned().into()),
             );
             if let Some(config_id) = embedding_config_id {
                 properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
@@ -819,7 +904,6 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
         }
 
         if doc_errors == 0 {
-            // Update state for this file.
             let rel_key = doc.relative_path.display().to_string();
             doc_state.files.insert(rel_key, doc.hash.clone());
         }
@@ -834,8 +918,9 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
         processed += 1;
     }
 
-    // Save state.
-    save_doc_state(&state_path, &doc_state)?;
+    if let Some(path) = state_path {
+        save_doc_state(path, doc_state)?;
+    }
 
     println!(
         "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped",
@@ -847,6 +932,100 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
             eprintln!("  {err}");
         }
     }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Remote (HTTP) ingestion path
+// ---------------------------------------------------------------------------
+
+async fn run_remote(
+    instance_str: &str,
+    base_url: &str,
+    config_path: &Path,
+    source_dir: &str,
+    prepared: &[PreparedDoc],
+    ingestion_run: &IngestionRunMeta,
+    files_skipped: usize,
+) -> CliResult<()> {
+    let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
+    let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
+
+    let total_files = prepared.len();
+    let total_chunks: usize = prepared.iter().map(|d| d.chunks.len()).sum();
+
+    // Flatten chunks across documents so sub-batching can split cleanly.
+    let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(total_chunks);
+    for doc in prepared {
+        let source_file = doc.relative_path.display().to_string();
+        for chunk in &doc.chunks {
+            let mut metadata: HashMap<String, serde_json::Value> = HashMap::new();
+            metadata.insert(
+                "canonical_id".to_string(),
+                serde_json::Value::String(chunk.canonical_id.clone()),
+            );
+            metadata.insert(
+                "source_file".to_string(),
+                serde_json::Value::String(source_file.clone()),
+            );
+            metadata.insert(
+                "source_directory".to_string(),
+                serde_json::Value::String(source_dir.to_owned()),
+            );
+
+            items.push(MemoryAddRequest {
+                content: chunk.enriched_text.clone(),
+                layer_id: None,
+                actor: "ingest-docs".to_string(),
+                memory_type: Some("semantic".to_string()),
+                metadata: Some(metadata),
+                infer: Some(false),
+            });
+        }
+    }
+
+    let mut chunk_count = 0usize;
+    let mut already_ingested = 0usize;
+    let mut sub_batches_sent = 0usize;
+
+    eprintln!(
+        "elastane: posting {total_chunks} chunks across {total_files} files to {base_url}/memory/add-batch \
+         (run_uuid={})",
+        ingestion_run.run_uuid
+    );
+
+    for batch in items.chunks(REMOTE_BATCH_SIZE) {
+        let request = MemoryAddBatchRequest {
+            items: batch.to_vec(),
+            ingestion_run: Some(ingestion_run.clone()),
+            dry_run: false,
+        };
+        let bytes = post_json(&transport, "/memory/add-batch", &request, session_id.as_deref())
+            .await
+            .map_err(|m| CliError::Server { reason: m })?;
+        let response: MemoryAddBatchResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
+            reason: format!("failed to parse /memory/add-batch response: {e}"),
+        })?;
+
+        for result in &response.results {
+            match result.upsert_outcome {
+                Some(UpsertOutcome::Unchanged) => already_ingested += 1,
+                _ => chunk_count += 1,
+            }
+        }
+
+        sub_batches_sent += 1;
+    }
+
+    if let Some(sid) = session_id.as_deref() {
+        destroy_session(&transport, sid).await;
+    }
+
+    println!(
+        "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped ({} sub-batches)",
+        total_files, chunk_count, already_ingested, files_skipped, sub_batches_sent
+    );
 
     Ok(())
 }
@@ -1361,5 +1540,92 @@ mod tests {
         for chunk in &chunks {
             assert_eq!(chunk.sub_chunk_total, total);
         }
+    }
+
+    // ── try_resolve_head_sha ────────────────────────────────────────
+
+    #[test]
+    fn try_resolve_head_sha_returns_none_outside_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        // Tempdir is not a git repo; rev-parse must fail.
+        assert!(try_resolve_head_sha(dir.path()).is_none());
+    }
+
+    #[test]
+    fn try_resolve_head_sha_returns_some_in_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+
+        // Initialize a git repo and create a commit so HEAD resolves.
+        let init = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(path)
+            .status();
+        if init.map(|s| !s.success()).unwrap_or(true) {
+            // git not available — skip.
+            return;
+        }
+        // Identity is required for `git commit`.
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(path)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(path)
+            .status();
+        std::fs::write(path.join("a.md"), "x").unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(path)
+            .status();
+        let commit = std::process::Command::new("git")
+            .args(["commit", "-m", "init", "--quiet"])
+            .current_dir(path)
+            .status();
+        if commit.map(|s| !s.success()).unwrap_or(true) {
+            return;
+        }
+
+        let sha = try_resolve_head_sha(path).expect("HEAD must resolve in a repo with one commit");
+        assert_eq!(sha.len(), 40, "git rev-parse HEAD returns a 40-char SHA");
+        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    // ── REMOTE_BATCH_SIZE chunking ──────────────────────────────────
+
+    #[test]
+    fn remote_batch_chunking_respects_size_limit() {
+        // The HTTP client uses items.chunks(REMOTE_BATCH_SIZE); verify the
+        // ceiling-divide arithmetic for an off-by-one-prone count.
+        let n = REMOTE_BATCH_SIZE * 2 + 3;
+        let items: Vec<u32> = (0..n as u32).collect();
+        let batches: Vec<&[u32]> = items.chunks(REMOTE_BATCH_SIZE).collect();
+        assert_eq!(batches.len(), 3, "expected ceil(N / batch_size) sub-batches");
+        assert_eq!(batches[0].len(), REMOTE_BATCH_SIZE);
+        assert_eq!(batches[1].len(), REMOTE_BATCH_SIZE);
+        assert_eq!(batches[2].len(), 3);
+    }
+
+    #[test]
+    fn remote_batch_chunking_single_batch_for_small_input() {
+        let items: Vec<u32> = (0..5).collect();
+        let batches: Vec<&[u32]> = items.chunks(REMOTE_BATCH_SIZE).collect();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 5);
+    }
+
+    // ── IngestionRunMeta validation round-trip ──────────────────────
+
+    #[test]
+    fn minted_run_uuid_is_valid_per_protocol_validation() {
+        // Sanity: a freshly minted UUID + an argv subset round-trips through
+        // the protocol's validator that the server applies on every batch.
+        let meta = IngestionRunMeta {
+            run_uuid: uuid::Uuid::new_v4().to_string(),
+            source_repo_revision: Some("deadbeef".to_string()),
+            argv: vec!["--directory".to_string(), "./docs".to_string(), "--catch-up".to_string()],
+        };
+        meta.validate().expect("freshly minted IngestionRunMeta must validate");
     }
 }

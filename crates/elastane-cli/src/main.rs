@@ -175,6 +175,10 @@ enum Command {
         /// Process documents but skip memory storage.
         #[arg(long)]
         dry_run: bool,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(long)]
+        instance: Option<String>,
     },
 
     /// Ingest git commit history into the knowledge base.
@@ -731,13 +735,24 @@ fn run(cli: Cli) -> CliResult<()> {
             catch_up,
             directory,
             dry_run,
+            instance,
         } => {
             let mode = if catch_up {
                 ingest_docs::IngestMode::CatchUp
             } else {
                 ingest_docs::IngestMode::Bulk
             };
-            ingest_docs::run(&directory, mode, dry_run)
+            let mut argv: Vec<String> = Vec::new();
+            argv.push("--directory".to_string());
+            argv.push(directory.display().to_string());
+            if catch_up {
+                argv.push("--catch-up".to_string());
+            }
+            if let Some(inst) = &instance {
+                argv.push("--instance".to_string());
+                argv.push(inst.clone());
+            }
+            ingest_docs::run(&directory, mode, dry_run, instance.as_deref(), argv)
         }
         Command::IngestCommits {
             bulk: _,
