@@ -13,7 +13,31 @@ use elastane_timeline::Timeline;
 
 use crate::instance;
 use crate::project_config;
+use crate::slug::slug_section_anchor;
 use crate::{CliError, CliResult};
+
+// ---------------------------------------------------------------------------
+// Canonical ID construction
+// ---------------------------------------------------------------------------
+
+/// Maximum byte length accepted for the `--directory` basename used as
+/// `source_dir` in canonical IDs.
+const SOURCE_DIR_BYTE_CAP: usize = 256;
+
+/// Static prefix shared by every document canonical ID.
+const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
+
+/// Maximum byte length of an assembled document canonical ID.
+const DOC_CANONICAL_ID_BYTE_CAP: usize = 2048;
+
+/// Sentinel section anchor used for content appearing before the first
+/// heading. The leading underscore cannot collide with any heading-derived
+/// slug (the slug alphabet is `[a-z0-9/-]`).
+const ROOT_SECTION_ANCHOR: &str = "_root";
+
+/// Number of hex characters from the sub-chunk content's sha256 digest used
+/// as the disambiguator suffix when a section is split into N>=2 sub-chunks.
+const SUB_CHUNK_HASH_LEN: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -99,6 +123,10 @@ struct Chunk {
     content: String,
     #[allow(dead_code)]
     index: usize,
+    /// Number of sub-chunks the parent section was split into. When this is
+    /// 2 or more the canonical ID gets a content-hash suffix to keep each
+    /// sub-chunk independently addressable.
+    sub_chunk_total: usize,
 }
 
 fn heading_level_to_u8(level: HeadingLevel) -> u8 {
@@ -250,12 +278,14 @@ fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
     let pre_content = text[..first_content_end].trim();
     if !pre_content.is_empty() {
         let sub_contents = split_oversized(pre_content, &heading_stack, max_tokens);
+        let total = sub_contents.len();
         for sub in sub_contents {
             chunks.push(Chunk {
                 heading_hierarchy: Vec::new(),
                 heading_level: 0,
                 content: sub,
                 index: chunks.len(),
+                sub_chunk_total: total,
             });
         }
     }
@@ -285,12 +315,14 @@ fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
         let level = heading.level;
 
         let sub_contents = split_oversized(content, &heading_stack, max_tokens);
+        let total = sub_contents.len();
         for sub in sub_contents {
             chunks.push(Chunk {
                 heading_hierarchy: hierarchy.clone(),
                 heading_level: level,
                 content: sub,
                 index: chunks.len(),
+                sub_chunk_total: total,
             });
         }
     }
@@ -322,6 +354,120 @@ fn build_metadata_prefix(path: &Path, frontmatter: &Frontmatter, chunk: &Chunk) 
 fn enrich_chunk(path: &Path, frontmatter: &Frontmatter, chunk: &Chunk) -> String {
     let prefix = build_metadata_prefix(path, frontmatter, chunk);
     format!("{prefix}\n\n{}", chunk.content)
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic canonical ID construction
+// ---------------------------------------------------------------------------
+
+/// Derive `source_dir` from the `--directory` flag's basename.
+///
+/// Operators must keep `--directory` stable across CI runs and developer
+/// machines for cross-client dedup to hold; the basename is what gets
+/// embedded in every canonical ID. The 256-byte cap turns a pathological
+/// path component into a clear error rather than a downstream length-cap
+/// failure.
+fn derive_source_dir(directory: &Path) -> CliResult<String> {
+    let basename = directory.file_name().unwrap_or_default().to_string_lossy().to_string();
+    if basename.is_empty() {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "could not derive source directory name from `{}` (path has no basename); \
+                pass an explicit subdirectory via --directory",
+                directory.display()
+            ),
+        });
+    }
+    if basename.len() > SOURCE_DIR_BYTE_CAP {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "source directory basename `{}` is {} bytes, exceeds {}-byte cap",
+                basename,
+                basename.len(),
+                SOURCE_DIR_BYTE_CAP
+            ),
+        });
+    }
+    Ok(basename)
+}
+
+/// First `SUB_CHUNK_HASH_LEN` hex characters of `sha256(text)`.
+fn sub_chunk_hash(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    digest[..SUB_CHUNK_HASH_LEN].to_string()
+}
+
+/// Construct `ingest:doc:{source_dir}:{relative_path}:{section_anchor}`
+/// (with `#hash` suffix when the parent section was split into N>=2
+/// sub-chunks) and validate the total byte length.
+///
+/// On overflow, the error names the components that contributed and their
+/// byte counts. An anchor that contains empty `/`-separated segments (a
+/// non-ASCII or all-punctuation heading slugged to `""`) is also rejected
+/// loudly here — the proposal explicitly leans on this check to surface
+/// silent-collision risks rather than letting them through.
+fn build_doc_canonical_id(source_dir: &str, relative_path: &str, chunk: &Chunk) -> CliResult<String> {
+    let section_anchor = if chunk.heading_hierarchy.is_empty() {
+        ROOT_SECTION_ANCHOR.to_string()
+    } else {
+        slug_section_anchor(&chunk.heading_hierarchy)
+    };
+
+    if section_anchor != ROOT_SECTION_ANCHOR && section_anchor.split('/').any(|seg| seg.is_empty()) {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "section anchor derived from heading hierarchy {:?} contains empty segment(s) \
+                (a heading slugged to the empty string — non-ASCII or punctuation-only). \
+                Rename the offending heading so it contains ASCII alphanumerics",
+                chunk.heading_hierarchy
+            ),
+        });
+    }
+
+    let mut id = format!("{DOC_CANONICAL_ID_PREFIX}{source_dir}:{relative_path}:{section_anchor}");
+    if chunk.sub_chunk_total >= 2 {
+        let hash = sub_chunk_hash(&chunk.content);
+        id.push('#');
+        id.push_str(&hash);
+    }
+
+    if id.len() <= DOC_CANONICAL_ID_BYTE_CAP {
+        return Ok(id);
+    }
+
+    let mut offenders: Vec<String> = Vec::new();
+    if source_dir.len() > SOURCE_DIR_BYTE_CAP {
+        offenders.push(format!("source_dir is {} bytes", source_dir.len()));
+    }
+    if relative_path.len() > 1024 {
+        offenders.push(format!("relative_path is {} bytes", relative_path.len()));
+    }
+    if section_anchor.len() > 1024 {
+        offenders.push(format!("section_anchor is {} bytes", section_anchor.len()));
+    }
+    if offenders.is_empty() {
+        offenders.push(format!(
+            "combined source_dir ({} bytes) + relative_path ({} bytes) + section_anchor ({} bytes){} exceed budget",
+            source_dir.len(),
+            relative_path.len(),
+            section_anchor.len(),
+            if chunk.sub_chunk_total >= 2 {
+                format!(" + sub-chunk hash ({} bytes)", SUB_CHUNK_HASH_LEN + 1)
+            } else {
+                String::new()
+            },
+        ));
+    }
+    Err(CliError::IngestDocs {
+        reason: format!(
+            "canonical ID is {} bytes, exceeds {}-byte cap: {}",
+            id.len(),
+            DOC_CANONICAL_ID_BYTE_CAP,
+            offenders.join("; ")
+        ),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -503,7 +649,7 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
     let directory = directory.canonicalize().map_err(|e| CliError::IngestDocs {
         reason: format!("invalid directory `{}`: {e}", directory.display()),
     })?;
-    let dir_name = directory.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let source_dir = derive_source_dir(&directory)?;
 
     let db_dir = resolve_db_dir(&directory)?;
 
@@ -517,7 +663,7 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
     sort_by_date(&mut all_files);
 
     // Load state and determine which files to process.
-    let state_path = doc_state_path(&db_dir, &dir_name);
+    let state_path = doc_state_path(&db_dir, &source_dir);
     let mut doc_state = match mode {
         IngestMode::Bulk => DocState::default(),
         IngestMode::CatchUp => load_doc_state(&state_path),
@@ -551,10 +697,15 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
         return Ok(());
     }
 
-    // Parse, chunk, and enrich all documents.
+    // Parse, chunk, enrich, and assemble canonical IDs for all documents.
+    struct PreparedChunk {
+        canonical_id: String,
+        enriched_text: String,
+    }
+
     struct PreparedDoc {
         relative_path: PathBuf,
-        enriched_chunks: Vec<String>,
+        chunks: Vec<PreparedChunk>,
         hash: String,
     }
 
@@ -565,11 +716,17 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
         let (frontmatter, body) = extract_frontmatter(content);
         let chunks = chunk_markdown(body, 800);
         let relative_path = path.strip_prefix(&directory).unwrap_or(path).to_path_buf();
+        let relative_path_str = relative_path.display().to_string();
 
-        let enriched: Vec<String> = chunks
-            .iter()
-            .map(|c| enrich_chunk(&relative_path, &frontmatter, c))
-            .collect();
+        let mut prepared_chunks = Vec::with_capacity(chunks.len());
+        for chunk in &chunks {
+            let canonical_id = build_doc_canonical_id(&source_dir, &relative_path_str, chunk)?;
+            let enriched_text = enrich_chunk(&relative_path, &frontmatter, chunk);
+            prepared_chunks.push(PreparedChunk {
+                canonical_id,
+                enriched_text,
+            });
+        }
 
         if dry_run {
             println!(
@@ -577,14 +734,14 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
                 prepared.len() + 1,
                 total,
                 relative_path.display(),
-                enriched.len()
+                prepared_chunks.len()
             );
         }
 
-        total_chunks += enriched.len();
+        total_chunks += prepared_chunks.len();
         prepared.push(PreparedDoc {
             relative_path,
-            enriched_chunks: enriched,
+            chunks: prepared_chunks,
             hash: hash.clone(),
         });
     }
@@ -619,16 +776,21 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
 
     let mut processed = 0usize;
     let mut chunk_count = 0usize;
+    let mut already_ingested = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
     for (idx, doc) in prepared.iter().enumerate() {
         let mut doc_errors = 0usize;
-        for enriched in &doc.enriched_chunks {
-            let canonical_id = uuid::Uuid::new_v4().to_string();
-
+        for prepared_chunk in &doc.chunks {
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-            properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
-            properties.insert("body".to_owned(), grafeo::Value::String(enriched.clone().into()));
+            properties.insert(
+                "canonical_id".to_owned(),
+                grafeo::Value::String(prepared_chunk.canonical_id.clone().into()),
+            );
+            properties.insert(
+                "body".to_owned(),
+                grafeo::Value::String(prepared_chunk.enriched_text.clone().into()),
+            );
             properties.insert("memory_type".to_owned(), grafeo::Value::String("semantic".into()));
             properties.insert(
                 "source_file".to_owned(),
@@ -636,7 +798,7 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
             );
             properties.insert(
                 "source_directory".to_owned(),
-                grafeo::Value::String(dir_name.clone().into()),
+                grafeo::Value::String(source_dir.clone().into()),
             );
             if let Some(config_id) = embedding_config_id {
                 properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
@@ -645,8 +807,13 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
             match stack.insert_node(layer_id.as_str(), "Memory", properties, "ingest-docs") {
                 Ok(_) => chunk_count += 1,
                 Err(e) => {
-                    errors.push(format!("{}: {e}", doc.relative_path.display()));
-                    doc_errors += 1;
+                    let msg = e.to_string();
+                    if msg.contains("node already exists") {
+                        already_ingested += 1;
+                    } else {
+                        errors.push(format!("{}: {e}", doc.relative_path.display()));
+                        doc_errors += 1;
+                    }
                 }
             }
         }
@@ -662,7 +829,7 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
             idx + 1,
             total,
             doc.relative_path.display(),
-            doc.enriched_chunks.len()
+            doc.chunks.len()
         );
         processed += 1;
     }
@@ -671,8 +838,8 @@ pub(crate) fn run(directory: &Path, mode: IngestMode, dry_run: bool) -> CliResul
     save_doc_state(&state_path, &doc_state)?;
 
     println!(
-        "\nDone: {} files, {} chunks ingested, {} skipped",
-        processed, chunk_count, files_skipped
+        "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped",
+        processed, chunk_count, already_ingested, files_skipped
     );
     if !errors.is_empty() {
         eprintln!("{} error(s):", errors.len());
@@ -802,6 +969,7 @@ mod tests {
             heading_level: 2,
             content: "test".to_string(),
             index: 0,
+            sub_chunk_total: 1,
         };
         let prefix = build_metadata_prefix(Path::new("spec/proposal.md"), &fm, &chunk);
         assert!(prefix.contains("[Document: spec/proposal.md]"));
@@ -817,6 +985,7 @@ mod tests {
             heading_level: 1,
             content: "test".to_string(),
             index: 0,
+            sub_chunk_total: 1,
         };
         let prefix = build_metadata_prefix(Path::new("doc.md"), &fm, &chunk);
         assert!(prefix.contains("[Document: doc.md]"));
@@ -832,6 +1001,7 @@ mod tests {
             heading_level: 0,
             content: "test".to_string(),
             index: 0,
+            sub_chunk_total: 1,
         };
         let prefix = build_metadata_prefix(Path::new("doc.md"), &fm, &chunk);
         assert!(!prefix.contains("[Section:"));
@@ -847,6 +1017,7 @@ mod tests {
             heading_level: 1,
             content: "Hello world.".to_string(),
             index: 0,
+            sub_chunk_total: 1,
         };
         let enriched = enrich_chunk(Path::new("doc.md"), &fm, &chunk);
         assert!(enriched.starts_with("[Document: doc.md]"));
@@ -921,7 +1092,7 @@ mod tests {
         let mut state = DocState::default();
         state.files.insert("a.md".to_string(), hash_content("old content"));
 
-        let changed = filter_changed(&[file.clone()], dir.path(), &state);
+        let changed = filter_changed(std::slice::from_ref(&file), dir.path(), &state);
         assert_eq!(changed.len(), 1);
     }
 
@@ -988,6 +1159,207 @@ mod tests {
             let enriched = enrich_chunk(path, &fm, chunk);
             assert!(enriched.contains("[Document: spec/proposals/test.md]"));
             assert!(enriched.contains("[Status: draft]"));
+        }
+    }
+
+    // ── derive_source_dir ───────────────────────────────────────────
+
+    #[test]
+    fn derive_source_dir_uses_basename() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("my-docs");
+        fs::create_dir_all(&sub).unwrap();
+        assert_eq!(derive_source_dir(&sub).unwrap(), "my-docs");
+    }
+
+    #[test]
+    fn derive_source_dir_rejects_root_path() {
+        let err = derive_source_dir(Path::new("/")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no basename"), "got: {msg}");
+    }
+
+    #[test]
+    fn derive_source_dir_rejects_over_cap() {
+        // Build a basename longer than the cap. We don't need an actual filesystem
+        // entry — derive_source_dir only inspects the path's terminal component.
+        let long: String = "a".repeat(SOURCE_DIR_BYTE_CAP + 1);
+        let path = PathBuf::from(format!("/tmp/{long}"));
+        let err = derive_source_dir(&path).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("256"), "got: {msg}");
+    }
+
+    #[test]
+    fn derive_source_dir_byte_cap_uses_bytes_not_chars() {
+        // 100 chars of 3-byte UTF-8 = 300 bytes — over the 256-byte cap.
+        let multibyte = "日".repeat(100);
+        assert!(multibyte.len() > SOURCE_DIR_BYTE_CAP);
+        let path = PathBuf::from(format!("/tmp/{multibyte}"));
+        assert!(derive_source_dir(&path).is_err());
+    }
+
+    // ── build_doc_canonical_id ──────────────────────────────────────
+
+    fn make_chunk(hierarchy: &[&str], content: &str, sub_chunk_total: usize) -> Chunk {
+        Chunk {
+            heading_hierarchy: hierarchy.iter().map(|s| s.to_string()).collect(),
+            heading_level: hierarchy.len() as u8,
+            content: content.to_string(),
+            index: 0,
+            sub_chunk_total,
+        }
+    }
+
+    #[test]
+    fn canonical_id_typical_shape() {
+        let chunk = make_chunk(&["Setup", "Configure DB"], "body", 1);
+        let id = build_doc_canonical_id("docs", "guide.md", &chunk).unwrap();
+        assert_eq!(id, "ingest:doc:docs:guide.md:setup/configure-db");
+    }
+
+    #[test]
+    fn canonical_id_root_sentinel_when_no_heading() {
+        let chunk = make_chunk(&[], "preamble", 1);
+        let id = build_doc_canonical_id("docs", "intro.md", &chunk).unwrap();
+        assert_eq!(id, "ingest:doc:docs:intro.md:_root");
+    }
+
+    #[test]
+    fn canonical_id_appends_hash_when_split() {
+        let chunk = make_chunk(&["Big Section"], "first half", 2);
+        let id = build_doc_canonical_id("docs", "long.md", &chunk).unwrap();
+        let expected_hash = sub_chunk_hash("first half");
+        assert_eq!(expected_hash.len(), SUB_CHUNK_HASH_LEN);
+        assert_eq!(id, format!("ingest:doc:docs:long.md:big-section#{expected_hash}"));
+    }
+
+    #[test]
+    fn canonical_id_omits_hash_when_single() {
+        let chunk = make_chunk(&["Section"], "body", 1);
+        let id = build_doc_canonical_id("docs", "f.md", &chunk).unwrap();
+        assert!(!id.contains('#'), "single-chunk section should have no `#`: {id}");
+    }
+
+    #[test]
+    fn canonical_id_root_with_hash_when_split() {
+        let chunk = make_chunk(&[], "preamble part one", 2);
+        let id = build_doc_canonical_id("docs", "intro.md", &chunk).unwrap();
+        let expected_hash = sub_chunk_hash("preamble part one");
+        assert_eq!(id, format!("ingest:doc:docs:intro.md:_root#{expected_hash}"));
+    }
+
+    #[test]
+    fn canonical_id_unchanged_neighbour_keeps_id() {
+        // Three sub-chunks; mid edit doesn't perturb the outer two.
+        let first = make_chunk(&["S"], "alpha", 3);
+        let mid = make_chunk(&["S"], "beta", 3);
+        let last = make_chunk(&["S"], "gamma", 3);
+        let id_first = build_doc_canonical_id("d", "f.md", &first).unwrap();
+        let id_mid = build_doc_canonical_id("d", "f.md", &mid).unwrap();
+        let id_last = build_doc_canonical_id("d", "f.md", &last).unwrap();
+
+        let mid_edited = make_chunk(&["S"], "beta-edited", 3);
+        let id_mid_edited = build_doc_canonical_id("d", "f.md", &mid_edited).unwrap();
+
+        assert_eq!(id_first, build_doc_canonical_id("d", "f.md", &first).unwrap());
+        assert_eq!(id_last, build_doc_canonical_id("d", "f.md", &last).unwrap());
+        assert_ne!(id_mid, id_mid_edited);
+    }
+
+    #[test]
+    fn canonical_id_collapses_trivial_heading_edits() {
+        let baseline = make_chunk(&["Setup"], "body", 1);
+        let id_baseline = build_doc_canonical_id("d", "f.md", &baseline).unwrap();
+        for variant in [
+            make_chunk(&["setup"], "body", 1),
+            make_chunk(&["Setup."], "body", 1),
+            make_chunk(&["Setup:"], "body", 1),
+            make_chunk(&[" Setup "], "body", 1),
+            make_chunk(&["SETUP"], "body", 1),
+        ] {
+            assert_eq!(build_doc_canonical_id("d", "f.md", &variant).unwrap(), id_baseline);
+        }
+    }
+
+    #[test]
+    fn canonical_id_rejects_over_cap_relative_path() {
+        // Push relative_path past 1024 bytes (the per-component diagnostic
+        // threshold) and the total over 2048.
+        let long_path = "a".repeat(2100);
+        let chunk = make_chunk(&["x"], "body", 1);
+        let err = build_doc_canonical_id("d", &long_path, &chunk).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("relative_path"), "got: {msg}");
+        assert!(msg.contains("2048"), "got: {msg}");
+    }
+
+    #[test]
+    fn canonical_id_rejects_over_cap_section_anchor() {
+        let long_heading = "a".repeat(2100);
+        let chunk = make_chunk(&[&long_heading], "body", 1);
+        let err = build_doc_canonical_id("d", "f.md", &chunk).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("section_anchor"), "got: {msg}");
+        assert!(msg.contains("2048"), "got: {msg}");
+    }
+
+    #[test]
+    fn canonical_id_rejects_empty_anchor_segment() {
+        // A non-ASCII heading slugs to "" — combined with a real heading it
+        // produces an anchor with an empty segment, which is collision-prone
+        // and should fail loudly.
+        let chunk = make_chunk(&["日本語", "Setup"], "body", 1);
+        let err = build_doc_canonical_id("d", "f.md", &chunk).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("empty segment"), "got: {msg}");
+    }
+
+    #[test]
+    fn canonical_id_at_total_cap_boundary() {
+        // Build a relative_path that puts the assembled ID exactly at the cap.
+        let chunk = make_chunk(&["s"], "body", 1);
+        // Fixed bytes: prefix("ingest:doc:") + "d" + ":" + ":s" with anchor "s"
+        let prefix = format!("{DOC_CANONICAL_ID_PREFIX}d:");
+        let suffix = ":s";
+        let budget = DOC_CANONICAL_ID_BYTE_CAP - prefix.len() - suffix.len();
+        let path = "p".repeat(budget);
+        let id = build_doc_canonical_id("d", &path, &chunk).unwrap();
+        assert_eq!(id.len(), DOC_CANONICAL_ID_BYTE_CAP);
+    }
+
+    #[test]
+    fn canonical_id_re_ingest_is_stable() {
+        // Same inputs always produce the same canonical ID — the property the
+        // collision check leans on for re-ingest no-ops.
+        let chunk_a = make_chunk(&["Setup", "Steps"], "body", 1);
+        let chunk_b = make_chunk(&["Setup", "Steps"], "body", 1);
+        assert_eq!(
+            build_doc_canonical_id("d", "f.md", &chunk_a).unwrap(),
+            build_doc_canonical_id("d", "f.md", &chunk_b).unwrap()
+        );
+    }
+
+    // ── chunk_markdown.sub_chunk_total ──────────────────────────────
+
+    #[test]
+    fn chunk_markdown_sets_sub_chunk_total_to_one_for_unsplit_section() {
+        let text = "# Section\n\nShort body.\n";
+        let chunks = chunk_markdown(text, 800);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].sub_chunk_total, 1);
+    }
+
+    #[test]
+    fn chunk_markdown_sets_sub_chunk_total_to_n_for_split_section() {
+        // Force a split with a tiny token limit and multiple paragraphs.
+        let text = "# Section\n\nFirst para has several words here.\n\nSecond para also has several words here.\n\nThird para has even more words inside.\n";
+        let chunks = chunk_markdown(text, 5);
+        assert!(chunks.len() >= 2);
+        let total = chunks[0].sub_chunk_total;
+        assert!(total >= 2);
+        for chunk in &chunks {
+            assert_eq!(chunk.sub_chunk_total, total);
         }
     }
 }

@@ -14,7 +14,6 @@
 //! does not error on emptiness — that surfaces downstream via the
 //! canonical-ID length check.
 
-#[allow(dead_code)]
 pub(crate) fn slug_heading(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_dash = true;
@@ -34,7 +33,6 @@ pub(crate) fn slug_heading(text: &str) -> String {
     out
 }
 
-#[allow(dead_code)]
 pub(crate) fn slug_section_anchor(hierarchy: &[String]) -> String {
     hierarchy.iter().map(|h| slug_heading(h)).collect::<Vec<_>>().join("/")
 }
