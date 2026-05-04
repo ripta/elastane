@@ -249,10 +249,23 @@ impl LayerStack {
         }
 
         // Full overwrite: soft-delete the predecessor (sets `retired_at`),
-        // then insert a fresh node carrying the new property map. The
-        // `Update` timeline entry is added in milestone 41.2.
+        // then insert a fresh node carrying the new property map.
+        let before = serde_json::to_value(&existing.properties).ok();
         layer.remove_node(&canonical_id)?;
         layer.insert_node(label, properties)?;
+        self.record_timeline_entry(
+            actor,
+            layer.id(),
+            ChangeAction::Update,
+            &canonical_id,
+            before,
+            || {
+                layer
+                    .export_subgraph(&canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            },
+        );
         Ok((canonical_id, UpsertOutcome::Updated))
     }
 

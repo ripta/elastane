@@ -1331,10 +1331,7 @@ fn upsert_node_records_no_timeline_entry_on_unchanged() {
 }
 
 #[test]
-fn upsert_node_does_not_yet_record_update_entry() {
-    // Phase 41.1 deliberately omits the Update timeline entry; 41.2 will
-    // add it. This test guards the intermediate state and will be replaced
-    // (or inverted) when 41.2 lands.
+fn upsert_node_records_update_timeline_entry_on_real_change() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
     let mut stack = LayerStack::new();
     stack.add_layer(Box::new(cdc_layer("private", 10)));
@@ -1343,14 +1340,25 @@ fn upsert_node_does_not_yet_record_update_entry() {
     stack
         .upsert_node("private", "Memory", upsert_props("up-tl3", "old"), &[], "alice")
         .unwrap();
-    let create_count = timeline.query_entity("up-tl3").unwrap().len();
     let (_, outcome) = stack
         .upsert_node("private", "Memory", upsert_props("up-tl3", "new"), &[], "alice")
         .unwrap();
     assert_eq!(outcome, elastane_engine::UpsertOutcome::Updated);
 
-    let after = timeline.query_entity("up-tl3").unwrap();
-    assert_eq!(after.len(), create_count, "Update entry is added in milestone 41.2");
+    let entries = timeline.query_entity("up-tl3").unwrap();
+    assert_eq!(entries.len(), 2, "expected one Create + one Update entry");
+    assert_eq!(entries[0].action, ChangeAction::Create);
+    assert_eq!(entries[1].action, ChangeAction::Update);
+    assert_eq!(entries[1].actor, "alice");
+
+    // grafeo::Value serializes as tagged enum: {"String": "value"}
+    let before = entries[1].before.as_ref().expect("Update entry must have before");
+    let before_obj = before.as_object().unwrap();
+    assert_eq!(before_obj.get("body"), Some(&serde_json::json!({"String": "old"})));
+
+    let after = entries[1].after.as_ref().expect("Update entry must have after");
+    let after_obj = after.as_object().unwrap();
+    assert_eq!(after_obj.get("body"), Some(&serde_json::json!({"String": "new"})));
 }
 
 // ── Transaction safety tests ────────────────────────────────────
