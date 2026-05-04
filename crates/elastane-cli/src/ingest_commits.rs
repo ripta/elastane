@@ -38,6 +38,12 @@ pub(crate) const REPO_NAME_BYTE_CAP: usize = 256;
 /// Maximum byte length accepted for an auto-derived normalized origin.
 const NORMALIZED_ORIGIN_BYTE_CAP: usize = 512;
 
+/// Static prefix shared by every commit canonical ID.
+const COMMIT_CANONICAL_ID_PREFIX: &str = "ingest:commit:";
+
+/// Maximum byte length of an assembled commit canonical ID.
+const COMMIT_CANONICAL_ID_BYTE_CAP: usize = 2048;
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -568,6 +574,44 @@ fn resolve_repo_identity(repo_path: &Path, repo_name_override: Option<&str>) -> 
     }
 }
 
+/// Construct `ingest:commit:{repo_identity}:{commit_sha}` and validate the
+/// total byte length against the 2048-byte cap. On over-cap, the error names
+/// the component(s) responsible together with their byte counts so an operator
+/// can see which input pushed the construction past the limit.
+fn build_commit_canonical_id(repo_identity: &str, commit_sha: &str) -> CliResult<String> {
+    let id = format!("{COMMIT_CANONICAL_ID_PREFIX}{repo_identity}:{commit_sha}");
+    if id.len() <= COMMIT_CANONICAL_ID_BYTE_CAP {
+        return Ok(id);
+    }
+
+    // Fixed overhead: prefix + the `:` separator between repo_identity and sha.
+    let fixed = COMMIT_CANONICAL_ID_PREFIX.len() + 1;
+    let budget = COMMIT_CANONICAL_ID_BYTE_CAP.saturating_sub(fixed);
+    let mut offenders: Vec<String> = Vec::new();
+    if repo_identity.len() > REPO_NAME_BYTE_CAP {
+        offenders.push(format!("repo_identity is {} bytes", repo_identity.len()));
+    }
+    if commit_sha.len() > 64 {
+        offenders.push(format!("commit_sha is {} bytes", commit_sha.len()));
+    }
+    if offenders.is_empty() {
+        offenders.push(format!(
+            "combined repo_identity ({} bytes) + commit_sha ({} bytes) exceed budget of {} bytes",
+            repo_identity.len(),
+            commit_sha.len(),
+            budget
+        ));
+    }
+    Err(CliError::IngestCommits {
+        reason: format!(
+            "canonical ID is {} bytes, exceeds {}-byte cap: {}",
+            id.len(),
+            COMMIT_CANONICAL_ID_BYTE_CAP,
+            offenders.join("; ")
+        ),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Orchestrator
 // ---------------------------------------------------------------------------
@@ -583,7 +627,7 @@ pub(crate) fn run(
     let repo_path = repo_path.canonicalize().map_err(|e| CliError::IngestCommits {
         reason: format!("invalid repo path `{}`: {e}", repo_path.display()),
     })?;
-    let _repo_identity = resolve_repo_identity(&repo_path, repo_name_override)?;
+    let repo_identity = resolve_repo_identity(&repo_path, repo_name_override)?;
     let repo_name = repo_name(&repo_path);
     let db_dir = resolve_db_dir(&repo_path)?;
 
@@ -648,11 +692,12 @@ pub(crate) fn run(
         .and_then(|r| r.current_embedding_config_id().ok().flatten());
 
     let mut processed = 0usize;
+    let mut already_ingested = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
     for (idx, commit) in filtered.iter().enumerate() {
         let enriched = format_enriched_text(commit, &repo_name);
-        let canonical_id = uuid::Uuid::new_v4().to_string();
+        let canonical_id = build_commit_canonical_id(&repo_identity, &commit.sha)?;
 
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
         properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
@@ -670,24 +715,48 @@ pub(crate) fn run(
             "commit_date".to_owned(),
             grafeo::Value::String(commit.date.clone().into()),
         );
-        properties.insert("repository".to_owned(), grafeo::Value::String(repo_name.clone().into()));
+        properties.insert(
+            "repository".to_owned(),
+            grafeo::Value::String(repo_identity.clone().into()),
+        );
         if let Some(config_id) = embedding_config_id {
             properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
         }
 
-        match stack.insert_node(layer_id.as_str(), "Memory", properties, "ingest-commits") {
-            Ok(_) => processed += 1,
-            Err(e) => errors.push(format!("{}: {e}", &commit.sha[..7])),
-        }
+        let outcome = match stack.insert_node(layer_id.as_str(), "Memory", properties, "ingest-commits") {
+            Ok(_) => {
+                processed += 1;
+                ""
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("node already exists") {
+                    already_ingested += 1;
+                    " (skipped — already ingested)"
+                } else {
+                    errors.push(format!("{}: {e}", &commit.sha[..7]));
+                    " (error)"
+                }
+            }
+        };
 
-        println!("[{}/{}] {} {}", idx + 1, total, &commit.sha[..7], commit.subject);
+        println!(
+            "[{}/{}] {} {}{}",
+            idx + 1,
+            total,
+            &commit.sha[..7],
+            commit.subject,
+            outcome
+        );
     }
 
     // Save commit state (both bulk and catch-up).
     let state_path = commit_state_path(&db_dir, &repo_name);
     save_commit_state(&state_path, &latest_sha)?;
 
-    println!("\nDone: {processed} commits ingested, {skipped} skipped");
+    println!(
+        "\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped"
+    );
     if !errors.is_empty() {
         eprintln!("{} error(s):", errors.len());
         for err in &errors {
@@ -1243,6 +1312,60 @@ mod tests {
         let s = "a".repeat(REPO_NAME_BYTE_CAP + 1);
         let err = parse_repo_name(&s).unwrap_err();
         assert!(err.contains("256"), "got: {err}");
+    }
+
+    // ── build_commit_canonical_id ───────────────────────────────────
+
+    #[test]
+    fn canonical_id_typical_shape() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let id = build_commit_canonical_id("github.com/foo/bar", sha).unwrap();
+        assert_eq!(id, format!("ingest:commit:github.com/foo/bar:{sha}"));
+    }
+
+    #[test]
+    fn canonical_id_uses_override_identity_verbatim() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let id = build_commit_canonical_id("custom-name", sha).unwrap();
+        assert_eq!(id, format!("ingest:commit:custom-name:{sha}"));
+    }
+
+    #[test]
+    fn canonical_id_accepts_at_cap_boundary() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let fixed = COMMIT_CANONICAL_ID_PREFIX.len() + 1 + sha.len();
+        let identity = "x".repeat(COMMIT_CANONICAL_ID_BYTE_CAP - fixed);
+        let id = build_commit_canonical_id(&identity, sha).unwrap();
+        assert_eq!(id.len(), COMMIT_CANONICAL_ID_BYTE_CAP);
+    }
+
+    #[test]
+    fn canonical_id_rejects_over_cap_repo_identity() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let identity = "x".repeat(COMMIT_CANONICAL_ID_BYTE_CAP);
+        let err = build_commit_canonical_id(&identity, sha).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("repo_identity"), "got: {msg}");
+        assert!(msg.contains("2048"), "got: {msg}");
+    }
+
+    #[test]
+    fn canonical_id_rejects_over_cap_commit_sha() {
+        let sha = "a".repeat(COMMIT_CANONICAL_ID_BYTE_CAP);
+        let err = build_commit_canonical_id("github.com/foo/bar", &sha).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("commit_sha"), "got: {msg}");
+        assert!(msg.contains("2048"), "got: {msg}");
+    }
+
+    #[test]
+    fn canonical_id_ssh_and_https_collapse() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let ssh_norm = normalize_origin_url("git@github.com:foo/bar.git").unwrap();
+        let https_norm = normalize_origin_url("https://github.com/foo/bar.git").unwrap();
+        let ssh_id = build_commit_canonical_id(&ssh_norm, sha).unwrap();
+        let https_id = build_commit_canonical_id(&https_norm, sha).unwrap();
+        assert_eq!(ssh_id, https_id);
     }
 
     #[test]
