@@ -1275,9 +1275,6 @@ fn cmd_db_embedding(
     api_key_env: &str,
     force: bool,
 ) -> CliResult<()> {
-    let db_dir = instance::resolve_local_db_dir(name);
-    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
-
     // Validate provider name.
     match provider {
         "openai" | "mistral" | "voyage" | "bedrock" => {}
@@ -1296,6 +1293,13 @@ fn cmd_db_embedding(
         dimensions,
         api_key_env: api_key_env.to_string(),
     };
+
+    let db_dir = instance::resolve_local_db_dir(name);
+    let state = load_registry_state(&db_dir)?;
+    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
 
     // Check embedding model lock before overwriting.
     let existing = registry.load_embedding_config()?;
