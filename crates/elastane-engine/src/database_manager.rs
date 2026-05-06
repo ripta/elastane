@@ -77,9 +77,8 @@ impl DatabaseManager {
     pub fn open_with_registry(base_dir: &Path, hierarchy: TierHierarchy) -> Result<Self> {
         let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
 
-        // Open (or create) the registry.
-        let registry_path = base_dir.join(REGISTRY_FILENAME);
-        let registry = LayerRegistry::open(&registry_path)?;
+        // Open (or create) the registry inside the lock scope.
+        let registry = Self::open_registry(&base_dir)?;
 
         // Validate the configured hierarchy against the locked one and load
         // per-tier configuration.
@@ -111,6 +110,48 @@ impl DatabaseManager {
             hierarchy: Some(hierarchy),
             tier_configs,
         })
+    }
+
+    /// Acquires the project advisory lock and opens the registry for a
+    /// pre-flight read of the persisted hierarchy.
+    ///
+    /// Returns a manager populated with `registry`, `hierarchy`, and
+    /// `tier_configs`, but with no per-layer databases opened. Errors with
+    /// [`Error::UninitializedDatabase`] when no hierarchy has been persisted
+    /// yet. The advisory lock is released when the returned manager is
+    /// dropped, so callers that follow up with a write path should keep the
+    /// manager alive (or hand off to [`open_with_registry`](Self::open_with_registry)
+    /// after dropping it — at the cost of a TOCTOU window).
+    pub fn open_locked(base_dir: &Path) -> Result<Self> {
+        let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
+
+        let registry = Self::open_registry(&base_dir)?;
+
+        let (hierarchy, tier_configs) =
+            registry
+                .load_hierarchy()?
+                .ok_or_else(|| Error::UninitializedDatabase {
+                    path: base_dir.display().to_string(),
+                })?;
+
+        Ok(Self {
+            base_dir,
+            _lock_file: lock_file,
+            databases: HashMap::new(),
+            timeline_db: None,
+            registry: Some(registry),
+            hierarchy: Some(hierarchy),
+            tier_configs,
+        })
+    }
+
+    fn open_registry(base_dir: &Path) -> Result<LayerRegistry> {
+        let registry_path = base_dir.join(REGISTRY_FILENAME);
+        let db = Arc::new(GrafeoDB::open(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
+            path: registry_path.display().to_string(),
+            reason: e.to_string(),
+        })?);
+        Ok(LayerRegistry::from_db(db))
     }
 
     /// Creates a new layer in the registry and opens its database.

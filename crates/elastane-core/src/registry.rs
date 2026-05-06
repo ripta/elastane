@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -74,10 +73,14 @@ pub struct LayerRegistry {
 }
 
 impl LayerRegistry {
-    /// Opens (or creates) a registry database at the given path.
-    pub fn open(db_path: &Path) -> Result<Self> {
-        let db = Arc::new(GrafeoDB::open(db_path)?);
-        Ok(Self { db })
+    /// Constructs a registry from an already-opened `GrafeoDB`.
+    ///
+    /// In production code the only legitimate caller is
+    /// `elastane_engine::DatabaseManager`, which opens the underlying
+    /// database inside the project advisory lock scope before constructing
+    /// the registry.
+    pub fn from_db(db: Arc<GrafeoDB>) -> Self {
+        Self { db }
     }
 
     /// Creates a registry backed by an in-memory database (for tests).

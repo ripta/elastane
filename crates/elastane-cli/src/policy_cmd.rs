@@ -517,7 +517,13 @@ mod tests {
     }
 
     fn first_tier(dir: &Path) -> String {
-        let hierarchy = serve::load_locked_hierarchy(dir).unwrap();
+        // Lock-free read for test helpers that may run while a test server
+        // holds the project lock.
+        use elastane_core::LayerRegistry;
+        use grafeo::GrafeoDB;
+        use std::sync::Arc;
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&dir.join("_registry.db")).unwrap()));
+        let (hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         hierarchy
             .iter()
             .next()

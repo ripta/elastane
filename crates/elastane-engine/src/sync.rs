@@ -1,9 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grafeo::Value;
+use grafeo::{GrafeoDB, Value};
 use reqwest::Url;
 use reqwest::blocking::Client;
 use serde::Serialize;
@@ -774,7 +775,12 @@ fn value_as_i64(value: Option<&Value>) -> Option<i64> {
 }
 
 fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy> {
-    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
+    let registry_path = db_dir.join("_registry.db");
+    let db = Arc::new(GrafeoDB::open(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
+        path: registry_path.display().to_string(),
+        reason: e.to_string(),
+    })?);
+    let registry = LayerRegistry::from_db(db);
     let (hierarchy, _) = registry.load_hierarchy()?.ok_or_else(|| Error::UninitializedDatabase {
         path: db_dir.display().to_string(),
     })?;

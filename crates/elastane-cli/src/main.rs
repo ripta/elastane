@@ -34,7 +34,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use elastane_core::{
-    ContextTree, EmbeddingConfig, LayerId, LayerRegistration, LayerRegistry, StarterTemplate, TierConfigMap,
+    ContextTree, EmbeddingConfig, LayerId, LayerRegistration, StarterTemplate, TierConfigMap,
     TierHierarchy, TierName,
 };
 use elastane_engine::{
@@ -1325,7 +1325,13 @@ fn cmd_db_migrate_metadata(name: &str, dry_run: bool) -> CliResult<()> {
 }
 
 fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
-    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
+    // Open the database first so the advisory lock is held while we read the
+    // registry — no read-without-lock TOCTOU window.
+    let state = load_registry_state(db_dir)?;
+    let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
 
     // Require an embedding config to be set.
     let config_id = registry
@@ -1351,9 +1357,6 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
         );
     }
 
-    // Open the database and iterate all layers.
-    let state = load_registry_state(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
     let stack = manager.build_layer_stack()?;
 
     let mut total_stamped: u64 = 0;
@@ -1428,7 +1431,14 @@ fn cmd_db_reembed(
     force: bool,
 ) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
-    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
+
+    // Open the database first so the advisory lock is held while we read the
+    // registry — no read-without-lock TOCTOU window.
+    let state = load_registry_state(&db_dir)?;
+    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
 
     let target_config_id = registry
         .current_embedding_config_id()?
@@ -1441,14 +1451,12 @@ fn cmd_db_reembed(
     })?;
     let old_dimensions = Some(current_config.dimensions);
 
-    let provider = serve::build_embedding_provider(&registry)
+    let provider = serve::build_embedding_provider(registry)
         .map_err(|reason| CliError::Validation { reason })?
         .ok_or_else(|| CliError::Validation {
             reason: "embedding provider unavailable".to_string(),
         })?;
 
-    let state = load_registry_state(&db_dir)?;
-    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
     let stack = manager.build_layer_stack()?;
 
     let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
@@ -1481,7 +1489,7 @@ fn cmd_db_reembed(
             &layer_reg.layer_id,
             &current_config,
             &stack,
-            &registry,
+            registry,
         )?;
         all_warnings.extend(warnings);
     }
@@ -1998,7 +2006,7 @@ fn cmd_migrate_tier(db_dir: &Path, plan_path: &Path, apply: bool) -> CliResult<(
     }
 
     let mut manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
-    let locked_state = load_registry_state(db_dir)?;
+    let locked_state = registry_state_from_manager(&manager, db_dir)?;
     let validated = validate_migration(&plan, &locked_state)?;
     let deleted_files = apply_migration(&mut manager, &validated)?;
     drop(manager);
@@ -2223,13 +2231,45 @@ fn parse_tier_hierarchy(names: &[String]) -> CliResult<TierHierarchy> {
     Ok(TierHierarchy::new(tiers)?)
 }
 
-pub(crate) fn load_registry_state(db_dir: &Path) -> CliResult<RegistryState> {
-    let registry = LayerRegistry::open(&db_dir.join("_registry.db"))?;
-    let (hierarchy, tier_configs) = registry
-        .load_hierarchy()?
+/// Reads `RegistryState` from an already-open manager, without re-acquiring
+/// the project lock. Use this when the caller already holds a
+/// `DatabaseManager` and wants a snapshot of the registry under that lock.
+fn registry_state_from_manager(manager: &DatabaseManager, db_dir: &Path) -> CliResult<RegistryState> {
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
+    let hierarchy = manager
+        .hierarchy()
         .ok_or_else(|| CliError::UninitializedDatabase {
             path: db_dir.display().to_string(),
-        })?;
+        })?
+        .clone();
+    let tier_configs = manager.tier_configs().clone();
+    let layers = registry.list_layers()?;
+    Ok(RegistryState {
+        hierarchy,
+        tier_configs,
+        layers,
+    })
+}
+
+pub(crate) fn load_registry_state(db_dir: &Path) -> CliResult<RegistryState> {
+    // Acquire the project advisory lock around the read so the persisted
+    // hierarchy/layer list cannot be torn by a concurrent writer.
+    let manager = DatabaseManager::open_locked(db_dir).map_err(|err| match err {
+        elastane_engine::Error::UninitializedDatabase { path } => CliError::UninitializedDatabase { path },
+        other => CliError::Engine(other),
+    })?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| CliError::UninitializedDatabase {
+            path: db_dir.display().to_string(),
+        })?
+        .clone();
+    let tier_configs = manager.tier_configs().clone();
     let layers = registry.list_layers()?;
     Ok(RegistryState {
         hierarchy,
@@ -2540,8 +2580,11 @@ fn tier_names(hierarchy: &TierHierarchy) -> Vec<String> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use clap::Parser;
+    use elastane_core::LayerRegistry;
+    use grafeo::GrafeoDB;
 
     fn hierarchy(names: &[&str]) -> TierHierarchy {
         TierHierarchy::new(names.iter().map(|name| TierName::new(*name).unwrap()).collect()).unwrap()
@@ -2784,7 +2827,7 @@ mod tests {
         drop(manager);
 
         // Verify registry was created with correct tiers
-        let registry = LayerRegistry::open(&db_dir.join("_registry.db")).unwrap();
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         assert_eq!(
             tier_names(&loaded_hierarchy),
@@ -2814,7 +2857,7 @@ mod tests {
         }
         drop(manager);
 
-        let registry = LayerRegistry::open(&db_dir.join("_registry.db")).unwrap();
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         assert_eq!(tier_names(&loaded_hierarchy), vec!["org", "team", "user"]);
     }
@@ -2962,7 +3005,7 @@ new_parent_layer_id = "shared"
             .unwrap();
         assert_eq!(alice.parent_layer_id.as_ref().map(|id| id.as_str()), Some("shared"));
 
-        let registry = LayerRegistry::open(&db_dir.join("_registry.db")).unwrap();
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
         assert!(registry.get_layer(&LayerId::new("rust").unwrap()).unwrap().is_none());
         assert!(!db_dir.join(rust_filename).exists());
     }

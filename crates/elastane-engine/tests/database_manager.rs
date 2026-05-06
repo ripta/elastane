@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use elastane_core::{
     ActivationContext, LayerId, LayerRegistry, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierHierarchy,
     TierName,
 };
 use elastane_engine::DatabaseManager;
+use grafeo::GrafeoDB;
 
 #[test]
 fn open_creates_directory() {
@@ -297,7 +299,7 @@ fn path_containment_rejects_escape() {
 
     // Pre-populate the registry with a layer entry that has a traversal filename.
     let reg_path = tmp.path().join("_registry.db");
-    let registry = LayerRegistry::open(&reg_path).unwrap();
+    let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&reg_path).unwrap()));
     let h = hierarchy(&["shared", "user"]);
     registry
         .store_hierarchy(&h, &elastane_core::TierConfigMap::new())

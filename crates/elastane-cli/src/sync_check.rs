@@ -6,6 +6,7 @@ use elastane_engine::{DatabaseManager, LayerStack};
 use grafeo::{QueryResult, Value};
 
 use crate::instance;
+use crate::serve;
 use crate::sync_config::SyncRule;
 use crate::{CliError, CliResult};
 
@@ -139,14 +140,19 @@ fn resolve_source_warning(
         }));
     }
 
-    let source_registry = LayerRegistry::open(&source_db_dir.join("_registry.db"))
-        .map_err(|e| format!("failed to open source registry: {e}"))?;
-    let (hierarchy, _) = source_registry
-        .load_hierarchy()
-        .map_err(|e| format!("failed to load source hierarchy: {e}"))?
-        .ok_or_else(|| "source database has no locked tier hierarchy".to_string())?;
-    let manager = DatabaseManager::open_with_registry(&source_db_dir, hierarchy)
+    // Read the source hierarchy under the source database's advisory lock,
+    // then open the source manager for the actual layer-stack build.
+    let source_hierarchy = serve::load_locked_hierarchy(&source_db_dir).map_err(|e| match e {
+        elastane_engine::Error::UninitializedDatabase { .. } => {
+            "source database has no locked tier hierarchy".to_string()
+        }
+        other => format!("failed to load source hierarchy: {other}"),
+    })?;
+    let manager = DatabaseManager::open_with_registry(&source_db_dir, source_hierarchy)
         .map_err(|e| format!("failed to open source database: {e}"))?;
+    let source_registry = manager
+        .registry()
+        .ok_or_else(|| "source database registry unavailable after open".to_string())?;
     let stack = manager
         .build_layer_stack()
         .map_err(|e| format!("failed to build source layer stack: {e}"))?;
@@ -159,7 +165,7 @@ fn resolve_source_warning(
     })?;
 
     let count =
-        count_incompatible_nodes_in_source(layer, &source_registry, target_config).map_err(|e| e.to_string())?;
+        count_incompatible_nodes_in_source(layer, source_registry, target_config).map_err(|e| e.to_string())?;
     if count == 0 {
         Ok(None)
     } else {
