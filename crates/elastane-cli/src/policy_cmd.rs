@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 use clap::Subcommand;
 
 use elastane_core::{ActivateScope, ReadScope, TierName, TierPolicy, WriteScope, resolve_effective_policy};
+#[cfg(test)]
 use elastane_engine::DatabaseManager;
 use elastane_protocol::{
     AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse,
     AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse,
 };
 
-use crate::transport::{AdminTarget, Transport, connect_admin_transport, post_json};
+use crate::transport::{AdminTarget, Transport, connect_admin_transport, open_existing, post_json};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -209,7 +210,7 @@ fn parse_scopes(scopes: &[String]) -> CliResult<ScopeAssignments> {
 fn cmd_set_local(db_dir: &Path, tier: &str, scopes: &ScopeAssignments) -> CliResult<()> {
     let tier_name = TierName::new(tier).map_err(CliError::Core)?;
 
-    let manager = DatabaseManager::open_existing(db_dir)?;
+    let manager = open_existing(db_dir)?;
     let hierarchy = manager
         .hierarchy()
         .ok_or_else(|| CliError::UninitializedDatabase {
@@ -254,7 +255,7 @@ fn cmd_set_local(db_dir: &Path, tier: &str, scopes: &ScopeAssignments) -> CliRes
 fn cmd_get_local(db_dir: &Path, tier: &str) -> CliResult<()> {
     let tier_name = TierName::new(tier).map_err(CliError::Core)?;
 
-    let manager = DatabaseManager::open_existing(db_dir)?;
+    let manager = open_existing(db_dir)?;
     let hierarchy = manager
         .hierarchy()
         .ok_or_else(|| CliError::UninitializedDatabase {
@@ -287,7 +288,7 @@ fn cmd_get_local(db_dir: &Path, tier: &str) -> CliResult<()> {
 }
 
 fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
-    let manager = DatabaseManager::open_existing(db_dir)?;
+    let manager = open_existing(db_dir)?;
     let hierarchy = manager
         .hierarchy()
         .ok_or_else(|| CliError::UninitializedDatabase {
@@ -326,7 +327,7 @@ fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
 fn cmd_delete_local(db_dir: &Path, tier: &str) -> CliResult<()> {
     let tier_name = TierName::new(tier).map_err(CliError::Core)?;
 
-    let manager = DatabaseManager::open_existing(db_dir)?;
+    let manager = open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;

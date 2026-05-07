@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::instance;
+use crate::transport;
 use crate::{CliError, CliResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,7 +291,7 @@ pub(crate) fn ensure_local_database(slug: &str) -> CliResult<bool> {
         reason: format!("failed to create database directory `{}`: {e}", db_dir.display()),
     })?;
 
-    let manager = elastane_engine::DatabaseManager::open_with_registry(&db_dir, hierarchy.clone())?;
+    let manager = transport::open_with_registry(&db_dir, hierarchy.clone())?;
     if let Some(registry) = manager.registry() {
         if registry.load_hierarchy()?.is_none() {
             registry.store_hierarchy(&hierarchy, &tier_configs)?;

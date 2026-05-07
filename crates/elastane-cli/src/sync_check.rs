@@ -2,11 +2,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use elastane_core::{EmbeddingConfig, Layer, LayerId, LayerRegistry};
-use elastane_engine::{DatabaseManager, LayerStack};
+use elastane_engine::LayerStack;
 use grafeo::{QueryResult, Value};
 
 use crate::instance;
 use crate::sync_config::SyncRule;
+use crate::transport;
 use crate::{CliError, CliResult};
 
 /// A warning about an unmigrated or unverifiable sync source for a layer
@@ -139,10 +140,8 @@ fn resolve_source_warning(
         }));
     }
 
-    let manager = DatabaseManager::open_existing(&source_db_dir).map_err(|e| match e {
-        elastane_engine::Error::UninitializedDatabase { .. } => {
-            "source database has no locked tier hierarchy".to_string()
-        }
+    let manager = transport::open_existing(&source_db_dir).map_err(|e| match e {
+        CliError::UninitializedDatabase { .. } => "source database has no locked tier hierarchy".to_string(),
         other => format!("failed to open source database: {other}"),
     })?;
     let source_registry = manager

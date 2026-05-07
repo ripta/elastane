@@ -125,12 +125,9 @@ impl DatabaseManager {
 
         let registry = Self::open_registry(&base_dir)?;
 
-        let (hierarchy, tier_configs) =
-            registry
-                .load_hierarchy()?
-                .ok_or_else(|| Error::UninitializedDatabase {
-                    path: base_dir.display().to_string(),
-                })?;
+        let (hierarchy, tier_configs) = registry.load_hierarchy()?.ok_or_else(|| Error::UninitializedDatabase {
+            path: base_dir.display().to_string(),
+        })?;
 
         let databases = Self::open_registered_layers(&base_dir, &registry)?;
 
@@ -160,12 +157,9 @@ impl DatabaseManager {
 
         let registry = Self::open_registry(&base_dir)?;
 
-        let (hierarchy, tier_configs) =
-            registry
-                .load_hierarchy()?
-                .ok_or_else(|| Error::UninitializedDatabase {
-                    path: base_dir.display().to_string(),
-                })?;
+        let (hierarchy, tier_configs) = registry.load_hierarchy()?.ok_or_else(|| Error::UninitializedDatabase {
+            path: base_dir.display().to_string(),
+        })?;
 
         Ok(Self {
             base_dir,
@@ -435,12 +429,18 @@ impl DatabaseManager {
             reason: e.to_string(),
         })?;
 
-        lock_file
-            .try_lock_exclusive()
-            .map_err(|e| Error::LockAcquisitionFailed {
-                path: lock_path.display().to_string(),
-                reason: e.to_string(),
-            })?;
+        lock_file.try_lock_exclusive().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                Error::LockHeld {
+                    path: lock_path.display().to_string(),
+                }
+            } else {
+                Error::LockAcquisitionFailed {
+                    path: lock_path.display().to_string(),
+                    reason: e.to_string(),
+                }
+            }
+        })?;
 
         Ok((base_dir.to_path_buf(), lock_file))
     }

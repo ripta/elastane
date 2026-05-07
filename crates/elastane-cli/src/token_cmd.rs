@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use clap::Subcommand;
 
+#[cfg(test)]
 use elastane_engine::DatabaseManager;
 use elastane_protocol::{
     AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
     AdminTokenRevokeResponse,
 };
 
-use crate::transport::{AdminTarget, Transport, connect_admin_transport, post_json};
+use crate::transport::{AdminTarget, Transport, connect_admin_transport, open_existing, post_json};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -152,7 +153,7 @@ fn cmd_create_local(db_dir: &Path, label: &str, identity: &str, principal_type_s
         });
     }
 
-    let manager = DatabaseManager::open_existing(db_dir)?;
+    let manager = open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -175,7 +176,7 @@ fn cmd_create_local(db_dir: &Path, label: &str, identity: &str, principal_type_s
 }
 
 fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
-    let manager = DatabaseManager::open_existing(db_dir)?;
+    let manager = open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -194,7 +195,7 @@ fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
 }
 
 fn cmd_revoke_local(db_dir: &Path, hash_prefix: &str) -> CliResult<()> {
-    let manager = DatabaseManager::open_existing(db_dir)?;
+    let manager = open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;

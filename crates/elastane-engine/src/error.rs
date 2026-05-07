@@ -34,7 +34,16 @@ pub enum Error {
     #[error("failed to create database directory `{path}`: {reason}")]
     DirectoryCreationFailed { path: String, reason: String },
 
-    /// Failed to acquire the advisory file lock on the project directory.
+    /// Another process holds the advisory file lock on the project directory.
+    #[error("another process holds the lock on `{path}`")]
+    LockHeld { path: String },
+
+    /// Failed to set up the advisory file lock on the project directory.
+    ///
+    /// Distinct from [`LockHeld`](Self::LockHeld): this variant covers
+    /// failure to create the lock file or non-`WouldBlock` errors returned
+    /// by `try_lock_exclusive` (filesystem permissions, invalid descriptor,
+    /// etc.).
     #[error("failed to acquire lock on `{path}`: {reason}")]
     LockAcquisitionFailed { path: String, reason: String },
 

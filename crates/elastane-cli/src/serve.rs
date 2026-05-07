@@ -75,7 +75,7 @@ struct AppState {
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
-    DatabaseManager::open_existing(db_dir).map_err(|e| e.to_string())
+    crate::transport::open_existing(db_dir).map_err(|e| e.to_string())
 }
 
 pub(crate) async fn run_server(db_dir: PathBuf, bind: String) -> Result<(), String> {

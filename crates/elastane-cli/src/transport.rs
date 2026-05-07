@@ -12,7 +12,8 @@ use hyper_util::rt::TokioExecutor;
 use serde::Serialize;
 use tower::Service;
 
-use elastane_core::StarterTemplate;
+use elastane_core::{StarterTemplate, TierHierarchy};
+use elastane_engine::DatabaseManager;
 use elastane_protocol::{ProjectActivationDto, SessionCreateRequest, SessionCreateResponse};
 
 use crate::instance;
@@ -125,16 +126,37 @@ pub(crate) fn resolve_instance_target(instance_str: &str) -> CliResult<ResolvedI
 // Database auto-creation
 // ---------------------------------------------------------------------------
 
-/// Translate `LockAcquisitionFailed` raised during a local-instance open into a
-/// `LocalDbLocked` error carrying an actionable hint that points the user at
-/// `--instance http(s)://...`. All other errors pass through.
-pub(crate) fn map_local_open_error(err: CliError) -> CliError {
+/// Translate engine errors raised during a local-instance open into the
+/// CLI-friendly variants. `LockHeld` becomes `LocalDbLocked` (carrying the
+/// actionable `--instance http(s)://...` hint); `UninitializedDatabase`
+/// becomes `CliError::UninitializedDatabase` so callers don't repeat the
+/// match. Every other engine error is wrapped through `CliError::Engine`.
+pub(crate) fn map_local_open_error(err: elastane_engine::Error) -> CliError {
     match err {
-        CliError::Engine(elastane_engine::Error::LockAcquisitionFailed { path, reason }) => {
-            CliError::LocalDbLocked { path, reason }
-        }
-        other => other,
+        elastane_engine::Error::LockHeld { path } => CliError::LocalDbLocked { path },
+        elastane_engine::Error::UninitializedDatabase { path } => CliError::UninitializedDatabase { path },
+        other => CliError::Engine(other),
     }
+}
+
+/// Open an already-initialised project database under the advisory lock,
+/// translating lock-busy and uninitialised cases into actionable CLI errors.
+pub(crate) fn open_existing(db_dir: &Path) -> CliResult<DatabaseManager> {
+    DatabaseManager::open_existing(db_dir).map_err(map_local_open_error)
+}
+
+/// Acquire the advisory lock and read the registry without opening per-layer
+/// databases. Use for pure read paths that only need registry metadata.
+#[cfg(test)]
+pub(crate) fn open_locked(db_dir: &Path) -> CliResult<DatabaseManager> {
+    DatabaseManager::open_locked(db_dir).map_err(map_local_open_error)
+}
+
+/// Open (or create) a project database with a caller-supplied hierarchy,
+/// acquiring the advisory lock. Use at init time when no persisted hierarchy
+/// is required to exist yet.
+pub(crate) fn open_with_registry(db_dir: &Path, hierarchy: TierHierarchy) -> CliResult<DatabaseManager> {
+    DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(map_local_open_error)
 }
 
 pub(crate) fn ensure_database_exists(db_dir: &Path) -> CliResult<()> {
@@ -150,7 +172,7 @@ pub(crate) fn ensure_database_exists(db_dir: &Path) -> CliResult<()> {
     let hierarchy = template.tier_hierarchy();
     let tier_configs = template.tier_config_map();
 
-    let manager = elastane_engine::DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
+    let manager = open_with_registry(db_dir, hierarchy.clone())?;
     if let Some(registry) = manager.registry() {
         if registry.load_hierarchy()?.is_none() {
             registry.store_hierarchy(&hierarchy, &tier_configs)?;
@@ -388,7 +410,7 @@ pub(crate) async fn connect_transport_with_instance(
 
     let transport = match target {
         ResolvedInstance::Local { db_dir } => {
-            ensure_database_exists(&db_dir).map_err(map_local_open_error)?;
+            ensure_database_exists(&db_dir)?;
             let sock_path = db_dir.join(".elastane.sock");
             if !is_server_running(&sock_path).await {
                 launch_server(&db_dir)?;
@@ -460,7 +482,7 @@ pub(crate) async fn connect_admin_transport(
 
     match target {
         ResolvedInstance::Local { db_dir } => {
-            ensure_database_exists(&db_dir).map_err(map_local_open_error)?;
+            ensure_database_exists(&db_dir)?;
             Ok(AdminTarget::Local { db_dir })
         }
         ResolvedInstance::Remote { base_url } => {
@@ -717,16 +739,14 @@ instance = "local://from-config"
     }
 
     #[test]
-    fn map_local_open_error_translates_lock_failure() {
-        let engine_err = elastane_engine::Error::LockAcquisitionFailed {
+    fn map_local_open_error_translates_lock_held() {
+        let engine_err = elastane_engine::Error::LockHeld {
             path: "/tmp/elastane-locked/.lock".to_string(),
-            reason: "Resource temporarily unavailable (os error 35)".to_string(),
         };
-        let mapped = map_local_open_error(CliError::Engine(engine_err));
+        let mapped = map_local_open_error(engine_err);
         match &mapped {
-            CliError::LocalDbLocked { path, reason } => {
+            CliError::LocalDbLocked { path } => {
                 assert_eq!(path, "/tmp/elastane-locked/.lock");
-                assert!(reason.contains("Resource temporarily unavailable"));
             }
             other => panic!("expected LocalDbLocked, got {other:?}"),
         }
@@ -742,14 +762,32 @@ instance = "local://from-config"
     }
 
     #[test]
-    fn map_local_open_error_passes_through_other_errors() {
-        let original = CliError::Validation {
-            reason: "unrelated".to_string(),
+    fn map_local_open_error_translates_uninitialized() {
+        let engine_err = elastane_engine::Error::UninitializedDatabase {
+            path: "/tmp/elastane-uninit".to_string(),
         };
-        let mapped = map_local_open_error(original);
+        let mapped = map_local_open_error(engine_err);
         match mapped {
-            CliError::Validation { reason } => assert_eq!(reason, "unrelated"),
-            other => panic!("expected pass-through Validation, got {other:?}"),
+            CliError::UninitializedDatabase { path } => {
+                assert_eq!(path, "/tmp/elastane-uninit");
+            }
+            other => panic!("expected UninitializedDatabase, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn map_local_open_error_wraps_other_engine_errors() {
+        let engine_err = elastane_engine::Error::LockAcquisitionFailed {
+            path: "/tmp/elastane/.lock".to_string(),
+            reason: "permission denied".to_string(),
+        };
+        let mapped = map_local_open_error(engine_err);
+        match mapped {
+            CliError::Engine(elastane_engine::Error::LockAcquisitionFailed { path, reason }) => {
+                assert_eq!(path, "/tmp/elastane/.lock");
+                assert_eq!(reason, "permission denied");
+            }
+            other => panic!("expected Engine(LockAcquisitionFailed), got {other:?}"),
         }
     }
 
