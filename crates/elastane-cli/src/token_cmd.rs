@@ -9,7 +9,6 @@ use elastane_protocol::{
     AdminTokenRevokeResponse,
 };
 
-use crate::serve;
 use crate::transport::{AdminTarget, Transport, connect_admin_transport, post_json};
 use crate::{CliError, CliResult};
 
@@ -153,8 +152,7 @@ fn cmd_create_local(db_dir: &Path, label: &str, identity: &str, principal_type_s
         });
     }
 
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -177,8 +175,7 @@ fn cmd_create_local(db_dir: &Path, label: &str, identity: &str, principal_type_s
 }
 
 fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -197,8 +194,7 @@ fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
 }
 
 fn cmd_revoke_local(db_dir: &Path, hash_prefix: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -346,6 +342,7 @@ fn epoch_days_to_date(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve;
     use crate::serve::test_support::spawn_server_with_setup;
     use crate::transport::BOOTSTRAP_TOKEN_ENV;
     use crate::transport::test_support::TRANSPORT_ENV_LOCK;

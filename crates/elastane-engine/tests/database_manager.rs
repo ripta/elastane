@@ -567,3 +567,71 @@ fn build_active_layer_stack_only_contains_active_layers() {
     assert!(stack.get_layer("typescript").is_some());
     assert!(stack.get_layer("golang").is_none());
 }
+
+#[test]
+fn open_existing_errors_when_uninitialised() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let result = DatabaseManager::open_existing(tmp.path());
+    assert!(result.is_err(), "open_existing on a fresh dir should error");
+    let msg = match result {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("expected error"),
+    };
+    assert!(
+        msg.contains("no locked tier hierarchy"),
+        "error should mention the database is not initialised: {msg}",
+    );
+}
+
+#[test]
+fn open_existing_loads_persisted_hierarchy_and_layers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+
+    {
+        let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h.clone()).unwrap();
+        let alice_id = LayerId::new("alice").unwrap();
+        let user_tier = TierName::new("user").unwrap();
+        mgr.create_layer(&alice_id, "Alice", &user_tier, None, &BTreeMap::new())
+            .unwrap();
+    }
+
+    let mgr = DatabaseManager::open_existing(tmp.path()).unwrap();
+    assert_eq!(mgr.hierarchy(), Some(&h));
+
+    let stack = mgr.build_layer_stack().unwrap();
+    assert!(
+        stack.get_layer("alice").is_some(),
+        "open_existing should open registered per-layer databases",
+    );
+}
+
+#[test]
+fn open_existing_takes_advisory_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+
+    {
+        let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+        // Persist the hierarchy by creating a layer.
+        mgr.create_layer(
+            &LayerId::new("alice").unwrap(),
+            "Alice",
+            &TierName::new("user").unwrap(),
+            None,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    }
+
+    let _held = DatabaseManager::open_existing(tmp.path()).unwrap();
+    let result = DatabaseManager::open_existing(tmp.path());
+
+    assert!(result.is_err(), "second open_existing on a locked dir should fail");
+    let msg = match result {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("expected error"),
+    };
+    assert!(msg.contains("lock"), "error should mention lock: {msg}");
+}

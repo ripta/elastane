@@ -74,6 +74,11 @@ impl DatabaseManager {
     /// Loads the layer registry from `_registry.db`, validates the provided
     /// tier hierarchy against any persisted (locked) hierarchy, and opens all
     /// registered layer databases using their MD5-hashed filenames.
+    ///
+    /// Use this constructor at initialisation time when the caller supplies a
+    /// fresh hierarchy. Post-initialisation paths should use
+    /// [`open_existing`](Self::open_existing), which reads the persisted
+    /// hierarchy under the lock and avoids the redundant second open.
     pub fn open_with_registry(base_dir: &Path, hierarchy: TierHierarchy) -> Result<Self> {
         let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
 
@@ -89,17 +94,45 @@ impl DatabaseManager {
             tier_configs = configs;
         }
 
-        // Open all registered layers using hash-based filenames.
-        let mut databases = HashMap::new();
-        for reg in registry.list_layers()? {
-            let db_path = base_dir.join(&reg.filename);
-            Self::validate_path_containment(&base_dir, &db_path)?;
-            let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
-                path: db_path.display().to_string(),
-                reason: e.to_string(),
-            })?);
-            databases.insert(reg.layer_id.as_str().to_owned(), db);
-        }
+        let databases = Self::open_registered_layers(&base_dir, &registry)?;
+
+        Ok(Self {
+            base_dir,
+            _lock_file: lock_file,
+            databases,
+            timeline_db: None,
+            registry: Some(registry),
+            hierarchy: Some(hierarchy),
+            tier_configs,
+        })
+    }
+
+    /// Opens an already-initialised project database directory.
+    ///
+    /// Acquires the advisory lock, reads the persisted tier hierarchy and
+    /// per-tier configuration from the registry under the lock, and opens
+    /// every registered per-layer database. Errors with
+    /// [`Error::UninitializedDatabase`] when no hierarchy has been persisted
+    /// yet — that case belongs to
+    /// [`open_with_registry`](Self::open_with_registry) (init time, with a
+    /// caller-supplied hierarchy).
+    ///
+    /// This is the canonical entry point for CLI commands operating on an
+    /// existing database: a single advisory-lock acquisition that covers
+    /// both the registry read and any subsequent registry/per-layer write.
+    pub fn open_existing(base_dir: &Path) -> Result<Self> {
+        let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
+
+        let registry = Self::open_registry(&base_dir)?;
+
+        let (hierarchy, tier_configs) =
+            registry
+                .load_hierarchy()?
+                .ok_or_else(|| Error::UninitializedDatabase {
+                    path: base_dir.display().to_string(),
+                })?;
+
+        let databases = Self::open_registered_layers(&base_dir, &registry)?;
 
         Ok(Self {
             base_dir,
@@ -116,12 +149,12 @@ impl DatabaseManager {
     /// pre-flight read of the persisted hierarchy.
     ///
     /// Returns a manager populated with `registry`, `hierarchy`, and
-    /// `tier_configs`, but with no per-layer databases opened. Errors with
-    /// [`Error::UninitializedDatabase`] when no hierarchy has been persisted
-    /// yet. The advisory lock is released when the returned manager is
-    /// dropped, so callers that follow up with a write path should keep the
-    /// manager alive (or hand off to [`open_with_registry`](Self::open_with_registry)
-    /// after dropping it — at the cost of a TOCTOU window).
+    /// `tier_configs`, but with no per-layer databases opened. Use this for
+    /// pure read paths that only need to inspect registry metadata; use
+    /// [`open_existing`](Self::open_existing) when the same scope will also
+    /// touch per-layer data, since it opens both inside one lock acquisition.
+    /// Errors with [`Error::UninitializedDatabase`] when no hierarchy has
+    /// been persisted yet.
     pub fn open_locked(base_dir: &Path) -> Result<Self> {
         let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
 
@@ -152,6 +185,23 @@ impl DatabaseManager {
             reason: e.to_string(),
         })?);
         Ok(LayerRegistry::from_db(db))
+    }
+
+    /// Opens every layer database recorded in the registry, keyed by
+    /// `layer_id`. Each path is checked for containment under `base_dir`
+    /// before the file is opened.
+    fn open_registered_layers(base_dir: &Path, registry: &LayerRegistry) -> Result<HashMap<String, Arc<GrafeoDB>>> {
+        let mut databases = HashMap::new();
+        for reg in registry.list_layers()? {
+            let db_path = base_dir.join(&reg.filename);
+            Self::validate_path_containment(base_dir, &db_path)?;
+            let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+                path: db_path.display().to_string(),
+                reason: e.to_string(),
+            })?);
+            databases.insert(reg.layer_id.as_str().to_owned(), db);
+        }
+        Ok(databases)
     }
 
     /// Creates a new layer in the registry and opens its database.

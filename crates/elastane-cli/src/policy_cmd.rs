@@ -10,7 +10,6 @@ use elastane_protocol::{
     AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse,
 };
 
-use crate::serve;
 use crate::transport::{AdminTarget, Transport, connect_admin_transport, post_json};
 use crate::{CliError, CliResult};
 
@@ -210,14 +209,19 @@ fn parse_scopes(scopes: &[String]) -> CliResult<ScopeAssignments> {
 fn cmd_set_local(db_dir: &Path, tier: &str, scopes: &ScopeAssignments) -> CliResult<()> {
     let tier_name = TierName::new(tier).map_err(CliError::Core)?;
 
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| CliError::UninitializedDatabase {
+            path: db_dir.display().to_string(),
+        })?
+        .clone();
     if !hierarchy.contains(&tier_name) {
         return Err(CliError::Validation {
             reason: format!("tier `{tier}` does not exist in the database hierarchy"),
         });
     }
 
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -250,14 +254,19 @@ fn cmd_set_local(db_dir: &Path, tier: &str, scopes: &ScopeAssignments) -> CliRes
 fn cmd_get_local(db_dir: &Path, tier: &str) -> CliResult<()> {
     let tier_name = TierName::new(tier).map_err(CliError::Core)?;
 
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| CliError::UninitializedDatabase {
+            path: db_dir.display().to_string(),
+        })?
+        .clone();
     if !hierarchy.contains(&tier_name) {
         return Err(CliError::Validation {
             reason: format!("tier `{tier}` does not exist in the database hierarchy"),
         });
     }
 
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -278,8 +287,13 @@ fn cmd_get_local(db_dir: &Path, tier: &str) -> CliResult<()> {
 }
 
 fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy.clone())?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| CliError::UninitializedDatabase {
+            path: db_dir.display().to_string(),
+        })?
+        .clone();
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -312,8 +326,7 @@ fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
 fn cmd_delete_local(db_dir: &Path, tier: &str) -> CliResult<()> {
     let tier_name = TierName::new(tier).map_err(CliError::Core)?;
 
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -448,6 +461,7 @@ fn report_delete(deleted: bool, tier: &str) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve;
     use crate::serve::test_support::spawn_server_with_setup;
     use crate::transport::BOOTSTRAP_TOKEN_ENV;
     use crate::transport::test_support::TRANSPORT_ENV_LOCK;

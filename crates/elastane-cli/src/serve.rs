@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,9 +13,11 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 
+#[cfg(test)]
+use elastane_core::TierHierarchy;
 use elastane_core::{
     ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, OperatorIdentity,
-    OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope, TierHierarchy, TierName, TierPolicy,
+    OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope, TierName, TierPolicy,
     WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy,
     resolve_identity_selectors, resolve_operator_identity,
 };
@@ -71,8 +75,7 @@ struct AppState {
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
-    let hierarchy = load_locked_hierarchy(db_dir).map_err(|e| e.to_string())?;
-    DatabaseManager::open_with_registry(db_dir, hierarchy).map_err(|e| e.to_string())
+    DatabaseManager::open_existing(db_dir).map_err(|e| e.to_string())
 }
 
 pub(crate) async fn run_server(db_dir: PathBuf, bind: String) -> Result<(), String> {
@@ -2945,6 +2948,7 @@ fn find_node_layer(
     Err((StatusCode::NOT_FOUND, format!("memory not found: {canonical_id}")))
 }
 
+#[cfg(test)]
 pub(crate) fn load_locked_hierarchy(db_dir: &Path) -> Result<TierHierarchy, elastane_engine::Error> {
     // Acquire the project advisory lock for the read so the persisted
     // hierarchy cannot be torn by a concurrent writer.

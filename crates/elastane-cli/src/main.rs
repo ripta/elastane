@@ -1295,8 +1295,7 @@ fn cmd_db_embedding(
     };
 
     let db_dir = instance::resolve_local_db_dir(name);
-    let state = load_registry_state(&db_dir)?;
-    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let manager = DatabaseManager::open_existing(&db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "registry unavailable after opening DatabaseManager".to_string(),
     })?;
@@ -1325,10 +1324,8 @@ fn cmd_db_migrate_metadata(name: &str, dry_run: bool) -> CliResult<()> {
 }
 
 fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
-    // Open the database first so the advisory lock is held while we read the
-    // registry — no read-without-lock TOCTOU window.
-    let state = load_registry_state(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
+    let state = registry_state_from_manager(&manager, db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "registry unavailable after opening DatabaseManager".to_string(),
     })?;
@@ -1432,10 +1429,8 @@ fn cmd_db_reembed(
 ) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
 
-    // Open the database first so the advisory lock is held while we read the
-    // registry — no read-without-lock TOCTOU window.
-    let state = load_registry_state(&db_dir)?;
-    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let manager = DatabaseManager::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "registry unavailable after opening DatabaseManager".to_string(),
     })?;
@@ -1594,8 +1589,8 @@ fn load_sync_rules_best_effort() -> Vec<SyncRule> {
 
 fn open_db_with_context(name: &str) -> CliResult<(LayerStack, RegistryState)> {
     let db_dir = instance::resolve_local_db_dir(name);
-    let state = load_registry_state(&db_dir)?;
-    let manager = DatabaseManager::open_with_registry(&db_dir, state.hierarchy.clone())?;
+    let manager = DatabaseManager::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
     let mut stack = manager.build_layer_stack()?;
     let tree = ContextTree::build(&state.layers, &state.hierarchy)?;
     stack.set_context_tree(tree);
@@ -1752,7 +1747,8 @@ fn cmd_materialize_trigger(name: &str, canonical_id: &str, trigger_layer: &str, 
 }
 
 fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool) -> CliResult<()> {
-    let state = load_registry_state(db_dir)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
+    let state = registry_state_from_manager(&manager, db_dir)?;
 
     let legacy_tier = TierName::new("legacy").map_err(|e| CliError::Validation { reason: e.to_string() })?;
 
@@ -1785,7 +1781,6 @@ fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool)
         return Ok(());
     }
 
-    let manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
     let registry = manager.registry().expect("manager opened with registry");
 
     for action in &validated {
@@ -1996,7 +1991,8 @@ fn print_migrate_report(actions: &[ValidatedMigrateAction], hierarchy: &TierHier
 
 fn cmd_migrate_tier(db_dir: &Path, plan_path: &Path, apply: bool) -> CliResult<()> {
     let plan = load_plan(plan_path)?;
-    let state = load_registry_state(db_dir)?;
+    let mut manager = DatabaseManager::open_existing(db_dir)?;
+    let state = registry_state_from_manager(&manager, db_dir)?;
     let validated = validate_migration(&plan, &state)?;
 
     print_migration_report(&validated, apply);
@@ -2005,9 +2001,6 @@ fn cmd_migrate_tier(db_dir: &Path, plan_path: &Path, apply: bool) -> CliResult<(
         return Ok(());
     }
 
-    let mut manager = DatabaseManager::open_with_registry(db_dir, state.hierarchy.clone())?;
-    let locked_state = registry_state_from_manager(&manager, db_dir)?;
-    let validated = validate_migration(&plan, &locked_state)?;
     let deleted_files = apply_migration(&mut manager, &validated)?;
     drop(manager);
     delete_layer_files(db_dir, &deleted_files)?;
@@ -2253,6 +2246,7 @@ fn registry_state_from_manager(manager: &DatabaseManager, db_dir: &Path) -> CliR
     })
 }
 
+#[cfg(test)]
 pub(crate) fn load_registry_state(db_dir: &Path) -> CliResult<RegistryState> {
     // Acquire the project advisory lock around the read so the persisted
     // hierarchy/layer list cannot be torn by a concurrent writer.

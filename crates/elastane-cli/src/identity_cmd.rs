@@ -10,7 +10,6 @@ use elastane_protocol::{
     IdentityMappingDto,
 };
 
-use crate::serve;
 use crate::transport::{AdminTarget, Transport, connect_admin_transport, post_json};
 use crate::{CliError, CliResult};
 
@@ -223,8 +222,7 @@ fn parse_selector(selector: &str) -> CliResult<(&str, &str)> {
 // ---------------------------------------------------------------------------
 
 fn cmd_map_local(db_dir: &Path, identity: &str, selector_key: &str, selector_value: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -237,8 +235,7 @@ fn cmd_map_local(db_dir: &Path, identity: &str, selector_key: &str, selector_val
 }
 
 fn cmd_map_attribute_local(db_dir: &Path, attribute: &str, selector_key: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -251,8 +248,7 @@ fn cmd_map_attribute_local(db_dir: &Path, attribute: &str, selector_key: &str) -
 }
 
 fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -282,8 +278,7 @@ fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
 }
 
 fn cmd_delete_map_local(db_dir: &Path, identity: &str, selector_key: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -295,8 +290,7 @@ fn cmd_delete_map_local(db_dir: &Path, identity: &str, selector_key: &str) -> Cl
 }
 
 fn cmd_delete_attribute_local(db_dir: &Path, attribute: &str) -> CliResult<()> {
-    let hierarchy = serve::load_locked_hierarchy(db_dir)?;
-    let manager = DatabaseManager::open_with_registry(db_dir, hierarchy)?;
+    let manager = DatabaseManager::open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
     })?;
@@ -448,6 +442,7 @@ fn report_delete_attribute(deleted: bool, attribute: &str) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve;
     use crate::serve::test_support::spawn_server_with_setup;
     use crate::transport::BOOTSTRAP_TOKEN_ENV;
     use crate::transport::test_support::TRANSPORT_ENV_LOCK;

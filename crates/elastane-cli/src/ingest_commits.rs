@@ -755,8 +755,7 @@ fn run_local(
          Use --instance http(s)://... or run a separate embedding pass for these memories to be searchable."
     );
 
-    let reg_state = crate::load_registry_state(db_dir)?;
-    let mut manager = DatabaseManager::open_with_registry(db_dir, reg_state.hierarchy)?;
+    let mut manager = DatabaseManager::open_existing(db_dir)?;
     let layer_id = resolve_target_layer(&manager)?;
 
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestCommits {
