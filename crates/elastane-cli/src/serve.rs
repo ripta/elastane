@@ -71,6 +71,13 @@ struct AppState {
     /// Initialised from `LayerRegistry::has_active_tokens` at startup and
     /// refreshed by admin token-write handlers via [`refresh_auth_required`].
     auth_required: Arc<AtomicBool>,
+    /// Operator-supplied opt-out for authentication on the data plane.
+    /// Set once at startup from the `--insecure` CLI flag and never mutated.
+    /// Read by [`auth_middleware`] to decide whether to short-circuit the
+    /// authentication check; the policy that consumes this value lands in a
+    /// later milestone.
+    #[allow(dead_code)]
+    insecure: bool,
     embedding_config_id: Option<i64>,
 }
 
@@ -78,22 +85,22 @@ fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
     crate::transport::open_existing(db_dir).map_err(|e| e.to_string())
 }
 
-pub(crate) async fn run_server(db_dir: PathBuf, bind: String) -> Result<(), String> {
+pub(crate) async fn run_server(db_dir: PathBuf, bind: String, insecure: bool) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
-    axum::serve(listener, router(db_dir)?)
+    axum::serve(listener, router(db_dir, insecure)?)
         .await
         .map_err(|e| format!("server error: {e}"))
 }
 
-pub(crate) async fn run_server_unix(db_dir: PathBuf) -> Result<(), String> {
+pub(crate) async fn run_server_unix(db_dir: PathBuf, insecure: bool) -> Result<(), String> {
     let sock_path = db_dir.join(".elastane.sock");
     // Remove stale socket file if one exists from a previous run.
     let _ = std::fs::remove_file(&sock_path);
     let listener = tokio::net::UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind `{}`: {e}", sock_path.display()))?;
-    axum::serve(listener, router(db_dir)?.into_make_service())
+    axum::serve(listener, router(db_dir, insecure)?.into_make_service())
         .await
         .map_err(|e| format!("server error: {e}"))
 }
@@ -150,7 +157,7 @@ fn build_extraction_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn 
     Ok(Some(provider))
 }
 
-pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
+pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> {
     let manager = open_manager(&db_dir)?;
 
     // Attempt to build the embedding provider from registry config.
@@ -206,6 +213,7 @@ pub(crate) fn router(db_dir: PathBuf) -> Result<Router, String> {
         embedding_provider,
         extraction_provider,
         auth_required: Arc::new(AtomicBool::new(auth_required)),
+        insecure,
         embedding_config_id,
     };
 
@@ -3156,6 +3164,7 @@ mod tests {
                     embedding_provider: None,
                     extraction_provider: None,
                     auth_required: Arc::new(AtomicBool::new(auth_required)),
+                    insecure: false,
                     embedding_config_id,
                 };
                 let app = Router::new()
@@ -5314,6 +5323,19 @@ mod tests {
     }
 
     // ── Auth middleware tests ──────────────────────────────────────
+
+    #[test]
+    fn router_builds_with_insecure_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let result = router(dir.path().to_path_buf(), true);
+        assert!(
+            result.is_ok(),
+            "router should accept insecure=true: {:?}",
+            result.err()
+        );
+    }
 
     fn store_test_token(dir: &Path) -> String {
         let registry_path = dir.join("_registry.db");
