@@ -68,15 +68,19 @@ struct AppState {
     extraction_provider: Option<Arc<dyn ExtractionProvider>>,
     /// Whether the data plane requires bearer-token authentication.
     ///
-    /// Initialised from `LayerRegistry::has_active_tokens` at startup and
-    /// refreshed by admin token-write handlers via [`refresh_auth_required`].
+    /// Derived via [`compute_auth_required`] from [`AppState::insecure`] and
+    /// [`AppState::has_active_tokens`]; recomputed by [`refresh_auth_required`]
+    /// after admin token-write handlers run.
     auth_required: Arc<AtomicBool>,
+    /// Whether the registry currently has any active tokens. Updated alongside
+    /// [`AppState::auth_required`] by [`refresh_auth_required`]; read by
+    /// [`auth_middleware`] to surface the no-tokens-window remediation hints
+    /// in 401 bodies.
+    has_active_tokens: Arc<AtomicBool>,
     /// Operator-supplied opt-out for authentication on the data plane.
     /// Set once at startup from the `--insecure` CLI flag and never mutated.
-    /// Read by [`auth_middleware`] to decide whether to short-circuit the
-    /// authentication check; the policy that consumes this value lands in a
-    /// later milestone.
-    #[allow(dead_code)]
+    /// When `false`, [`compute_auth_required`] forces `auth_required` to `true`
+    /// even in the no-tokens window so the data plane locks to 401.
     insecure: bool,
     embedding_config_id: Option<i64>,
 }
@@ -192,13 +196,26 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         eprintln!("warning: failed to create indexes: {msg}");
     }
 
-    // Auth is required when at least one active token exists in the registry.
-    let auth_required = match manager.registry() {
+    // Resolve the data-plane auth posture from the registry state and the
+    // operator-supplied `--insecure` flag. Without `--insecure`, the data plane
+    // is auth-required even before any tokens exist, which produces a 401 in
+    // the no-tokens startup window via the existing middleware short-circuit.
+    let has_active_tokens = match manager.registry() {
         Some(registry) => registry.has_active_tokens().unwrap_or(false),
         None => false,
     };
-    if auth_required {
-        eprintln!("info: authentication enabled (active tokens found in registry)");
+    let auth_required = compute_auth_required(insecure, has_active_tokens);
+    match (auth_required, has_active_tokens, insecure) {
+        (true, true, _) => {
+            eprintln!("info: authentication enabled (active tokens found in registry)");
+        }
+        (true, false, _) => {
+            eprintln!("info: authentication required by default; data plane returns 401 until a token is created");
+            eprintln!("info: pass `--insecure` to allow unauthenticated data-plane requests (single-user-tool mode)");
+        }
+        (false, _, _) => {
+            eprintln!("info: --insecure: data plane allows unauthenticated requests (single-user-tool mode)");
+        }
     }
 
     // Resolve the current embedding config's mapping ID for per-node stamping.
@@ -213,6 +230,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         embedding_provider,
         extraction_provider,
         auth_required: Arc::new(AtomicBool::new(auth_required)),
+        has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
         insecure,
         embedding_config_id,
     };
@@ -252,9 +270,16 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         .merge(admin_router(state)))
 }
 
+/// Body returned for 401s in the no-tokens startup window. Names both
+/// remediation paths so an operator who hits it can resolve the lock without
+/// reading the release notes.
+const LOCKED_DATA_PLANE_401_BODY: &str = "authentication required: no active tokens in registry. \
+create a token via /admin/token/create (with ELASTANE_BOOTSTRAP_TOKEN), \
+or restart with --insecure to allow unauthenticated data-plane requests";
+
 /// Auth middleware that validates `Authorization: Bearer <token>` headers.
 ///
-/// When `auth_required` is true (at least one active token in the registry),
+/// When `auth_required` is true (the default unless `--insecure` is passed),
 /// requests without a valid bearer token receive 401. When false, requests
 /// pass through without authentication.
 async fn auth_middleware(State(state): State<AppState>, mut request: Request, next: Next) -> axum::response::Response {
@@ -270,9 +295,7 @@ async fn auth_middleware(State(state): State<AppState>, mut request: Request, ne
 
     let token = match auth_header {
         Some(ref h) if h.starts_with("Bearer ") => &h[7..],
-        _ => {
-            return (StatusCode::UNAUTHORIZED, "missing or invalid Authorization header").into_response();
-        }
+        _ => return locked_or_generic_unauthorized(&state, "missing or invalid Authorization header"),
     };
 
     let token_hash = hash_token(token);
@@ -295,7 +318,19 @@ async fn auth_middleware(State(state): State<AppState>, mut request: Request, ne
             request.extensions_mut().insert(user);
             next.run(request).await
         }
-        None => (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response(),
+        None => locked_or_generic_unauthorized(&state, "invalid or revoked token"),
+    }
+}
+
+/// Returns the locked-data-plane 401 body when no active tokens exist (so the
+/// operator sees the two remediation paths), otherwise returns the supplied
+/// generic message. Centralised so missing-header and invalid-token paths
+/// share the same branching.
+fn locked_or_generic_unauthorized(state: &AppState, generic: &'static str) -> axum::response::Response {
+    if state.has_active_tokens.load(Ordering::Acquire) {
+        (StatusCode::UNAUTHORIZED, generic).into_response()
+    } else {
+        (StatusCode::UNAUTHORIZED, LOCKED_DATA_PLANE_401_BODY).into_response()
     }
 }
 
@@ -870,6 +905,18 @@ fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, Dat
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("lock poisoned: {e}")))
 }
 
+/// Resolves the effective `auth_required` posture from the operator-supplied
+/// `--insecure` flag and the current registry state.
+///
+/// Without `--insecure`, the data plane is auth-required regardless of whether
+/// any tokens have been issued yet — this is what locks the data plane to 401
+/// in the no-tokens window. With `--insecure`, the prior "auth iff tokens
+/// exist" behavior is preserved; per-endpoint `always_auth` enforcement 
+/// refines this for the destroy/admin set.
+fn compute_auth_required(insecure: bool, has_active_tokens: bool) -> bool {
+    !insecure || has_active_tokens
+}
+
 /// Recomputes whether the data plane requires authentication by querying the
 /// registry for any active tokens. Called after admin token writes so the
 /// server reflects the new state without a restart.
@@ -879,7 +926,10 @@ fn refresh_auth_required(state: &AppState) -> HandlerResult<()> {
         Some(registry) => registry.has_active_tokens().map_err(map_core_error)?,
         None => false,
     };
-    state.auth_required.store(active, Ordering::Release);
+    state.has_active_tokens.store(active, Ordering::Release);
+    state
+        .auth_required
+        .store(compute_auth_required(state.insecure, active), Ordering::Release);
     Ok(())
 }
 
@@ -3136,7 +3186,29 @@ mod tests {
             .with_state(state)
     }
 
+    /// Default test helper: builds the test server with `insecure: true` so
+    /// pre-47.2 tests that assume "no tokens ⇒ data plane open" continue to
+    /// hold without modification. New tests covering the secure default
+    /// (`--insecure` not passed) must call [`spawn_server_with_setup_secure`].
     pub(crate) fn spawn_server_with_setup<F>(db_dir: PathBuf, setup: F) -> TestServer
+    where
+        F: FnOnce(&DatabaseManager) + Send + 'static,
+    {
+        spawn_server_with_setup_inner(db_dir, true, setup)
+    }
+
+    /// Builds the test server with `insecure: false`, matching the production
+    /// default of `elastane serve` (no `--insecure`). Used by the 47.2
+    /// secure-default tests that exercise the no-tokens 401 lock and the
+    /// `refresh_auth_required` flip when a token is created.
+    pub(crate) fn spawn_server_with_setup_secure<F>(db_dir: PathBuf, setup: F) -> TestServer
+    where
+        F: FnOnce(&DatabaseManager) + Send + 'static,
+    {
+        spawn_server_with_setup_inner(db_dir, false, setup)
+    }
+
+    fn spawn_server_with_setup_inner<F>(db_dir: PathBuf, insecure: bool, setup: F) -> TestServer
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
@@ -3150,10 +3222,11 @@ mod tests {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let manager = open_manager(&db_dir).unwrap();
                 setup(&manager);
-                let auth_required = match manager.registry() {
+                let has_active_tokens = match manager.registry() {
                     Some(registry) => registry.has_active_tokens().unwrap_or(false),
                     None => false,
                 };
+                let auth_required = compute_auth_required(insecure, has_active_tokens);
                 let embedding_config_id = match manager.registry() {
                     Some(registry) => registry.current_embedding_config_id().unwrap_or(None),
                     None => None,
@@ -3164,7 +3237,8 @@ mod tests {
                     embedding_provider: None,
                     extraction_provider: None,
                     auth_required: Arc::new(AtomicBool::new(auth_required)),
-                    insecure: false,
+                    has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
+                    insecure,
                     embedding_config_id,
                 };
                 let app = Router::new()
@@ -6029,6 +6103,149 @@ mod tests {
             after.status().as_u16(),
             401,
             "expected auth_required to refresh after token create"
+        );
+    }
+
+    // ── Secure-default (no `--insecure`) auth posture tests ──────────
+
+    #[test]
+    fn secure_default_locks_data_plane_to_401_with_no_tokens() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/sync/layer-exists", server.base_url))
+            .json(&serde_json::json!({ "layer_id": "alice" }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            401,
+            "data plane must lock to 401 when no tokens exist and --insecure is not passed"
+        );
+
+        let body = resp.text().unwrap();
+        assert!(
+            body.contains("--insecure"),
+            "401 body must name --insecure as a remediation path; got {body:?}"
+        );
+        assert!(
+            body.contains("/admin/token/create"),
+            "401 body must name /admin/token/create as a remediation path; got {body:?}"
+        );
+    }
+
+    #[test]
+    fn secure_default_admin_bootstrap_reachable_in_no_tokens_window() {
+        let _guard = BootstrapEnvGuard::set(Some("boot-secure"));
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", "Bearer boot-secure")
+            .json(&serde_json::json!({
+                "label": "first",
+                "identity": "ops@test.com",
+                "principal_type": "admin",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "admin bootstrap path must remain reachable while data plane is locked"
+        );
+    }
+
+    #[test]
+    fn secure_default_data_plane_unlocks_after_bootstrap_token_creation() {
+        let _guard = BootstrapEnvGuard::set(Some("boot-unlock"));
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        // Bootstrap to create the first admin token.
+        let admin = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", "Bearer boot-unlock")
+            .json(&serde_json::json!({
+                "label": "admin",
+                "identity": "ops@test.com",
+                "principal_type": "admin",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(admin.status().as_u16(), 200);
+        let admin_body: serde_json::Value = admin.json().unwrap();
+        let admin_token = admin_body["raw_token"].as_str().unwrap().to_string();
+
+        // Use the admin token to mint a data token.
+        let data = client
+            .post(format!("{}/admin/token/create", server.base_url))
+            .header("Authorization", format!("Bearer {admin_token}"))
+            .json(&serde_json::json!({
+                "label": "data",
+                "identity": "alice@test.com",
+                "principal_type": "interactive",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(data.status().as_u16(), 200);
+        let data_body: serde_json::Value = data.json().unwrap();
+        let data_token = data_body["raw_token"].as_str().unwrap().to_string();
+
+        // The same data-plane endpoint that returned 401 in the locked window
+        // should now succeed when authenticated with the freshly-minted token —
+        // proving refresh_auth_required flips the data plane to live without
+        // a server restart.
+        let resp = client
+            .post(format!("{}/sync/layer-exists", server.base_url))
+            .header("Authorization", format!("Bearer {data_token}"))
+            .json(&serde_json::json!({ "layer_id": "alice" }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "data plane must accept valid bearer tokens after bootstrap creates a data token"
+        );
+    }
+
+    #[test]
+    fn secure_default_401_body_after_tokens_exist_uses_generic_message() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        // Seed a token directly so has_active_tokens=true at server startup.
+        let _seeded = store_test_token(dir.path());
+
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/sync/layer-exists", server.base_url))
+            .json(&serde_json::json!({ "layer_id": "alice" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+        let body = resp.text().unwrap();
+        assert!(
+            !body.contains("--insecure"),
+            "once tokens exist, 401 body must not advertise --insecure; got {body:?}"
+        );
+        assert!(
+            body.contains("missing or invalid Authorization header"),
+            "401 body must use the generic message after tokens exist; got {body:?}"
         );
     }
 
