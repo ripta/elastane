@@ -1,4 +1,4 @@
-.PHONY: build build-rust bench-rust fmt fmt-rust lint lint-rust fix fix-rust test test-rust help
+.PHONY: build build-rust bench-rust fmt fmt-rust lint lint-rust fix fix-rust test test-rust test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process help
 
 build: build-rust ## Build all components
 
@@ -18,6 +18,18 @@ fmt-rust: ## Format Rust code using rustfmt
 
 test-rust: ## Run Rust tests
 	cargo test --workspace
+
+test-engine-error: ## Run elastane-engine error Display unit tests
+	cargo test -p elastane-engine --lib error::tests
+
+test-cli-compile-fail: ## Run elastane-cli trybuild compile-fail snapshot tests
+	cargo test -p elastane-cli --test compile_fail
+
+test-cli-compile-fail-overwrite: ## Regenerate trybuild .stderr snapshots (commit the result)
+	TRYBUILD=overwrite cargo test -p elastane-cli --test compile_fail
+
+test-cli-multi-process: ## Run elastane-cli multi-process advisory-lock contention tests
+	cargo test -p elastane-cli --test multi_process_lock
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings

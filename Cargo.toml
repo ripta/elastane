@@ -38,3 +38,4 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
 uuid = { version = "1", features = ["v4"] }
 gethostname = "0.5"
+trybuild = "1"

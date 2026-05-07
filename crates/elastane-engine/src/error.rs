@@ -111,3 +111,68 @@ pub enum Error {
     #[error("reembed failed: {0}")]
     Reembed(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_held_display_is_operator_readable_without_cli_vocab() {
+        let err = Error::LockHeld {
+            path: "/tmp/elastane/.lock".to_string(),
+        };
+        let display = err.to_string();
+        assert!(
+            display.contains("another process holds the lock"),
+            "lock-held display should be operator-readable; got: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane/.lock"),
+            "display missing path; got: {display}"
+        );
+        // The engine error must not leak CLI-specific vocabulary
+        // (e.g. the `--instance` hint). That mapping lives in the CLI layer.
+        assert!(
+            !display.contains("--instance"),
+            "engine error must not contain CLI hints; got: {display}"
+        );
+    }
+
+    #[test]
+    fn lock_acquisition_failed_display_describes_setup_failure() {
+        let err = Error::LockAcquisitionFailed {
+            path: "/tmp/elastane/.lock".to_string(),
+            reason: "permission denied".to_string(),
+        };
+        let display = err.to_string();
+        assert!(
+            display.contains("failed to acquire lock"),
+            "acquisition-failed display should describe the failure; got: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane/.lock"),
+            "display missing path; got: {display}"
+        );
+        assert!(
+            display.contains("permission denied"),
+            "display missing reason; got: {display}"
+        );
+    }
+
+    #[test]
+    fn lock_held_and_lock_acquisition_failed_have_distinct_displays() {
+        let held = Error::LockHeld {
+            path: "/x".to_string(),
+        }
+        .to_string();
+        let failed = Error::LockAcquisitionFailed {
+            path: "/x".to_string(),
+            reason: "oops".to_string(),
+        }
+        .to_string();
+        assert_ne!(
+            held, failed,
+            "lock-held and lock-acquisition-failed must produce distinct messages"
+        );
+    }
+}

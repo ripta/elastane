@@ -37,3 +37,4 @@ uuid.workspace = true
 elastane-layer = { path = "../elastane-layer" }
 reqwest.workspace = true
 tempfile = "3"
+trybuild = { workspace = true }
