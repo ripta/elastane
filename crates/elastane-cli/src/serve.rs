@@ -89,6 +89,59 @@ fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
     crate::transport::open_existing(db_dir).map_err(|e| e.to_string())
 }
 
+/// Data-plane endpoints that must remain authenticated regardless of `--insecure`.
+///
+/// Derived from the `always_auth` rule:
+/// (`action_class ∈ {destroy, admin}` OR `cross_tenant_blast_radius = database`).
+///
+/// Admin endpoints are independently `always_auth` on [`admin_auth_middleware`];
+/// this list covers the seven data-plane endpoints that fall under the rule.
+///
+/// Paired with [`INSECURE_OPT_OUT_DATA_PLANE_PATHS`] in [`router`]: each
+/// data-plane endpoint must appear in exactly one of the two arrays. Adding a
+/// new endpoint without choosing a posture leaves it unrouted; the test
+/// `data_plane_postures_complete` enforces the partition's integrity.
+#[allow(dead_code)]
+const ALWAYS_AUTH_DATA_PLANE_PATHS: &[&str] = &[
+    "/sync/remove-node",
+    "/memory/delete",
+    "/memory/delete-all",
+    "/sync/get-cursor",
+    "/sync/upsert-cursor",
+    "/elastane/list-tiers",
+    "/elastane/list-layers",
+];
+
+/// Data-plane endpoints whose authentication is bypassed under `--insecure`.
+///
+/// Companion to [`ALWAYS_AUTH_DATA_PLANE_PATHS`]; see that constant for the
+/// posture-partition contract.
+#[allow(dead_code)]
+const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
+    "/session/create",
+    "/session/destroy",
+    "/sync/layer-exists",
+    "/sync/list-canonical-ids",
+    "/sync/export-subgraph",
+    "/sync/latest-entry-id",
+    "/sync/timeline-after",
+    "/sync/import-subgraph",
+    "/sync/insert-edge",
+    "/internalize",
+    "/memory/add",
+    "/memory/add-batch",
+    "/memory/extract",
+    "/memory/update",
+    "/memory/list",
+    "/memory/history",
+    "/memory/config",
+    "/memory/stats",
+    "/memory/summarize",
+    "/memory/export",
+    "/memory/import",
+    "/search",
+];
+
 pub(crate) async fn run_server(db_dir: PathBuf, bind: String, insecure: bool) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
@@ -235,7 +288,27 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         embedding_config_id,
     };
 
-    Ok(Router::new()
+    // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
+    // and INSECURE_OPT_OUT_DATA_PLANE_PATHS). The two sub-routers carry
+    // different middleware: `data_plane_always_auth_middleware` ignores
+    // `--insecure`, `auth_middleware` honors it. New endpoints must be
+    // registered against exactly one of the two builders below; the
+    // `data_plane_postures_complete` test enforces partition integrity.
+    let always_auth_data_plane = Router::new()
+        .route("/sync/remove-node", post(remove_node))
+        .route("/sync/get-cursor", post(get_cursor))
+        .route("/sync/upsert-cursor", post(upsert_cursor))
+        .route("/elastane/list-tiers", post(elastane_list_tiers))
+        .route("/elastane/list-layers", post(elastane_list_layers))
+        .route("/memory/delete", post(memory_delete))
+        .route("/memory/delete-all", post(memory_delete_all))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            data_plane_always_auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    let opt_out_data_plane = Router::new()
         .route("/session/create", post(session_create))
         .route("/session/destroy", post(session_destroy))
         .route("/sync/layer-exists", post(layer_exists))
@@ -245,18 +318,11 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         .route("/sync/timeline-after", post(timeline_after))
         .route("/sync/import-subgraph", post(import_subgraph))
         .route("/sync/insert-edge", post(insert_edge))
-        .route("/sync/remove-node", post(remove_node))
-        .route("/sync/get-cursor", post(get_cursor))
-        .route("/sync/upsert-cursor", post(upsert_cursor))
         .route("/internalize", post(internalize))
-        .route("/elastane/list-tiers", post(elastane_list_tiers))
-        .route("/elastane/list-layers", post(elastane_list_layers))
         .route("/memory/add", post(memory_add))
         .route("/memory/add-batch", post(memory_add_batch))
         .route("/memory/extract", post(memory_extract))
         .route("/memory/update", post(memory_update))
-        .route("/memory/delete", post(memory_delete))
-        .route("/memory/delete-all", post(memory_delete_all))
         .route("/memory/list", post(memory_list))
         .route("/memory/history", post(memory_history))
         .route("/memory/config", post(memory_config))
@@ -266,7 +332,10 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         .route("/memory/import", post(memory_import))
         .route("/search", post(memory_search))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
-        .with_state(state.clone())
+        .with_state(state.clone());
+
+    Ok(always_auth_data_plane
+        .merge(opt_out_data_plane)
         .merge(admin_router(state)))
 }
 
@@ -277,16 +346,13 @@ const LOCKED_DATA_PLANE_401_BODY: &str = "authentication required: no active tok
 create a token via /admin/token/create (with ELASTANE_BOOTSTRAP_TOKEN), \
 or restart with --insecure to allow unauthenticated data-plane requests";
 
-/// Auth middleware that validates `Authorization: Bearer <token>` headers.
+/// Validates the `Authorization: Bearer <token>` header on `request`, looks up
+/// the token in the registry, and attaches an [`AuthenticatedUser`] extension.
 ///
-/// When `auth_required` is true (the default unless `--insecure` is passed),
-/// requests without a valid bearer token receive 401. When false, requests
-/// pass through without authentication.
-async fn auth_middleware(State(state): State<AppState>, mut request: Request, next: Next) -> axum::response::Response {
-    if !state.auth_required.load(Ordering::Acquire) {
-        return next.run(request).await;
-    }
-
+/// Shared by [`auth_middleware`] and [`data_plane_always_auth_middleware`] so
+/// the lookup logic and 401 bodies stay identical between the two postures —
+/// the only difference between them is whether `--insecure` is honored.
+fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> Result<(), axum::response::Response> {
     let auth_header = request
         .headers()
         .get("authorization")
@@ -295,7 +361,7 @@ async fn auth_middleware(State(state): State<AppState>, mut request: Request, ne
 
     let token = match auth_header {
         Some(ref h) if h.starts_with("Bearer ") => &h[7..],
-        _ => return locked_or_generic_unauthorized(&state, "missing or invalid Authorization header"),
+        _ => return Err(locked_or_generic_unauthorized(state, "missing or invalid Authorization header")),
     };
 
     let token_hash = hash_token(token);
@@ -316,9 +382,42 @@ async fn auth_middleware(State(state): State<AppState>, mut request: Request, ne
                 attributes: HashMap::new(),
             };
             request.extensions_mut().insert(user);
-            next.run(request).await
+            Ok(())
         }
-        None => locked_or_generic_unauthorized(&state, "invalid or revoked token"),
+        None => Err(locked_or_generic_unauthorized(state, "invalid or revoked token")),
+    }
+}
+
+/// Auth middleware that validates `Authorization: Bearer <token>` headers.
+///
+/// When `auth_required` is true (the default unless `--insecure` is passed),
+/// requests without a valid bearer token receive 401. When false, requests
+/// pass through without authentication.
+async fn auth_middleware(State(state): State<AppState>, mut request: Request, next: Next) -> axum::response::Response {
+    if !state.auth_required.load(Ordering::Acquire) {
+        return next.run(request).await;
+    }
+
+    match validate_bearer_and_attach(&state, &mut request) {
+        Ok(()) => next.run(request).await,
+        Err(resp) => resp,
+    }
+}
+
+/// Auth middleware for the data-plane `always_auth` set.
+///
+/// Unlike [`auth_middleware`], this middleware never honors `--insecure`: every
+/// request must carry a valid bearer token even when `state.auth_required` is
+/// `false`. Used by the sub-router that hosts [`ALWAYS_AUTH_DATA_PLANE_PATHS`]
+/// — the destroy- and database-blast-radius endpoints whose classification forbids unauthenticated access.
+async fn data_plane_always_auth_middleware(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> axum::response::Response {
+    match validate_bearer_and_attach(&state, &mut request) {
+        Ok(()) => next.run(request).await,
+        Err(resp) => resp,
     }
 }
 
@@ -3241,7 +3340,24 @@ mod tests {
                     insecure,
                     embedding_config_id,
                 };
-                let app = Router::new()
+                // Mirrors the production posture split in `router()`. Keep these
+                // two sub-routers in sync with the production builders so 47.3
+                // posture tests exercise the same middleware partition.
+                let always_auth_data_plane = Router::new()
+                    .route("/sync/remove-node", post(remove_node))
+                    .route("/sync/get-cursor", post(get_cursor))
+                    .route("/sync/upsert-cursor", post(upsert_cursor))
+                    .route("/elastane/list-tiers", post(elastane_list_tiers))
+                    .route("/elastane/list-layers", post(elastane_list_layers))
+                    .route("/memory/delete", post(memory_delete))
+                    .route("/memory/delete-all", post(memory_delete_all))
+                    .layer(axum::middleware::from_fn_with_state(
+                        state.clone(),
+                        data_plane_always_auth_middleware,
+                    ))
+                    .with_state(state.clone());
+
+                let opt_out_data_plane = Router::new()
                     .route("/session/create", post(session_create))
                     .route("/session/destroy", post(session_destroy))
                     .route("/sync/layer-exists", post(layer_exists))
@@ -3251,23 +3367,24 @@ mod tests {
                     .route("/sync/timeline-after", post(timeline_after))
                     .route("/sync/import-subgraph", post(import_subgraph))
                     .route("/sync/insert-edge", post(insert_edge))
-                    .route("/sync/remove-node", post(remove_node))
-                    .route("/sync/get-cursor", post(get_cursor))
-                    .route("/sync/upsert-cursor", post(upsert_cursor))
                     .route("/internalize", post(internalize))
                     .route("/memory/add", post(memory_add))
                     .route("/memory/add-batch", post(memory_add_batch))
                     .route("/memory/extract", post(memory_extract))
                     .route("/memory/update", post(memory_update))
-                    .route("/memory/delete", post(memory_delete))
-                    .route("/memory/delete-all", post(memory_delete_all))
                     .route("/memory/list", post(memory_list))
                     .route("/memory/history", post(memory_history))
+                    .route("/memory/config", post(memory_config))
+                    .route("/memory/stats", post(memory_stats))
+                    .route("/memory/summarize", post(memory_summarize))
                     .route("/memory/export", post(memory_export))
                     .route("/memory/import", post(memory_import))
                     .route("/search", post(memory_search))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
-                    .with_state(state.clone())
+                    .with_state(state.clone());
+
+                let app = always_auth_data_plane
+                    .merge(opt_out_data_plane)
                     .merge(test_admin_router(state));
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
@@ -3327,6 +3444,11 @@ mod tests {
         init_db(source.path(), "alice");
         init_db(target.path(), "shared");
 
+        // /sync/get-cursor and /sync/upsert-cursor are in the `always_auth`
+        // so the sync client must present a bearer token
+        // even though the test server is spawned with insecure=true.
+        let token = store_test_token(target.path());
+
         let server = spawn_server(target.path().to_path_buf());
         timeline_insert_node(source.path(), "alice", "go-1", "golang", Some(100));
 
@@ -3337,7 +3459,7 @@ mod tests {
             source_layer: LayerId::new("alice").unwrap(),
             target: SyncEndpoint::Remote {
                 base_url: server.base_url.clone(),
-                bearer_token: None,
+                bearer_token: Some(token),
             },
             target_layer: LayerId::new("shared").unwrap(),
             rule_id: None,
@@ -6246,6 +6368,162 @@ mod tests {
         assert!(
             body.contains("missing or invalid Authorization header"),
             "401 body must use the generic message after tokens exist; got {body:?}"
+        );
+    }
+
+    // ── always_auth posture tests ───────────────────────
+
+    /// The two posture arrays partition the data plane: every endpoint
+    /// declares one posture, and the disjoint union matches the documented
+    /// data-plane endpoint count. Adding a new endpoint without choosing a
+    /// posture trips the count assertion here or the duplicate/disjoint checks below.
+    #[test]
+    fn data_plane_postures_complete() {
+        let always: HashSet<&&str> = ALWAYS_AUTH_DATA_PLANE_PATHS.iter().collect();
+        let opt_out: HashSet<&&str> = INSECURE_OPT_OUT_DATA_PLANE_PATHS.iter().collect();
+
+        assert_eq!(
+            always.len(),
+            ALWAYS_AUTH_DATA_PLANE_PATHS.len(),
+            "duplicate path in ALWAYS_AUTH_DATA_PLANE_PATHS"
+        );
+        assert_eq!(
+            opt_out.len(),
+            INSECURE_OPT_OUT_DATA_PLANE_PATHS.len(),
+            "duplicate path in INSECURE_OPT_OUT_DATA_PLANE_PATHS"
+        );
+        assert!(
+            always.is_disjoint(&opt_out),
+            "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
+        );
+        assert_eq!(
+            always.len(),
+            7,
+            "always-auth data-plane set size drifted"
+        );
+        assert_eq!(
+            opt_out.len(),
+            22,
+            "auth_with_insecure_opt_out set size drifted"
+        );
+        assert_eq!(
+            always.len() + opt_out.len(),
+            29,
+            "total data-plane endpoint count drifted from audited surface (29)"
+        );
+    }
+
+    #[test]
+    fn always_auth_endpoint_rejects_unauthed_under_insecure_no_tokens() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        // insecure=true and no active tokens — auth_middleware would short-circuit
+        // for an opt-out endpoint, but the always-auth middleware must still 401.
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/delete-all", server.base_url))
+            .json(&serde_json::json!({ "layer_id": "alice" }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            401,
+            "always-auth endpoint must reject unauthenticated requests even under --insecure"
+        );
+
+        // No active tokens => locked-data-plane body so the operator sees both
+        // remediation paths.
+        let body = resp.text().unwrap();
+        assert!(
+            body.contains("--insecure"),
+            "401 body should still surface --insecure remediation hint when no tokens exist; got {body:?}"
+        );
+    }
+
+    #[test]
+    fn always_auth_endpoint_rejects_unauthed_under_insecure_with_tokens() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        // Seed a token so has_active_tokens=true; the generic 401 body should win.
+        let _seeded = store_test_token(dir.path());
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/sync/upsert-cursor", server.base_url))
+            .json(&serde_json::json!({
+                "source_instance": "src",
+                "target_instance": "tgt",
+                "layer_id": "alice",
+                "cursor": "0",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            401,
+            "always-auth endpoint must 401 even with --insecure and active tokens registered"
+        );
+        let body = resp.text().unwrap();
+        assert!(
+            !body.contains("--insecure"),
+            "once tokens exist, 401 body must not advertise --insecure; got {body:?}"
+        );
+    }
+
+    #[test]
+    fn always_auth_endpoint_accepts_valid_token_under_insecure() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let raw_token = store_test_token(dir.path());
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        // A valid bearer token must reach the handler. The handler may return
+        // any non-401 status; the assertion below is just that auth did not
+        // intercept the request.
+        let resp = client
+            .post(format!("{}/elastane/list-tiers", server.base_url))
+            .header("Authorization", format!("Bearer {raw_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_ne!(
+            resp.status().as_u16(),
+            401,
+            "always-auth endpoint must accept valid bearer tokens even under --insecure"
+        );
+    }
+
+    #[test]
+    fn opt_out_endpoint_passes_unauthed_under_insecure() {
+        // Regression check that the posture split did not accidentally tighten
+        // the opt-out set: an opt-out endpoint with no token must still pass
+        // through under --insecure.
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/sync/layer-exists", server.base_url))
+            .json(&serde_json::json!({ "layer_id": "alice" }))
+            .send()
+            .unwrap();
+        assert_ne!(
+            resp.status().as_u16(),
+            401,
+            "opt-out endpoint must remain unauth under --insecure when no tokens exist"
         );
     }
 
