@@ -161,7 +161,7 @@ elastane connect [--project PATH]
 Run the HTTP server directly (usually not needed — `connect` handles this).
 
 ```
-elastane serve --db-dir PATH [--bind ADDR] [--socket]
+elastane serve --db-dir PATH [--bind ADDR] [--socket] [--insecure]
 ```
 
 | Flag | Description |
@@ -169,6 +169,12 @@ elastane serve --db-dir PATH [--bind ADDR] [--socket]
 | `--db-dir` | Database directory path (required) |
 | `--bind` | TCP address (default: `127.0.0.1:9090`) |
 | `--socket` | Use Unix domain socket instead of TCP |
+| `--insecure` | Allow unauthenticated requests on the data plane for the `auth_with_insecure_opt_out` endpoint set. Endpoints in the `always_auth` set (destroy-class, cross-tenant, and all admin endpoints) still require a bearer token. Per-invocation only — never read from environment or `_registry.db`. See [architecture/access-control.md](architecture/access-control.md). |
+
+Without `--insecure`, the data plane requires authentication. In the
+no-tokens window, the data plane returns 401 while the admin plane stays
+reachable so the `ELASTANE_BOOTSTRAP_TOKEN` → `/admin/token/create` chain
+can mint the first token (see [architecture/admin-api.md](architecture/admin-api.md)).
 
 ### elastane ingest-docs
 

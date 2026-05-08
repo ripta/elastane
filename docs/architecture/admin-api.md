@@ -39,10 +39,13 @@ Tokens carry a `PrincipalType` that determines which scopes they satisfy:
 | `engine-autonomous` | (not creatable via API) | Synthetic principal used internally for engine-initiated writes (consensus materialization, re-embedding). The API rejects attempts to create one. |
 | `admin` | `token create --principal-type admin` | Operates `/admin/*`. The data-plane middleware accepts admin tokens like any other token, but only admin tokens pass the admin middleware. |
 
-The admin middleware itself does not delegate to the data-plane
-authentication. It always requires a bearer token, even when the data plane
-is in unauthenticated mode (no active tokens in the registry). Admin
-endpoints simply do not exist in unauthenticated form.
+The admin middleware is independent of the data-plane posture. It always
+requires a bearer token, regardless of whether the data plane is locked to 401
+(the default with no tokens), live (post first-token creation), or running with
+`--insecure` (operator opt-out for the `auth_with_insecure_opt_out` set on the
+data plane only). The single exception is the bootstrap escape hatch below.
+Admin endpoints simply do not exist in unauthenticated form, and `--insecure`
+does not affect them.
 
 ## The bootstrap escape hatch
 

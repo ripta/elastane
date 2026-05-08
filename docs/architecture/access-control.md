@@ -7,12 +7,20 @@ deployments and how operations are classified for AC purposes.
 
 Elastane's access control model is per-tier, not per-identity:
 
-- **Authentication is optional.** When no API tokens exist in the registry, all
-  requests pass through without authentication. When at least one active token
-  exists, all requests require a valid `Authorization: Bearer <token>` header.
+- **Authentication is required by default.**
+  `elastane serve` requires a valid `Authorization: Bearer <token>` header
+  unless the operator passes `--insecure` at startup. In the no-tokens window
+  without `--insecure`, every data-plane request returns 401; the admin plane
+  remains reachable so the `ELASTANE_BOOTSTRAP_TOKEN` →
+  `/admin/token/create` chain still bootstraps the first token. Under
+  `--insecure`, the data plane allows unauthenticated requests for the
+  `auth_with_insecure_opt_out` set only — the `always_auth` set (destroy-class
+  and cross-tenant data-plane endpoints, plus all admin endpoints) still
+  requires a token. The full partition is recorded in
+  [`spec/research/remote-operations-audit-findings.md`](../../spec/research/remote-operations-audit-findings.md).
 - **Reads** are filtered by each tier's `read_scope`. The default is
   `ancestors` (only the activation chain) when auth is required, and `all`
-  when it is not.
+  when it is not. Auth is required on the default (no `--insecure`) path.
 - **Writes** are gated by each tier's `write_scope`. The default is `own` for
   the identity tier (writer must own the target layer), and `service-only` for
   ancestor tiers (only `service` or `engine-autonomous` principals may write).
@@ -48,10 +56,11 @@ An incoming HTTP request passes through three stages:
    is stored in a `SessionState` keyed by session ID.
 
 3. **`check_write_authorization`** runs on every mutation. When auth is not
-   required or no authenticated user is present, the write is allowed. With a
-   session, the target layer is compared against the session's pre-computed
-   `writable_layer_id`. Without a session, the writable layer is resolved from
-   the identity on the fly. A mismatch returns 403.
+   required (operator passed `--insecure` and the endpoint is in the
+   `auth_with_insecure_opt_out` set) and no authenticated user is present, the
+   write is allowed. With a session, the target layer is compared against the
+   session's pre-computed `writable_layer_id`. Without a session, the writable
+   layer is resolved from the identity on the fly. A mismatch returns 403.
 
 ### Key types
 
@@ -225,7 +234,9 @@ ancestor tiers and other policy decisions, each tier carries an explicit
 
 `resolve_effective_policy()` returns the explicit policy if one is stored,
 and otherwise computes defaults from the tier's position in the hierarchy and
-whether auth is required:
+whether auth is required. The default-deployment value is `auth_required = true`;
+the `auth_required = false` branch only fires under `--insecure` for endpoints
+in the `auth_with_insecure_opt_out` set.
 
 - `activate_scope`: always `mapped`.
 - `read_scope`: `ancestors` when auth is required, `all` when not.
