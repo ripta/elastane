@@ -1081,6 +1081,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "elastane-secret-scanner"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "regex",
+ "serde",
+ "sha2 0.10.9",
+ "thiserror",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "elastane-timeline"
 version = "0.1.0"
 dependencies = [

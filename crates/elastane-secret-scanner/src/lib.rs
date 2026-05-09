@@ -1,0 +1,16 @@
+//! Secret scanning for ingestion content.
+//!
+//! Loads a vendored gitleaks-style TOML ruleset and exposes a `scan` function
+//! that returns byte offsets of every match. The matched bytes themselves are
+//! never carried in the returned `Hit` values — callers that need to redact or
+//! display context must derive that from the offsets.
+
+mod error;
+mod rules;
+mod scanner;
+mod version;
+
+pub use error::{Error, Result};
+pub use rules::{Rule, Ruleset};
+pub use scanner::{Hit, scan};
+pub use version::RulesetVersion;
