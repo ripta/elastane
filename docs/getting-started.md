@@ -5,9 +5,17 @@ This guide walks you through setting up Elastane for a project from scratch.
 ## Prerequisites
 
 - **Rust 1.85+** (for building from source) or a prebuilt `elastane` binary
-- **An OpenAI API key** (default embedding provider) — see
-  [docs/llm-providers.md](llm-providers.md) for alternatives
+- **An OpenAI API key** — see [Step 2](#step-2-configure-your-api-key)
 - **A coding agent** that supports MCP: Claude Code or Cursor
+
+Throughout this guide, *agent* means your MCP-compatible coding editor —
+Claude Code or Cursor today. Other MCP-capable editors (e.g. OpenAI Codex)
+can be configured manually with the same JSON snippet, but auto-detection
+is unavailable.
+
+If you'd rather connect to an existing shared elastane server instead of
+running locally, see [getting-started-remote.md](getting-started-remote.md).
+The rest of this guide covers the local-first path.
 
 ## Step 1: Install
 
@@ -32,9 +40,37 @@ OpenAI provider:
 export OPENAI_API_KEY="sk-..."
 ```
 
-Add this to your shell profile (`~/.zshrc`, `~/.bashrc`, etc.) so it persists
-across sessions. The server process inherits the environment of the `elastane
-connect` command, so the key must be available when your agent starts.
+API keys come from [platform.openai.com/api/keys](https://platform.openai.com/api/keys).
+This is **separate** from a ChatGPT Plus subscription — Plus does not grant
+API access, and API access does not require Plus. You'll need a paid API
+account with billing configured.
+
+If you'd prefer not to use OpenAI, see
+[docs/llm-providers.md](llm-providers.md) for the supported alternatives
+(Voyage AI, Mistral, AWS Bedrock). Note that **fact extraction always
+uses OpenAI**, so even with a non-OpenAI embedding provider you still
+need `OPENAI_API_KEY` set.
+
+The simplest setup is to add the export to your shell profile (`~/.zshrc`,
+`~/.bashrc`, etc.). The server launched by `elastane connect` inherits its
+environment from the calling shell, so the key must be available whenever
+your coding agent (Claude Code or Cursor) starts elastane.
+
+### Avoiding plaintext secrets in your shell profile
+
+If you'd rather not put the key in `~/.zshrc` or `~/.bashrc` in plaintext,
+two common patterns work today without any elastane-specific configuration:
+
+- **direnv** — drop a `.envrc` in your project directory that exports
+  `OPENAI_API_KEY`, then `direnv allow`. The variable is exported only
+  while you're inside the project.
+- **1Password CLI** (or similar password-manager CLIs) — wrap your shell
+  with `op run -- elastane …` or use `op read` in a small wrapper script
+  that exports the key just-in-time before launching the agent.
+
+First-class keychain support for embedding-provider keys is not yet
+implemented; today the keychain is used only for the remote-server access
+token (see [remote-ingestion-setup.md](operations/remote-ingestion-setup.md)).
 
 ## Step 3: Initialize in your project
 
@@ -47,16 +83,59 @@ elastane init
 The wizard prompts for:
 
 1. **Project slug** — defaults to the current directory name. Used as the
-   database identifier.
+   database identifier (the directory under
+   `~/.local/share/elastane/dbs/<slug>/`). See
+   [Choosing a slug](#choosing-a-slug) below.
 2. **Instance** — defaults to `local://<slug>`. Use this default for
    single-machine setups. For shared team servers, provide an
-   `https://host:port` URL instead.
+   `https://host:port` URL instead (and see
+   [getting-started-remote.md](getting-started-remote.md)).
 
 After prompts, the wizard:
 
 1. Writes `.elastane.toml` in the project directory (safe to commit — contains
    no secrets)
-2. Prints an MCP JSON fragment to stdout
+2. Initializes the database with the **personal** starter template, which
+   sets up the tier hierarchy `shared > language > project > user`. Two
+   other templates exist (`organizational`, `simple`) but `init` always
+   uses `personal`; if you need a different topology, create the database
+   manually with `elastane db create --template <name>` (see
+   [reference.md](reference.md)) before the first `elastane connect`.
+3. Prints an MCP JSON fragment to stdout
+
+### A few terms used throughout this guide
+
+The full vocabulary lives in [spec/glossary.md](../spec/glossary.md), but
+three terms come up often:
+
+- **Layer** — an isolated storage unit (its own database file). The primary
+  unit of data isolation, ownership, and access control.
+- **Tier** — a position in the database's configured hierarchy of layers
+  (e.g. `shared > language > project > user`). Earlier tiers are more
+  authoritative.
+- **Template** — a starter tier configuration. `personal`,
+  `organizational`, and `simple` are the three available starters.
+
+### Choosing a slug
+
+The default — directory name — is right for most people, but a couple of
+cases benefit from a deliberate choice:
+
+- **Default:** one slug per logical product. Two repos that hold knowledge
+  about the same product can share a slug; unrelated projects should not.
+- **Monorepo with multiple services:** one slug for the whole repo.
+- **Sibling repos (frontend + backend) for the same product:** share a
+  slug if knowledge crosses repos; otherwise keep them separate.
+- **Multiple git worktrees of the same repo:** sharing one slug is the
+  default and usually right; use distinct slugs only when you want clean
+  per-worktree isolation. See
+  [workflows/branches-and-worktrees.md](workflows/branches-and-worktrees.md).
+- **Forks:** share the upstream slug by default. Use a distinct slug only
+  for long-lived/diverged forks (downstream variants, vendor branches, or
+  internal customizations whose commit histories no longer reconcile).
+
+Sharing a slug means two `.elastane.toml` files point at the same database
+on disk — including its full memory contents.
 
 ### Agent auto-detection
 
@@ -66,12 +145,17 @@ The wizard detects your coding agent automatically:
 - **Cursor**: looks for `.cursor/mcp.json` in the project directory
 
 If neither is found, it defaults to Claude Code. Override with `--agent cursor`
-or `--agent claude-code`.
+or `--agent claude-code`. Only those two values are accepted today; other
+MCP-capable editors (e.g. OpenAI Codex) work but must be wired up by hand
+using the same JSON shown in [Step 4](#step-4-add-mcp-config-to-your-agent).
 
 ## Step 4: Add MCP config to your agent
 
 Copy the JSON fragment printed by `elastane init` into your agent's MCP
-configuration file.
+configuration file. The wizard intentionally **does not** write this for
+you — editing the agent's config file warrants explicit consent and
+non-trivial merging with any existing MCP entries. Auto-install is
+on the roadmap.
 
 **Claude Code** (`~/.claude/mcp.json` or project-level `.mcp.json`):
 
@@ -147,6 +231,19 @@ Step 6 the counts will grow.
 Optionally, seed the knowledge base with your project's existing documentation
 and history.
 
+### What gets ingested?
+
+`ingest-docs` and `ingest-commits` are **separate corpora** with no overlap:
+
+- `ingest-docs` walks markdown files (`*.md`) anywhere under the given
+  directory and chunks each by heading boundary.
+- `ingest-commits` walks git history and stores one entry per meaningful
+  commit.
+
+For a typical git repo with markdown docs, run **both** — they cover
+different source material and are searchable independently. `ingest-docs`
+is not "only for non-git repos."
+
 ### Ingest markdown documents
 
 ```sh
@@ -154,7 +251,8 @@ elastane ingest-docs --bulk --directory .
 ```
 
 This recursively finds markdown files, chunks them by heading boundaries, and
-stores each chunk as a memory entry.
+stores each chunk as a memory entry. Renamed-without-edited files are
+deduplicated by content hash, so a `git mv` between runs won't double-count.
 
 ### Ingest git history
 
@@ -168,7 +266,9 @@ version bumps), and stores each meaningful commit as a memory entry.
 Ingestion follows the **currently-checked-out HEAD** in reverse chronological
 order. To import only `main`'s history, run `git checkout main` before
 invoking — there's no `--branch` flag, so branch selection happens via your
-working tree's checkout.
+working tree's checkout. For workflow recommendations on which branches to
+ingest from in single-user, team, and worktree setups, see
+[workflows/branches-and-worktrees.md](workflows/branches-and-worktrees.md).
 
 ### Catch-up mode
 
@@ -178,6 +278,28 @@ After the initial bulk ingestion, use `--catch-up` for incremental updates:
 elastane ingest-docs --catch-up --directory .
 elastane ingest-commits --catch-up --repo .
 ```
+
+#### What `--catch-up` tracks, and when it falls back to bulk
+
+For commits, `--catch-up` persists the **last successfully ingested commit
+SHA** and processes only `<sha>..HEAD` on the next run. If that SHA can't
+be found in the repo, `ingest-commits` prints:
+
+```
+warning: stored SHA <abbrev> not found (rebase?); falling back to bulk
+```
+
+…and re-ingests everything. Deterministic canonical IDs make the re-ingest
+safe (existing entries are upserted, not duplicated), but it is slower.
+Common triggers for the bulk fallback:
+
+- **Force-push or rebase** that drops the last-ingested commit.
+- **Repo replaced in place** (e.g. a fresh clone over the same path).
+- **Repo moves on disk** to a path catch-up state hasn't seen before — the
+  state file is keyed per repo path, so the new location starts fresh.
+
+For docs, catch-up tracks per-file content hashes; renames and unchanged
+files are skipped on subsequent runs.
 
 ### Verify ingestion
 
@@ -308,7 +430,26 @@ cleaned up on startup.
 The default `local://` instance stores everything on your machine. This means:
 - Knowledge doesn't sync across machines automatically
 - The database lives at `~/.local/share/elastane/dbs/<slug>/`
-- Back up this directory if the data matters to you
+- You're responsible for backups
+
+There are no first-class `elastane backup` / `elastane restore` commands
+yet. The supported manual procedure is:
+
+1. Stop any running coding agents (Claude Code, Cursor) that have an
+   active `elastane connect`. The background server shuts down once the
+   last MCP client disconnects.
+2. Confirm no `elastane` server process remains: `pgrep -f 'elastane serve'`.
+3. Copy the slug directory:
+
+   ```sh
+   cp -a ~/.local/share/elastane/dbs/<slug>/ <backup-destination>/
+   # or:
+   rsync -a ~/.local/share/elastane/dbs/<slug>/ <backup-destination>/
+   ```
+
+Hot-copy correctness (snapshotting while the server is running) has not
+been verified — do the copy with the server stopped to be safe. First-class
+backup/restore commands are tracked as a feature gap.
 
 Cross-machine sync is available via `elastane sync` and remote instances, but
 requires additional configuration (see [reference.md](reference.md)).

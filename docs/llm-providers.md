@@ -27,6 +27,13 @@ The default and recommended provider for both embedding and extraction.
 export OPENAI_API_KEY="sk-..."
 ```
 
+API keys are issued at
+[platform.openai.com/api/keys](https://platform.openai.com/api/keys). API
+billing is **separate** from a ChatGPT Plus subscription — Plus does not
+grant API access, and API access does not require Plus. You'll need a paid
+API account with billing configured before any embedding or extraction call
+will succeed.
+
 ### Available embedding models
 
 | Model | Dimensions | Notes |
