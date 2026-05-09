@@ -6,11 +6,15 @@
 //! display context must derive that from the offsets.
 
 mod error;
+mod policy;
+mod redact;
 mod rules;
 mod scanner;
 mod version;
 
 pub use error::{Error, Result};
+pub use policy::{ParsePolicyError, SecretScanPolicy};
+pub use redact::{RedactionTuple, redact_text};
 pub use rules::{Rule, Ruleset};
 pub use scanner::{Hit, scan};
 pub use version::RulesetVersion;

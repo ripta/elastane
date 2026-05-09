@@ -29,8 +29,7 @@ fn bootstrap_project(tmp: &Path) -> (PathBuf, PathBuf) {
     let hierarchy = template.tier_hierarchy();
     let tier_configs = template.tier_config_map();
 
-    let manager = DatabaseManager::open_with_registry(&db_dir, hierarchy.clone())
-        .expect("bootstrap project database");
+    let manager = DatabaseManager::open_with_registry(&db_dir, hierarchy.clone()).expect("bootstrap project database");
     if let Some(registry) = manager.registry() {
         registry
             .store_hierarchy(&hierarchy, &tier_configs)
@@ -100,9 +99,6 @@ fn db_reembed_under_contention_reports_local_db_locked() {
 
     let _guard = DatabaseManager::open_existing(&db_dir).expect("parent acquires lock");
 
-    let output = run_child(
-        &home,
-        &["db", "reembed", SLUG, "--all-layers", "--dry-run"],
-    );
+    let output = run_child(&home, &["db", "reembed", SLUG, "--all-layers", "--dry-run"]);
     assert_local_db_locked(&output);
 }

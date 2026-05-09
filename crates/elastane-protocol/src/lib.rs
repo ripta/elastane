@@ -123,6 +123,11 @@ pub struct AckResponse {
 // Memory add / extract protocol DTOs
 // ---------------------------------------------------------------------------
 
+/// Single-item ingest request.
+///
+/// Property names beginning with `secret_scan_` are reserved for scanner-
+/// authored metadata; caller-supplied entries with that prefix are
+/// overwritten by the scanner's writes when persistence happens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddRequest {
@@ -147,6 +152,31 @@ pub struct MemoryAddResponse {
     pub extracted_facts: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upsert_outcome: Option<UpsertOutcome>,
+    /// When `Some`, the item was rejected by secret-scan policy and not
+    /// persisted. `canonical_id` is empty in this case. Only populated by
+    /// the batch endpoint under `reject` policy; single-item `memory_add`
+    /// surfaces a rejection through the HTTP error channel instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<MemoryAddRejection>,
+}
+
+/// Per-item rejection record carried by [`MemoryAddResponse::rejection`].
+///
+/// Carries the rule_id and the action that fired (currently always
+/// `"rejected"`; the field exists so future policy actions —
+/// e.g. quarantine — can extend without a wire-shape change). Matched bytes
+/// never appear here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryAddRejection {
+    pub rule_id: String,
+    /// Index of the offending item within the batch's `items` array, when
+    /// the rejection originated from a batch request. `None` for
+    /// single-item rejections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_index: Option<usize>,
+    /// The policy action that fired. Currently `"rejected"`.
+    pub action: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

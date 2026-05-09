@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use elastane_secret_scanner::SecretScanPolicy;
 use grafeo::{Config, GrafeoDB, Value};
 
 use crate::{
@@ -699,6 +700,42 @@ impl LayerRegistry {
             model,
             api_key_env,
         }))
+    }
+
+    // ── Secret-scan policy operations ──────────────────────────────
+
+    /// Persists the per-instance secret-scan action policy.
+    ///
+    /// Stored as a singleton `_SecretScanConfig` node carrying the policy as
+    /// its lowercase string form (`"reject"` | `"redact"` | `"flag"`). Replaces
+    /// any existing config; one policy node per database instance.
+    pub fn store_secret_scan_policy(&self, policy: SecretScanPolicy) -> Result<()> {
+        let session = self.db.session();
+        session.execute("MATCH (n:_SecretScanConfig) DELETE n")?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(policy.as_str().into()));
+        session.execute_with_params("INSERT (:_SecretScanConfig {policy: $p0})", params)?;
+
+        Ok(())
+    }
+
+    /// Loads the persisted secret-scan policy, defaulting to
+    /// [`SecretScanPolicy::Reject`] when no config node exists. Operators
+    /// must opt out of the safe default explicitly via
+    /// [`store_secret_scan_policy`].
+    pub fn load_secret_scan_policy(&self) -> Result<SecretScanPolicy> {
+        let session = self.db.session();
+        let result = session.execute("MATCH (n:_SecretScanConfig) RETURN n.policy")?;
+        if result.is_empty() {
+            return Ok(SecretScanPolicy::default());
+        }
+        let row = &result.rows()[0];
+        let raw = value_as_str(&row[0]).unwrap_or_default();
+        // An unrecognized value in storage falls back to the safe default
+        // rather than failing loudly: a registry-corruption scenario should
+        // not block ingest behind a parser error.
+        Ok(raw.parse().unwrap_or_default())
     }
 
     // ── Sync cursor operations ─────────────────────────────────────
@@ -2143,6 +2180,37 @@ mod tests {
 
         let loaded = reg.load_extraction_config().unwrap().unwrap();
         assert_eq!(loaded, second);
+    }
+
+    // ── Secret-scan policy tests ──────────────────────────────────
+
+    #[test]
+    fn load_secret_scan_policy_when_empty_returns_reject_default() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Reject);
+    }
+
+    #[test]
+    fn store_and_load_secret_scan_policy_roundtrip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        for policy in [
+            SecretScanPolicy::Reject,
+            SecretScanPolicy::Redact,
+            SecretScanPolicy::Flag,
+        ] {
+            reg.store_secret_scan_policy(policy).unwrap();
+            assert_eq!(reg.load_secret_scan_policy().unwrap(), policy);
+        }
+    }
+
+    #[test]
+    fn store_secret_scan_policy_replaces_existing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+
+        reg.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
+        reg.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
+
+        assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Redact);
     }
 
     // ── Token operations tests ────────────────────────────────────

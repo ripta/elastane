@@ -17,8 +17,8 @@ use axum::{Json, Router};
 use elastane_core::TierHierarchy;
 use elastane_core::{
     ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, OperatorIdentity,
-    OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope, TierName, TierPolicy,
-    WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy,
+    OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope, TierName, TierPolicy, WriteScope,
+    evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy,
     resolve_identity_selectors, resolve_operator_identity,
 };
 use elastane_engine::{DatabaseManager, UpsertOutcome};
@@ -33,18 +33,18 @@ use elastane_protocol::{
     AdminTokenRevokeRequest, AdminTokenRevokeResponse, AttributeMappingDto, CanonicalIdsResponse, FilteredLayer,
     IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
     LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
-    LayerStatsDto,
-    LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
-    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
-    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
-    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
-    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    LayerStatsDto, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest,
+    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest,
+    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
+    MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
+    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse,
+    MemoryListItem, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
+    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
+use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
@@ -83,6 +83,10 @@ struct AppState {
     /// even in the no-tokens window so the data plane locks to 401.
     insecure: bool,
     embedding_config_id: Option<i64>,
+    /// Per-instance secret-scan action policy resolved at startup from
+    /// `_registry.db`. Defaults to [`SecretScanPolicy::Reject`] when no
+    /// policy node is stored. Read-only across the server's lifetime.
+    secret_scan_policy: SecretScanPolicy,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -277,6 +281,15 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         None => None,
     };
 
+    // Resolve the per-instance secret-scan action policy. Defaults to Reject
+    // when no policy node exists in the registry.
+    let secret_scan_policy = match manager.registry() {
+        Some(registry) => registry
+            .load_secret_scan_policy()
+            .unwrap_or_else(|_| SecretScanPolicy::default()),
+        None => SecretScanPolicy::default(),
+    };
+
     let state = AppState {
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -286,6 +299,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
         insecure,
         embedding_config_id,
+        secret_scan_policy,
     };
 
     // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
@@ -361,7 +375,12 @@ fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> Result
 
     let token = match auth_header {
         Some(ref h) if h.starts_with("Bearer ") => &h[7..],
-        _ => return Err(locked_or_generic_unauthorized(state, "missing or invalid Authorization header")),
+        _ => {
+            return Err(locked_or_generic_unauthorized(
+                state,
+                "missing or invalid Authorization header",
+            ));
+        }
     };
 
     let token_hash = hash_token(token);
@@ -1010,7 +1029,7 @@ fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, Dat
 /// Without `--insecure`, the data plane is auth-required regardless of whether
 /// any tokens have been issued yet — this is what locks the data plane to 401
 /// in the no-tokens window. With `--insecure`, the prior "auth iff tokens
-/// exist" behavior is preserved; per-endpoint `always_auth` enforcement 
+/// exist" behavior is preserved; per-endpoint `always_auth` enforcement
 /// refines this for the destroy/admin set.
 fn compute_auth_required(insecure: bool, has_active_tokens: bool) -> bool {
     !insecure || has_active_tokens
@@ -1910,27 +1929,39 @@ async fn memory_add(
     State(state): State<AppState>,
     headers: HeaderMap,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
-    Json(request): Json<MemoryAddRequest>,
+    Json(mut request): Json<MemoryAddRequest>,
 ) -> ApiResult<MemoryAddResponse> {
     let use_infer = request.infer.unwrap_or(false);
+    let policy = state.secret_scan_policy;
 
     // Document-level secret scan: must run before extraction (which would
     // ship the content into the LLM provider's prompt) and before the embed
     // call below. The error carries no matched bytes — only the rule id —
     // so the diagnostic itself does not retain the secret.
-    let hits = crate::secret_scan::scan_document_text(&request.content)
+    let doc_hits = crate::secret_scan::scan_document_text(&request.content)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    if let Some(hit) = hits.first() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("secret detected in document: rule_id={}", hit.rule_id),
-        ));
+    let doc_outcome = crate::secret_scan::enforce_document_scan(&request.content, doc_hits, policy);
+    let doc_persisted_hits = crate::secret_scan::document_outcome_hits(&doc_outcome);
+    match doc_outcome {
+        crate::secret_scan::DocumentScanOutcome::Pass => {}
+        crate::secret_scan::DocumentScanOutcome::Reject { rule_id } => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("secret detected in document: rule_id={rule_id}"),
+            ));
+        }
+        crate::secret_scan::DocumentScanOutcome::Redact { redacted_text, .. } => {
+            request.content = redacted_text;
+        }
+        crate::secret_scan::DocumentScanOutcome::Flag { .. } => {
+            // Flag preserves text; tuples ride on persisted metadata below.
+        }
     }
 
     // Run extraction and embedding BEFORE acquiring the database lock to
     // avoid holding a sync mutex across async await points.
-    let extraction_result = if use_infer {
+    let mut extraction_result = if use_infer {
         let provider = state.extraction_provider.as_ref().ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
@@ -1952,18 +1983,31 @@ async fn memory_add(
     // surfaces a secret the document-level pass did not (e.g., the LLM
     // faithfully reproduces an API key while paraphrasing). Runs synchronously;
     // matched bytes never appear in the error.
-    if let Some(ref result) = extraction_result {
-        let memory_hits = crate::secret_scan::scan_extraction_result(result);
-        if let Some(hit) = memory_hits.first() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "secret detected in extracted memory: rule_id={}, field={}",
-                    hit.hit.rule_id, hit.field
-                ),
-            ));
-        }
-    }
+    let memory_persisted_hits: Vec<crate::secret_scan::PersistedScanHit> =
+        if let Some(ref mut result) = extraction_result {
+            let mem_hits = crate::secret_scan::scan_extraction_result(result);
+            let outcome = crate::secret_scan::enforce_memory_scan(result, mem_hits, policy);
+            let persisted = crate::secret_scan::memory_outcome_hits(&outcome);
+            match outcome {
+                crate::secret_scan::MemoryScanOutcome::Reject { field, rule_id } => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("secret detected in extracted memory: rule_id={rule_id}, field={field}"),
+                    ));
+                }
+                _ => persisted,
+            }
+        } else {
+            Vec::new()
+        };
+
+    // Combine doc-level and memory-level hits into a single audit list for
+    // persistence on the resulting Memory node(s).
+    let combined_persisted_hits: Vec<crate::secret_scan::PersistedScanHit> = doc_persisted_hits
+        .into_iter()
+        .chain(memory_persisted_hits.into_iter())
+        .collect();
+    let scan_property_pair = crate::secret_scan::persisted_scan_properties(&combined_persisted_hits, policy);
 
     // Determine texts to embed: either extracted facts or the original content.
     let texts_to_embed: Vec<&str> = if let Some(ref result) = extraction_result {
@@ -2027,6 +2071,18 @@ async fn memory_add(
             if let Some(config_id) = state.embedding_config_id {
                 properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
             }
+            // Scanner-authored properties land after the metadata loop so any
+            // caller-supplied `secret_scan_*` keys are overwritten.
+            if let Some((action, ref hits_json)) = scan_property_pair {
+                properties.insert(
+                    crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
+                    grafeo::Value::String(action.to_owned().into()),
+                );
+                properties.insert(
+                    crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
+                    grafeo::Value::String(hits_json.clone().into()),
+                );
+            }
 
             stack
                 .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
@@ -2038,6 +2094,7 @@ async fn memory_add(
             layer_id,
             extracted_facts: Some(fact_texts),
             upsert_outcome: None,
+            rejection: None,
         }))
     } else {
         // Store content as-is (original behavior).
@@ -2065,6 +2122,18 @@ async fn memory_add(
         if let Some(config_id) = state.embedding_config_id {
             properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
         }
+        // Scanner-authored properties land after the metadata loop so any
+        // caller-supplied `secret_scan_*` keys are overwritten.
+        if let Some((action, ref hits_json)) = scan_property_pair {
+            properties.insert(
+                crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
+                grafeo::Value::String(action.to_owned().into()),
+            );
+            properties.insert(
+                crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
+                grafeo::Value::String(hits_json.clone().into()),
+            );
+        }
 
         stack
             .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
@@ -2075,6 +2144,7 @@ async fn memory_add(
             layer_id,
             extracted_facts: None,
             upsert_outcome: None,
+            rejection: None,
         }))
     }
 }
@@ -2525,7 +2595,10 @@ fn build_ingestion_run_properties(
         "canonical_id".to_owned(),
         grafeo::Value::String(ingestion_run_canonical_id(&meta.run_uuid, layer_id).into()),
     );
-    props.insert("run_uuid".to_owned(), grafeo::Value::String(meta.run_uuid.clone().into()));
+    props.insert(
+        "run_uuid".to_owned(),
+        grafeo::Value::String(meta.run_uuid.clone().into()),
+    );
     let argv_json = serde_json::to_string(&meta.argv).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2568,6 +2641,7 @@ async fn memory_add_batch(
     Json(request): Json<MemoryAddBatchRequest>,
 ) -> ApiResult<MemoryAddBatchResponse> {
     let dry_run = request.dry_run;
+    let policy = state.secret_scan_policy;
 
     // Validate the ingestion_run block, if present, before any side-effecting
     // work — embedding, layer locking, or item processing.
@@ -2575,35 +2649,46 @@ async fn memory_add_batch(
         meta.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
 
-    // Document-level secret scan: must run before the pre-embed batch call
-    // below, since the embedding provider sees every item in one call.
-    // Matched bytes never appear in the error — only the rule id and the
-    // offending item index — so the diagnostic itself is not a new
-    // retention surface for the secret it just caught.
-    for (i, item) in request.items.iter().enumerate() {
+    // Per-item document scan: classifies each item against the active policy
+    // before the pre-embed batch call. Under `reject`, only the offending
+    // item ends up rejected — other items proceed, preserving the
+    // partial-success contract on `MemoryAddBatchResponse.results[]`.
+    let mut request_items: Vec<MemoryAddRequest> = request.items;
+    let mut item_outcomes: Vec<crate::secret_scan::DocumentScanOutcome> = Vec::with_capacity(request_items.len());
+    for item in &request_items {
         let hits = crate::secret_scan::scan_document_text(&item.content)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        if let Some(hit) = hits.first() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "secret detected in document: rule_id={}, item_index={}",
-                    hit.rule_id, i
-                ),
-            ));
+        item_outcomes.push(crate::secret_scan::enforce_document_scan(&item.content, hits, policy));
+    }
+    // Apply redaction in place so the (possibly redacted) content is what
+    // gets embedded and persisted.
+    for (i, outcome) in item_outcomes.iter_mut().enumerate() {
+        if let crate::secret_scan::DocumentScanOutcome::Redact { redacted_text, .. } = outcome {
+            request_items[i].content = std::mem::take(redacted_text);
         }
     }
 
-    // Pre-embed all content in one batch call. Skipped in dry-run because the
-    // prediction is independent of embedding values (they're in non_diffable),
-    // so a provider call would burn quota and produce no signal the caller can
+    // Pre-embed only the non-rejected items. The embedding-provider sees the
+    // post-redaction content, and rejected items never cross the provider
+    // trust boundary at all. Skipped in dry-run because the prediction is
+    // independent of embedding values (they're in non_diffable), so a
+    // provider call would burn quota and produce no signal the caller can
     // observe.
-    let texts: Vec<&str> = request.items.iter().map(|item| item.content.as_str()).collect();
-    let embeddings = if dry_run {
+    let embed_targets: Vec<(usize, &str)> = request_items
+        .iter()
+        .enumerate()
+        .zip(item_outcomes.iter())
+        .filter_map(|((i, item), outcome)| match outcome {
+            crate::secret_scan::DocumentScanOutcome::Reject { .. } => None,
+            _ => Some((i, item.content.as_str())),
+        })
+        .collect();
+    let embed_inputs: Vec<&str> = embed_targets.iter().map(|(_, t)| *t).collect();
+    let embedded: Vec<Vec<f32>> = if dry_run {
         Vec::new()
     } else if let Some(provider) = &state.embedding_provider {
-        provider.embed(&texts, None).await.map_err(|e| {
+        provider.embed(&embed_inputs, None).await.map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("batch embedding failed: {e}"),
@@ -2612,6 +2697,12 @@ async fn memory_add_batch(
     } else {
         Vec::new()
     };
+    // Map embedding back to the original request index so the persist loop
+    // can grab the right vector by item position.
+    let mut embeddings_by_index: HashMap<usize, Vec<f32>> = HashMap::new();
+    for ((orig_index, _), emb) in embed_targets.iter().zip(embedded.into_iter()) {
+        embeddings_by_index.insert(*orig_index, emb);
+    }
 
     let mut manager = lock_manager(&state)?;
 
@@ -2650,7 +2741,7 @@ async fn memory_add_batch(
     let operator = request.ingestion_run.as_ref().map(|_| resolve_operator_identity(auth));
 
     // Validate all per-item layer overrides before writing anything (fail-fast).
-    for item in &request.items {
+    for item in &request_items {
         if let Some(ref override_id) = item.layer_id {
             if override_id.as_str() != default_layer_id.as_str() {
                 check_write_authorization(&state, &headers, &manager, override_id.as_str(), auth)?;
@@ -2680,13 +2771,38 @@ async fn memory_add_batch(
         .expect("system clock before UNIX epoch")
         .as_millis() as i64;
 
-    let mut results = Vec::with_capacity(request.items.len());
+    let mut results = Vec::with_capacity(request_items.len());
     // Tracks layers in which the IngestionRun node has already been considered
     // (created or confirmed pre-existing) within this batch, so subsequent
     // items targeting the same layer skip the existence lookup.
     let mut runs_created: HashSet<LayerId> = HashSet::new();
-    for (i, item) in request.items.into_iter().enumerate() {
-        let layer_id = item.layer_id.unwrap_or_else(|| default_layer_id.clone());
+    for (i, (item, outcome)) in request_items.into_iter().zip(item_outcomes.into_iter()).enumerate() {
+        let layer_id = item.layer_id.clone().unwrap_or_else(|| default_layer_id.clone());
+
+        // Reject path: don't persist the item, but record a per-item rejection
+        // so the rest of the batch's partial-success contract holds. Matched
+        // bytes never appear in the response — only the rule_id.
+        if let crate::secret_scan::DocumentScanOutcome::Reject { rule_id } = &outcome {
+            results.push(MemoryAddResponse {
+                canonical_id: String::new(),
+                layer_id: layer_id.clone(),
+                extracted_facts: None,
+                upsert_outcome: None,
+                rejection: Some(MemoryAddRejection {
+                    rule_id: rule_id.clone(),
+                    item_index: Some(i),
+                    action: "rejected".to_owned(),
+                }),
+            });
+            continue;
+        }
+
+        // Build the persistable scan-property pair for this item from the
+        // doc-level outcome. Empty when no hits or under reject (handled
+        // above).
+        let doc_persisted_hits = crate::secret_scan::document_outcome_hits(&outcome);
+        let scan_property_pair = crate::secret_scan::persisted_scan_properties(&doc_persisted_hits, policy);
+
         let mut canonical_id = uuid::Uuid::new_v4().to_string();
 
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
@@ -2705,11 +2821,24 @@ async fn memory_add_batch(
                 }
             }
         }
-        if let Some(vec) = embeddings.get(i) {
+        if let Some(vec) = embeddings_by_index.get(&i) {
             properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
         }
         if let Some(config_id) = state.embedding_config_id {
             properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
+        }
+        // Scanner-authored properties land after the metadata loop so any
+        // caller-supplied `secret_scan_*` keys are overwritten by the
+        // authoritative scanner write.
+        if let Some((action, ref hits_json)) = scan_property_pair {
+            properties.insert(
+                crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
+                grafeo::Value::String(action.to_owned().into()),
+            );
+            properties.insert(
+                crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
+                grafeo::Value::String(hits_json.clone().into()),
+            );
         }
 
         // Re-read the canonical_id from properties because metadata may have
@@ -2747,6 +2876,7 @@ async fn memory_add_batch(
                 layer_id,
                 extracted_facts: None,
                 upsert_outcome: Some(outcome),
+                rejection: None,
             });
             continue;
         }
@@ -2793,7 +2923,11 @@ async fn memory_add_batch(
                         format!("layer missing from stack: {layer_id}"),
                     )
                 })?;
-                if run_layer.node_by_canonical_id(&run_cid).map_err(map_core_error)?.is_none() {
+                if run_layer
+                    .node_by_canonical_id(&run_cid)
+                    .map_err(map_core_error)?
+                    .is_none()
+                {
                     let run_props = build_ingestion_run_properties(meta, op, &layer_id, now_ms)?;
                     stack
                         .insert_node(layer_id.as_str(), "IngestionRun", run_props, &item.actor)
@@ -2824,6 +2958,7 @@ async fn memory_add_batch(
             layer_id,
             extracted_facts: None,
             upsert_outcome: None,
+            rejection: None,
         });
     }
 
@@ -3002,7 +3137,7 @@ async fn memory_summarize(
         .collect::<Vec<_>>()
         .join("\n\n");
     let context = ExtractionContext::new(MemoryType::Semantic);
-    let result = extraction_provider
+    let mut result = extraction_provider
         .extract(&combined_text, &context)
         .await
         .map_err(|e| {
@@ -3015,16 +3150,17 @@ async fn memory_summarize(
     // Memory-level secret scan over the summarized facts: an LLM consolidating
     // existing memories can reproduce a credential it would not have
     // generated from scratch. Matched bytes never appear in the error.
+    let policy = state.secret_scan_policy;
     let memory_hits = crate::secret_scan::scan_extraction_result(&result);
-    if let Some(hit) = memory_hits.first() {
+    let memory_outcome = crate::secret_scan::enforce_memory_scan(&mut result, memory_hits, policy);
+    let memory_persisted_hits = crate::secret_scan::memory_outcome_hits(&memory_outcome);
+    if let crate::secret_scan::MemoryScanOutcome::Reject { field, rule_id } = memory_outcome {
         return Err((
             StatusCode::BAD_REQUEST,
-            format!(
-                "secret detected in summarized memory: rule_id={}, field={}",
-                hit.hit.rule_id, hit.field
-            ),
+            format!("secret detected in summarized memory: rule_id={rule_id}, field={field}"),
         ));
     }
+    let scan_property_pair = crate::secret_scan::persisted_scan_properties(&memory_persisted_hits, policy);
 
     // Embed the new facts.
     let fact_texts: Vec<&str> = result.facts.iter().map(|f| f.text.as_str()).collect();
@@ -3065,6 +3201,19 @@ async fn memory_summarize(
         }
         if let Some(config_id) = state.embedding_config_id {
             properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
+        }
+        // Scanner-authored properties land last so caller-supplied keys
+        // (none in summarize today, but kept consistent with memory_add)
+        // cannot overwrite them.
+        if let Some((action, ref hits_json)) = scan_property_pair {
+            properties.insert(
+                crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
+                grafeo::Value::String(action.to_owned().into()),
+            );
+            properties.insert(
+                crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
+                grafeo::Value::String(hits_json.clone().into()),
+            );
         }
 
         stack
@@ -3313,9 +3462,7 @@ mod tests {
     /// Test-only handler that echoes the authenticated user back as JSON. Used
     /// to drive the admin middleware in tests without depending on the real
     /// admin endpoints.
-    async fn admin_test_ping(
-        axum::Extension(user): axum::Extension<AuthenticatedUser>,
-    ) -> Json<serde_json::Value> {
+    async fn admin_test_ping(axum::Extension(user): axum::Extension<AuthenticatedUser>) -> Json<serde_json::Value> {
         Json(serde_json::json!({
             "identity": user.identity,
             "principal_type": user.principal_type.to_string(),
@@ -3376,11 +3523,23 @@ mod tests {
     /// that drive `infer: true` paths can deterministically observe the
     /// post-extraction code path without a live OpenAI provider. Mirrors
     /// `spawn_server` semantics (insecure: true, no setup).
-    pub(crate) fn spawn_server_with_extraction(
-        db_dir: PathBuf,
-        provider: Arc<dyn ExtractionProvider>,
-    ) -> TestServer {
+    pub(crate) fn spawn_server_with_extraction(db_dir: PathBuf, provider: Arc<dyn ExtractionProvider>) -> TestServer {
         spawn_server_with_setup_inner(db_dir, true, Some(provider), |_| {})
+    }
+
+    /// Builds the test server with both an injected extraction provider and a
+    /// setup hook that runs against the `DatabaseManager` before the server
+    /// resolves its `AppState`. Lets policy tests pre-stamp the registry with
+    /// a non-default `SecretScanPolicy` so the server picks it up at startup.
+    pub(crate) fn spawn_server_with_extraction_and_setup<F>(
+        db_dir: PathBuf,
+        provider: Option<Arc<dyn ExtractionProvider>>,
+        setup: F,
+    ) -> TestServer
+    where
+        F: FnOnce(&DatabaseManager) + Send + 'static,
+    {
+        spawn_server_with_setup_inner(db_dir, true, provider, setup)
     }
 
     fn spawn_server_with_setup_inner<F>(
@@ -3411,6 +3570,12 @@ mod tests {
                     Some(registry) => registry.current_embedding_config_id().unwrap_or(None),
                     None => None,
                 };
+                let secret_scan_policy = match manager.registry() {
+                    Some(registry) => registry
+                        .load_secret_scan_policy()
+                        .unwrap_or_else(|_| SecretScanPolicy::default()),
+                    None => SecretScanPolicy::default(),
+                };
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -3420,6 +3585,7 @@ mod tests {
                     has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
                     insecure,
                     embedding_config_id,
+                    secret_scan_policy,
                 };
                 // Mirrors the production posture split in `router()`. Keep these
                 // two sub-routers in sync with the production builders so 47.3
@@ -4099,7 +4265,10 @@ mod tests {
     }
 
     #[test]
-    fn memory_add_batch_rejects_item_with_synthetic_aws_key() {
+    fn memory_add_batch_rejects_only_offending_item_under_reject() {
+        // Default policy is `reject`. Under per-item rejection, the
+        // offending item lands in `results[i].rejection` while clean items
+        // proceed. The HTTP status is 200; partial-success holds.
         let dir = tempfile::tempdir().unwrap();
         init_search_db(dir.path());
 
@@ -4111,17 +4280,191 @@ mod tests {
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
                 "items": [
+                    { "content": "clean item before", "actor": "alice" },
+                    { "content": bad, "actor": "alice" },
+                    { "content": "clean item after", "actor": "alice" }
+                ]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body_text = resp.text().unwrap();
+        assert_no_match_bytes(&body_text, SYNTHETIC_AKIA_KEY);
+        let body: serde_json::Value = serde_json::from_str(&body_text).unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results[0].get("rejection").is_none_or(|v| v.is_null()));
+        let rejection = results[1].get("rejection").expect("middle item carries rejection");
+        // Multiple gitleaks rules can match a synthetic AKIA key (the
+        // generic-api-key rule fires on the assignment context, the
+        // aws-access-token rule on the AKIA shape itself). The contract
+        // is that *some* rule fires — not which one wins; rule precedence
+        // is governed by `(start, end)` ordering inside the scanner.
+        assert!(
+            rejection["rule_id"].is_string(),
+            "expected rule_id string, got: {rejection}"
+        );
+        assert_eq!(rejection["item_index"], 1);
+        assert_eq!(rejection["action"], "rejected");
+        assert!(results[2].get("rejection").is_none_or(|v| v.is_null()));
+
+        // Layer state holds the two clean items; the rejected item never
+        // reached storage.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2);
+        for mem in memories {
+            let body = mem["content"].as_str().unwrap_or("");
+            assert!(!body.contains(SYNTHETIC_AKIA_KEY));
+        }
+    }
+
+    #[test]
+    fn memory_add_batch_redacts_offending_item_under_redact() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                manager
+                    .registry()
+                    .unwrap()
+                    .store_secret_scan_policy(SecretScanPolicy::Redact)
+                    .unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let bad = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [
                     { "content": "clean item", "actor": "alice" },
                     { "content": bad, "actor": "alice" }
                 ]
             }))
             .send()
             .unwrap();
-        assert_eq!(resp.status(), 400);
-        let body = resp.text().unwrap();
-        assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
-        assert!(body.contains("item_index=1"), "expected item_index in error: {body}");
-        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+        assert_eq!(resp.status(), 200);
+        let body_text = resp.text().unwrap();
+        assert_no_match_bytes(&body_text, SYNTHETIC_AKIA_KEY);
+
+        // Both items persisted; the offending one carries the redaction
+        // marker and the scanner-authored properties.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2);
+        let redacted_mem = memories
+            .iter()
+            .find(|m| m["content"].as_str().unwrap_or("").contains("[REDACTED:"))
+            .expect("expected one item to carry the redaction marker");
+        let body = redacted_mem["content"].as_str().unwrap();
+        assert!(!body.contains(SYNTHETIC_AKIA_KEY));
+        let props = &redacted_mem["properties"];
+        assert_eq!(property_string(props, "secret_scan_action"), Some("redacted"));
+        let hits_json = property_string(props, "secret_scan_hits_json").unwrap();
+        assert!(!hits_json.contains(SYNTHETIC_AKIA_KEY));
+        assert!(hits_json.contains("aws-access-token"));
+    }
+
+    #[test]
+    fn memory_add_batch_flags_offending_item_under_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                manager
+                    .registry()
+                    .unwrap()
+                    .store_secret_scan_policy(SecretScanPolicy::Flag)
+                    .unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let bad = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [
+                    { "content": "clean item", "actor": "alice" },
+                    { "content": bad, "actor": "alice" }
+                ]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Under flag, the offending item is persisted with original text and
+        // a flagged action stamp; downstream queries can react via the
+        // `secret_scan_action` property.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2);
+        let flagged = memories
+            .iter()
+            .find(|m| m["content"].as_str().unwrap_or("").contains(SYNTHETIC_AKIA_KEY))
+            .expect("flagged item retains original text");
+        let props = &flagged["properties"];
+        assert_eq!(property_string(props, "secret_scan_action"), Some("flagged"));
+        assert!(
+            property_string(props, "secret_scan_hits_json")
+                .unwrap()
+                .contains("aws-access-token")
+        );
+    }
+
+    /// Matched secret bytes never reach the response body or the persisted
+    /// `secret_scan_hits_json` property under any policy.
+    #[test]
+    fn matched_bytes_never_leak_across_policies() {
+        for policy in [
+            SecretScanPolicy::Reject,
+            SecretScanPolicy::Redact,
+            SecretScanPolicy::Flag,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            init_search_db(dir.path());
+            let server = spawn_server_with_extraction_and_setup(
+                dir.path().to_path_buf(),
+                None,
+                move |manager: &DatabaseManager| {
+                    manager.registry().unwrap().store_secret_scan_policy(policy).unwrap();
+                },
+            );
+            let client = reqwest::blocking::Client::new();
+
+            let bad = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+            let resp = client
+                .post(format!("{}/memory/add-batch", server.base_url))
+                .json(&serde_json::json!({
+                    "items": [{ "content": bad, "actor": "alice" }]
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200, "policy={policy}");
+            let body = resp.text().unwrap();
+            assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+
+            // Under flag, the body is persisted unchanged — that's the point
+            // of `flag`. Under reject, no item lands in the layer. Under
+            // redact, the body is stripped. In all three cases, the
+            // persisted `secret_scan_hits_json` must NEVER carry the matched
+            // bytes (matched bytes are explicitly excluded from `Hit` at the
+            // scanner boundary; this test pins the property end-to-end).
+            let listing = list_memories(&server, &client);
+            for mem in listing["memories"].as_array().unwrap() {
+                if let Some(hits_json) = property_string(&mem["properties"], "secret_scan_hits_json") {
+                    assert!(
+                        !hits_json.contains(SYNTHETIC_AKIA_KEY),
+                        "policy={policy}: hits_json leaked AKIA bytes: {hits_json}"
+                    );
+                }
+                // Reject the rejection path's stored body assertion: under
+                // flag the body intentionally contains the key. Just verify
+                // the audit metadata never does.
+            }
+        }
     }
 
     #[test]
@@ -4159,7 +4502,8 @@ mod tests {
         // Pad the content past the 256 KiB threshold so the helper takes the
         // `spawn_blocking` branch, then embed the synthetic AKIA key. This
         // proves both branches of the hybrid threading model run the same
-        // detection logic.
+        // detection logic — the offending item lands in `results[0].rejection`
+        // under default reject policy.
         let mut content = "lorem ipsum dolor sit amet ".repeat(11_000);
         assert!(content.len() > 256 * 1024);
         content.push_str(&format!(" aws_access_key_id=\"{SYNTHETIC_AKIA_KEY}\""));
@@ -4171,10 +4515,15 @@ mod tests {
             }))
             .send()
             .unwrap();
-        assert_eq!(resp.status(), 400);
-        let body = resp.text().unwrap();
-        assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
-        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+        assert_eq!(resp.status(), 200);
+        let body_text = resp.text().unwrap();
+        assert_no_match_bytes(&body_text, SYNTHETIC_AKIA_KEY);
+        let body: serde_json::Value = serde_json::from_str(&body_text).unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        let rejection = results[0].get("rejection").expect("offending item rejected");
+        assert!(rejection["rule_id"].is_string());
+        assert_eq!(rejection["item_index"], 0);
     }
 
     /// Test-only `ExtractionProvider` that returns a caller-supplied
@@ -4301,6 +4650,204 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+    }
+
+    /// Helper: posts to `/memory/list` and returns the parsed memories array
+    /// for direct inspection of persisted properties (including the
+    /// scanner-authored `secret_scan_*` keys).
+    fn list_memories(server: &TestServer, client: &reqwest::blocking::Client) -> serde_json::Value {
+        let resp = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.json::<serde_json::Value>().unwrap()
+    }
+
+    /// Reads a property's underlying string value from the tagged shape
+    /// `{"String": "..."}` that grafeo's `Value` serializes through. Tests
+    /// that assert against persisted scan properties go through this helper
+    /// so the assertion site stays readable.
+    fn property_string<'a>(props: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+        props.get(key).and_then(|v| v.get("String")).and_then(|v| v.as_str())
+    }
+
+    #[test]
+    fn memory_add_redacts_under_redact_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                manager
+                    .registry()
+                    .unwrap()
+                    .store_secret_scan_policy(SecretScanPolicy::Redact)
+                    .unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let content = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({ "content": content, "actor": "alice" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().unwrap();
+        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+
+        // The persisted memory's body must not carry the matched bytes, and
+        // the scanner-authored properties must reflect the redaction.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 1, "listing: {listing}");
+        let mem = &memories[0];
+        let stored_body = mem["content"].as_str().unwrap();
+        assert!(!stored_body.contains(SYNTHETIC_AKIA_KEY));
+        assert!(stored_body.contains("[REDACTED:"));
+        let props = &mem["properties"];
+        assert_eq!(property_string(props, "secret_scan_action"), Some("redacted"));
+        let hits_json = property_string(props, "secret_scan_hits_json").unwrap();
+        assert!(!hits_json.contains(SYNTHETIC_AKIA_KEY));
+        assert!(hits_json.contains("aws-access-token"));
+    }
+
+    #[test]
+    fn memory_add_flags_under_flag_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                manager
+                    .registry()
+                    .unwrap()
+                    .store_secret_scan_policy(SecretScanPolicy::Flag)
+                    .unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let content = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({ "content": content, "actor": "alice" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        // Under flag, the persisted body keeps the original text — that's the
+        // whole point of `flag`. The scanner-authored properties carry the
+        // hit list so downstream queries can react.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 1);
+        let mem = &memories[0];
+        let stored_body = mem["content"].as_str().unwrap();
+        assert!(stored_body.contains(SYNTHETIC_AKIA_KEY));
+        let props = &mem["properties"];
+        assert_eq!(property_string(props, "secret_scan_action"), Some("flagged"));
+        let hits_json = property_string(props, "secret_scan_hits_json").unwrap();
+        assert!(hits_json.contains("aws-access-token"));
+    }
+
+    /// Caller-supplied metadata with reserved `secret_scan_*` keys must not
+    /// override the scanner's authoritative writes. Persists with an attempt
+    /// to spoof `secret_scan_action: "passed"` and asserts the scanner's
+    /// `"flagged"` value wins.
+    #[test]
+    fn memory_add_caller_metadata_cannot_spoof_secret_scan_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                manager
+                    .registry()
+                    .unwrap()
+                    .store_secret_scan_policy(SecretScanPolicy::Flag)
+                    .unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let content = format!("config: {SYNTHETIC_AKIA_KEY}");
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": content,
+                "actor": "alice",
+                "metadata": {
+                    "secret_scan_action": "passed",
+                    "secret_scan_hits_json": "[]"
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let listing = list_memories(&server, &client);
+        let mem = &listing["memories"].as_array().unwrap()[0];
+        let props = &mem["properties"];
+        assert_eq!(property_string(props, "secret_scan_action"), Some("flagged"));
+        assert!(
+            property_string(props, "secret_scan_hits_json")
+                .unwrap()
+                .contains("aws-access-token")
+        );
+    }
+
+    #[test]
+    fn memory_add_redacts_extracted_fact_under_redact_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: format!("the API key value is {SYNTHETIC_AKIA_KEY}"),
+                }],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction_and_setup(
+            dir.path().to_path_buf(),
+            Some(provider),
+            |manager: &DatabaseManager| {
+                manager
+                    .registry()
+                    .unwrap()
+                    .store_secret_scan_policy(SecretScanPolicy::Redact)
+                    .unwrap();
+            },
+        );
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "summary text without secrets",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+
+        // The persisted Memory carries the extracted fact body in redacted
+        // form; the AKIA key never reaches storage.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 1);
+        let mem = &memories[0];
+        let stored_body = mem["content"].as_str().unwrap();
+        assert!(!stored_body.contains(SYNTHETIC_AKIA_KEY));
+        assert!(stored_body.contains("[REDACTED:"));
+        let props = &mem["properties"];
+        assert_eq!(property_string(props, "secret_scan_action"), Some("redacted"));
+        let hits_json = property_string(props, "secret_scan_hits_json").unwrap();
+        assert!(hits_json.contains("\"source\":\"memory\""));
+        assert!(!hits_json.contains(SYNTHETIC_AKIA_KEY));
     }
 
     #[test]
@@ -5853,11 +6400,7 @@ mod tests {
         init_db(dir.path(), "alice");
 
         let result = router(dir.path().to_path_buf(), true);
-        assert!(
-            result.is_ok(),
-            "router should accept insecure=true: {:?}",
-            result.err()
-        );
+        assert!(result.is_ok(), "router should accept insecure=true: {:?}", result.err());
     }
 
     fn store_test_token(dir: &Path) -> String {
@@ -6723,16 +7266,8 @@ mod tests {
             always.is_disjoint(&opt_out),
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
-        assert_eq!(
-            always.len(),
-            7,
-            "always-auth data-plane set size drifted"
-        );
-        assert_eq!(
-            opt_out.len(),
-            22,
-            "auth_with_insecure_opt_out set size drifted"
-        );
+        assert_eq!(always.len(), 7, "always-auth data-plane set size drifted");
+        assert_eq!(opt_out.len(), 22, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
             29,

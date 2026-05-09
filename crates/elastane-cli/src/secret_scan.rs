@@ -10,9 +10,18 @@
 //! The memory-level pass runs synchronously on the request thread regardless
 //! of size: extracted memory text is small, and an `ExtractionResult` is the
 //! sum of a handful of LLM-produced strings.
+//!
+//! Both passes feed the same policy-aware enforcement helpers
+//! ([`enforce_document_scan`] and [`enforce_memory_scan`]), which apply the
+//! per-instance [`SecretScanPolicy`] uniformly: under `Reject` either pass
+//! reports a rejection; under `Redact` matched bytes are replaced with
+//! markers and tuples are recorded; under `Flag` text is preserved and the
+//! hit list rides on document metadata.
+
+use std::fmt;
 
 use elastane_inference::ExtractionResult;
-use elastane_secret_scanner::{Hit, Ruleset, scan};
+use elastane_secret_scanner::{Hit, RedactionTuple, Ruleset, SecretScanPolicy, redact_text, scan};
 
 /// Documents at or below this size scan synchronously on the request thread;
 /// larger inputs run via `tokio::task::spawn_blocking`.
@@ -24,6 +33,119 @@ use elastane_secret_scanner::{Hit, Ruleset, scan};
 /// runtime off-thread; revisit on deployment-class hardware or after a
 /// gitleaks bump shifts the per-byte rate.
 pub(crate) const LARGE_DOC_THRESHOLD_BYTES: usize = 256 * 1024;
+
+/// Property name for the scanner-authored action stamp on persisted Memory
+/// nodes. Values: `"redacted"`, `"flagged"`. The property is absent when
+/// neither pass found a hit.
+pub(crate) const SECRET_SCAN_ACTION_PROPERTY: &str = "secret_scan_action";
+
+/// Property name for the JSON-encoded list of [`PersistedScanHit`] entries on
+/// persisted Memory nodes. Absent when no hits were recorded.
+pub(crate) const SECRET_SCAN_HITS_PROPERTY: &str = "secret_scan_hits_json";
+
+/// On-node serialization shape for a single secret-scan hit.
+///
+/// Combines document-level and memory-level hits behind a discriminated
+/// `source` field so a single JSON array can carry the full audit trail
+/// without an extra layer of nesting. Fields:
+/// - `source`: `"document"` or `"memory"`.
+/// - `field`: only set for memory-level hits; the legacy field-path string.
+/// - `rule_id`: the scanner rule that fired.
+/// - `offset`: byte offset of the matched span in the *original* text
+///   (document body for `document`, the named field's text for `memory`).
+/// - `redacted_offset`: only set under [`SecretScanPolicy::Redact`]; the
+///   marker's first-byte position in the redacted text. Absent under
+///   `Flag`, since flag policy preserves the original text.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedScanHit {
+    pub source: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    pub rule_id: String,
+    pub offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_offset: Option<usize>,
+}
+
+/// Converts a [`DocumentScanOutcome`] into the persistable hit list, when
+/// the outcome carries hits. Returns `None` for `Pass` and `Reject`.
+pub(crate) fn document_outcome_hits(outcome: &DocumentScanOutcome) -> Vec<PersistedScanHit> {
+    match outcome {
+        DocumentScanOutcome::Pass | DocumentScanOutcome::Reject { .. } => Vec::new(),
+        DocumentScanOutcome::Redact { tuples, .. } => tuples
+            .iter()
+            .map(|t| PersistedScanHit {
+                source: "document",
+                field: None,
+                rule_id: t.rule_id.clone(),
+                offset: t.original_offset,
+                redacted_offset: Some(t.redacted_offset),
+            })
+            .collect(),
+        DocumentScanOutcome::Flag { tuples } => tuples
+            .iter()
+            .map(|t| PersistedScanHit {
+                source: "document",
+                field: None,
+                rule_id: t.rule_id.clone(),
+                offset: t.offset,
+                redacted_offset: None,
+            })
+            .collect(),
+    }
+}
+
+/// Converts a [`MemoryScanOutcome`] into the persistable hit list, when the
+/// outcome carries hits. Returns `[]` for `Pass` and `Reject`.
+pub(crate) fn memory_outcome_hits(outcome: &MemoryScanOutcome) -> Vec<PersistedScanHit> {
+    match outcome {
+        MemoryScanOutcome::Pass | MemoryScanOutcome::Reject { .. } => Vec::new(),
+        MemoryScanOutcome::Redact { tuples } => tuples
+            .iter()
+            .map(|t| PersistedScanHit {
+                source: "memory",
+                field: Some(t.field.clone()),
+                rule_id: t.rule_id.clone(),
+                offset: t.original_offset,
+                redacted_offset: Some(t.redacted_offset),
+            })
+            .collect(),
+        MemoryScanOutcome::Flag { tuples } => tuples
+            .iter()
+            .map(|t| PersistedScanHit {
+                source: "memory",
+                field: Some(t.field.clone()),
+                rule_id: t.rule_id.clone(),
+                offset: t.offset,
+                redacted_offset: None,
+            })
+            .collect(),
+    }
+}
+
+/// Returns `(action_string, hits_json)` for persisting on a Memory node,
+/// given the combined hit list and the policy that produced them.
+///
+/// Returns `None` when `hits` is empty so the caller can elide the property
+/// writes entirely. Reject is excluded too because rejected items are never
+/// persisted. Callers MUST insert the returned values *after* the
+/// caller-supplied metadata loop in their persist function so that any
+/// caller attempt to set `secret_scan_*` keys via metadata is overwritten.
+pub(crate) fn persisted_scan_properties(
+    hits: &[PersistedScanHit],
+    policy: SecretScanPolicy,
+) -> Option<(&'static str, String)> {
+    if hits.is_empty() {
+        return None;
+    }
+    let action = match policy {
+        SecretScanPolicy::Reject => return None,
+        SecretScanPolicy::Redact => "redacted",
+        SecretScanPolicy::Flag => "flagged",
+    };
+    let json = serde_json::to_string(hits).expect("PersistedScanHit serializes infallibly");
+    Some((action, json))
+}
 
 /// Scan `text` against the vendored ruleset, choosing sync vs.
 /// `spawn_blocking` based on `LARGE_DOC_THRESHOLD_BYTES`.
@@ -43,18 +165,48 @@ pub(crate) async fn scan_document_text(text: &str) -> Result<Vec<Hit>, String> {
     }
 }
 
+/// Identifies which string field of an [`ExtractionResult`] a memory-level
+/// hit lives in.
+///
+/// The `Display` impl produces the legacy string label
+/// (`"fact[0].text"`, `"entity[1].name"`, `"relation[3].source"`, etc.) so
+/// callers that only need a human-facing field name still work; the typed
+/// form is used by [`apply_extraction_redaction`] to mutate the right slot
+/// without re-walking the structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FieldRef {
+    FactText(usize),
+    EntityName(usize),
+    EntityType(usize),
+    RelationSource(usize),
+    RelationTarget(usize),
+    RelationType(usize),
+}
+
+impl fmt::Display for FieldRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FactText(i) => write!(f, "fact[{i}].text"),
+            Self::EntityName(i) => write!(f, "entity[{i}].name"),
+            Self::EntityType(i) => write!(f, "entity[{i}].entity_type"),
+            Self::RelationSource(i) => write!(f, "relation[{i}].source"),
+            Self::RelationTarget(i) => write!(f, "relation[{i}].target"),
+            Self::RelationType(i) => write!(f, "relation[{i}].relation_type"),
+        }
+    }
+}
+
 /// A secret-scan hit produced by the memory-level pass over an
-/// `ExtractionResult`.
+/// [`ExtractionResult`].
 ///
 /// Carries the scanner `Hit` (rule id and byte offsets *within the field*)
-/// alongside a free-form `field` label identifying which extracted string
-/// tripped the rule (e.g., `"fact[0].text"`, `"entity[1].name"`,
-/// `"relation[3].source"`). Like `Hit`, this never carries the matched bytes
-/// themselves; callers that need to surface elided context must derive it
-/// from the offsets.
+/// alongside a typed [`FieldRef`] identifying which extracted string tripped
+/// the rule. Like `Hit`, this never carries the matched bytes themselves;
+/// callers that need to surface elided context must derive it from the
+/// offsets.
 #[derive(Debug, Clone)]
 pub(crate) struct MemoryHit {
-    pub field: String,
+    pub field: FieldRef,
     pub hit: Hit,
 }
 
@@ -69,41 +221,251 @@ pub(crate) fn scan_extraction_result(result: &ExtractionResult) -> Vec<MemoryHit
     let ruleset = Ruleset::vendored();
     let mut out = Vec::new();
     for (i, fact) in result.facts.iter().enumerate() {
-        push_hits(&mut out, format!("fact[{i}].text"), scan(&fact.text, ruleset));
+        push_hits(&mut out, FieldRef::FactText(i), scan(&fact.text, ruleset));
     }
     for (i, entity) in result.entities.iter().enumerate() {
-        push_hits(&mut out, format!("entity[{i}].name"), scan(&entity.name, ruleset));
-        push_hits(
-            &mut out,
-            format!("entity[{i}].entity_type"),
-            scan(&entity.entity_type, ruleset),
-        );
+        push_hits(&mut out, FieldRef::EntityName(i), scan(&entity.name, ruleset));
+        push_hits(&mut out, FieldRef::EntityType(i), scan(&entity.entity_type, ruleset));
     }
     for (i, relation) in result.relations.iter().enumerate() {
+        push_hits(&mut out, FieldRef::RelationSource(i), scan(&relation.source, ruleset));
+        push_hits(&mut out, FieldRef::RelationTarget(i), scan(&relation.target, ruleset));
         push_hits(
             &mut out,
-            format!("relation[{i}].source"),
-            scan(&relation.source, ruleset),
-        );
-        push_hits(
-            &mut out,
-            format!("relation[{i}].target"),
-            scan(&relation.target, ruleset),
-        );
-        push_hits(
-            &mut out,
-            format!("relation[{i}].relation_type"),
+            FieldRef::RelationType(i),
             scan(&relation.relation_type, ruleset),
         );
     }
     out
 }
 
-fn push_hits(out: &mut Vec<MemoryHit>, field: String, hits: Vec<Hit>) {
+fn push_hits(out: &mut Vec<MemoryHit>, field: FieldRef, hits: Vec<Hit>) {
     out.extend(hits.into_iter().map(|hit| MemoryHit {
         field: field.clone(),
         hit,
     }));
+}
+
+/// Replace the string slot named by `field` in `result` with `redacted`.
+///
+/// Uses the typed [`FieldRef`] so the lockstep risk between
+/// [`scan_extraction_result`] and a redaction walker disappears: every field
+/// the scanner can identify is one this function knows how to mutate.
+pub(crate) fn apply_extraction_redaction(result: &mut ExtractionResult, field: &FieldRef, redacted: String) {
+    match field {
+        FieldRef::FactText(i) => {
+            if let Some(fact) = result.facts.get_mut(*i) {
+                fact.text = redacted;
+            }
+        }
+        FieldRef::EntityName(i) => {
+            if let Some(entity) = result.entities.get_mut(*i) {
+                entity.name = redacted;
+            }
+        }
+        FieldRef::EntityType(i) => {
+            if let Some(entity) = result.entities.get_mut(*i) {
+                entity.entity_type = redacted;
+            }
+        }
+        FieldRef::RelationSource(i) => {
+            if let Some(relation) = result.relations.get_mut(*i) {
+                relation.source = redacted;
+            }
+        }
+        FieldRef::RelationTarget(i) => {
+            if let Some(relation) = result.relations.get_mut(*i) {
+                relation.target = redacted;
+            }
+        }
+        FieldRef::RelationType(i) => {
+            if let Some(relation) = result.relations.get_mut(*i) {
+                relation.relation_type = redacted;
+            }
+        }
+    }
+}
+
+/// Return the value of the field named by `field` in `result`.
+fn extract_field<'a>(result: &'a ExtractionResult, field: &FieldRef) -> Option<&'a str> {
+    match field {
+        FieldRef::FactText(i) => result.facts.get(*i).map(|f| f.text.as_str()),
+        FieldRef::EntityName(i) => result.entities.get(*i).map(|e| e.name.as_str()),
+        FieldRef::EntityType(i) => result.entities.get(*i).map(|e| e.entity_type.as_str()),
+        FieldRef::RelationSource(i) => result.relations.get(*i).map(|r| r.source.as_str()),
+        FieldRef::RelationTarget(i) => result.relations.get(*i).map(|r| r.target.as_str()),
+        FieldRef::RelationType(i) => result.relations.get(*i).map(|r| r.relation_type.as_str()),
+    }
+}
+
+/// A `{rule_id, offset}` tuple recorded under the `Flag` policy.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FlagTuple {
+    pub rule_id: String,
+    /// Byte offset of the matched span's first byte in the persisted text.
+    pub offset: usize,
+}
+
+/// Outcome of applying [`SecretScanPolicy`] to a document-level hit list.
+#[derive(Debug, Clone)]
+pub(crate) enum DocumentScanOutcome {
+    /// No hits, or `Flag` policy with no hits — the original text is safe to
+    /// persist as-is and no scanner-authored properties are needed.
+    Pass,
+    /// `Reject` policy fired; the offending rule_id is the first hit's rule.
+    Reject { rule_id: String },
+    /// `Redact` policy fired; persist `redacted_text` instead of the original
+    /// and ride `tuples` on document metadata.
+    Redact {
+        redacted_text: String,
+        tuples: Vec<RedactionTuple>,
+    },
+    /// `Flag` policy fired; persist the original text unchanged and ride the
+    /// `tuples` on document metadata so downstream queries can react.
+    Flag { tuples: Vec<FlagTuple> },
+}
+
+/// Apply `policy` to a document's `text` + scanner `hits`, producing the
+/// outcome the persist layer should act on.
+///
+/// Pass is returned for the no-hits fast path; in that case the caller's
+/// existing `text` is unchanged. Under `Redact` the function allocates a
+/// fresh redacted string; the caller decides whether to swap the original
+/// out. Under `Flag` no allocation is needed beyond the tuple list. Under
+/// `Reject` only the first hit's rule_id travels back so the caller can
+/// surface the operator-facing error.
+pub(crate) fn enforce_document_scan(text: &str, hits: Vec<Hit>, policy: SecretScanPolicy) -> DocumentScanOutcome {
+    if hits.is_empty() {
+        return DocumentScanOutcome::Pass;
+    }
+    match policy {
+        SecretScanPolicy::Reject => DocumentScanOutcome::Reject {
+            rule_id: hits[0].rule_id.clone(),
+        },
+        SecretScanPolicy::Redact => {
+            let (redacted_text, tuples) = redact_text(text, &hits);
+            DocumentScanOutcome::Redact { redacted_text, tuples }
+        }
+        SecretScanPolicy::Flag => DocumentScanOutcome::Flag {
+            tuples: hits
+                .into_iter()
+                .map(|h| FlagTuple {
+                    rule_id: h.rule_id,
+                    offset: h.start,
+                })
+                .collect(),
+        },
+    }
+}
+
+/// Outcome of applying [`SecretScanPolicy`] to a memory-level hit list.
+#[derive(Debug, Clone)]
+pub(crate) enum MemoryScanOutcome {
+    /// No hits across any extracted field.
+    Pass,
+    /// `Reject` policy fired; the offending field + rule are the first hit's.
+    Reject { field: FieldRef, rule_id: String },
+    /// `Redact` policy fired; the supplied `ExtractionResult` has been
+    /// mutated in place with markers, and `tuples` lists every redaction in
+    /// hit order. `tuples[i].original_offset` is *within the field* named by
+    /// `fields[i]` — not within a flat document — because the memory-level
+    /// pass scans field-at-a-time.
+    Redact { tuples: Vec<MemoryRedactionTuple> },
+    /// `Flag` policy fired; the supplied `ExtractionResult` is unchanged,
+    /// and `tuples` lists the per-field hits.
+    Flag { tuples: Vec<MemoryFlagTuple> },
+}
+
+/// A redaction tuple produced by the memory-level pass.
+///
+/// Distinguished from [`RedactionTuple`] by the per-field qualifier: a
+/// memory-level redacted_offset is *within the field's own redacted string*,
+/// not within a flat document. The `field` label travels with the tuple so
+/// downstream JSON metadata can identify the slot.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MemoryRedactionTuple {
+    pub field: String,
+    pub rule_id: String,
+    pub original_offset: usize,
+    pub redacted_offset: usize,
+}
+
+/// A flag tuple produced by the memory-level pass.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MemoryFlagTuple {
+    pub field: String,
+    pub rule_id: String,
+    pub offset: usize,
+}
+
+/// Apply `policy` to an [`ExtractionResult`] and its `hits`, producing the
+/// outcome the persist layer should act on.
+///
+/// Mutates `result` in place under `Redact`; callers who need to roll back
+/// should clone before calling. (No real handler needs rollback today — by
+/// the time we reach this helper, the only branch that returns the
+/// extraction result to the wire is the single-fact embedding loop in
+/// `memory_add`, which redacts before embedding.)
+pub(crate) fn enforce_memory_scan(
+    result: &mut ExtractionResult,
+    hits: Vec<MemoryHit>,
+    policy: SecretScanPolicy,
+) -> MemoryScanOutcome {
+    if hits.is_empty() {
+        return MemoryScanOutcome::Pass;
+    }
+    match policy {
+        SecretScanPolicy::Reject => {
+            let first = &hits[0];
+            MemoryScanOutcome::Reject {
+                field: first.field.clone(),
+                rule_id: first.hit.rule_id.clone(),
+            }
+        }
+        SecretScanPolicy::Redact => {
+            // Group hits by field so we redact each field's text in one pass.
+            // BTreeMap keys on the FieldRef's string form to keep emission
+            // order deterministic and aligned with the `Display` order.
+            use std::collections::BTreeMap;
+            let mut by_field: BTreeMap<String, (FieldRef, Vec<Hit>)> = BTreeMap::new();
+            for mh in &hits {
+                by_field
+                    .entry(mh.field.to_string())
+                    .or_insert_with(|| (mh.field.clone(), Vec::new()))
+                    .1
+                    .push(mh.hit.clone());
+            }
+
+            let mut tuples = Vec::new();
+            for (field_label, (field_ref, field_hits)) in by_field {
+                let original = match extract_field(result, &field_ref) {
+                    Some(s) => s.to_owned(),
+                    None => continue,
+                };
+                let (redacted, redaction_tuples) = redact_text(&original, &field_hits);
+                apply_extraction_redaction(result, &field_ref, redacted);
+                for t in redaction_tuples {
+                    tuples.push(MemoryRedactionTuple {
+                        field: field_label.clone(),
+                        rule_id: t.rule_id,
+                        original_offset: t.original_offset,
+                        redacted_offset: t.redacted_offset,
+                    });
+                }
+            }
+            MemoryScanOutcome::Redact { tuples }
+        }
+        SecretScanPolicy::Flag => MemoryScanOutcome::Flag {
+            tuples: hits
+                .into_iter()
+                .map(|mh| MemoryFlagTuple {
+                    field: mh.field.to_string(),
+                    rule_id: mh.hit.rule_id,
+                    offset: mh.hit.start,
+                })
+                .collect(),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -184,7 +546,8 @@ mod tests {
         };
         let hits = scan_extraction_result(&result);
         assert_eq!(hits.len(), 1, "expected one hit, got {hits:?}");
-        assert_eq!(hits[0].field, "fact[0].text");
+        assert_eq!(hits[0].field, FieldRef::FactText(0));
+        assert_eq!(hits[0].field.to_string(), "fact[0].text");
         assert!(!hits[0].hit.rule_id.is_empty());
     }
 
@@ -210,7 +573,7 @@ mod tests {
         };
         let hits = scan_extraction_result(&result);
         assert_eq!(hits.len(), 1, "expected one hit, got {hits:?}");
-        assert_eq!(hits[0].field, "entity[2].name");
+        assert_eq!(hits[0].field, FieldRef::EntityName(2));
     }
 
     #[test]
@@ -225,6 +588,201 @@ mod tests {
         };
         let hits = scan_extraction_result(&result);
         assert_eq!(hits.len(), 1, "expected one hit, got {hits:?}");
-        assert_eq!(hits[0].field, "relation[0].target");
+        assert_eq!(hits[0].field, FieldRef::RelationTarget(0));
+    }
+
+    #[test]
+    fn field_ref_display_matches_legacy_labels() {
+        assert_eq!(FieldRef::FactText(0).to_string(), "fact[0].text");
+        assert_eq!(FieldRef::EntityName(1).to_string(), "entity[1].name");
+        assert_eq!(FieldRef::EntityType(2).to_string(), "entity[2].entity_type");
+        assert_eq!(FieldRef::RelationSource(3).to_string(), "relation[3].source");
+        assert_eq!(FieldRef::RelationTarget(4).to_string(), "relation[4].target");
+        assert_eq!(FieldRef::RelationType(5).to_string(), "relation[5].relation_type");
+    }
+
+    #[test]
+    fn apply_extraction_redaction_mutates_only_named_slot() {
+        let mut result = ExtractionResult {
+            facts: vec![
+                Fact {
+                    text: "first".to_owned(),
+                },
+                Fact {
+                    text: "second".to_owned(),
+                },
+            ],
+            entities: vec![Entity {
+                name: "untouched".to_owned(),
+                entity_type: "Type".to_owned(),
+            }],
+            relations: vec![],
+        };
+        apply_extraction_redaction(&mut result, &FieldRef::FactText(1), "REPLACED".to_owned());
+        assert_eq!(result.facts[0].text, "first");
+        assert_eq!(result.facts[1].text, "REPLACED");
+        assert_eq!(result.entities[0].name, "untouched");
+        assert_eq!(result.entities[0].entity_type, "Type");
+    }
+
+    #[test]
+    fn apply_extraction_redaction_for_each_variant() {
+        let mut result = ExtractionResult {
+            facts: vec![Fact { text: "f0".into() }],
+            entities: vec![Entity {
+                name: "e0n".into(),
+                entity_type: "e0t".into(),
+            }],
+            relations: vec![Relation {
+                source: "r0s".into(),
+                target: "r0t".into(),
+                relation_type: "r0rt".into(),
+            }],
+        };
+        apply_extraction_redaction(&mut result, &FieldRef::FactText(0), "F".into());
+        apply_extraction_redaction(&mut result, &FieldRef::EntityName(0), "EN".into());
+        apply_extraction_redaction(&mut result, &FieldRef::EntityType(0), "ET".into());
+        apply_extraction_redaction(&mut result, &FieldRef::RelationSource(0), "RS".into());
+        apply_extraction_redaction(&mut result, &FieldRef::RelationTarget(0), "RT".into());
+        apply_extraction_redaction(&mut result, &FieldRef::RelationType(0), "RRT".into());
+        assert_eq!(result.facts[0].text, "F");
+        assert_eq!(result.entities[0].name, "EN");
+        assert_eq!(result.entities[0].entity_type, "ET");
+        assert_eq!(result.relations[0].source, "RS");
+        assert_eq!(result.relations[0].target, "RT");
+        assert_eq!(result.relations[0].relation_type, "RRT");
+    }
+
+    // ── Policy-aware enforcement helper tests ────────────────────────
+
+    fn aws_hit(start: usize, end: usize) -> Hit {
+        Hit {
+            rule_id: "aws-access-token".to_owned(),
+            start,
+            end,
+        }
+    }
+
+    #[test]
+    fn enforce_document_scan_pass_when_no_hits() {
+        let outcome = enforce_document_scan("nothing to see here", Vec::new(), SecretScanPolicy::Reject);
+        assert!(matches!(outcome, DocumentScanOutcome::Pass));
+    }
+
+    #[test]
+    fn enforce_document_scan_reject_returns_first_rule_id() {
+        let text = format!("key={SYNTHETIC_AKIA_KEY}");
+        let start = text.find(SYNTHETIC_AKIA_KEY).unwrap();
+        let end = start + SYNTHETIC_AKIA_KEY.len();
+        let outcome = enforce_document_scan(&text, vec![aws_hit(start, end)], SecretScanPolicy::Reject);
+        match outcome {
+            DocumentScanOutcome::Reject { rule_id } => assert_eq!(rule_id, "aws-access-token"),
+            other => panic!("expected Reject, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforce_document_scan_redact_strips_bytes_and_records_tuples() {
+        let text = format!("config: {SYNTHETIC_AKIA_KEY}");
+        let start = text.find(SYNTHETIC_AKIA_KEY).unwrap();
+        let end = start + SYNTHETIC_AKIA_KEY.len();
+        let outcome = enforce_document_scan(&text, vec![aws_hit(start, end)], SecretScanPolicy::Redact);
+        match outcome {
+            DocumentScanOutcome::Redact { redacted_text, tuples } => {
+                assert!(!redacted_text.contains(SYNTHETIC_AKIA_KEY));
+                assert_eq!(tuples.len(), 1);
+                assert_eq!(tuples[0].rule_id, "aws-access-token");
+                assert_eq!(tuples[0].original_offset, start);
+            }
+            other => panic!("expected Redact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforce_document_scan_flag_keeps_text_and_records_tuples() {
+        let text = format!("config: {SYNTHETIC_AKIA_KEY}");
+        let start = text.find(SYNTHETIC_AKIA_KEY).unwrap();
+        let end = start + SYNTHETIC_AKIA_KEY.len();
+        let outcome = enforce_document_scan(&text, vec![aws_hit(start, end)], SecretScanPolicy::Flag);
+        match outcome {
+            DocumentScanOutcome::Flag { tuples } => {
+                assert_eq!(tuples.len(), 1);
+                assert_eq!(tuples[0].rule_id, "aws-access-token");
+                assert_eq!(tuples[0].offset, start);
+            }
+            other => panic!("expected Flag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforce_memory_scan_pass_when_no_hits() {
+        let mut result = ExtractionResult::default();
+        let outcome = enforce_memory_scan(&mut result, Vec::new(), SecretScanPolicy::Reject);
+        assert!(matches!(outcome, MemoryScanOutcome::Pass));
+    }
+
+    #[test]
+    fn enforce_memory_scan_reject_returns_first_field_and_rule() {
+        let mut result = ExtractionResult {
+            facts: vec![Fact {
+                text: format!("see {SYNTHETIC_AKIA_KEY}"),
+            }],
+            ..ExtractionResult::default()
+        };
+        let hits = scan_extraction_result(&result);
+        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Reject);
+        match outcome {
+            MemoryScanOutcome::Reject { field, rule_id } => {
+                assert_eq!(field, FieldRef::FactText(0));
+                assert_eq!(rule_id, "aws-access-token");
+            }
+            other => panic!("expected Reject, got {other:?}"),
+        }
+        // Reject does not mutate the result.
+        assert!(result.facts[0].text.contains(SYNTHETIC_AKIA_KEY));
+    }
+
+    #[test]
+    fn enforce_memory_scan_redact_mutates_extraction_result_and_records_tuples() {
+        let mut result = ExtractionResult {
+            facts: vec![Fact {
+                text: format!("see {SYNTHETIC_AKIA_KEY}"),
+            }],
+            ..ExtractionResult::default()
+        };
+        let hits = scan_extraction_result(&result);
+        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Redact);
+        match outcome {
+            MemoryScanOutcome::Redact { tuples } => {
+                assert!(!result.facts[0].text.contains(SYNTHETIC_AKIA_KEY));
+                assert!(result.facts[0].text.contains("[REDACTED:aws-access-token]"));
+                assert_eq!(tuples.len(), 1);
+                assert_eq!(tuples[0].field, "fact[0].text");
+            }
+            other => panic!("expected Redact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforce_memory_scan_flag_keeps_extraction_result_and_records_tuples() {
+        let mut result = ExtractionResult {
+            entities: vec![Entity {
+                name: format!("token-{SYNTHETIC_AKIA_KEY}"),
+                entity_type: "Credential".to_owned(),
+            }],
+            ..ExtractionResult::default()
+        };
+        let original_name = result.entities[0].name.clone();
+        let hits = scan_extraction_result(&result);
+        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Flag);
+        match outcome {
+            MemoryScanOutcome::Flag { tuples } => {
+                assert_eq!(result.entities[0].name, original_name);
+                assert_eq!(tuples.len(), 1);
+                assert_eq!(tuples[0].field, "entity[0].name");
+                assert_eq!(tuples[0].rule_id, "aws-access-token");
+            }
+            other => panic!("expected Flag, got {other:?}"),
+        }
     }
 }

@@ -158,8 +158,7 @@ fn resolve_source_warning(
         )
     })?;
 
-    let count =
-        count_incompatible_nodes_in_source(layer, source_registry, target_config).map_err(|e| e.to_string())?;
+    let count = count_incompatible_nodes_in_source(layer, source_registry, target_config).map_err(|e| e.to_string())?;
     if count == 0 {
         Ok(None)
     } else {

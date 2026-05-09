@@ -35,8 +35,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use elastane_core::{
-    ContextTree, EmbeddingConfig, LayerId, LayerRegistration, StarterTemplate, TierConfigMap,
-    TierHierarchy, TierName,
+    ContextTree, EmbeddingConfig, LayerId, LayerRegistration, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
 };
 use elastane_engine::{
     DatabaseManager, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, lookup_sync_cursor, sync_layers,

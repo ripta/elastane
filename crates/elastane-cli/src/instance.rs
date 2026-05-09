@@ -66,9 +66,7 @@ pub(crate) fn remote_state_dir(canonical_url: &str) -> PathBuf {
 }
 
 fn remote_state_dir_with_root(root: &Path, canonical_url: &str) -> PathBuf {
-    root.join("elastane")
-        .join("state")
-        .join(instance_key(canonical_url))
+    root.join("elastane").join("state").join(instance_key(canonical_url))
 }
 
 /// Ensure the per-instance remote-state directory exists and refresh its
@@ -215,7 +213,10 @@ mod tests {
     fn remote_state_dir_layout_with_root() {
         let url = "https://elastane.example.com";
         let dir = remote_state_dir_with_root(Path::new("/cache"), url);
-        let expected = Path::new("/cache").join("elastane").join("state").join(instance_key(url));
+        let expected = Path::new("/cache")
+            .join("elastane")
+            .join("state")
+            .join(instance_key(url));
         assert_eq!(dir, expected);
     }
 
@@ -230,7 +231,11 @@ mod tests {
         let dir = ensure_remote_state_dir(url).unwrap();
         assert!(dir.is_dir());
         let json_path = dir.join("instance.json");
-        assert!(json_path.exists(), "instance.json must exist at {}", json_path.display());
+        assert!(
+            json_path.exists(),
+            "instance.json must exist at {}",
+            json_path.display()
+        );
 
         let contents = std::fs::read_to_string(&json_path).unwrap();
         assert!(contents.contains(url), "expected URL in instance.json, got: {contents}");

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+elastane-secret-scanner = { path = "../elastane-secret-scanner" }
 gethostname.workspace = true
 grafeo.workspace = true
 md5.workspace = true

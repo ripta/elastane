@@ -16,9 +16,7 @@ use elastane_timeline::Timeline;
 
 use crate::instance;
 use crate::slug::slug_section_anchor;
-use crate::transport::{
-    self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json,
-};
+use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -1653,7 +1651,11 @@ mod tests {
         let meta = IngestionRunMeta {
             run_uuid: uuid::Uuid::new_v4().to_string(),
             source_repo_revision: Some("deadbeef".to_string()),
-            argv: vec!["--directory".to_string(), "./docs".to_string(), "--catch-up".to_string()],
+            argv: vec![
+                "--directory".to_string(),
+                "./docs".to_string(),
+                "--catch-up".to_string(),
+            ],
         };
         meta.validate().expect("freshly minted IngestionRunMeta must validate");
     }
