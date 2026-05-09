@@ -1948,6 +1948,23 @@ async fn memory_add(
         None
     };
 
+    // Memory-level secret scan: backstop for the rare case where extraction
+    // surfaces a secret the document-level pass did not (e.g., the LLM
+    // faithfully reproduces an API key while paraphrasing). Runs synchronously;
+    // matched bytes never appear in the error.
+    if let Some(ref result) = extraction_result {
+        let memory_hits = crate::secret_scan::scan_extraction_result(result);
+        if let Some(hit) = memory_hits.first() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "secret detected in extracted memory: rule_id={}, field={}",
+                    hit.hit.rule_id, hit.field
+                ),
+            ));
+        }
+    }
+
     // Determine texts to embed: either extracted facts or the original content.
     let texts_to_embed: Vec<&str> = if let Some(ref result) = extraction_result {
         result.facts.iter().map(|f| f.text.as_str()).collect()
@@ -2995,6 +3012,20 @@ async fn memory_summarize(
             )
         })?;
 
+    // Memory-level secret scan over the summarized facts: an LLM consolidating
+    // existing memories can reproduce a credential it would not have
+    // generated from scratch. Matched bytes never appear in the error.
+    let memory_hits = crate::secret_scan::scan_extraction_result(&result);
+    if let Some(hit) = memory_hits.first() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "secret detected in summarized memory: rule_id={}, field={}",
+                hit.hit.rule_id, hit.field
+            ),
+        ));
+    }
+
     // Embed the new facts.
     let fact_texts: Vec<&str> = result.facts.iter().map(|f| f.text.as_str()).collect();
     let embeddings = if let Some(provider) = &state.embedding_provider {
@@ -3327,7 +3358,7 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, true, setup)
+        spawn_server_with_setup_inner(db_dir, true, None, setup)
     }
 
     /// Builds the test server with `insecure: false`, matching the production
@@ -3338,10 +3369,26 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, false, setup)
+        spawn_server_with_setup_inner(db_dir, false, None, setup)
     }
 
-    fn spawn_server_with_setup_inner<F>(db_dir: PathBuf, insecure: bool, setup: F) -> TestServer
+    /// Builds the test server with an injected extraction provider, so tests
+    /// that drive `infer: true` paths can deterministically observe the
+    /// post-extraction code path without a live OpenAI provider. Mirrors
+    /// `spawn_server` semantics (insecure: true, no setup).
+    pub(crate) fn spawn_server_with_extraction(
+        db_dir: PathBuf,
+        provider: Arc<dyn ExtractionProvider>,
+    ) -> TestServer {
+        spawn_server_with_setup_inner(db_dir, true, Some(provider), |_| {})
+    }
+
+    fn spawn_server_with_setup_inner<F>(
+        db_dir: PathBuf,
+        insecure: bool,
+        extraction_provider: Option<Arc<dyn ExtractionProvider>>,
+        setup: F,
+    ) -> TestServer
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
@@ -3368,7 +3415,7 @@ mod tests {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
                     embedding_provider: None,
-                    extraction_provider: None,
+                    extraction_provider,
                     auth_required: Arc::new(AtomicBool::new(auth_required)),
                     has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
                     insecure,
@@ -4128,6 +4175,132 @@ mod tests {
         let body = resp.text().unwrap();
         assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
         assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+    }
+
+    /// Test-only `ExtractionProvider` that returns a caller-supplied
+    /// `ExtractionResult` regardless of input. Lets the memory-level secret
+    /// scan tests exercise the post-extraction path without a live OpenAI
+    /// provider.
+    struct StubExtractionProvider {
+        response: elastane_inference::ExtractionResult,
+    }
+
+    #[async_trait::async_trait]
+    impl ExtractionProvider for StubExtractionProvider {
+        async fn extract(
+            &self,
+            _text: &str,
+            _context: &ExtractionContext,
+        ) -> elastane_inference::Result<elastane_inference::ExtractionResult> {
+            Ok(self.response.clone())
+        }
+    }
+
+    #[test]
+    fn memory_add_rejects_synthetic_aws_key_in_extracted_fact() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: format!("the API key value is {SYNTHETIC_AKIA_KEY}"),
+                }],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "a clean note that produces structured facts",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
+        assert!(
+            body.contains("field=fact[0].text"),
+            "expected field path in error: {body}"
+        );
+        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn memory_add_rejects_synthetic_aws_key_in_extracted_entity_name() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "alice uses a credential".to_owned(),
+                }],
+                entities: vec![elastane_inference::Entity {
+                    name: format!("token-{SYNTHETIC_AKIA_KEY}"),
+                    entity_type: "Credential".to_owned(),
+                }],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "a clean note that mentions a credential",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
+        assert!(
+            body.contains("field=entity[0].name"),
+            "expected field path in error: {body}"
+        );
+        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn memory_add_clean_extraction_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![
+                    elastane_inference::Fact {
+                        text: "rust enforces ownership at compile time".to_owned(),
+                    },
+                    elastane_inference::Fact {
+                        text: "ownership prevents data races".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust ownership prevents data races at compile time",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
     }
 
     #[test]
