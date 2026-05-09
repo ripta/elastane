@@ -968,6 +968,7 @@ dependencies = [
  "elastane-inference",
  "elastane-layer",
  "elastane-protocol",
+ "elastane-secret-scanner",
  "elastane-timeline",
  "glob",
  "grafeo",

@@ -15,6 +15,7 @@ mod instance;
 mod memory_cmd;
 mod policy_cmd;
 mod project_config;
+mod secret_scan;
 mod serve;
 mod slug;
 mod sync_check;

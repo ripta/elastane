@@ -1914,6 +1914,20 @@ async fn memory_add(
 ) -> ApiResult<MemoryAddResponse> {
     let use_infer = request.infer.unwrap_or(false);
 
+    // Document-level secret scan: must run before extraction (which would
+    // ship the content into the LLM provider's prompt) and before the embed
+    // call below. The error carries no matched bytes — only the rule id —
+    // so the diagnostic itself does not retain the secret.
+    let hits = crate::secret_scan::scan_document_text(&request.content)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Some(hit) = hits.first() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("secret detected in document: rule_id={}", hit.rule_id),
+        ));
+    }
+
     // Run extraction and embedding BEFORE acquiring the database lock to
     // avoid holding a sync mutex across async await points.
     let extraction_result = if use_infer {
@@ -2542,6 +2556,26 @@ async fn memory_add_batch(
     // work — embedding, layer locking, or item processing.
     if let Some(ref meta) = request.ingestion_run {
         meta.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
+
+    // Document-level secret scan: must run before the pre-embed batch call
+    // below, since the embedding provider sees every item in one call.
+    // Matched bytes never appear in the error — only the rule id and the
+    // offending item index — so the diagnostic itself is not a new
+    // retention surface for the secret it just caught.
+    for (i, item) in request.items.iter().enumerate() {
+        let hits = crate::secret_scan::scan_document_text(&item.content)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if let Some(hit) = hits.first() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "secret detected in document: rule_id={}, item_index={}",
+                    hit.rule_id, i
+                ),
+            ));
+        }
     }
 
     // Pre-embed all content in one batch call. Skipped in dry-run because the
@@ -3974,6 +4008,126 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), 422);
+    }
+
+    /// Synthetic AWS access-key id used by the secret-scan tests below. Has
+    /// the gitleaks-detectable shape but is the canonical "EXAMPLE" value
+    /// that AWS itself publishes for documentation; not a real credential.
+    /// Defined once so the tests can both inject it into requests and assert
+    /// it never appears in any response body.
+    const SYNTHETIC_AKIA_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+
+    /// Asserts the matched secret material does not appear in `body`. The
+    /// secret-scan diagnostic contract forbids matched bytes from reaching
+    /// any response body, log, or CLI output; the tests pin this property
+    /// on the response body.
+    fn assert_no_match_bytes(body: &str, needle: &str) {
+        assert!(
+            !body.contains(needle),
+            "matched bytes leaked into response body: needle={needle:?}, body={body:?}"
+        );
+    }
+
+    #[test]
+    fn memory_add_rejects_synthetic_aws_key() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let content = format!("aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": content,
+                "actor": "alice",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
+        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn memory_add_batch_rejects_item_with_synthetic_aws_key() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let bad = format!("aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [
+                    { "content": "clean item", "actor": "alice" },
+                    { "content": bad, "actor": "alice" }
+                ]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
+        assert!(body.contains("item_index=1"), "expected item_index in error: {body}");
+        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn memory_add_batch_clean_items_pass_secret_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [
+                    { "content": "rust is great for systems programming", "actor": "alice" },
+                    { "content": "another normal note about the weather", "actor": "alice" }
+                ]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn memory_add_batch_scans_large_document_off_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Pad the content past the 256 KiB threshold so the helper takes the
+        // `spawn_blocking` branch, then embed the synthetic AKIA key. This
+        // proves both branches of the hybrid threading model run the same
+        // detection logic.
+        let mut content = "lorem ipsum dolor sit amet ".repeat(11_000);
+        assert!(content.len() > 256 * 1024);
+        content.push_str(&format!(" aws_access_key_id=\"{SYNTHETIC_AKIA_KEY}\""));
+
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{ "content": content, "actor": "alice" }]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
+        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
     }
 
     #[test]
