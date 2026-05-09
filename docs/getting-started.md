@@ -131,6 +131,17 @@ Your agent now has the following MCP tools available:
 - `elastane_list_tiers` — show the database's tier hierarchy
 - `elastane_list_layers` — list registered layers
 
+You can also confirm the database from the shell directly. `elastane` ships a
+`memory` CLI that talks to the local DB without going through an agent —
+useful for verification, scripting, and one-off queries:
+
+```sh
+elastane memory stats
+```
+
+On a fresh DB this prints zero counts per layer. Once you ingest content in
+Step 6 the counts will grow.
+
 ## Step 6: Ingest existing knowledge
 
 Optionally, seed the knowledge base with your project's existing documentation
@@ -154,6 +165,11 @@ elastane ingest-commits --bulk --repo .
 This walks the full commit history, filters trivial commits (merge commits,
 version bumps), and stores each meaningful commit as a memory entry.
 
+Ingestion follows the **currently-checked-out HEAD** in reverse chronological
+order. To import only `main`'s history, run `git checkout main` before
+invoking — there's no `--branch` flag, so branch selection happens via your
+working tree's checkout.
+
 ### Catch-up mode
 
 After the initial bulk ingestion, use `--catch-up` for incremental updates:
@@ -163,6 +179,20 @@ elastane ingest-docs --catch-up --directory .
 elastane ingest-commits --catch-up --repo .
 ```
 
+### Verify ingestion
+
+Confirm content landed:
+
+```sh
+elastane memory stats
+elastane memory list --limit 5
+```
+
+`stats` shows per-layer counts — the writable layer's count should have
+grown. `list` prints the most recent entries, handy to spot-check that
+commit messages or document chunks look right. Both commands accept
+`-o json` for machine-readable output.
+
 ### Remote ingestion
 
 For projects that target a shared server, pass `--instance https://...` (or
@@ -171,7 +201,42 @@ pipeline so ingested content is fully searchable. See
 [operations/remote-ingestion-setup.md](operations/remote-ingestion-setup.md)
 for credential setup, the service-token requirement, and CI integration.
 
-## Step 7: Automate ongoing ingestion
+## Step 7: Query your knowledge
+
+Now that the DB has content, you can query it two ways.
+
+### Via your coding agent
+
+Open a chat with your agent and ask something like:
+
+> Search my elastane memories for notes about how we handle database
+> migrations. Return the top 5 results.
+
+The agent will call the `memory_search` MCP tool, which accepts a `query`
+string, an optional `k` (default 10), and optional `tier_names` to scope the
+search to specific layers (`["user", "project"]`, etc.). The agent decides
+when and how to invoke this tool based on your prompts; you don't need to
+call it explicitly.
+
+### Directly via the CLI
+
+The same federated search is available from the shell:
+
+```sh
+elastane memory search "database migrations" --k 5
+```
+
+Useful flags:
+
+- `--k N` — number of results (default 10)
+- `--tier user,project` — restrict to specific tiers
+- `--min-score 0.3` — drop low-relevance hits
+- `-o json` — JSON output for piping into `jq`
+
+Querying directly is a fast way to sanity-check what your agent will see,
+debug retrieval quality, or wire elastane into shell pipelines.
+
+## Step 8: Automate ongoing ingestion
 
 ### Git hook
 
