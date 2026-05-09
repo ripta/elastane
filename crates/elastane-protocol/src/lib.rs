@@ -165,7 +165,9 @@ pub struct MemoryAddResponse {
 /// Carries the rule_id and the action that fired (currently always
 /// `"rejected"`; the field exists so future policy actions —
 /// e.g. quarantine — can extend without a wire-shape change). Matched bytes
-/// never appear here.
+/// never appear here: the optional `context` field carries the elided form
+/// (matched span replaced by `[...]`) and is the only surrounding-text
+/// disclosure permitted on a diagnostic surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddRejection {
@@ -177,6 +179,19 @@ pub struct MemoryAddRejection {
     pub item_index: Option<usize>,
     /// The policy action that fired. Currently `"rejected"`.
     pub action: String,
+    /// Byte offset of the matched span's first byte in the offending content.
+    /// `None` when the rejection predates the offset-bearing contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Elided context window: a small slice of surrounding text with the
+    /// matched span replaced by `[...]`. Partial reveals are not permitted;
+    /// the matched bytes never appear in this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// One-line remediation pointer. Free-form text the operator can act on
+    /// (verify the source, allowlist a false positive, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

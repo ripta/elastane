@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use elastane_secret_scanner::SecretScanPolicy;
+use elastane_secret_scanner::{DEFAULT_CONTEXT_CHARS, SecretScanPolicy};
 use grafeo::{Config, GrafeoDB, Value};
 
 use crate::{
@@ -707,17 +707,14 @@ impl LayerRegistry {
     /// Persists the per-instance secret-scan action policy.
     ///
     /// Stored as a singleton `_SecretScanConfig` node carrying the policy as
-    /// its lowercase string form (`"reject"` | `"redact"` | `"flag"`). Replaces
-    /// any existing config; one policy node per database instance.
+    /// its lowercase string form (`"reject"` | `"redact"` | `"flag"`) and the
+    /// elision context size as an i64. Replaces any existing config; one
+    /// policy node per database instance. Preserves any previously-stored
+    /// context_chars value so callers that only set the policy don't reset
+    /// the context size as a side effect of the DELETE+INSERT.
     pub fn store_secret_scan_policy(&self, policy: SecretScanPolicy) -> Result<()> {
-        let session = self.db.session();
-        session.execute("MATCH (n:_SecretScanConfig) DELETE n")?;
-
-        let mut params = HashMap::new();
-        params.insert("p0".to_owned(), Value::String(policy.as_str().into()));
-        session.execute_with_params("INSERT (:_SecretScanConfig {policy: $p0})", params)?;
-
-        Ok(())
+        let existing_chars = self.load_secret_scan_context_chars()?;
+        self.upsert_secret_scan_config(policy, existing_chars)
     }
 
     /// Loads the persisted secret-scan policy, defaulting to
@@ -736,6 +733,46 @@ impl LayerRegistry {
         // rather than failing loudly: a registry-corruption scenario should
         // not block ingest behind a parser error.
         Ok(raw.parse().unwrap_or_default())
+    }
+
+    /// Persists the per-instance elision context size in characters,
+    /// preserving the existing policy value. See
+    /// [`store_secret_scan_policy`] for the storage shape.
+    pub fn store_secret_scan_context_chars(&self, chars: usize) -> Result<()> {
+        let existing_policy = self.load_secret_scan_policy()?;
+        self.upsert_secret_scan_config(existing_policy, chars)
+    }
+
+    /// Loads the persisted elision context size in characters, defaulting to
+    /// [`DEFAULT_CONTEXT_CHARS`] when no config node exists or the column is
+    /// absent / non-positive. A non-positive stored value falls back to the
+    /// default rather than producing a degenerate empty window.
+    pub fn load_secret_scan_context_chars(&self) -> Result<usize> {
+        let session = self.db.session();
+        let result = session.execute("MATCH (n:_SecretScanConfig) RETURN n.context_chars")?;
+        if result.is_empty() {
+            return Ok(DEFAULT_CONTEXT_CHARS);
+        }
+        let row = &result.rows()[0];
+        match &row[0] {
+            Value::Int64(n) if *n >= 0 => Ok(*n as usize),
+            // Missing column or unexpected type — fall back to the default.
+            _ => Ok(DEFAULT_CONTEXT_CHARS),
+        }
+    }
+
+    /// Internal helper that does the DELETE+INSERT for the singleton
+    /// `_SecretScanConfig` node, writing both the policy and the context
+    /// size in one atomic-from-the-caller's-perspective pair of statements.
+    fn upsert_secret_scan_config(&self, policy: SecretScanPolicy, context_chars: usize) -> Result<()> {
+        let session = self.db.session();
+        session.execute("MATCH (n:_SecretScanConfig) DELETE n")?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(policy.as_str().into()));
+        params.insert("p1".to_owned(), Value::Int64(context_chars as i64));
+        session.execute_with_params("INSERT (:_SecretScanConfig {policy: $p0, context_chars: $p1})", params)?;
+        Ok(())
     }
 
     // ── Sync cursor operations ─────────────────────────────────────
@@ -2211,6 +2248,41 @@ mod tests {
         reg.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
 
         assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Redact);
+    }
+
+    #[test]
+    fn load_secret_scan_context_chars_defaults_when_empty() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert_eq!(reg.load_secret_scan_context_chars().unwrap(), DEFAULT_CONTEXT_CHARS);
+    }
+
+    #[test]
+    fn store_and_load_secret_scan_context_chars_roundtrip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        for chars in [0usize, 1, 20, 64, 1024] {
+            reg.store_secret_scan_context_chars(chars).unwrap();
+            assert_eq!(reg.load_secret_scan_context_chars().unwrap(), chars);
+        }
+    }
+
+    #[test]
+    fn store_secret_scan_policy_preserves_context_chars() {
+        // Regression: a policy update must not silently reset a previously
+        // configured context window size to the default.
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_secret_scan_context_chars(64).unwrap();
+        reg.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
+        assert_eq!(reg.load_secret_scan_context_chars().unwrap(), 64);
+        assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Redact);
+    }
+
+    #[test]
+    fn store_secret_scan_context_chars_preserves_policy() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
+        reg.store_secret_scan_context_chars(40).unwrap();
+        assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Flag);
+        assert_eq!(reg.load_secret_scan_context_chars().unwrap(), 40);
     }
 
     // ── Token operations tests ────────────────────────────────────

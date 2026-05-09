@@ -87,6 +87,11 @@ struct AppState {
     /// `_registry.db`. Defaults to [`SecretScanPolicy::Reject`] when no
     /// policy node is stored. Read-only across the server's lifetime.
     secret_scan_policy: SecretScanPolicy,
+    /// Per-instance elision context size (in characters) resolved at startup
+    /// from `_registry.db`. Drives the size of the surrounding-text window
+    /// emitted on every on-hit diagnostic. Read-only across the server's
+    /// lifetime; updates require a server restart.
+    secret_scan_context_chars: usize,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -283,11 +288,19 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
 
     // Resolve the per-instance secret-scan action policy. Defaults to Reject
     // when no policy node exists in the registry.
-    let secret_scan_policy = match manager.registry() {
-        Some(registry) => registry
-            .load_secret_scan_policy()
-            .unwrap_or_else(|_| SecretScanPolicy::default()),
-        None => SecretScanPolicy::default(),
+    let (secret_scan_policy, secret_scan_context_chars) = match manager.registry() {
+        Some(registry) => (
+            registry
+                .load_secret_scan_policy()
+                .unwrap_or_else(|_| SecretScanPolicy::default()),
+            registry
+                .load_secret_scan_context_chars()
+                .unwrap_or(elastane_secret_scanner::DEFAULT_CONTEXT_CHARS),
+        ),
+        None => (
+            SecretScanPolicy::default(),
+            elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+        ),
     };
 
     let state = AppState {
@@ -300,6 +313,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         insecure,
         embedding_config_id,
         secret_scan_policy,
+        secret_scan_context_chars,
     };
 
     // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
@@ -1925,6 +1939,22 @@ fn parse_memory_type(s: Option<&str>) -> MemoryType {
     }
 }
 
+/// Pick a human-meaningful locator for an ingest item, used as the
+/// `document` field in on-hit diagnostics. Looks for `source_file` or
+/// `canonical_id` in `request.metadata` (set by the doc/commit ingest
+/// CLI paths) and falls back to a generic placeholder when neither is
+/// present.
+fn memory_add_document_label(request: &MemoryAddRequest) -> String {
+    if let Some(ref meta) = request.metadata {
+        for key in ["source_file", "canonical_id", "path"] {
+            if let Some(v) = meta.get(key).and_then(|v| v.as_str()) {
+                return v.to_owned();
+            }
+        }
+    }
+    "<memory_add request>".to_owned()
+}
+
 async fn memory_add(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1933,23 +1963,23 @@ async fn memory_add(
 ) -> ApiResult<MemoryAddResponse> {
     let use_infer = request.infer.unwrap_or(false);
     let policy = state.secret_scan_policy;
+    let context_chars = state.secret_scan_context_chars;
+    let doc_label = memory_add_document_label(&request);
 
     // Document-level secret scan: must run before extraction (which would
     // ship the content into the LLM provider's prompt) and before the embed
-    // call below. The error carries no matched bytes — only the rule id —
-    // so the diagnostic itself does not retain the secret.
+    // call below. The on-hit diagnostic carries an *elided* context window;
+    // matched bytes never appear in any field of the rejection.
     let doc_hits = crate::secret_scan::scan_document_text(&request.content)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let doc_outcome = crate::secret_scan::enforce_document_scan(&request.content, doc_hits, policy);
+    let doc_outcome =
+        crate::secret_scan::enforce_document_scan(&request.content, doc_hits, policy, &doc_label, context_chars);
     let doc_persisted_hits = crate::secret_scan::document_outcome_hits(&doc_outcome);
     match doc_outcome {
         crate::secret_scan::DocumentScanOutcome::Pass => {}
-        crate::secret_scan::DocumentScanOutcome::Reject { rule_id } => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!("secret detected in document: rule_id={rule_id}"),
-            ));
+        crate::secret_scan::DocumentScanOutcome::Reject { details } => {
+            return Err((StatusCode::BAD_REQUEST, details.render_message()));
         }
         crate::secret_scan::DocumentScanOutcome::Redact { redacted_text, .. } => {
             request.content = redacted_text;
@@ -1986,14 +2016,11 @@ async fn memory_add(
     let memory_persisted_hits: Vec<crate::secret_scan::PersistedScanHit> =
         if let Some(ref mut result) = extraction_result {
             let mem_hits = crate::secret_scan::scan_extraction_result(result);
-            let outcome = crate::secret_scan::enforce_memory_scan(result, mem_hits, policy);
+            let outcome = crate::secret_scan::enforce_memory_scan(result, mem_hits, policy, context_chars);
             let persisted = crate::secret_scan::memory_outcome_hits(&outcome);
             match outcome {
-                crate::secret_scan::MemoryScanOutcome::Reject { field, rule_id } => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        format!("secret detected in extracted memory: rule_id={rule_id}, field={field}"),
-                    ));
+                crate::secret_scan::MemoryScanOutcome::Reject { details, .. } => {
+                    return Err((StatusCode::BAD_REQUEST, details.render_message()));
                 }
                 _ => persisted,
             }
@@ -2642,6 +2669,7 @@ async fn memory_add_batch(
 ) -> ApiResult<MemoryAddBatchResponse> {
     let dry_run = request.dry_run;
     let policy = state.secret_scan_policy;
+    let context_chars = state.secret_scan_context_chars;
 
     // Validate the ingestion_run block, if present, before any side-effecting
     // work — embedding, layer locking, or item processing.
@@ -2653,13 +2681,32 @@ async fn memory_add_batch(
     // before the pre-embed batch call. Under `reject`, only the offending
     // item ends up rejected — other items proceed, preserving the
     // partial-success contract on `MemoryAddBatchResponse.results[]`.
+    //
+    // The document label embedded in each rejection prefers any `source_file`
+    // / `canonical_id` metadata the caller supplied (the doc/commit ingest
+    // CLI sets these), and falls back to `item[N]` when neither is present.
     let mut request_items: Vec<MemoryAddRequest> = request.items;
     let mut item_outcomes: Vec<crate::secret_scan::DocumentScanOutcome> = Vec::with_capacity(request_items.len());
-    for item in &request_items {
+    for (i, item) in request_items.iter().enumerate() {
         let hits = crate::secret_scan::scan_document_text(&item.content)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        item_outcomes.push(crate::secret_scan::enforce_document_scan(&item.content, hits, policy));
+        let label_from_meta = memory_add_document_label(item);
+        // The fallback in `memory_add_document_label` is a generic placeholder;
+        // for batch items a per-item index is more useful, so prefer it when
+        // the metadata-derived label is the generic placeholder.
+        let document_label = if label_from_meta == "<memory_add request>" {
+            format!("item[{i}]")
+        } else {
+            label_from_meta
+        };
+        item_outcomes.push(crate::secret_scan::enforce_document_scan(
+            &item.content,
+            hits,
+            policy,
+            &document_label,
+            context_chars,
+        ));
     }
     // Apply redaction in place so the (possibly redacted) content is what
     // gets embedded and persisted.
@@ -2781,17 +2828,21 @@ async fn memory_add_batch(
 
         // Reject path: don't persist the item, but record a per-item rejection
         // so the rest of the batch's partial-success contract holds. Matched
-        // bytes never appear in the response — only the rule_id.
-        if let crate::secret_scan::DocumentScanOutcome::Reject { rule_id } = &outcome {
+        // bytes never appear in the response — the `context` field is the
+        // elided window with `[...]` in place of the matched span.
+        if let crate::secret_scan::DocumentScanOutcome::Reject { details } = &outcome {
             results.push(MemoryAddResponse {
                 canonical_id: String::new(),
                 layer_id: layer_id.clone(),
                 extracted_facts: None,
                 upsert_outcome: None,
                 rejection: Some(MemoryAddRejection {
-                    rule_id: rule_id.clone(),
+                    rule_id: details.rule_id.clone(),
                     item_index: Some(i),
                     action: "rejected".to_owned(),
+                    offset: Some(details.offset),
+                    context: Some(details.context.clone()),
+                    remediation: Some(details.remediation.to_owned()),
                 }),
             });
             continue;
@@ -3149,16 +3200,15 @@ async fn memory_summarize(
 
     // Memory-level secret scan over the summarized facts: an LLM consolidating
     // existing memories can reproduce a credential it would not have
-    // generated from scratch. Matched bytes never appear in the error.
+    // generated from scratch. Matched bytes never appear in the error; the
+    // `context` field of the rendered diagnostic carries the elided window.
     let policy = state.secret_scan_policy;
+    let context_chars = state.secret_scan_context_chars;
     let memory_hits = crate::secret_scan::scan_extraction_result(&result);
-    let memory_outcome = crate::secret_scan::enforce_memory_scan(&mut result, memory_hits, policy);
+    let memory_outcome = crate::secret_scan::enforce_memory_scan(&mut result, memory_hits, policy, context_chars);
     let memory_persisted_hits = crate::secret_scan::memory_outcome_hits(&memory_outcome);
-    if let crate::secret_scan::MemoryScanOutcome::Reject { field, rule_id } = memory_outcome {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("secret detected in summarized memory: rule_id={rule_id}, field={field}"),
-        ));
+    if let crate::secret_scan::MemoryScanOutcome::Reject { details, .. } = memory_outcome {
+        return Err((StatusCode::BAD_REQUEST, details.render_message()));
     }
     let scan_property_pair = crate::secret_scan::persisted_scan_properties(&memory_persisted_hits, policy);
 
@@ -3570,11 +3620,19 @@ mod tests {
                     Some(registry) => registry.current_embedding_config_id().unwrap_or(None),
                     None => None,
                 };
-                let secret_scan_policy = match manager.registry() {
-                    Some(registry) => registry
-                        .load_secret_scan_policy()
-                        .unwrap_or_else(|_| SecretScanPolicy::default()),
-                    None => SecretScanPolicy::default(),
+                let (secret_scan_policy, secret_scan_context_chars) = match manager.registry() {
+                    Some(registry) => (
+                        registry
+                            .load_secret_scan_policy()
+                            .unwrap_or_else(|_| SecretScanPolicy::default()),
+                        registry
+                            .load_secret_scan_context_chars()
+                            .unwrap_or(elastane_secret_scanner::DEFAULT_CONTEXT_CHARS),
+                    ),
+                    None => (
+                        SecretScanPolicy::default(),
+                        elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+                    ),
                 };
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
@@ -3586,6 +3644,7 @@ mod tests {
                     insecure,
                     embedding_config_id,
                     secret_scan_policy,
+                    secret_scan_context_chars,
                 };
                 // Mirrors the production posture split in `router()`. Keep these
                 // two sub-routers in sync with the production builders so 47.3
@@ -4260,7 +4319,14 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 400);
         let body = resp.text().unwrap();
+        // The on-hit error contract requires every rejection diagnostic to
+        // carry a `rule_id`, an `offset`, an elided `context` window with
+        // `[...]` in place of the matched bytes, and a remediation pointer.
+        // None of these may carry the matched bytes.
         assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
+        assert!(body.contains("offset="), "expected offset in error: {body}");
+        assert!(body.contains("[...]"), "expected elided context marker: {body}");
+        assert!(body.contains("remediation="), "expected remediation hint: {body}");
         assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
     }
 
@@ -4306,6 +4372,23 @@ mod tests {
         );
         assert_eq!(rejection["item_index"], 1);
         assert_eq!(rejection["action"], "rejected");
+        // On-hit contract: the rejection carries an offset, an elided
+        // context window with `[...]` in place of the matched bytes, and a
+        // remediation pointer. The matched bytes never appear in any field.
+        assert!(
+            rejection["offset"].is_u64(),
+            "expected offset on rejection: {rejection}"
+        );
+        let context = rejection["context"].as_str().expect("context field present");
+        assert!(
+            context.contains("[...]"),
+            "expected elided marker in context: {context}"
+        );
+        assert!(
+            !context.contains(SYNTHETIC_AKIA_KEY),
+            "rejection.context leaked AKIA bytes: {context}"
+        );
+        assert!(rejection["remediation"].is_string());
         assert!(results[2].get("rejection").is_none_or(|v| v.is_null()));
 
         // Layer state holds the two clean items; the rejected item never
@@ -4412,6 +4495,60 @@ mod tests {
                 .unwrap()
                 .contains("aws-access-token")
         );
+    }
+
+    /// The on-hit error contract requires that every diagnostic surface —
+    /// single-item HTTP error bodies, batch `rejection` JSON, and persisted
+    /// hit metadata — carries the elided `[...]` form rather than the
+    /// matched bytes.
+    #[test]
+    fn reject_policy_diagnostics_carry_elided_context_and_no_matched_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        // Default policy is Reject; no setup needed.
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let bad = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\" trailing");
+
+        // ── Single-item path: HTTP 400 error body ─────────────────────
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": bad,
+                "actor": "alice",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let single_body = resp.text().unwrap();
+        assert_no_match_bytes(&single_body, SYNTHETIC_AKIA_KEY);
+        for needle in ["rule_id=", "offset=", "[...]", "remediation="] {
+            assert!(
+                single_body.contains(needle),
+                "single-item error body missing `{needle}`: {single_body}"
+            );
+        }
+
+        // ── Batch path: results[i].rejection structured fields ───────
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{ "content": bad, "actor": "alice" }]
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let batch_body_text = resp.text().unwrap();
+        assert_no_match_bytes(&batch_body_text, SYNTHETIC_AKIA_KEY);
+        let batch_body: serde_json::Value = serde_json::from_str(&batch_body_text).unwrap();
+        let rejection = batch_body["results"][0]["rejection"].clone();
+        assert!(rejection["rule_id"].is_string());
+        assert!(rejection["offset"].is_u64());
+        let context = rejection["context"].as_str().expect("context field present");
+        assert!(context.contains("[...]"), "context missing marker: {context}");
+        assert_no_match_bytes(context, SYNTHETIC_AKIA_KEY);
+        assert!(rejection["remediation"].is_string());
     }
 
     /// Matched secret bytes never reach the response body or the persisted
@@ -4573,10 +4710,13 @@ mod tests {
         assert_eq!(resp.status(), 400);
         let body = resp.text().unwrap();
         assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
+        // The memory-level reject's `doc` field is set to the offending
+        // extraction-result field's display label.
         assert!(
-            body.contains("field=fact[0].text"),
+            body.contains("doc=fact[0].text"),
             "expected field path in error: {body}"
         );
+        assert!(body.contains("[...]"), "expected elided context marker: {body}");
         assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
     }
 
@@ -4613,9 +4753,10 @@ mod tests {
         let body = resp.text().unwrap();
         assert!(body.contains("rule_id="), "expected rule_id in error: {body}");
         assert!(
-            body.contains("field=entity[0].name"),
+            body.contains("doc=entity[0].name"),
             "expected field path in error: {body}"
         );
+        assert!(body.contains("[...]"), "expected elided context marker: {body}");
         assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
     }
 

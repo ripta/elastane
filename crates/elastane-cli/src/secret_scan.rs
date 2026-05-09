@@ -21,7 +21,7 @@
 use std::fmt;
 
 use elastane_inference::ExtractionResult;
-use elastane_secret_scanner::{Hit, RedactionTuple, Ruleset, SecretScanPolicy, redact_text, scan};
+use elastane_secret_scanner::{Hit, RedactionTuple, Ruleset, SecretScanPolicy, elide_context, redact_text, scan};
 
 /// Documents at or below this size scan synchronously on the request thread;
 /// larger inputs run via `tokio::task::spawn_blocking`.
@@ -42,6 +42,62 @@ pub(crate) const SECRET_SCAN_ACTION_PROPERTY: &str = "secret_scan_action";
 /// Property name for the JSON-encoded list of [`PersistedScanHit`] entries on
 /// persisted Memory nodes. Absent when no hits were recorded.
 pub(crate) const SECRET_SCAN_HITS_PROPERTY: &str = "secret_scan_hits_json";
+
+/// One-line remediation pointer included with every rejection. Generic
+/// guidance — once an `elastane secret-allowlist` subcommand ships for
+/// false-positive suppression, this pointer can name it directly.
+pub(crate) const REMEDIATION_POINTER: &str =
+    "verify the source: rotate the credential if it is real, or allowlist this rule if a false positive";
+
+/// Operator-facing details of a single rejection.
+///
+/// The matched bytes never appear in any field of this struct; `context`
+/// carries the elided form (matched span replaced by `[...]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RejectionDetails {
+    /// The scanner rule that fired.
+    pub rule_id: String,
+    /// Caller-supplied locator for the offending content (path, canonical id,
+    /// `item[N]`, extracted-memory field name, etc.).
+    pub document: String,
+    /// Byte offset of the matched span's first byte in the source text.
+    pub offset: usize,
+    /// Already-elided context window; safe to emit on any diagnostic surface.
+    pub context: String,
+    /// Static one-line remediation hint.
+    pub remediation: &'static str,
+}
+
+impl RejectionDetails {
+    /// Build a [`RejectionDetails`] from the scanned text, the offending hit,
+    /// the caller's `document` locator, and the configured context size.
+    ///
+    /// `context_chars` is measured in characters; see
+    /// [`elide_context`] for boundary semantics.
+    pub fn from_hit(text: &str, hit: &Hit, document: impl Into<String>, context_chars: usize) -> Self {
+        Self {
+            rule_id: hit.rule_id.clone(),
+            document: document.into(),
+            offset: hit.start,
+            context: elide_context(text, hit.start, hit.end, context_chars),
+            remediation: REMEDIATION_POINTER,
+        }
+    }
+
+    /// Render an HTTP-error-friendly string. The format keeps each field on
+    /// `key=value` for log-grep ergonomics and quotes the context window so
+    /// inner spaces are unambiguous.
+    pub fn render_message(&self) -> String {
+        format!(
+            "secret detected: rule_id={rule_id} doc={document} offset={offset} context=\"{context}\" remediation={remediation}",
+            rule_id = self.rule_id,
+            document = self.document,
+            offset = self.offset,
+            context = self.context,
+            remediation = self.remediation,
+        )
+    }
+}
 
 /// On-node serialization shape for a single secret-scan hit.
 ///
@@ -312,8 +368,9 @@ pub(crate) enum DocumentScanOutcome {
     /// No hits, or `Flag` policy with no hits — the original text is safe to
     /// persist as-is and no scanner-authored properties are needed.
     Pass,
-    /// `Reject` policy fired; the offending rule_id is the first hit's rule.
-    Reject { rule_id: String },
+    /// `Reject` policy fired. `details` carries the operator-facing payload
+    /// (rule id, locator, offset, elided context, remediation pointer).
+    Reject { details: RejectionDetails },
     /// `Redact` policy fired; persist `redacted_text` instead of the original
     /// and ride `tuples` on document metadata.
     Redact {
@@ -332,15 +389,22 @@ pub(crate) enum DocumentScanOutcome {
 /// existing `text` is unchanged. Under `Redact` the function allocates a
 /// fresh redacted string; the caller decides whether to swap the original
 /// out. Under `Flag` no allocation is needed beyond the tuple list. Under
-/// `Reject` only the first hit's rule_id travels back so the caller can
-/// surface the operator-facing error.
-pub(crate) fn enforce_document_scan(text: &str, hits: Vec<Hit>, policy: SecretScanPolicy) -> DocumentScanOutcome {
+/// `Reject` the helper builds a [`RejectionDetails`] from the first hit so
+/// the caller can surface the operator-facing diagnostic without a second
+/// pass over `text`.
+pub(crate) fn enforce_document_scan(
+    text: &str,
+    hits: Vec<Hit>,
+    policy: SecretScanPolicy,
+    document: &str,
+    context_chars: usize,
+) -> DocumentScanOutcome {
     if hits.is_empty() {
         return DocumentScanOutcome::Pass;
     }
     match policy {
         SecretScanPolicy::Reject => DocumentScanOutcome::Reject {
-            rule_id: hits[0].rule_id.clone(),
+            details: RejectionDetails::from_hit(text, &hits[0], document, context_chars),
         },
         SecretScanPolicy::Redact => {
             let (redacted_text, tuples) = redact_text(text, &hits);
@@ -363,8 +427,10 @@ pub(crate) fn enforce_document_scan(text: &str, hits: Vec<Hit>, policy: SecretSc
 pub(crate) enum MemoryScanOutcome {
     /// No hits across any extracted field.
     Pass,
-    /// `Reject` policy fired; the offending field + rule are the first hit's.
-    Reject { field: FieldRef, rule_id: String },
+    /// `Reject` policy fired. `details.document` is set to the offending
+    /// field's display label (e.g., `"fact[0].text"`), so callers no longer
+    /// need a separate field reference to surface a meaningful diagnostic.
+    Reject { details: RejectionDetails },
     /// `Redact` policy fired; the supplied `ExtractionResult` has been
     /// mutated in place with markers, and `tuples` lists every redaction in
     /// hit order. `tuples[i].original_offset` is *within the field* named by
@@ -410,6 +476,7 @@ pub(crate) fn enforce_memory_scan(
     result: &mut ExtractionResult,
     hits: Vec<MemoryHit>,
     policy: SecretScanPolicy,
+    context_chars: usize,
 ) -> MemoryScanOutcome {
     if hits.is_empty() {
         return MemoryScanOutcome::Pass;
@@ -417,10 +484,14 @@ pub(crate) fn enforce_memory_scan(
     match policy {
         SecretScanPolicy::Reject => {
             let first = &hits[0];
-            MemoryScanOutcome::Reject {
-                field: first.field.clone(),
-                rule_id: first.hit.rule_id.clone(),
-            }
+            // The field's own text is the source for the elided context: a
+            // memory-level hit's offsets are within-field, not across the
+            // whole extraction result. If the field text has gone missing
+            // (shouldn't happen — the hit was just produced from it), fall
+            // back to an empty string so elide_context returns just `[...]`.
+            let field_text = extract_field(result, &first.field).unwrap_or("");
+            let details = RejectionDetails::from_hit(field_text, &first.hit, first.field.to_string(), context_chars);
+            MemoryScanOutcome::Reject { details }
         }
         SecretScanPolicy::Redact => {
             // Group hits by field so we redact each field's text in one pass.
@@ -663,20 +734,43 @@ mod tests {
         }
     }
 
+    /// Default context size used in this module's enforcement-helper tests.
+    /// Mirrors `elastane_secret_scanner::DEFAULT_CONTEXT_CHARS` but is local
+    /// so test churn doesn't depend on the upstream constant.
+    const TEST_CONTEXT_CHARS: usize = 20;
+
     #[test]
     fn enforce_document_scan_pass_when_no_hits() {
-        let outcome = enforce_document_scan("nothing to see here", Vec::new(), SecretScanPolicy::Reject);
+        let outcome = enforce_document_scan(
+            "nothing to see here",
+            Vec::new(),
+            SecretScanPolicy::Reject,
+            "<doc>",
+            TEST_CONTEXT_CHARS,
+        );
         assert!(matches!(outcome, DocumentScanOutcome::Pass));
     }
 
     #[test]
-    fn enforce_document_scan_reject_returns_first_rule_id() {
+    fn enforce_document_scan_reject_returns_details_with_elided_context() {
         let text = format!("key={SYNTHETIC_AKIA_KEY}");
         let start = text.find(SYNTHETIC_AKIA_KEY).unwrap();
         let end = start + SYNTHETIC_AKIA_KEY.len();
-        let outcome = enforce_document_scan(&text, vec![aws_hit(start, end)], SecretScanPolicy::Reject);
+        let outcome = enforce_document_scan(
+            &text,
+            vec![aws_hit(start, end)],
+            SecretScanPolicy::Reject,
+            "<doc>",
+            TEST_CONTEXT_CHARS,
+        );
         match outcome {
-            DocumentScanOutcome::Reject { rule_id } => assert_eq!(rule_id, "aws-access-token"),
+            DocumentScanOutcome::Reject { details } => {
+                assert_eq!(details.rule_id, "aws-access-token");
+                assert_eq!(details.offset, start);
+                assert_eq!(details.document, "<doc>");
+                assert!(details.context.contains("[...]"));
+                assert!(!details.context.contains(SYNTHETIC_AKIA_KEY));
+            }
             other => panic!("expected Reject, got {other:?}"),
         }
     }
@@ -686,7 +780,13 @@ mod tests {
         let text = format!("config: {SYNTHETIC_AKIA_KEY}");
         let start = text.find(SYNTHETIC_AKIA_KEY).unwrap();
         let end = start + SYNTHETIC_AKIA_KEY.len();
-        let outcome = enforce_document_scan(&text, vec![aws_hit(start, end)], SecretScanPolicy::Redact);
+        let outcome = enforce_document_scan(
+            &text,
+            vec![aws_hit(start, end)],
+            SecretScanPolicy::Redact,
+            "<doc>",
+            TEST_CONTEXT_CHARS,
+        );
         match outcome {
             DocumentScanOutcome::Redact { redacted_text, tuples } => {
                 assert!(!redacted_text.contains(SYNTHETIC_AKIA_KEY));
@@ -703,7 +803,13 @@ mod tests {
         let text = format!("config: {SYNTHETIC_AKIA_KEY}");
         let start = text.find(SYNTHETIC_AKIA_KEY).unwrap();
         let end = start + SYNTHETIC_AKIA_KEY.len();
-        let outcome = enforce_document_scan(&text, vec![aws_hit(start, end)], SecretScanPolicy::Flag);
+        let outcome = enforce_document_scan(
+            &text,
+            vec![aws_hit(start, end)],
+            SecretScanPolicy::Flag,
+            "<doc>",
+            TEST_CONTEXT_CHARS,
+        );
         match outcome {
             DocumentScanOutcome::Flag { tuples } => {
                 assert_eq!(tuples.len(), 1);
@@ -717,12 +823,12 @@ mod tests {
     #[test]
     fn enforce_memory_scan_pass_when_no_hits() {
         let mut result = ExtractionResult::default();
-        let outcome = enforce_memory_scan(&mut result, Vec::new(), SecretScanPolicy::Reject);
+        let outcome = enforce_memory_scan(&mut result, Vec::new(), SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
         assert!(matches!(outcome, MemoryScanOutcome::Pass));
     }
 
     #[test]
-    fn enforce_memory_scan_reject_returns_first_field_and_rule() {
+    fn enforce_memory_scan_reject_returns_details_with_field_label() {
         let mut result = ExtractionResult {
             facts: vec![Fact {
                 text: format!("see {SYNTHETIC_AKIA_KEY}"),
@@ -730,11 +836,13 @@ mod tests {
             ..ExtractionResult::default()
         };
         let hits = scan_extraction_result(&result);
-        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Reject);
+        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
         match outcome {
-            MemoryScanOutcome::Reject { field, rule_id } => {
-                assert_eq!(field, FieldRef::FactText(0));
-                assert_eq!(rule_id, "aws-access-token");
+            MemoryScanOutcome::Reject { details } => {
+                assert_eq!(details.rule_id, "aws-access-token");
+                assert_eq!(details.document, "fact[0].text");
+                assert!(details.context.contains("[...]"));
+                assert!(!details.context.contains(SYNTHETIC_AKIA_KEY));
             }
             other => panic!("expected Reject, got {other:?}"),
         }
@@ -751,7 +859,7 @@ mod tests {
             ..ExtractionResult::default()
         };
         let hits = scan_extraction_result(&result);
-        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Redact);
+        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Redact, TEST_CONTEXT_CHARS);
         match outcome {
             MemoryScanOutcome::Redact { tuples } => {
                 assert!(!result.facts[0].text.contains(SYNTHETIC_AKIA_KEY));
@@ -774,7 +882,7 @@ mod tests {
         };
         let original_name = result.entities[0].name.clone();
         let hits = scan_extraction_result(&result);
-        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Flag);
+        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Flag, TEST_CONTEXT_CHARS);
         match outcome {
             MemoryScanOutcome::Flag { tuples } => {
                 assert_eq!(result.entities[0].name, original_name);
@@ -784,5 +892,40 @@ mod tests {
             }
             other => panic!("expected Flag, got {other:?}"),
         }
+    }
+
+    // ── RejectionDetails tests ──────────────────────────────────────
+
+    #[test]
+    fn rejection_details_render_message_excludes_matched_bytes() {
+        let text = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let start = text.find(SYNTHETIC_AKIA_KEY).unwrap();
+        let end = start + SYNTHETIC_AKIA_KEY.len();
+        let details = RejectionDetails::from_hit(&text, &aws_hit(start, end), "src/example.toml", 20);
+        let message = details.render_message();
+        assert!(message.contains("rule_id=aws-access-token"));
+        assert!(message.contains("doc=src/example.toml"));
+        assert!(message.contains(&format!("offset={start}")));
+        assert!(message.contains("[...]"));
+        assert!(
+            !message.contains(SYNTHETIC_AKIA_KEY),
+            "render_message leaked: {message}"
+        );
+        assert!(message.contains(REMEDIATION_POINTER));
+    }
+
+    #[test]
+    fn rejection_details_from_hit_uses_field_text_for_memory_level() {
+        // The memory-level path passes the *field's* text — not a flat
+        // document — so we test that the offsets map correctly: a hit at
+        // offset 4 in a field text produces an elided context with the
+        // marker in the right spot, regardless of any outer document.
+        let field_text = "see AKIAIOSFODNN7EXAMPLE";
+        let hit = aws_hit(4, 4 + SYNTHETIC_AKIA_KEY.len());
+        let details = RejectionDetails::from_hit(field_text, &hit, "fact[0].text", 20);
+        assert_eq!(details.offset, 4);
+        assert!(details.context.contains("see "));
+        assert!(details.context.contains("[...]"));
+        assert!(!details.context.contains(SYNTHETIC_AKIA_KEY));
     }
 }
