@@ -25,7 +25,12 @@ use grafeo::Value;
 
 use elastane_core::{Layer, LayerId};
 
-use crate::Result;
+use crate::{LayerStack, Result};
+
+/// Reserved actor recorded on the `ChangeAction::Delete` timeline entry that
+/// the orphan-scan GC pass produces. Operators wanting "show me ingestion
+/// drift" join the changelog by `actor == GC_ORPHAN_SCAN_ACTOR`.
+pub const GC_ORPHAN_SCAN_ACTOR: &str = "system:gc:orphan-scan";
 
 /// Static prefix shared by every document canonical ID. Kept in sync with the
 /// authoritative copy in the CLI ingestion module. Promoting the constant to a
@@ -140,6 +145,52 @@ pub fn scan_layer_orphans(layer: &dyn Layer, config: &OrphanScanConfig) -> Resul
         candidates,
         threshold_count_cap,
         would_exceed_threshold,
+    })
+}
+
+/// Outcome of an `apply_orphan_marks` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanMarkResult {
+    pub layer_id: LayerId,
+    /// Candidates whose `Layer::remove_node` call returned `true` — the node
+    /// existed and `retired_at` was set. A `ChangeAction::Delete` timeline
+    /// entry was recorded for each, carrying [`GC_ORPHAN_SCAN_ACTOR`].
+    pub marked: u64,
+    /// Candidates whose `Layer::remove_node` call returned `false` — the node
+    /// no longer existed or was already retired. No timeline entry is
+    /// produced, matching the existing `LayerStack::remove_node` contract.
+    pub already_retired: u64,
+}
+
+/// Applies the orphan-scan marking step: for every candidate in `scan`, calls
+/// [`LayerStack::remove_node`] with [`GC_ORPHAN_SCAN_ACTOR`].
+///
+/// The stack route is deliberate. [`LayerStack::remove_node`] composes the
+/// `retired_at` write with a `ChangeAction::Delete` timeline entry that
+/// records the supplied actor, which is the channel through which the
+/// user-vs-GC distinction reaches operators.
+///
+/// This primitive does not consult [`OrphanScanResult::would_exceed_threshold`]
+/// or emit per-node logging — the threshold gate, dry-run, and structured
+/// stderr output are operator-UX concerns layered on top by callers.
+pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result<OrphanMarkResult> {
+    let layer_id_str = scan.layer_id.as_str();
+    let mut marked: u64 = 0;
+    let mut already_retired: u64 = 0;
+
+    for candidate in &scan.candidates {
+        let removed = stack.remove_node(layer_id_str, &candidate.canonical_id, GC_ORPHAN_SCAN_ACTOR)?;
+        if removed {
+            marked += 1;
+        } else {
+            already_retired += 1;
+        }
+    }
+
+    Ok(OrphanMarkResult {
+        layer_id: scan.layer_id.clone(),
+        marked,
+        already_retired,
     })
 }
 

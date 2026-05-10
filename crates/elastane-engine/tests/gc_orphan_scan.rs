@@ -1,14 +1,63 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_engine::gc::{OrphanScanConfig, scan_layer_orphans};
+use elastane_engine::LayerStack;
+use elastane_engine::gc::{
+    GC_ORPHAN_SCAN_ACTOR, OrphanCandidate, OrphanScanConfig, OrphanScanResult, apply_orphan_marks, scan_layer_orphans,
+};
 use elastane_layer::SeparateDbLayer;
+use elastane_timeline::{ChangeAction, Timeline};
 
 fn layer(name: &str) -> SeparateDbLayer {
     let id = LayerId::new(name).unwrap();
     SeparateDbLayer::new_in_memory(id, Priority::new(0))
+}
+
+/// Builds a single-layer stack with an in-memory timeline attached, mirroring
+/// the pattern used in `tests/layer_stack.rs` for timeline-aware mutation
+/// tests.
+fn stack_with_timeline(layer_name: &str) -> (LayerStack, Arc<Timeline>) {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer(layer_name)));
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
+    stack.set_timeline(Arc::clone(&timeline));
+    (stack, timeline)
+}
+
+/// Reads `n.retired_at` for a canonical_id, returning `Some(ms)` if the node
+/// has been soft-deleted. The query bypasses the auto-applied
+/// `retired_at IS NULL` filter because we want to observe the marker
+/// directly.
+fn read_retired_at(layer: &dyn Layer, canonical_id: &str) -> Option<i64> {
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+    let result = layer
+        .execute_query_with_params("MATCH (n {canonical_id: $cid}) RETURN n.retired_at", params)
+        .unwrap();
+    let row = result.rows().first()?;
+    match row.first() {
+        Some(Value::Int64(ms)) => Some(*ms),
+        _ => None,
+    }
+}
+
+/// Counts live `Memory` nodes with the given canonical_id via the existing
+/// `retired_at IS NULL` filter. Soft-marked orphans must be invisible to
+/// this default-shape query.
+fn count_live(layer: &dyn Layer, canonical_id: &str) -> u64 {
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+    let result = layer
+        .execute_query_with_params(
+            "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.canonical_id = $cid \
+             RETURN n.canonical_id",
+            params,
+        )
+        .unwrap();
+    result.rows().len() as u64
 }
 
 /// Insert a Memory node, optionally stamping `last_ingested_at`.
@@ -163,4 +212,133 @@ fn tolerance_window_suppresses_candidates_within_window() {
     )
     .unwrap();
     assert!(lenient.candidates.is_empty());
+}
+
+#[test]
+fn apply_orphan_marks_sets_retired_at_with_gc_actor() {
+    let (stack, timeline) = stack_with_timeline("gc_mark");
+    let l = stack.get_layer("gc_mark").unwrap();
+
+    let stale_cid = "ingest:doc:docs:guide.md:setup";
+    let fresh_cid = "ingest:doc:docs:guide.md:setup#fresh";
+    insert_doc_node(l, stale_cid, Some(10));
+    insert_doc_node(l, fresh_cid, Some(20));
+
+    let scan = scan_layer_orphans(l, &OrphanScanConfig::default()).unwrap();
+    assert_eq!(scan.candidates.len(), 1);
+
+    let mark = apply_orphan_marks(&stack, &scan).unwrap();
+    assert_eq!(mark.marked, 1);
+    assert_eq!(mark.already_retired, 0);
+    assert_eq!(mark.layer_id.as_str(), "gc_mark");
+
+    assert!(
+        read_retired_at(l, stale_cid).is_some(),
+        "stale node must have retired_at stamped"
+    );
+    assert!(
+        read_retired_at(l, fresh_cid).is_none(),
+        "fresh node must not be touched"
+    );
+
+    let entries = timeline.query_entity(stale_cid).unwrap();
+    assert_eq!(entries.len(), 1, "exactly one timeline entry for the marked node");
+    assert_eq!(entries[0].action, ChangeAction::Delete);
+    assert_eq!(entries[0].actor, GC_ORPHAN_SCAN_ACTOR);
+    assert_eq!(entries[0].entity_id, stale_cid);
+
+    assert!(
+        timeline.query_entity(fresh_cid).unwrap().is_empty(),
+        "fresh node must have no timeline entry"
+    );
+}
+
+#[test]
+fn default_queries_hide_marked_orphans() {
+    let (stack, _timeline) = stack_with_timeline("gc_filter");
+    let l = stack.get_layer("gc_filter").unwrap();
+
+    let stale_cid = "ingest:doc:docs:guide.md:setup";
+    let fresh_cid = "ingest:doc:docs:guide.md:setup#fresh";
+    insert_doc_node(l, stale_cid, Some(10));
+    insert_doc_node(l, fresh_cid, Some(20));
+
+    let scan = scan_layer_orphans(l, &OrphanScanConfig::default()).unwrap();
+    apply_orphan_marks(&stack, &scan).unwrap();
+
+    // The existing `retired_at IS NULL` filter — same expression as every
+    // federation / ranking / consensus query — must now hide the marked
+    // orphan. No new filter site is introduced by the GC pass.
+    assert_eq!(count_live(l, stale_cid), 0);
+    assert_eq!(count_live(l, fresh_cid), 1);
+
+    // The Layer trait's default-shape lookup must also miss the marked node.
+    assert!(l.node_by_canonical_id(stale_cid).unwrap().is_none());
+    assert!(l.node_by_canonical_id(fresh_cid).unwrap().is_some());
+}
+
+#[test]
+fn apply_orphan_marks_records_no_timeline_entry_for_already_retired_node() {
+    let (stack, timeline) = stack_with_timeline("gc_idempotent");
+    let l = stack.get_layer("gc_idempotent").unwrap();
+
+    let stale_cid = "ingest:doc:docs:guide.md:setup";
+    let fresh_cid = "ingest:doc:docs:guide.md:setup#fresh";
+    insert_doc_node(l, stale_cid, Some(10));
+    insert_doc_node(l, fresh_cid, Some(20));
+
+    // Pre-retire the stale node, simulating a prior pass or an out-of-band
+    // user delete.
+    assert!(l.remove_node(stale_cid).unwrap());
+
+    // A live scan would now find no candidates because retired nodes are
+    // filtered out. Construct an `OrphanScanResult` by hand to exercise the
+    // `already_retired` accounting branch when `LayerStack::remove_node`
+    // returns `false`.
+    let scan = OrphanScanResult {
+        layer_id: LayerId::new("gc_idempotent").unwrap(),
+        total_live_nodes: 1,
+        ingest_doc_node_count: 1,
+        candidates: vec![OrphanCandidate {
+            canonical_id: stale_cid.to_owned(),
+            namespace_source_dir: "docs".to_owned(),
+            namespace_relative_path: "guide.md".to_owned(),
+            node_last_ingested_at_ms: 10,
+            namespace_high_water_mark_ms: 20,
+        }],
+        threshold_count_cap: 1,
+        would_exceed_threshold: false,
+    };
+
+    let mark = apply_orphan_marks(&stack, &scan).unwrap();
+    assert_eq!(mark.marked, 0);
+    assert_eq!(mark.already_retired, 1);
+
+    // The earlier direct `Layer::remove_node` call bypasses the stack and
+    // therefore does not record a timeline entry; the gc pass must not have
+    // added one either.
+    assert!(
+        timeline.query_entity(stale_cid).unwrap().is_empty(),
+        "no-op gc call must not append a Delete entry"
+    );
+}
+
+#[test]
+fn apply_orphan_marks_is_noop_when_candidates_empty() {
+    let (stack, timeline) = stack_with_timeline("gc_empty_apply");
+    let l = stack.get_layer("gc_empty_apply").unwrap();
+
+    let scan = scan_layer_orphans(l, &OrphanScanConfig::default()).unwrap();
+    assert!(scan.candidates.is_empty());
+
+    let mark = apply_orphan_marks(&stack, &scan).unwrap();
+    assert_eq!(mark.marked, 0);
+    assert_eq!(mark.already_retired, 0);
+    assert_eq!(mark.layer_id.as_str(), "gc_empty_apply");
+
+    // Nothing was marked, so the timeline must be empty.
+    let entries = timeline
+        .query_layer(&LayerId::new("gc_empty_apply").unwrap(), std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(entries.is_empty(), "no candidates → no timeline activity");
 }
