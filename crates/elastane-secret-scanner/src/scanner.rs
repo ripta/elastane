@@ -1,3 +1,4 @@
+use crate::allowlist::Allowlist;
 use crate::rules::{Rule, Ruleset};
 
 /// A single secret-detection hit.
@@ -24,6 +25,18 @@ pub struct Hit {
 /// 3. If the rule has an `entropy` threshold, drop matches whose Shannon
 ///    entropy (bits per byte over the matched span) is below the threshold.
 pub fn scan(text: &str, ruleset: &Ruleset) -> Vec<Hit> {
+    scan_with_allowlist(text, ruleset, &Allowlist::empty())
+}
+
+/// Like [`scan`], but consults `allowlist` before producing each hit. Hits
+/// whose `(rule_id, matched_bytes)` are suppressed by an in-scope entry are
+/// dropped before sorting.
+///
+/// The allowlist is expected to carry only entries that apply to the current
+/// scan's scope (see `LayerRegistry::load_active_allowlist` and the
+/// scope-aware builder in the CLI for the assembly path); this function does
+/// not perform scope filtering itself.
+pub fn scan_with_allowlist(text: &str, ruleset: &Ruleset, allowlist: &Allowlist) -> Vec<Hit> {
     let mut hits = Vec::new();
     let lower_cache = LazyLower::new(text);
     for rule in &ruleset.rules {
@@ -34,13 +47,13 @@ pub fn scan(text: &str, ruleset: &Ruleset) -> Vec<Hit> {
         if !keywords_present(&rule.keywords, &lower_cache) {
             continue;
         }
-        scan_rule(text, rule, &mut hits);
+        scan_rule(text, rule, allowlist, &mut hits);
     }
     hits.sort_by_key(|h| (h.start, h.end));
     hits
 }
 
-fn scan_rule(text: &str, rule: &Rule, out: &mut Vec<Hit>) {
+fn scan_rule(text: &str, rule: &Rule, allowlist: &Allowlist, out: &mut Vec<Hit>) {
     let Some(regex) = &rule.regex else {
         return;
     };
@@ -49,6 +62,9 @@ fn scan_rule(text: &str, rule: &Rule, out: &mut Vec<Hit>) {
             if shannon_entropy(m.as_str().as_bytes()) < threshold {
                 continue;
             }
+        }
+        if allowlist.suppresses(&rule.id, m.as_str()) {
+            continue;
         }
         out.push(Hit {
             rule_id: rule.id.clone(),
@@ -266,5 +282,86 @@ mod tests {
             !hits.is_empty(),
             "expected vendored ruleset to detect a synthetic AWS access key id"
         );
+    }
+
+    // ── scan_with_allowlist ─────────────────────────────────────────
+
+    use crate::allowlist::{Allowlist, CompiledAllowlistEntry};
+
+    fn fake_key_ruleset() -> Ruleset {
+        ruleset_from(
+            r#"
+            [[rules]]
+            id = "fake-key"
+            description = "Fake key"
+            regex = '''sk-[a-z0-9]{8}'''
+            keywords = ["sk-"]
+        "#,
+        )
+    }
+
+    #[test]
+    fn scan_with_empty_allowlist_matches_scan() {
+        let rs = fake_key_ruleset();
+        let text = "leading sk-abcdef12 trailing";
+        let plain = scan(text, &rs);
+        let with_empty = scan_with_allowlist(text, &rs, &Allowlist::empty());
+        assert_eq!(plain, with_empty);
+    }
+
+    #[test]
+    fn scan_with_allowlist_literal_suppresses_exact_byte_match() {
+        let rs = fake_key_ruleset();
+        let text = "leading sk-abcdef12 trailing";
+        let allowlist = Allowlist::from_entries(vec![CompiledAllowlistEntry::literal("fake-key", "sk-abcdef12")]);
+        let hits = scan_with_allowlist(text, &rs, &allowlist);
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn scan_with_allowlist_literal_keeps_non_matching_bytes() {
+        let rs = fake_key_ruleset();
+        let text = "leading sk-abcdef12 trailing";
+        // Allowlist a different value — the actual hit's bytes don't match.
+        let allowlist = Allowlist::from_entries(vec![CompiledAllowlistEntry::literal("fake-key", "sk-99999999")]);
+        let hits = scan_with_allowlist(text, &rs, &allowlist);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&text[hits[0].start..hits[0].end], "sk-abcdef12");
+    }
+
+    #[test]
+    fn scan_with_allowlist_rule_id_must_match() {
+        let rs = fake_key_ruleset();
+        let text = "leading sk-abcdef12 trailing";
+        // Same bytes, but allowlisted under a different rule.
+        let allowlist = Allowlist::from_entries(vec![CompiledAllowlistEntry::literal("other-rule", "sk-abcdef12")]);
+        let hits = scan_with_allowlist(text, &rs, &allowlist);
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn scan_with_allowlist_regex_suppresses_pattern_matches() {
+        let rs = fake_key_ruleset();
+        let text = "alpha sk-aaaa1111 beta sk-bbbb2222 gamma";
+        // Suppress only sk-aa* values.
+        let allowlist = Allowlist::from_entries(vec![
+            CompiledAllowlistEntry::regex("fake-key", r"^sk-aa[a-z0-9]+$").unwrap(),
+        ]);
+        let hits = scan_with_allowlist(text, &rs, &allowlist);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&text[hits[0].start..hits[0].end], "sk-bbbb2222");
+    }
+
+    #[test]
+    fn scan_with_allowlist_drops_only_allowlisted_among_multiple_matches() {
+        let rs = fake_key_ruleset();
+        let text = "first sk-aaaa1111 second sk-bbbb2222 third sk-cccc3333";
+        let allowlist = Allowlist::from_entries(vec![
+            CompiledAllowlistEntry::literal("fake-key", "sk-aaaa1111"),
+            CompiledAllowlistEntry::literal("fake-key", "sk-cccc3333"),
+        ]);
+        let hits = scan_with_allowlist(text, &rs, &allowlist);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(&text[hits[0].start..hits[0].end], "sk-bbbb2222");
     }
 }

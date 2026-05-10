@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use elastane_secret_scanner::{DEFAULT_CONTEXT_CHARS, SecretScanPolicy};
+use elastane_secret_scanner::{
+    Allowlist, AllowlistPatternKind, CompiledAllowlistEntry, DEFAULT_CONTEXT_CHARS, SecretScanPolicy,
+};
 use grafeo::{Config, GrafeoDB, Value};
 
 use crate::{
@@ -61,6 +63,71 @@ pub struct EmbeddingConfigEntry {
     pub model: String,
     /// Embedding vector dimensions.
     pub dimensions: usize,
+}
+
+/// Scope of a single secret-scan allowlist entry.
+///
+/// `Display` and `FromStr` round-trip the canonical wire form
+/// (`instance` / `layer:<id>` / `canonical_id:<id>`) and are the only
+/// representation persisted in `_registry.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowlistScope {
+    /// Applies to every scan on this Elastane instance.
+    Instance,
+    /// Applies only when scanning content destined for this layer.
+    Layer(LayerId),
+    /// Applies only to this single canonical id.
+    CanonicalId(String),
+}
+
+impl std::fmt::Display for AllowlistScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Instance => f.write_str("instance"),
+            Self::Layer(id) => write!(f, "layer:{}", id.as_str()),
+            Self::CanonicalId(id) => write!(f, "canonical_id:{id}"),
+        }
+    }
+}
+
+impl std::str::FromStr for AllowlistScope {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s == "instance" {
+            return Ok(Self::Instance);
+        }
+        if let Some(rest) = s.strip_prefix("layer:") {
+            let layer_id = LayerId::new(rest).map_err(|_| Error::InvalidAllowlistScope { value: s.to_owned() })?;
+            return Ok(Self::Layer(layer_id));
+        }
+        if let Some(rest) = s.strip_prefix("canonical_id:") {
+            if rest.is_empty() {
+                return Err(Error::InvalidAllowlistScope { value: s.to_owned() });
+            }
+            return Ok(Self::CanonicalId(rest.to_owned()));
+        }
+        Err(Error::InvalidAllowlistScope { value: s.to_owned() })
+    }
+}
+
+/// A persisted secret-scan allowlist entry.
+///
+/// Stored as a `_SecretAllowlistEntry` node per record; one row per
+/// `entry_id`. Callers (the CLI in 49.2) mint the UUIDv4 `entry_id` so
+/// `remove` can target a single row unambiguously when two entries share
+/// `(rule_id, pattern, scope)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowlistRecord {
+    pub entry_id: String,
+    pub rule_id: String,
+    pub pattern: String,
+    pub pattern_kind: AllowlistPatternKind,
+    pub scope: AllowlistScope,
+    pub reason: String,
+    pub created_at_ms: i64,
+    /// Epoch milliseconds at which the entry expires; `None` means permanent.
+    pub expires_at_ms: Option<i64>,
 }
 
 /// Manages the layer registry database (`_registry.db`).
@@ -775,6 +842,101 @@ impl LayerRegistry {
         Ok(())
     }
 
+    // ── Secret-scan allowlist operations ──────────────────────────
+
+    /// Inserts a secret-scan allowlist entry.
+    ///
+    /// `pattern_kind = Regex` patterns are compiled before insert so a
+    /// malformed pattern fails loudly here rather than at scan time on every
+    /// future request. The caller (CLI in 49.2) mints `entry_id` as UUIDv4.
+    pub fn add_allowlist_entry(&self, record: &AllowlistRecord) -> Result<()> {
+        if record.pattern_kind == AllowlistPatternKind::Regex {
+            CompiledAllowlistEntry::regex(&record.rule_id, &record.pattern)
+                .map_err(|source| Error::AllowlistPatternCompile { source })?;
+        }
+
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(record.entry_id.clone().into()));
+        params.insert("p1".to_owned(), Value::String(record.rule_id.clone().into()));
+        params.insert("p2".to_owned(), Value::String(record.pattern.clone().into()));
+        params.insert("p3".to_owned(), Value::String(record.pattern_kind.as_str().into()));
+        params.insert("p4".to_owned(), Value::String(record.scope.to_string().into()));
+        params.insert("p5".to_owned(), Value::String(record.reason.clone().into()));
+        params.insert("p6".to_owned(), Value::Int64(record.created_at_ms));
+        // Sentinel `-1` encodes "no expiry"; load_active_allowlist treats
+        // expires_at == -1 as never-expiring. Avoids dealing with NULL in
+        // cypher and keeps the property's stored type uniform.
+        params.insert(
+            "p7".to_owned(),
+            Value::Int64(record.expires_at_ms.unwrap_or(NO_EXPIRY_SENTINEL)),
+        );
+
+        session.execute_with_params(
+            "INSERT (:_SecretAllowlistEntry {\
+                entry_id: $p0, rule_id: $p1, pattern: $p2, pattern_kind: $p3, \
+                scope: $p4, reason: $p5, created_at: $p6, expires_at: $p7\
+             })",
+            params,
+        )?;
+        Ok(())
+    }
+
+    /// Removes the allowlist entry with the given `entry_id`. Returns `true`
+    /// when an entry was deleted, `false` when no such entry existed.
+    pub fn remove_allowlist_entry(&self, entry_id: &str) -> Result<bool> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(entry_id.into()));
+
+        let existed = session.execute_with_params(
+            "MATCH (n:_SecretAllowlistEntry WHERE n.entry_id = $p0) RETURN n.entry_id",
+            params,
+        )?;
+        if existed.is_empty() {
+            return Ok(false);
+        }
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(entry_id.into()));
+        session.execute_with_params(
+            "MATCH (n:_SecretAllowlistEntry WHERE n.entry_id = $p0) DELETE n",
+            delete_params,
+        )?;
+        Ok(true)
+    }
+
+    /// Lists every allowlist entry, including expired ones, ordered by
+    /// `created_at`. Used by the operator-facing `list` CLI (49.2); for the
+    /// scan path use [`load_active_allowlist`].
+    pub fn list_allowlist_entries(&self) -> Result<Vec<AllowlistRecord>> {
+        let session = self.db.session();
+        let result = session.execute(&format!(
+            "MATCH (n:_SecretAllowlistEntry) RETURN {ALLOWLIST_RETURN_COLUMNS} ORDER BY n.created_at"
+        ))?;
+        result.rows().iter().map(|row| allowlist_record_from_row(row)).collect()
+    }
+
+    /// Returns the subset of allowlist entries that are still active at
+    /// `now_epoch_ms` — entries with `expires_at_ms == None` or
+    /// `expires_at_ms > now`. Ordered by `created_at`.
+    pub fn load_active_allowlist(&self, now_epoch_ms: i64) -> Result<Vec<AllowlistRecord>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(now_epoch_ms));
+        params.insert("p1".to_owned(), Value::Int64(NO_EXPIRY_SENTINEL));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_SecretAllowlistEntry \
+                 WHERE n.expires_at = $p1 OR n.expires_at > $p0) \
+                 RETURN {ALLOWLIST_RETURN_COLUMNS} ORDER BY n.created_at"
+            ),
+            params,
+        )?;
+        result.rows().iter().map(|row| allowlist_record_from_row(row)).collect()
+    }
+
     // ── Sync cursor operations ─────────────────────────────────────
 
     /// Returns the persisted sync cursor for a source/target pair, if present.
@@ -1213,6 +1375,14 @@ const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, 
 /// Columns returned by tier policy queries, in fixed order.
 const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
 
+/// Columns returned by allowlist queries, in fixed order.
+const ALLOWLIST_RETURN_COLUMNS: &str =
+    "n.entry_id, n.rule_id, n.pattern, n.pattern_kind, n.scope, n.reason, n.created_at, n.expires_at";
+
+/// Sentinel `expires_at` value meaning "no expiry"; lets the cypher filter
+/// stay in pure-Int64 territory (no NULLs in WHERE clauses).
+const NO_EXPIRY_SENTINEL: i64 = -1;
+
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
     format!("{:x}.db", md5::compute(layer_id))
@@ -1369,6 +1539,77 @@ fn sync_cursor_from_row(row: &[Value]) -> Result<SyncCursor> {
         last_timestamp_ms,
         updated_at_ms,
     })
+}
+
+/// Reconstructs an [`AllowlistRecord`] from a query result row.
+///
+/// Expects columns in the order defined by [`ALLOWLIST_RETURN_COLUMNS`].
+fn allowlist_record_from_row(row: &[Value]) -> Result<AllowlistRecord> {
+    let entry_id = value_as_str(&row[0]).unwrap_or_default().to_string();
+    let rule_id = value_as_str(&row[1]).unwrap_or_default().to_string();
+    let pattern = value_as_str(&row[2]).unwrap_or_default().to_string();
+    let pattern_kind: AllowlistPatternKind = value_as_str(&row[3])
+        .unwrap_or("literal")
+        .parse()
+        .unwrap_or(AllowlistPatternKind::Literal);
+    let scope: AllowlistScope = value_as_str(&row[4]).unwrap_or("instance").parse()?;
+    let reason = value_as_str(&row[5]).unwrap_or_default().to_string();
+    let created_at_ms = match &row[6] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let expires_at_ms = match &row[7] {
+        Value::Int64(n) if *n == NO_EXPIRY_SENTINEL => None,
+        Value::Int64(n) => Some(*n),
+        _ => None,
+    };
+
+    Ok(AllowlistRecord {
+        entry_id,
+        rule_id,
+        pattern,
+        pattern_kind,
+        scope,
+        reason,
+        created_at_ms,
+        expires_at_ms,
+    })
+}
+
+/// Builds a compiled [`Allowlist`] from records that already passed scope
+/// filtering. Caller is responsible for filtering `records` to only those
+/// in scope for the current scan; this helper just compiles each entry's
+/// pattern (literals are zero-cost; regexes compile once).
+pub fn compile_in_scope_allowlist(records: &[AllowlistRecord]) -> Result<Allowlist> {
+    let mut entries = Vec::with_capacity(records.len());
+    for record in records {
+        let entry = match record.pattern_kind {
+            AllowlistPatternKind::Literal => CompiledAllowlistEntry::literal(&record.rule_id, &record.pattern),
+            AllowlistPatternKind::Regex => CompiledAllowlistEntry::regex(&record.rule_id, &record.pattern)
+                .map_err(|source| Error::AllowlistPatternCompile { source })?,
+        };
+        entries.push(entry);
+    }
+    Ok(Allowlist::from_entries(entries))
+}
+
+/// Returns true when the entry's scope applies to a scan with the given
+/// optional layer and canonical-id context.
+///
+/// Scope semantics:
+/// - `Instance` always applies.
+/// - `Layer(id)` applies when `layer_id == Some(id)`.
+/// - `CanonicalId(id)` applies when `canonical_id == Some(id)`.
+///
+/// `None` means the context isn't known at this scan point (e.g., the
+/// document-level pass runs before the deterministic canonical_id is
+/// computed), so canonical_id-scoped entries don't apply yet.
+pub fn allowlist_scope_applies(scope: &AllowlistScope, layer_id: Option<&LayerId>, canonical_id: Option<&str>) -> bool {
+    match scope {
+        AllowlistScope::Instance => true,
+        AllowlistScope::Layer(id) => layer_id == Some(id),
+        AllowlistScope::CanonicalId(id) => canonical_id == Some(id.as_str()),
+    }
 }
 
 #[cfg(test)]
@@ -2283,6 +2524,181 @@ mod tests {
         reg.store_secret_scan_context_chars(40).unwrap();
         assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Flag);
         assert_eq!(reg.load_secret_scan_context_chars().unwrap(), 40);
+    }
+
+    // ── Allowlist tests ──────────────────────────────────────────
+
+    fn allowlist_record(entry_id: &str, scope: AllowlistScope, expires_at_ms: Option<i64>) -> AllowlistRecord {
+        AllowlistRecord {
+            entry_id: entry_id.to_owned(),
+            rule_id: "aws-access-token".to_owned(),
+            pattern: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            pattern_kind: AllowlistPatternKind::Literal,
+            scope,
+            reason: "documented test fixture".to_owned(),
+            created_at_ms: 1_700_000_000_000,
+            expires_at_ms,
+        }
+    }
+
+    #[test]
+    fn allowlist_scope_round_trip() {
+        for scope in [
+            AllowlistScope::Instance,
+            AllowlistScope::Layer(LayerId::new("alice").unwrap()),
+            AllowlistScope::CanonicalId("doc-abc123".to_owned()),
+        ] {
+            let s = scope.to_string();
+            let parsed: AllowlistScope = s.parse().unwrap();
+            assert_eq!(parsed, scope);
+        }
+    }
+
+    #[test]
+    fn allowlist_scope_invalid_returns_typed_error() {
+        let err = "namespace:foo".parse::<AllowlistScope>().unwrap_err();
+        match err {
+            Error::InvalidAllowlistScope { value } => assert_eq!(value, "namespace:foo"),
+            other => panic!("expected InvalidAllowlistScope, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allowlist_scope_invalid_layer_id_returns_typed_error() {
+        // Empty layer id after the prefix is not a valid LayerId.
+        let err = "layer:".parse::<AllowlistScope>().unwrap_err();
+        assert!(matches!(err, Error::InvalidAllowlistScope { .. }));
+    }
+
+    #[test]
+    fn allowlist_add_list_remove_round_trip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = allowlist_record("entry-1", AllowlistScope::Instance, None);
+
+        reg.add_allowlist_entry(&record).unwrap();
+
+        let listed = reg.list_allowlist_entries().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0], record);
+
+        let removed = reg.remove_allowlist_entry("entry-1").unwrap();
+        assert!(removed);
+        assert!(reg.list_allowlist_entries().unwrap().is_empty());
+
+        // Removing a non-existent entry returns false rather than erroring.
+        assert!(!reg.remove_allowlist_entry("entry-1").unwrap());
+    }
+
+    #[test]
+    fn allowlist_add_persists_layer_and_canonical_scopes() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer_scope = AllowlistScope::Layer(LayerId::new("alice").unwrap());
+        let canonical_scope = AllowlistScope::CanonicalId("doc-abc".to_owned());
+
+        reg.add_allowlist_entry(&allowlist_record("e1", layer_scope.clone(), None))
+            .unwrap();
+        reg.add_allowlist_entry(&allowlist_record("e2", canonical_scope.clone(), None))
+            .unwrap();
+
+        let listed = reg.list_allowlist_entries().unwrap();
+        assert_eq!(listed.len(), 2);
+        let scopes: Vec<&AllowlistScope> = listed.iter().map(|r| &r.scope).collect();
+        assert!(scopes.contains(&&layer_scope));
+        assert!(scopes.contains(&&canonical_scope));
+    }
+
+    #[test]
+    fn load_active_allowlist_filters_expired() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let now = 1_700_000_000_000_i64;
+
+        reg.add_allowlist_entry(&allowlist_record("permanent", AllowlistScope::Instance, None))
+            .unwrap();
+        reg.add_allowlist_entry(&allowlist_record(
+            "expired",
+            AllowlistScope::Instance,
+            Some(now - 1_000),
+        ))
+        .unwrap();
+        reg.add_allowlist_entry(&allowlist_record("future", AllowlistScope::Instance, Some(now + 1_000)))
+            .unwrap();
+
+        let active = reg.load_active_allowlist(now).unwrap();
+        let ids: Vec<&str> = active.iter().map(|r| r.entry_id.as_str()).collect();
+        assert!(ids.contains(&"permanent"));
+        assert!(ids.contains(&"future"));
+        assert!(!ids.contains(&"expired"));
+    }
+
+    #[test]
+    fn allowlist_add_rejects_malformed_regex_pattern() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let mut record = allowlist_record("bad-regex", AllowlistScope::Instance, None);
+        record.pattern_kind = AllowlistPatternKind::Regex;
+        record.pattern = "(unclosed".to_owned();
+
+        let err = reg.add_allowlist_entry(&record).unwrap_err();
+        assert!(matches!(err, Error::AllowlistPatternCompile { .. }));
+        assert!(reg.list_allowlist_entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn allowlist_record_round_trips_pattern_kind() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let mut record = allowlist_record("regex-entry", AllowlistScope::Instance, None);
+        record.pattern_kind = AllowlistPatternKind::Regex;
+        record.pattern = r"^AKIA[A-Z0-9]+EXAMPLE$".to_owned();
+
+        reg.add_allowlist_entry(&record).unwrap();
+        let listed = reg.list_allowlist_entries().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].pattern_kind, AllowlistPatternKind::Regex);
+        assert_eq!(listed[0].pattern, r"^AKIA[A-Z0-9]+EXAMPLE$");
+    }
+
+    #[test]
+    fn allowlist_scope_applies_helper() {
+        let layer = LayerId::new("alice").unwrap();
+        let other = LayerId::new("bob").unwrap();
+
+        // Instance scope applies regardless of context.
+        assert!(allowlist_scope_applies(&AllowlistScope::Instance, None, None));
+        assert!(allowlist_scope_applies(&AllowlistScope::Instance, Some(&layer), None));
+
+        // Layer scope only applies when layer matches.
+        assert!(allowlist_scope_applies(
+            &AllowlistScope::Layer(layer.clone()),
+            Some(&layer),
+            None
+        ));
+        assert!(!allowlist_scope_applies(
+            &AllowlistScope::Layer(layer.clone()),
+            Some(&other),
+            None
+        ));
+        assert!(!allowlist_scope_applies(
+            &AllowlistScope::Layer(layer.clone()),
+            None,
+            None
+        ));
+
+        // Canonical_id scope only applies when canonical_id matches.
+        let scope = AllowlistScope::CanonicalId("doc-abc".to_owned());
+        assert!(allowlist_scope_applies(&scope, None, Some("doc-abc")));
+        assert!(!allowlist_scope_applies(&scope, None, Some("doc-xyz")));
+        assert!(!allowlist_scope_applies(&scope, None, None));
+    }
+
+    #[test]
+    fn compile_in_scope_allowlist_compiles_regex_once() {
+        let records = vec![allowlist_record("e1", AllowlistScope::Instance, None), {
+            let mut r = allowlist_record("e2", AllowlistScope::Instance, None);
+            r.pattern_kind = AllowlistPatternKind::Regex;
+            r.pattern = r"^sk-[a-z0-9]+$".to_owned();
+            r
+        }];
+        let allowlist = compile_in_scope_allowlist(&records).unwrap();
+        assert_eq!(allowlist.len(), 2);
     }
 
     // ── Token operations tests ────────────────────────────────────

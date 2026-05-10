@@ -30,7 +30,8 @@ pub use policy::{
     filter_layers_by_read_scope, resolve_effective_policy,
 };
 pub use registry::{
-    AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig, IdentityMapping, LayerRegistry,
+    AllowlistRecord, AllowlistScope, AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig,
+    IdentityMapping, LayerRegistry, allowlist_scope_applies, compile_in_scope_allowlist,
 };
 pub use templates::StarterTemplate;
 pub use types::{

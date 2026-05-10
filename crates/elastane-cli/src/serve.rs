@@ -1081,6 +1081,39 @@ fn lookup_session<'a>(
         .ok_or_else(|| (StatusCode::NOT_FOUND, format!("session not found: {session_id}")))
 }
 
+/// Returns the current epoch in milliseconds, used as `now` when filtering
+/// expired allowlist entries.
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Resolves the target layer and loads the active allowlist under a single
+/// brief manager-lock scope, then drops the lock before returning.
+///
+/// The lock must NOT be held across the document/memory scans (which can run
+/// on `spawn_blocking`) or the embedding/extraction `await` calls. Pre-scan
+/// work (layer + allowlist resolution) runs here under the lock, then the
+/// caller proceeds without it. A second `lock_manager` call later reacquires
+/// the lock for persistence.
+fn resolve_layer_and_allowlist(
+    headers: &HeaderMap,
+    state: &AppState,
+    explicit_layer: Option<LayerId>,
+) -> HandlerResult<(LayerId, Vec<elastane_core::AllowlistRecord>)> {
+    let mut manager = lock_manager(state)?;
+    let layer_id = resolve_writable_layer(headers, &mut manager, state, explicit_layer)?;
+    let records = match manager.registry() {
+        Some(registry) => registry
+            .load_active_allowlist(now_epoch_ms())
+            .unwrap_or_else(|_| Vec::new()),
+        None => Vec::new(),
+    };
+    Ok((layer_id, records))
+}
+
 /// Resolves the writable target layer from an explicit layer ID, session, or
 /// global fallback (least-authoritative writable layer).
 fn resolve_writable_layer(
@@ -1966,11 +1999,20 @@ async fn memory_add(
     let context_chars = state.secret_scan_context_chars;
     let doc_label = memory_add_document_label(&request);
 
+    // Resolve the writable target layer and load the active allowlist under
+    // one brief manager-lock scope. The lock is dropped before scanning so
+    // it doesn't span the embedding/extraction `await` points or the
+    // off-thread `spawn_blocking` scan path.
+    let (resolved_layer_id, allowlist_records) =
+        resolve_layer_and_allowlist(&headers, &state, request.layer_id.clone())?;
+    let doc_allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&resolved_layer_id), None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
     // Document-level secret scan: must run before extraction (which would
     // ship the content into the LLM provider's prompt) and before the embed
     // call below. The on-hit diagnostic carries an *elided* context window;
     // matched bytes never appear in any field of the rejection.
-    let doc_hits = crate::secret_scan::scan_document_text(&request.content)
+    let doc_hits = crate::secret_scan::scan_document_text(&request.content, doc_allowlist)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let doc_outcome =
@@ -2013,9 +2055,15 @@ async fn memory_add(
     // surfaces a secret the document-level pass did not (e.g., the LLM
     // faithfully reproduces an API key while paraphrasing). Runs synchronously;
     // matched bytes never appear in the error.
+    //
+    // Canonical-id-scoped entries don't apply at memory_add since the
+    // canonical id is minted per-fact during persistence below; this scan
+    // sees instance and layer scopes only.
+    let mem_allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&resolved_layer_id), None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let memory_persisted_hits: Vec<crate::secret_scan::PersistedScanHit> =
         if let Some(ref mut result) = extraction_result {
-            let mem_hits = crate::secret_scan::scan_extraction_result(result);
+            let mem_hits = crate::secret_scan::scan_extraction_result(result, &mem_allowlist);
             let outcome = crate::secret_scan::enforce_memory_scan(result, mem_hits, policy, context_chars);
             let persisted = crate::secret_scan::memory_outcome_hits(&outcome);
             match outcome {
@@ -2056,8 +2104,11 @@ async fn memory_add(
 
     let mut manager = lock_manager(&state)?;
 
-    // Resolve target layer from session or fallback to global least-authoritative.
-    let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
+    // Reuse the layer resolved before scanning rather than re-running the
+    // session/fallback logic — the scan and the persist must target the
+    // same layer for layer-scoped allowlist entries to mean what the
+    // operator thinks they mean.
+    let layer_id = resolved_layer_id;
 
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
@@ -2677,6 +2728,14 @@ async fn memory_add_batch(
         meta.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
 
+    // Resolve the default writable layer and load the active allowlist under
+    // one brief manager-lock scope. Each item's effective layer is its own
+    // override or the default; an `Allowlist` is built per item with the
+    // effective layer in scope so layer-scoped entries fire correctly even
+    // for items that override the default. Permanently dropping the lock
+    // here keeps it from spanning the embedding `await` below.
+    let (default_layer_id, allowlist_records) = resolve_layer_and_allowlist(&headers, &state, None)?;
+
     // Per-item document scan: classifies each item against the active policy
     // before the pre-embed batch call. Under `reject`, only the offending
     // item ends up rejected — other items proceed, preserving the
@@ -2688,7 +2747,10 @@ async fn memory_add_batch(
     let mut request_items: Vec<MemoryAddRequest> = request.items;
     let mut item_outcomes: Vec<crate::secret_scan::DocumentScanOutcome> = Vec::with_capacity(request_items.len());
     for (i, item) in request_items.iter().enumerate() {
-        let hits = crate::secret_scan::scan_document_text(&item.content)
+        let item_layer = item.layer_id.as_ref().unwrap_or(&default_layer_id);
+        let item_allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(item_layer), None)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let hits = crate::secret_scan::scan_document_text(&item.content, item_allowlist)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let label_from_meta = memory_add_document_label(item);
@@ -2752,33 +2814,6 @@ async fn memory_add_batch(
     }
 
     let mut manager = lock_manager(&state)?;
-
-    // Resolve target layer (same logic as memory_add).
-    let default_layer_id = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        session
-            .writable_layer_id
-            .clone()
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer in session".to_string()))?
-    } else {
-        let hierarchy = manager
-            .hierarchy()
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
-        let registry = manager
-            .registry()
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
-        let layers = registry.list_layers().map_err(map_core_error)?;
-        layers
-            .into_iter()
-            .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
-            .max_by_key(|(_, p)| p.value())
-            .map(|(id, _)| id)
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer available".to_string()))?
-    };
 
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     check_write_authorization(&state, &headers, &manager, default_layer_id.as_str(), auth)?;
@@ -3135,12 +3170,17 @@ async fn memory_summarize(
     })?;
 
     // Step 1: Read existing memories (under lock), then release lock.
-    let (layer_id, memory_entries) = {
+    let (layer_id, memory_entries, allowlist_records) = {
         let mut manager = lock_manager(&state)?;
         let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
 
         let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
         check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
+
+        let allowlist_records = match manager.registry() {
+            Some(registry) => registry.load_active_allowlist(now_epoch_ms()).unwrap_or_default(),
+            None => Vec::new(),
+        };
 
         let stack = build_stack_for_request(&headers, &state, &manager)?;
         let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
@@ -3169,7 +3209,7 @@ async fn memory_summarize(
                 entries.push((cid, body));
             }
         }
-        (layer_id, entries)
+        (layer_id, entries, allowlist_records)
     };
 
     let original_count = memory_entries.len();
@@ -3204,7 +3244,9 @@ async fn memory_summarize(
     // `context` field of the rendered diagnostic carries the elided window.
     let policy = state.secret_scan_policy;
     let context_chars = state.secret_scan_context_chars;
-    let memory_hits = crate::secret_scan::scan_extraction_result(&result);
+    let memory_allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&layer_id), None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let memory_hits = crate::secret_scan::scan_extraction_result(&result, &memory_allowlist);
     let memory_outcome = crate::secret_scan::enforce_memory_scan(&mut result, memory_hits, policy, context_chars);
     let memory_persisted_hits = crate::secret_scan::memory_outcome_hits(&memory_outcome);
     if let crate::secret_scan::MemoryScanOutcome::Reject { details, .. } = memory_outcome {
@@ -4328,6 +4370,134 @@ mod tests {
         assert!(body.contains("[...]"), "expected elided context marker: {body}");
         assert!(body.contains("remediation="), "expected remediation hint: {body}");
         assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn memory_add_instance_scope_allowlist_suppresses_synthetic_aws_key() {
+        // An operator-curated allowlist entry with `scope=instance` and a
+        // literal pattern matching the synthetic AKIA key must let the
+        // ingest succeed under the default `reject` policy.
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let registry = manager.registry().expect("registry present");
+            registry
+                .add_allowlist_entry(&elastane_core::AllowlistRecord {
+                    entry_id: "test-entry-1".to_owned(),
+                    rule_id: "aws-access-token".to_owned(),
+                    pattern: SYNTHETIC_AKIA_KEY.to_owned(),
+                    pattern_kind: elastane_secret_scanner::AllowlistPatternKind::Literal,
+                    scope: elastane_core::AllowlistScope::Instance,
+                    reason: "documented test fixture".to_owned(),
+                    created_at_ms: 0,
+                    expires_at_ms: None,
+                })
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::new();
+
+        // Plain AKIA token (no surrounding assignment context) so only the
+        // aws-access-token rule fires; the assignment-shape phrasing can
+        // additionally trip a `generic-api-key` rule that the allowlist
+        // (scoped to aws-access-token) doesn't suppress.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": SYNTHETIC_AKIA_KEY,
+                "actor": "alice",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "expected ingest to succeed: {}",
+            resp.text().unwrap()
+        );
+    }
+
+    #[test]
+    fn memory_add_out_of_scope_layer_allowlist_does_not_suppress() {
+        // A layer-scoped allowlist entry must not suppress hits when ingesting
+        // into a different layer. This guards against the failure mode where
+        // operators add a layer:foo entry and accidentally weaken scanning on
+        // layer:bar.
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let registry = manager.registry().expect("registry present");
+            registry
+                .add_allowlist_entry(&elastane_core::AllowlistRecord {
+                    entry_id: "test-entry-2".to_owned(),
+                    rule_id: "aws-access-token".to_owned(),
+                    pattern: SYNTHETIC_AKIA_KEY.to_owned(),
+                    pattern_kind: elastane_secret_scanner::AllowlistPatternKind::Literal,
+                    // Scoped to `shared`, but the test ingest targets `alice`.
+                    scope: elastane_core::AllowlistScope::Layer(LayerId::new("shared").unwrap()),
+                    reason: "shared-only fixture".to_owned(),
+                    created_at_ms: 0,
+                    expires_at_ms: None,
+                })
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": SYNTHETIC_AKIA_KEY,
+                "layer_id": "alice",
+                "actor": "alice",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(body.contains("rule_id="), "expected rejection: {body}");
+        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn memory_add_in_scope_layer_allowlist_suppresses() {
+        // A layer-scoped allowlist entry whose layer matches the ingest's
+        // target layer must suppress hits.
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let registry = manager.registry().expect("registry present");
+            registry
+                .add_allowlist_entry(&elastane_core::AllowlistRecord {
+                    entry_id: "test-entry-3".to_owned(),
+                    rule_id: "aws-access-token".to_owned(),
+                    pattern: SYNTHETIC_AKIA_KEY.to_owned(),
+                    pattern_kind: elastane_secret_scanner::AllowlistPatternKind::Literal,
+                    scope: elastane_core::AllowlistScope::Layer(LayerId::new("alice").unwrap()),
+                    reason: "alice-layer fixture".to_owned(),
+                    created_at_ms: 0,
+                    expires_at_ms: None,
+                })
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": SYNTHETIC_AKIA_KEY,
+                "layer_id": "alice",
+                "actor": "alice",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "expected ingest to succeed: {}",
+            resp.text().unwrap()
+        );
     }
 
     #[test]

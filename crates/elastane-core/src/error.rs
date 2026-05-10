@@ -98,6 +98,17 @@ pub enum Error {
     #[error("ambiguous token prefix `{prefix}`: matches {count} active tokens")]
     AmbiguousTokenPrefix { prefix: String, count: usize },
 
+    /// An allowlist scope string is not one of the documented variants.
+    #[error("invalid allowlist scope `{value}`; expected `instance`, `layer:<id>`, or `canonical_id:<id>`")]
+    InvalidAllowlistScope { value: String },
+
+    /// An allowlist regex pattern failed to compile.
+    #[error("allowlist regex pattern failed to compile: {source}")]
+    AllowlistPatternCompile {
+        #[source]
+        source: elastane_secret_scanner::Error,
+    },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),

@@ -20,8 +20,32 @@
 
 use std::fmt;
 
+use elastane_core::{AllowlistRecord, LayerId, allowlist_scope_applies, compile_in_scope_allowlist};
 use elastane_inference::ExtractionResult;
-use elastane_secret_scanner::{Hit, RedactionTuple, Ruleset, SecretScanPolicy, elide_context, redact_text, scan};
+use elastane_secret_scanner::{
+    Allowlist, Hit, RedactionTuple, Ruleset, SecretScanPolicy, elide_context, redact_text, scan_with_allowlist,
+};
+
+/// Filters a slice of registry-loaded allowlist records to those that apply
+/// to a scan with the given layer and canonical-id context, then compiles
+/// them into an [`Allowlist`].
+///
+/// The filtering step lives at the scan-site (rather than inside the scanner
+/// crate) because scope is a registry-layer concept — the scanner stays
+/// scope-agnostic and just runs a `(rule_id, matched_text)` check against
+/// already-in-scope entries.
+pub(crate) fn build_scan_allowlist(
+    records: &[AllowlistRecord],
+    layer_id: Option<&LayerId>,
+    canonical_id: Option<&str>,
+) -> Result<Allowlist, String> {
+    let in_scope: Vec<AllowlistRecord> = records
+        .iter()
+        .filter(|r| allowlist_scope_applies(&r.scope, layer_id, canonical_id))
+        .cloned()
+        .collect();
+    compile_in_scope_allowlist(&in_scope).map_err(|e| format!("failed to compile allowlist: {e}"))
+}
 
 /// Documents at or below this size scan synchronously on the request thread;
 /// larger inputs run via `tokio::task::spawn_blocking`.
@@ -203,19 +227,20 @@ pub(crate) fn persisted_scan_properties(
     Some((action, json))
 }
 
-/// Scan `text` against the vendored ruleset, choosing sync vs.
-/// `spawn_blocking` based on `LARGE_DOC_THRESHOLD_BYTES`.
+/// Scan `text` against the vendored ruleset with an in-scope allowlist,
+/// choosing sync vs. `spawn_blocking` based on `LARGE_DOC_THRESHOLD_BYTES`.
 ///
 /// The off-thread path takes an owned copy so the spawned closure can outlive
 /// the borrow; for inputs in the multi-hundred-KiB range the allocation is
 /// ~five orders of magnitude cheaper than the scan itself, so the round-trip
-/// is acceptable.
-pub(crate) async fn scan_document_text(text: &str) -> Result<Vec<Hit>, String> {
+/// is acceptable. The allowlist is moved into the closure rather than cloned
+/// — `Allowlist` carries compiled regexes that are not cheap to duplicate.
+pub(crate) async fn scan_document_text(text: &str, allowlist: Allowlist) -> Result<Vec<Hit>, String> {
     if text.len() <= LARGE_DOC_THRESHOLD_BYTES {
-        Ok(scan(text, Ruleset::vendored()))
+        Ok(scan_with_allowlist(text, Ruleset::vendored(), &allowlist))
     } else {
         let owned = text.to_owned();
-        tokio::task::spawn_blocking(move || scan(&owned, Ruleset::vendored()))
+        tokio::task::spawn_blocking(move || scan_with_allowlist(&owned, Ruleset::vendored(), &allowlist))
             .await
             .map_err(|e| format!("secret scan task failed: {e}"))
     }
@@ -267,29 +292,49 @@ pub(crate) struct MemoryHit {
 }
 
 /// Scan every string field of an `ExtractionResult` against the vendored
-/// ruleset, returning all hits in field order.
+/// ruleset with an in-scope allowlist, returning all hits in field order.
 ///
 /// Always synchronous: an `ExtractionResult` is a small bag of LLM-produced
 /// strings (facts, entity names, relation endpoints), and the cost of
 /// scanning the whole structure is comparable to scanning a single small
 /// document.
-pub(crate) fn scan_extraction_result(result: &ExtractionResult) -> Vec<MemoryHit> {
+pub(crate) fn scan_extraction_result(result: &ExtractionResult, allowlist: &Allowlist) -> Vec<MemoryHit> {
     let ruleset = Ruleset::vendored();
     let mut out = Vec::new();
     for (i, fact) in result.facts.iter().enumerate() {
-        push_hits(&mut out, FieldRef::FactText(i), scan(&fact.text, ruleset));
+        push_hits(
+            &mut out,
+            FieldRef::FactText(i),
+            scan_with_allowlist(&fact.text, ruleset, allowlist),
+        );
     }
     for (i, entity) in result.entities.iter().enumerate() {
-        push_hits(&mut out, FieldRef::EntityName(i), scan(&entity.name, ruleset));
-        push_hits(&mut out, FieldRef::EntityType(i), scan(&entity.entity_type, ruleset));
+        push_hits(
+            &mut out,
+            FieldRef::EntityName(i),
+            scan_with_allowlist(&entity.name, ruleset, allowlist),
+        );
+        push_hits(
+            &mut out,
+            FieldRef::EntityType(i),
+            scan_with_allowlist(&entity.entity_type, ruleset, allowlist),
+        );
     }
     for (i, relation) in result.relations.iter().enumerate() {
-        push_hits(&mut out, FieldRef::RelationSource(i), scan(&relation.source, ruleset));
-        push_hits(&mut out, FieldRef::RelationTarget(i), scan(&relation.target, ruleset));
+        push_hits(
+            &mut out,
+            FieldRef::RelationSource(i),
+            scan_with_allowlist(&relation.source, ruleset, allowlist),
+        );
+        push_hits(
+            &mut out,
+            FieldRef::RelationTarget(i),
+            scan_with_allowlist(&relation.target, ruleset, allowlist),
+        );
         push_hits(
             &mut out,
             FieldRef::RelationType(i),
-            scan(&relation.relation_type, ruleset),
+            scan_with_allowlist(&relation.relation_type, ruleset, allowlist),
         );
     }
     out
@@ -542,11 +587,12 @@ pub(crate) fn enforce_memory_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elastane_core::AllowlistScope;
     use elastane_inference::{Entity, Fact, Relation};
 
     #[tokio::test]
     async fn clean_text_returns_no_hits() {
-        let hits = scan_document_text("just a normal note about the weather")
+        let hits = scan_document_text("just a normal note about the weather", Allowlist::empty())
             .await
             .unwrap();
         assert!(hits.is_empty());
@@ -558,7 +604,7 @@ mod tests {
         // `aws-access-token` rule picks this up.
         let text = "config: aws_access_key_id = \"AKIAIOSFODNN7EXAMPLE\"";
         assert!(text.len() <= LARGE_DOC_THRESHOLD_BYTES);
-        let hits = scan_document_text(text).await.unwrap();
+        let hits = scan_document_text(text, Allowlist::empty()).await.unwrap();
         assert!(!hits.is_empty(), "expected scanner to detect synthetic AWS key");
     }
 
@@ -570,11 +616,78 @@ mod tests {
         let mut text = "lorem ipsum ".repeat(LARGE_DOC_THRESHOLD_BYTES / 12 + 1);
         assert!(text.len() > LARGE_DOC_THRESHOLD_BYTES);
         text.push_str(" aws_access_key_id=\"AKIAIOSFODNN7EXAMPLE\"");
-        let hits = scan_document_text(&text).await.unwrap();
+        let hits = scan_document_text(&text, Allowlist::empty()).await.unwrap();
         assert!(
             !hits.is_empty(),
             "expected off-thread scanner to detect synthetic AWS key"
         );
+    }
+
+    #[tokio::test]
+    async fn allowlist_suppresses_synthetic_aws_hit() {
+        let record = AllowlistRecord {
+            entry_id: "e1".to_owned(),
+            rule_id: "aws-access-token".to_owned(),
+            pattern: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            pattern_kind: elastane_secret_scanner::AllowlistPatternKind::Literal,
+            scope: AllowlistScope::Instance,
+            reason: "documented test fixture".to_owned(),
+            created_at_ms: 0,
+            expires_at_ms: None,
+        };
+        let allowlist = build_scan_allowlist(std::slice::from_ref(&record), None, None).unwrap();
+        // Use a text with only the AKIA token — the assignment-shape phrasing
+        // can additionally trip a `generic-api-key` rule that this allowlist
+        // (scoped to aws-access-token) doesn't suppress.
+        let text = "AKIAIOSFODNN7EXAMPLE";
+        let hits = scan_document_text(text, allowlist).await.unwrap();
+        assert!(
+            !hits.iter().any(|h| h.rule_id == "aws-access-token"),
+            "expected allowlist to suppress aws-access-token hit; got {hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn allowlist_with_non_matching_pattern_leaves_hit_visible() {
+        let record = AllowlistRecord {
+            entry_id: "e1".to_owned(),
+            rule_id: "aws-access-token".to_owned(),
+            pattern: "AKIA0000NOTTHEKEY000".to_owned(),
+            pattern_kind: elastane_secret_scanner::AllowlistPatternKind::Literal,
+            scope: AllowlistScope::Instance,
+            reason: "different fixture".to_owned(),
+            created_at_ms: 0,
+            expires_at_ms: None,
+        };
+        let allowlist = build_scan_allowlist(std::slice::from_ref(&record), None, None).unwrap();
+        let text = "config: aws_access_key_id = \"AKIAIOSFODNN7EXAMPLE\"";
+        let hits = scan_document_text(text, allowlist).await.unwrap();
+        assert!(!hits.is_empty(), "expected hit when allowlist pattern doesn't match");
+    }
+
+    #[test]
+    fn build_scan_allowlist_filters_out_of_scope_layer_entries() {
+        let alice = LayerId::new("alice").unwrap();
+        let bob = LayerId::new("bob").unwrap();
+        let record = AllowlistRecord {
+            entry_id: "e1".to_owned(),
+            rule_id: "aws-access-token".to_owned(),
+            pattern: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            pattern_kind: elastane_secret_scanner::AllowlistPatternKind::Literal,
+            scope: AllowlistScope::Layer(alice.clone()),
+            reason: "alice-only fixture".to_owned(),
+            created_at_ms: 0,
+            expires_at_ms: None,
+        };
+        // In-scope: layer=alice → entry compiles into the allowlist.
+        let in_scope = build_scan_allowlist(std::slice::from_ref(&record), Some(&alice), None).unwrap();
+        assert_eq!(in_scope.len(), 1);
+        // Out-of-scope: layer=bob → entry filtered out.
+        let out_of_scope = build_scan_allowlist(std::slice::from_ref(&record), Some(&bob), None).unwrap();
+        assert!(out_of_scope.is_empty());
+        // Out-of-scope: no layer context → entry filtered out.
+        let no_context = build_scan_allowlist(std::slice::from_ref(&record), None, None).unwrap();
+        assert!(no_context.is_empty());
     }
 
     /// Synthetic AWS access key id from AWS's own documentation; gitleaks'
@@ -585,7 +698,7 @@ mod tests {
     #[test]
     fn scan_extraction_result_empty_returns_no_hits() {
         let result = ExtractionResult::default();
-        assert!(scan_extraction_result(&result).is_empty());
+        assert!(scan_extraction_result(&result, &Allowlist::empty()).is_empty());
     }
 
     #[test]
@@ -604,7 +717,7 @@ mod tests {
                 relation_type: "is_used_for".to_owned(),
             }],
         };
-        assert!(scan_extraction_result(&result).is_empty());
+        assert!(scan_extraction_result(&result, &Allowlist::empty()).is_empty());
     }
 
     #[test]
@@ -615,7 +728,7 @@ mod tests {
             }],
             ..ExtractionResult::default()
         };
-        let hits = scan_extraction_result(&result);
+        let hits = scan_extraction_result(&result, &Allowlist::empty());
         assert_eq!(hits.len(), 1, "expected one hit, got {hits:?}");
         assert_eq!(hits[0].field, FieldRef::FactText(0));
         assert_eq!(hits[0].field.to_string(), "fact[0].text");
@@ -642,7 +755,7 @@ mod tests {
             ],
             ..ExtractionResult::default()
         };
-        let hits = scan_extraction_result(&result);
+        let hits = scan_extraction_result(&result, &Allowlist::empty());
         assert_eq!(hits.len(), 1, "expected one hit, got {hits:?}");
         assert_eq!(hits[0].field, FieldRef::EntityName(2));
     }
@@ -657,7 +770,7 @@ mod tests {
             }],
             ..ExtractionResult::default()
         };
-        let hits = scan_extraction_result(&result);
+        let hits = scan_extraction_result(&result, &Allowlist::empty());
         assert_eq!(hits.len(), 1, "expected one hit, got {hits:?}");
         assert_eq!(hits[0].field, FieldRef::RelationTarget(0));
     }
@@ -835,7 +948,7 @@ mod tests {
             }],
             ..ExtractionResult::default()
         };
-        let hits = scan_extraction_result(&result);
+        let hits = scan_extraction_result(&result, &Allowlist::empty());
         let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
         match outcome {
             MemoryScanOutcome::Reject { details } => {
@@ -858,7 +971,7 @@ mod tests {
             }],
             ..ExtractionResult::default()
         };
-        let hits = scan_extraction_result(&result);
+        let hits = scan_extraction_result(&result, &Allowlist::empty());
         let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Redact, TEST_CONTEXT_CHARS);
         match outcome {
             MemoryScanOutcome::Redact { tuples } => {
@@ -881,7 +994,7 @@ mod tests {
             ..ExtractionResult::default()
         };
         let original_name = result.entities[0].name.clone();
-        let hits = scan_extraction_result(&result);
+        let hits = scan_extraction_result(&result, &Allowlist::empty());
         let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Flag, TEST_CONTEXT_CHARS);
         match outcome {
             MemoryScanOutcome::Flag { tuples } => {
