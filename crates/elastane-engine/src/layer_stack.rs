@@ -340,6 +340,29 @@ impl LayerStack {
         Ok(removed)
     }
 
+    /// Inverse of [`Self::remove_node`]: clears `retired_at` on a soft-deleted
+    /// node and records a `ChangeAction::Update` timeline entry with `actor`.
+    ///
+    /// Returns `Ok(true)` when a retired node existed and was un-retired,
+    /// `Ok(false)` otherwise. The timeline entry is only recorded on success
+    /// so an idempotent revive call produces no spurious changelog noise.
+    pub fn unretire_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let unretired = layer.unretire_node(canonical_id)?;
+        if unretired {
+            self.record_timeline_entry(actor, layer.id(), ChangeAction::Update, canonical_id, None, || {
+                layer
+                    .export_subgraph(canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            });
+        }
+        Ok(unretired)
+    }
+
     /// Scans all non-shared layers for a single `canonical_id`.
     ///
     /// The layer identified by `shared_layer_id` is excluded even if it

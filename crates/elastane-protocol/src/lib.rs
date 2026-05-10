@@ -1129,6 +1129,53 @@ pub struct AdminSecretPolicySetResponse {
     pub context_chars: usize,
 }
 
+/// One orphan-scan candidate carried over the wire. Mirrors
+/// `elastane_engine::gc::OrphanCandidate` so the admin endpoint can echo
+/// the firing-heuristic inputs without binding clients to the engine crate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrphanCandidateDto {
+    pub canonical_id: String,
+    pub namespace_source_dir: String,
+    pub namespace_relative_path: String,
+    pub node_last_ingested_at_ms: i64,
+    pub namespace_high_water_mark_ms: i64,
+}
+
+/// Request to scan one layer for orphan candidates and, unless `dry_run` is
+/// set, apply the soft-mark to each. When the scan would mark more than the
+/// layer's threshold of live nodes, `force = false` makes the server skip
+/// marking and return the candidate list with `applied: false`; `force =
+/// true` overrides the gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcScanRequest {
+    pub layer_id: LayerId,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of one orphan-scan invocation. Always carries the full candidate
+/// list and threshold inputs so a caller can reason about the gate without a
+/// second round-trip; `marked` / `already_retired` are zero unless the
+/// server actually applied the soft-mark (`applied == true`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcScanResponse {
+    pub layer_id: LayerId,
+    pub total_live_nodes: u64,
+    pub ingest_doc_node_count: u64,
+    pub candidates: Vec<OrphanCandidateDto>,
+    pub threshold_count_cap: u64,
+    pub would_exceed_threshold: bool,
+    pub marked: u64,
+    pub already_retired: u64,
+    pub dry_run: bool,
+    pub applied: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

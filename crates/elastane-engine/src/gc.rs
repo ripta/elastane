@@ -32,6 +32,12 @@ use crate::{LayerStack, Result};
 /// drift" join the changelog by `actor == GC_ORPHAN_SCAN_ACTOR`.
 pub const GC_ORPHAN_SCAN_ACTOR: &str = "system:gc:orphan-scan";
 
+/// Reserved actor recorded on the `ChangeAction::Update` timeline entry that
+/// the revive command produces when clearing an orphan soft-mark. Pairs with
+/// [`GC_ORPHAN_SCAN_ACTOR`] so the timeline carries both halves of the
+/// soft-delete lifecycle.
+pub const GC_REVIVE_ACTOR: &str = "system:gc:revive";
+
 /// Static prefix shared by every document canonical ID. Kept in sync with the
 /// authoritative copy in the CLI ingestion module. Promoting the constant to a
 /// shared crate is left for a future change that already modifies write-side
@@ -192,6 +198,13 @@ pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result
         marked,
         already_retired,
     })
+}
+
+/// Clears the orphan soft-mark on `canonical_id` in `layer_id`, recording a
+/// `ChangeAction::Update` timeline entry under [`GC_REVIVE_ACTOR`]. Returns
+/// `true` iff a retired node was found and un-retired.
+pub fn revive_orphan(stack: &LayerStack, layer_id: &str, canonical_id: &str) -> Result<bool> {
+    stack.unretire_node(layer_id, canonical_id, GC_REVIVE_ACTOR)
 }
 
 /// One parsed scan row.

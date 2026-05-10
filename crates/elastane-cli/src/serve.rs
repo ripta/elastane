@@ -26,15 +26,15 @@ use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvide
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
-    AdminAllowlistRemoveResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
-    AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
-    AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
-    AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest,
-    AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
-    AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
-    AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
-    AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse, FilteredLayer,
-    IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
+    AdminAllowlistRemoveResponse, AdminGcScanRequest, AdminGcScanResponse, AdminIdentityDeleteAttributeRequest,
+    AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse,
+    AdminIdentityListResponse, AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse,
+    AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse,
+    AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse,
+    AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest,
+    AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
+    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse,
+    FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
     LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
     LayerStatsDto, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest,
     ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest,
@@ -43,9 +43,9 @@ use elastane_protocol::{
     MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse,
     MemoryListItem, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
     MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
-    MemoryUpdateResponse, OptionalSubgraphResponse, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
-    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    MemoryUpdateResponse, OptionalSubgraphResponse, OrphanCandidateDto, RankedHitDto, RemovedNodeResponse,
+    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
+    TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -606,6 +606,7 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/allowlist/import", post(admin_allowlist_import))
         .route("/admin/secret-policy/get", post(admin_secret_policy_get))
         .route("/admin/secret-policy/set", post(admin_secret_policy_set))
+        .route("/admin/gc/scan", post(admin_gc_scan))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_middleware,
@@ -1265,6 +1266,65 @@ async fn admin_secret_policy_set(
         policy: policy.as_str().to_owned(),
         scan_on_sync,
         context_chars,
+    }))
+}
+
+/// Scans `layer_id` for orphan candidates and, unless `dry_run` is set,
+/// applies the soft-mark via `apply_orphan_marks`. The mass-mark threshold
+/// gate suppresses marking when more than the layer's threshold fraction
+/// (10% by default) of live nodes would be retired in one pass; `force =
+/// true` overrides the gate. When suppressed, the response carries the
+/// full candidate list so the caller can inspect the heuristic inputs and
+/// re-issue the request with `force: true`.
+async fn admin_gc_scan(
+    State(state): State<AppState>,
+    Json(req): Json<AdminGcScanRequest>,
+) -> ApiResult<AdminGcScanResponse> {
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let layer = stack.get_layer(req.layer_id.as_str()).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", req.layer_id.as_str()),
+        )
+    })?;
+
+    let scan = elastane_engine::gc::scan_layer_orphans(layer, &elastane_engine::gc::OrphanScanConfig::default())
+        .map_err(map_error)?;
+
+    let candidates: Vec<OrphanCandidateDto> = scan
+        .candidates
+        .iter()
+        .map(|c| OrphanCandidateDto {
+            canonical_id: c.canonical_id.clone(),
+            namespace_source_dir: c.namespace_source_dir.clone(),
+            namespace_relative_path: c.namespace_relative_path.clone(),
+            node_last_ingested_at_ms: c.node_last_ingested_at_ms,
+            namespace_high_water_mark_ms: c.namespace_high_water_mark_ms,
+        })
+        .collect();
+
+    let gated = scan.would_exceed_threshold && !req.force;
+    let should_apply = !req.dry_run && !gated;
+
+    let (marked, already_retired) = if should_apply {
+        let mark = elastane_engine::gc::apply_orphan_marks(&stack, &scan).map_err(map_error)?;
+        (mark.marked, mark.already_retired)
+    } else {
+        (0, 0)
+    };
+
+    Ok(Json(AdminGcScanResponse {
+        layer_id: scan.layer_id,
+        total_live_nodes: scan.total_live_nodes,
+        ingest_doc_node_count: scan.ingest_doc_node_count,
+        candidates,
+        threshold_count_cap: scan.threshold_count_cap,
+        would_exceed_threshold: scan.would_exceed_threshold,
+        marked,
+        already_retired,
+        dry_run: req.dry_run,
+        applied: should_apply,
     }))
 }
 
@@ -3910,6 +3970,7 @@ mod tests {
             .route("/admin/allowlist/import", post(admin_allowlist_import))
             .route("/admin/secret-policy/get", post(admin_secret_policy_get))
             .route("/admin/secret-policy/set", post(admin_secret_policy_set))
+            .route("/admin/gc/scan", post(admin_gc_scan))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),

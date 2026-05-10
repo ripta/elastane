@@ -70,6 +70,14 @@ pub trait Layer: Send + Sync {
     /// no node with the given canonical ID exists.
     fn remove_node(&self, canonical_id: &str) -> Result<bool>;
 
+    /// Inverse of [`Self::remove_node`]: clears the `retired_at` property on a
+    /// soft-deleted node so it becomes visible to default queries again.
+    ///
+    /// Returns `Ok(true)` if a retired node existed and was un-retired,
+    /// `Ok(false)` if no node with the given canonical ID exists or the node
+    /// was not retired.
+    fn unretire_node(&self, canonical_id: &str) -> Result<bool>;
+
     /// Exports a node and its immediate outgoing edges as a portable [`Subgraph`].
     ///
     /// Returns the node's label, properties, and all outgoing edges with their

@@ -6,6 +6,7 @@
 
 mod connect;
 mod credential;
+mod gc_cmd;
 mod hooks;
 mod identity_cmd;
 mod ingest_commits;
@@ -441,6 +442,16 @@ enum DbAction {
         #[command(subcommand)]
         action: MaterializeAction,
     },
+
+    /// Garbage-collect orphaned ingestion nodes.
+    Gc {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        #[command(subcommand)]
+        action: gc_cmd::GcAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -867,6 +878,7 @@ fn run(cli: Cli) -> CliResult<()> {
                     actor,
                 } => cmd_materialize_trigger(&name, &canonical_id, &trigger_layer, &actor),
             },
+            DbAction::Gc { name, action } => gc_cmd::run_gc(&name, action),
         },
         Command::InstallHook { repo } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
@@ -4436,6 +4448,105 @@ new_parent_layer_id = "shared"
         assert!(
             result.is_err(),
             "expected parse error when --layer and --all-layers both given"
+        );
+    }
+
+    #[test]
+    fn clap_parses_db_gc_scan_with_layer() {
+        let cli = Cli::parse_from(["elastane", "db", "gc", "mydb", "scan", "--layer", "L1"]);
+        match cli.command {
+            Command::Db {
+                action: DbAction::Gc { name, action },
+            } => {
+                assert_eq!(name, "mydb");
+                match action {
+                    gc_cmd::GcAction::Scan {
+                        layer,
+                        all_layers,
+                        dry_run,
+                        force,
+                    } => {
+                        assert_eq!(layer.as_deref(), Some("L1"));
+                        assert!(!all_layers);
+                        assert!(!dry_run);
+                        assert!(!force);
+                    }
+                    other => panic!("expected GcAction::Scan, got {other:?}"),
+                }
+            }
+            other => panic!("expected db gc command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_gc_scan_all_layers_dry_run_force() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "gc",
+            "mydb",
+            "scan",
+            "--all-layers",
+            "--dry-run",
+            "--force",
+        ]);
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::Gc {
+                        action:
+                            gc_cmd::GcAction::Scan {
+                                all_layers,
+                                dry_run,
+                                force,
+                                ..
+                            },
+                        ..
+                    },
+            } => {
+                assert!(all_layers);
+                assert!(dry_run);
+                assert!(force);
+            }
+            other => panic!("expected db gc scan command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_gc_revive() {
+        let cli = Cli::parse_from([
+            "elastane", "db", "gc", "mydb", "revive", "--layer", "L1", "cid1", "cid2",
+        ]);
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::Gc {
+                        action: gc_cmd::GcAction::Revive { layer, canonical_id },
+                        ..
+                    },
+            } => {
+                assert_eq!(layer, "L1");
+                assert_eq!(canonical_id, vec!["cid1".to_string(), "cid2".to_string()]);
+            }
+            other => panic!("expected db gc revive command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_db_gc_scan_without_target() {
+        let result = Cli::try_parse_from(["elastane", "db", "gc", "mydb", "scan"]);
+        assert!(
+            result.is_err(),
+            "expected parse error when neither --layer nor --all-layers given"
+        );
+    }
+
+    #[test]
+    fn clap_rejects_db_gc_revive_without_canonical_id() {
+        let result = Cli::try_parse_from(["elastane", "db", "gc", "mydb", "revive", "--layer", "L1"]);
+        assert!(
+            result.is_err(),
+            "expected parse error when no canonical_id given to revive"
         );
     }
 }

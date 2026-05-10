@@ -6,7 +6,8 @@ use grafeo::Value;
 use elastane_core::{Layer, LayerId, Priority};
 use elastane_engine::LayerStack;
 use elastane_engine::gc::{
-    GC_ORPHAN_SCAN_ACTOR, OrphanCandidate, OrphanScanConfig, OrphanScanResult, apply_orphan_marks, scan_layer_orphans,
+    GC_ORPHAN_SCAN_ACTOR, GC_REVIVE_ACTOR, OrphanCandidate, OrphanScanConfig, OrphanScanResult, apply_orphan_marks,
+    revive_orphan, scan_layer_orphans,
 };
 use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, Timeline};
@@ -341,4 +342,94 @@ fn apply_orphan_marks_is_noop_when_candidates_empty() {
         .query_layer(&LayerId::new("gc_empty_apply").unwrap(), std::time::UNIX_EPOCH)
         .unwrap();
     assert!(entries.is_empty(), "no candidates → no timeline activity");
+}
+
+#[test]
+fn unretire_node_clears_retired_at_and_returns_true_once() {
+    let l = layer("gc_unretire");
+    let cid = "ingest:doc:docs:guide.md:setup";
+    insert_doc_node(&l, cid, Some(10));
+
+    assert!(l.remove_node(cid).unwrap());
+    assert!(read_retired_at(&l, cid).is_some());
+
+    let first = l.unretire_node(cid).unwrap();
+    assert!(first, "first unretire on a retired node must return true");
+    assert!(
+        read_retired_at(&l, cid).is_none(),
+        "retired_at must be cleared after unretire"
+    );
+    assert!(
+        l.node_by_canonical_id(cid).unwrap().is_some(),
+        "default-shape lookup must see the revived node"
+    );
+
+    let second = l.unretire_node(cid).unwrap();
+    assert!(!second, "second unretire is a no-op");
+}
+
+#[test]
+fn unretire_node_returns_false_for_never_retired_node() {
+    let l = layer("gc_unretire_never");
+    let cid = "ingest:doc:docs:guide.md:setup";
+    insert_doc_node(&l, cid, Some(10));
+
+    let result = l.unretire_node(cid).unwrap();
+    assert!(!result, "unretiring a node that was never retired is a no-op");
+}
+
+#[test]
+fn unretire_node_returns_false_for_missing_node() {
+    let l = layer("gc_unretire_missing");
+    let result = l.unretire_node("nonexistent:cid").unwrap();
+    assert!(!result);
+}
+
+#[test]
+fn revive_orphan_records_update_timeline_entry_with_revive_actor() {
+    let (stack, timeline) = stack_with_timeline("gc_revive");
+    let l = stack.get_layer("gc_revive").unwrap();
+
+    let stale_cid = "ingest:doc:docs:guide.md:setup";
+    let fresh_cid = "ingest:doc:docs:guide.md:setup#fresh";
+    insert_doc_node(l, stale_cid, Some(10));
+    insert_doc_node(l, fresh_cid, Some(20));
+
+    let scan = scan_layer_orphans(l, &OrphanScanConfig::default()).unwrap();
+    apply_orphan_marks(&stack, &scan).unwrap();
+
+    let revived = revive_orphan(&stack, "gc_revive", stale_cid).unwrap();
+    assert!(revived, "first revive on a soft-marked node must return true");
+    assert!(
+        read_retired_at(l, stale_cid).is_none(),
+        "retired_at must be cleared after revive"
+    );
+
+    let entries = timeline.query_entity(stale_cid).unwrap();
+    assert_eq!(
+        entries.len(),
+        2,
+        "timeline must carry the original mark and the revive (Update)"
+    );
+    let revive_entry = entries
+        .iter()
+        .find(|e| e.actor == GC_REVIVE_ACTOR)
+        .expect("exactly one timeline entry must carry GC_REVIVE_ACTOR after revive_orphan");
+    assert_eq!(revive_entry.action, ChangeAction::Update);
+}
+
+#[test]
+fn revive_orphan_is_noop_on_never_retired_node() {
+    let (stack, timeline) = stack_with_timeline("gc_revive_noop");
+    let l = stack.get_layer("gc_revive_noop").unwrap();
+
+    let cid = "ingest:doc:docs:guide.md:setup";
+    insert_doc_node(l, cid, Some(10));
+
+    let revived = revive_orphan(&stack, "gc_revive_noop", cid).unwrap();
+    assert!(!revived);
+    assert!(
+        timeline.query_entity(cid).unwrap().is_empty(),
+        "no-op revive must not append a timeline entry"
+    );
 }

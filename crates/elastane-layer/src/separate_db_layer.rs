@@ -260,6 +260,26 @@ impl Layer for SeparateDbLayer {
         Ok(true)
     }
 
+    fn unretire_node(&self, canonical_id: &str) -> elastane_core::Result<bool> {
+        let mut probe_params = HashMap::new();
+        probe_params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+        let probe = self.execute_query_with_params(
+            "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NOT NULL RETURN n.canonical_id",
+            probe_params,
+        )?;
+        if probe.is_empty() {
+            return Ok(false);
+        }
+
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+        params.insert("cleared".to_owned(), Value::Null);
+
+        let session = self.db.session();
+        session.execute_with_params("MATCH (n {canonical_id: $cid}) SET n.retired_at = $cleared", params)?;
+        Ok(true)
+    }
+
     fn export_subgraph(&self, canonical_id: &str) -> elastane_core::Result<Subgraph> {
         let mut params = HashMap::new();
         params.insert("cid".to_owned(), Value::String(canonical_id.into()));
