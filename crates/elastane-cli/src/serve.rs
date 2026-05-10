@@ -16,22 +16,24 @@ use axum::{Json, Router};
 #[cfg(test)]
 use elastane_core::TierHierarchy;
 use elastane_core::{
-    ActivateScope, ActivationContext, AuthenticatedUser, ImportMetadata, LayerId, LayerRegistry, OperatorIdentity,
-    OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope, TierName, TierPolicy, WriteScope,
-    evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy,
-    resolve_identity_selectors, resolve_operator_identity,
+    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, ImportMetadata, LayerId,
+    LayerRegistry, OperatorIdentity, OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope,
+    TierName, TierPolicy, WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token,
+    resolve_effective_policy, resolve_identity_selectors, resolve_operator_identity,
 };
 use elastane_engine::{DatabaseManager, UpsertOutcome};
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
-    AckResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
+    AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
+    AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
+    AdminAllowlistRemoveResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
     AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
     AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
     AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest,
     AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
     AdminPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
-    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AttributeMappingDto, CanonicalIdsResponse, FilteredLayer,
-    IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
+    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse,
+    FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
     LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
     LayerStatsDto, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest,
     ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest,
@@ -44,7 +46,7 @@ use elastane_protocol::{
     SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
     TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
-use elastane_secret_scanner::SecretScanPolicy;
+use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
@@ -587,6 +589,10 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/policy/get", post(admin_policy_get))
         .route("/admin/policy/list", post(admin_policy_list))
         .route("/admin/policy/delete", post(admin_policy_delete))
+        .route("/admin/allowlist/add", post(admin_allowlist_add))
+        .route("/admin/allowlist/remove", post(admin_allowlist_remove))
+        .route("/admin/allowlist/list", post(admin_allowlist_list))
+        .route("/admin/allowlist/import", post(admin_allowlist_import))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_middleware,
@@ -1009,6 +1015,174 @@ async fn admin_policy_delete(
     };
 
     Ok(Json(AdminPolicyDeleteResponse { deleted }))
+}
+
+// ---------------------------------------------------------------------------
+// Admin — secret-scan allowlist
+// ---------------------------------------------------------------------------
+
+fn allowlist_record_to_dto(r: &AllowlistRecord) -> AllowlistEntryDto {
+    AllowlistEntryDto {
+        entry_id: r.entry_id.clone(),
+        rule_id: r.rule_id.clone(),
+        pattern: r.pattern.clone(),
+        pattern_kind: r.pattern_kind.as_str().to_owned(),
+        scope: r.scope.to_string(),
+        reason: r.reason.clone(),
+        created_at_ms: r.created_at_ms,
+        expires_at_ms: r.expires_at_ms,
+    }
+}
+
+fn parse_allowlist_kind_400(raw: &str) -> HandlerResult<AllowlistPatternKind> {
+    raw.parse::<AllowlistPatternKind>()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+fn parse_allowlist_scope_400(raw: &str) -> HandlerResult<AllowlistScope> {
+    raw.parse::<AllowlistScope>()
+        .map_err(|e: elastane_core::Error| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+fn build_allowlist_record(
+    rule_id: &str,
+    pattern: &str,
+    kind: AllowlistPatternKind,
+    scope: AllowlistScope,
+    reason: &str,
+    expires_at_ms: Option<i64>,
+) -> AllowlistRecord {
+    AllowlistRecord {
+        entry_id: uuid::Uuid::new_v4().to_string(),
+        rule_id: rule_id.to_owned(),
+        pattern: pattern.to_owned(),
+        pattern_kind: kind,
+        scope,
+        reason: reason.to_owned(),
+        created_at_ms: now_epoch_ms(),
+        expires_at_ms,
+    }
+}
+
+async fn admin_allowlist_add(
+    State(state): State<AppState>,
+    Json(req): Json<AdminAllowlistAddRequest>,
+) -> ApiResult<AdminAllowlistAddResponse> {
+    let rule_id = req.rule_id.trim();
+    if rule_id.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "rule_id must not be empty".to_string()));
+    }
+    if req.pattern.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "pattern must not be empty".to_string()));
+    }
+    let reason = req.reason.trim();
+    if reason.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "reason must not be empty".to_string()));
+    }
+    let kind = parse_allowlist_kind_400(&req.pattern_kind)?;
+    let scope = parse_allowlist_scope_400(&req.scope)?;
+    let record = build_allowlist_record(rule_id, &req.pattern, kind, scope, reason, req.expires_at_ms);
+
+    {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.add_allowlist_entry(&record).map_err(map_core_error)?;
+    }
+
+    Ok(Json(AdminAllowlistAddResponse {
+        entry: allowlist_record_to_dto(&record),
+    }))
+}
+
+async fn admin_allowlist_remove(
+    State(state): State<AppState>,
+    Json(req): Json<AdminAllowlistRemoveRequest>,
+) -> ApiResult<AdminAllowlistRemoveResponse> {
+    let entry_id = req.entry_id.trim();
+    if entry_id.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "entry_id must not be empty".to_string()));
+    }
+
+    let deleted = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.remove_allowlist_entry(entry_id).map_err(map_core_error)?
+    };
+
+    Ok(Json(AdminAllowlistRemoveResponse { deleted }))
+}
+
+async fn admin_allowlist_list(State(state): State<AppState>) -> ApiResult<AdminAllowlistListResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let entries = registry
+        .list_allowlist_entries()
+        .map_err(map_core_error)?
+        .iter()
+        .map(allowlist_record_to_dto)
+        .collect();
+    Ok(Json(AdminAllowlistListResponse { entries }))
+}
+
+async fn admin_allowlist_import(
+    State(state): State<AppState>,
+    Json(req): Json<AdminAllowlistImportRequest>,
+) -> ApiResult<AdminAllowlistImportResponse> {
+    // Validate every entry up-front so a malformed row aborts the whole import
+    // before any side effects land. This keeps `replace=true` from wiping the
+    // existing entries when the new set fails to parse.
+    let mut prepared: Vec<AllowlistRecord> = Vec::with_capacity(req.entries.len());
+    for entry in &req.entries {
+        if entry.rule_id.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "rule_id must not be empty".to_string()));
+        }
+        if entry.pattern.is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "pattern must not be empty".to_string()));
+        }
+        if entry.reason.trim().is_empty() {
+            return Err((StatusCode::BAD_REQUEST, "reason must not be empty".to_string()));
+        }
+        let kind = parse_allowlist_kind_400(&entry.pattern_kind)?;
+        let scope = parse_allowlist_scope_400(&entry.scope)?;
+        prepared.push(build_allowlist_record(
+            &entry.rule_id,
+            &entry.pattern,
+            kind,
+            scope,
+            &entry.reason,
+            entry.expires_at_ms,
+        ));
+    }
+
+    let imported = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        if req.replace {
+            let existing = registry.list_allowlist_entries().map_err(map_core_error)?;
+            for entry in existing {
+                registry
+                    .remove_allowlist_entry(&entry.entry_id)
+                    .map_err(map_core_error)?;
+            }
+        }
+        for record in &prepared {
+            registry.add_allowlist_entry(record).map_err(map_core_error)?;
+        }
+        prepared.len()
+    };
+
+    Ok(Json(AdminAllowlistImportResponse {
+        imported,
+        replaced: req.replace,
+    }))
 }
 
 /// Creates text and vector indexes on all layers for `Memory` nodes.
@@ -3581,6 +3755,10 @@ mod tests {
             .route("/admin/policy/get", post(admin_policy_get))
             .route("/admin/policy/list", post(admin_policy_list))
             .route("/admin/policy/delete", post(admin_policy_delete))
+            .route("/admin/allowlist/add", post(admin_allowlist_add))
+            .route("/admin/allowlist/remove", post(admin_allowlist_remove))
+            .route("/admin/allowlist/list", post(admin_allowlist_list))
+            .route("/admin/allowlist/import", post(admin_allowlist_import))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),

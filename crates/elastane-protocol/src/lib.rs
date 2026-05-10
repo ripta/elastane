@@ -1002,6 +1002,94 @@ pub struct AdminPolicyDeleteResponse {
     pub deleted: bool,
 }
 
+// ---------------------------------------------------------------------------
+// Admin API — secret-scan allowlist management DTOs
+// ---------------------------------------------------------------------------
+
+/// Wire shape for one allowlist entry. `pattern_kind` is the lowercase string
+/// (`"literal"` | `"regex"`) and `scope` is the canonical
+/// `instance` / `layer:<id>` / `canonical_id:<id>` form, both round-tripped by
+/// the elastane-secret-scanner / elastane-core types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistEntryDto {
+    pub entry_id: String,
+    pub rule_id: String,
+    pub pattern: String,
+    pub pattern_kind: String,
+    pub scope: String,
+    pub reason: String,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAllowlistAddRequest {
+    pub rule_id: String,
+    pub pattern: String,
+    pub pattern_kind: String,
+    pub scope: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAllowlistAddResponse {
+    pub entry: AllowlistEntryDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAllowlistRemoveRequest {
+    pub entry_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAllowlistRemoveResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAllowlistListResponse {
+    pub entries: Vec<AllowlistEntryDto>,
+}
+
+/// Body of a single entry in [`AdminAllowlistImportRequest`]. `entry_id`,
+/// `created_at_ms` are server-assigned during import; the input shape carries
+/// only the operator-supplied fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowlistEntryInputDto {
+    pub rule_id: String,
+    pub pattern: String,
+    pub pattern_kind: String,
+    pub scope: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAllowlistImportRequest {
+    pub entries: Vec<AllowlistEntryInputDto>,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminAllowlistImportResponse {
+    pub imported: usize,
+    pub replaced: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
