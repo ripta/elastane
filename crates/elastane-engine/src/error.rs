@@ -110,6 +110,10 @@ pub enum Error {
     /// A reembedding operation failed.
     #[error("reembed failed: {0}")]
     Reembed(String),
+
+    /// A garbage-collection scan or operation failed.
+    #[error("gc failed: {0}")]
+    Gc(String),
 }
 
 #[cfg(test)]
@@ -161,10 +165,7 @@ mod tests {
 
     #[test]
     fn lock_held_and_lock_acquisition_failed_have_distinct_displays() {
-        let held = Error::LockHeld {
-            path: "/x".to_string(),
-        }
-        .to_string();
+        let held = Error::LockHeld { path: "/x".to_string() }.to_string();
         let failed = Error::LockAcquisitionFailed {
             path: "/x".to_string(),
             reason: "oops".to_string(),

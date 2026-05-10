@@ -1,5 +1,6 @@
 mod database_manager;
 mod error;
+pub mod gc;
 mod layer_stack;
 pub mod reembed;
 mod sync;

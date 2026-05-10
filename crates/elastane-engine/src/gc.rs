@@ -1,0 +1,269 @@
+//! Orphan garbage-collection detection.
+//!
+//! Ships **detection only**: a pure-read scan that, given a single [`Layer`],
+//! identifies ingestion-orphan candidates using the per-namespace
+//! `last_ingested_at` high-water mark. Marking and operator UX live in later
+//! modules.
+//!
+//! Inputs the scanner consumes:
+//! - `last_ingested_at` is bumped on every successful upsert of a Memory node
+//!   (see the add-batch handler in the CLI crate).
+//! - Canonical IDs for ingested documents follow the
+//!   `ingest:doc:<source_dir>:<relative_path>:<section_anchor>[#<hash>]`
+//!   shape with `:` as the stable delimiter (see `ingest_docs` in the CLI
+//!   crate).
+//!
+//! The heuristic is per-namespace high-water mark with zero tolerance: a node
+//! is a candidate iff its `last_ingested_at` is strictly less than the maximum
+//! `last_ingested_at` across all live nodes sharing its `(source_dir,
+//! relative_path)` namespace. A `tolerance_ms` knob on the config lets future
+//! tuning shift the inequality without changing the result shape.
+
+use std::collections::HashMap;
+
+use grafeo::Value;
+
+use elastane_core::{Layer, LayerId};
+
+use crate::Result;
+
+/// Static prefix shared by every document canonical ID. Kept in sync with the
+/// authoritative copy in the CLI ingestion module. Promoting the constant to a
+/// shared crate is left for a future change that already modifies write-side
+/// ingestion code.
+const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
+
+/// Configuration for an orphan scan.
+#[derive(Debug, Clone)]
+pub struct OrphanScanConfig {
+    /// Tolerance below the per-namespace high-water mark, in milliseconds.
+    /// A node is a candidate iff `last_ingested_at + tolerance_ms <
+    /// namespace_max`. Defaults to `0` (strict inequality against the max).
+    pub tolerance_ms: i64,
+    /// Mass-mark threshold as a fraction of the layer's live node count
+    /// (e.g., `0.10` for 10%). Used only to precompute the
+    /// [`OrphanScanResult::threshold_count_cap`]; enforcement is the
+    /// caller's responsibility.
+    pub threshold_fraction: f64,
+}
+
+impl Default for OrphanScanConfig {
+    fn default() -> Self {
+        Self {
+            tolerance_ms: 0,
+            threshold_fraction: 0.10,
+        }
+    }
+}
+
+/// One orphan candidate with the firing-heuristic inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanCandidate {
+    pub canonical_id: String,
+    pub namespace_source_dir: String,
+    pub namespace_relative_path: String,
+    pub node_last_ingested_at_ms: i64,
+    pub namespace_high_water_mark_ms: i64,
+}
+
+/// Result of scanning one layer.
+#[derive(Debug, Clone)]
+pub struct OrphanScanResult {
+    pub layer_id: LayerId,
+    /// Live node count for the layer (excludes soft-deleted nodes). The
+    /// scan reads this once at the start; concurrent inserts during the
+    /// scan are not reflected.
+    pub total_live_nodes: u64,
+    /// Live nodes whose `canonical_id` carried the document-ingest prefix
+    /// and a parseable namespace key.
+    pub ingest_doc_node_count: u64,
+    pub candidates: Vec<OrphanCandidate>,
+    /// `ceil(total_live_nodes * threshold_fraction)`. Precomputed for
+    /// downstream threshold gating; the scanner itself does not refuse to
+    /// produce candidates beyond the cap.
+    pub threshold_count_cap: u64,
+    /// `candidates.len() as u64 > threshold_count_cap`.
+    pub would_exceed_threshold: bool,
+}
+
+/// Scans `layer` for ingestion-orphan candidates using the per-namespace
+/// `last_ingested_at` high-water mark.
+///
+/// Read-only: the function never calls [`Layer::remove_node`] or mutates the
+/// layer in any way. The returned candidate list is the input to a later
+/// marking step that lives behind operator UX.
+pub fn scan_layer_orphans(layer: &dyn Layer, config: &OrphanScanConfig) -> Result<OrphanScanResult> {
+    let layer_id = layer.id().clone();
+    let total_live_nodes = layer.node_count()?;
+
+    let rows = read_ingest_doc_rows(layer)?;
+    let ingest_doc_node_count = rows.len() as u64;
+
+    let mut namespace_max: HashMap<(String, String), i64> = HashMap::new();
+    for row in &rows {
+        let key = (row.source_dir.clone(), row.relative_path.clone());
+        namespace_max
+            .entry(key)
+            .and_modify(|cur| {
+                if row.last_ingested_at_ms > *cur {
+                    *cur = row.last_ingested_at_ms;
+                }
+            })
+            .or_insert(row.last_ingested_at_ms);
+    }
+
+    let mut candidates = Vec::new();
+    for row in rows {
+        let key = (row.source_dir.clone(), row.relative_path.clone());
+        let max = match namespace_max.get(&key) {
+            Some(m) => *m,
+            None => continue,
+        };
+        if row.last_ingested_at_ms.saturating_add(config.tolerance_ms) < max {
+            candidates.push(OrphanCandidate {
+                canonical_id: row.canonical_id,
+                namespace_source_dir: row.source_dir,
+                namespace_relative_path: row.relative_path,
+                node_last_ingested_at_ms: row.last_ingested_at_ms,
+                namespace_high_water_mark_ms: max,
+            });
+        }
+    }
+
+    let threshold_count_cap = compute_threshold_cap(total_live_nodes, config.threshold_fraction);
+    let would_exceed_threshold = (candidates.len() as u64) > threshold_count_cap;
+
+    Ok(OrphanScanResult {
+        layer_id,
+        total_live_nodes,
+        ingest_doc_node_count,
+        candidates,
+        threshold_count_cap,
+        would_exceed_threshold,
+    })
+}
+
+/// One parsed scan row.
+struct IngestDocRow {
+    canonical_id: String,
+    source_dir: String,
+    relative_path: String,
+    last_ingested_at_ms: i64,
+}
+
+/// Reads `(canonical_id, last_ingested_at)` for every live `Memory` node and
+/// keeps the ones whose canonical ID has the `ingest:doc:` prefix and a
+/// well-formed namespace key. The `ingest:doc:` filter happens in Rust to
+/// avoid binding the scanner to any particular GQL string-operator dialect.
+fn read_ingest_doc_rows(layer: &dyn Layer) -> Result<Vec<IngestDocRow>> {
+    let result = layer.execute_query(
+        "MATCH (n:Memory) WHERE n.retired_at IS NULL \
+         RETURN n.canonical_id, n.last_ingested_at",
+    )?;
+
+    let mut rows = Vec::new();
+    for row in result.rows() {
+        let canonical_id = match row.first() {
+            Some(Value::String(s)) => s.to_string(),
+            _ => continue,
+        };
+        let last_ingested_at_ms = match row.get(1) {
+            Some(Value::Int64(n)) => *n,
+            // Nodes carrying no `last_ingested_at` contribute neither
+            // evidence nor candidates.
+            _ => continue,
+        };
+        let suffix = match canonical_id.strip_prefix(DOC_CANONICAL_ID_PREFIX) {
+            Some(s) => s,
+            None => continue,
+        };
+        let (source_dir, relative_path) = match parse_namespace_key(suffix) {
+            Some(ns) => ns,
+            None => continue,
+        };
+        rows.push(IngestDocRow {
+            canonical_id,
+            source_dir,
+            relative_path,
+            last_ingested_at_ms,
+        });
+    }
+    Ok(rows)
+}
+
+/// Splits the post-prefix suffix on `:` and returns `(source_dir,
+/// relative_path)`. Returns `None` when the suffix has fewer than three
+/// `:`-delimited segments (i.e. the canonical ID is missing the
+/// `section_anchor` component and therefore is not a well-formed document
+/// canonical ID).
+fn parse_namespace_key(suffix: &str) -> Option<(String, String)> {
+    let mut parts = suffix.splitn(3, ':');
+    let source_dir = parts.next()?;
+    let relative_path = parts.next()?;
+    let _anchor = parts.next()?;
+    if source_dir.is_empty() || relative_path.is_empty() {
+        return None;
+    }
+    Some((source_dir.to_owned(), relative_path.to_owned()))
+}
+
+/// `ceil(total_live_nodes * fraction)`. Negative or NaN fractions clamp to
+/// zero so the threshold gate never produces a nonsense cap.
+fn compute_threshold_cap(total_live_nodes: u64, fraction: f64) -> u64 {
+    if !fraction.is_finite() || fraction <= 0.0 {
+        return 0;
+    }
+    let raw = total_live_nodes as f64 * fraction;
+    raw.ceil() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_three_segment_namespace_key() {
+        let key = parse_namespace_key("docs:guide/intro.md:setup").unwrap();
+        assert_eq!(key, ("docs".to_owned(), "guide/intro.md".to_owned()));
+    }
+
+    #[test]
+    fn parses_namespace_key_with_hash_suffix() {
+        let key = parse_namespace_key("docs:guide/intro.md:setup#a1b2c3d4").unwrap();
+        assert_eq!(key, ("docs".to_owned(), "guide/intro.md".to_owned()));
+    }
+
+    #[test]
+    fn parses_namespace_key_preserves_path_separators() {
+        let key = parse_namespace_key("repo:a/b/c.md:section/sub").unwrap();
+        assert_eq!(key, ("repo".to_owned(), "a/b/c.md".to_owned()));
+    }
+
+    #[test]
+    fn rejects_short_namespace_keys() {
+        assert!(parse_namespace_key("docs").is_none());
+        assert!(parse_namespace_key("docs:guide.md").is_none());
+        assert!(parse_namespace_key("").is_none());
+    }
+
+    #[test]
+    fn rejects_empty_segments() {
+        assert!(parse_namespace_key(":guide.md:setup").is_none());
+        assert!(parse_namespace_key("docs::setup").is_none());
+    }
+
+    #[test]
+    fn threshold_cap_rounds_up() {
+        assert_eq!(compute_threshold_cap(7, 0.10), 1);
+        assert_eq!(compute_threshold_cap(100, 0.10), 10);
+        assert_eq!(compute_threshold_cap(101, 0.10), 11);
+        assert_eq!(compute_threshold_cap(0, 0.10), 0);
+    }
+
+    #[test]
+    fn threshold_cap_clamps_invalid_fraction() {
+        assert_eq!(compute_threshold_cap(100, -0.1), 0);
+        assert_eq!(compute_threshold_cap(100, f64::NAN), 0);
+        assert_eq!(compute_threshold_cap(100, 0.0), 0);
+    }
+}
