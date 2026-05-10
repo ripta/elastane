@@ -94,6 +94,13 @@ struct AppState {
     /// emitted on every on-hit diagnostic. Read-only across the server's
     /// lifetime; updates require a server restart.
     secret_scan_context_chars: usize,
+    /// Per-instance opt-in for scanning content arriving via
+    /// `/sync/import-subgraph`. Defaults to `false`: the source instance is
+    /// trusted to have scanned at its own ingest time. Operators with high
+    /// trust asymmetry (a central instance receiving sync from many
+    /// less-trusted edges) can flip this on as defense-in-depth. Read-only
+    /// across the server's lifetime; updates require a server restart.
+    sync_scan_enabled: bool,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -290,7 +297,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
 
     // Resolve the per-instance secret-scan action policy. Defaults to Reject
     // when no policy node exists in the registry.
-    let (secret_scan_policy, secret_scan_context_chars) = match manager.registry() {
+    let (secret_scan_policy, secret_scan_context_chars, sync_scan_enabled) = match manager.registry() {
         Some(registry) => (
             registry
                 .load_secret_scan_policy()
@@ -298,10 +305,12 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
             registry
                 .load_secret_scan_context_chars()
                 .unwrap_or(elastane_secret_scanner::DEFAULT_CONTEXT_CHARS),
+            registry.load_sync_scan_enabled().unwrap_or(false),
         ),
         None => (
             SecretScanPolicy::default(),
             elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+            false,
         ),
     };
 
@@ -316,6 +325,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         embedding_config_id,
         secret_scan_policy,
         secret_scan_context_chars,
+        sync_scan_enabled,
     };
 
     // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
@@ -1836,11 +1846,77 @@ async fn import_subgraph(
     State(state): State<AppState>,
     headers: HeaderMap,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
-    Json(request): Json<LayerImportRequest>,
+    Json(mut request): Json<LayerImportRequest>,
 ) -> ApiResult<AckResponse> {
+    // Authorize and load any allowlist records before scanning, so the
+    // manager lock does not span the (potentially off-thread) scan loop.
+    // Allowlist records are pulled even when the scan is disabled is
+    // cheap-when-empty; only do the work when the operator opted in.
+    let allowlist_records = {
+        let manager = lock_manager(&state)?;
+        let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+        check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
+        if state.sync_scan_enabled {
+            match manager.registry() {
+                Some(registry) => registry
+                    .load_active_allowlist(now_epoch_ms())
+                    .unwrap_or_else(|_| Vec::new()),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        }
+    };
+
+    if state.sync_scan_enabled {
+        let allowlist = crate::secret_scan::build_scan_allowlist(
+            &allowlist_records,
+            Some(&request.layer_id),
+            Some(request.subgraph.canonical_id.as_str()),
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+        let hits = crate::secret_scan::scan_subgraph_properties(&request.subgraph.properties, &allowlist)
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let outcome = crate::secret_scan::enforce_subgraph_scan(
+            &mut request.subgraph.properties,
+            hits,
+            state.secret_scan_policy,
+            request.subgraph.canonical_id.as_str(),
+            state.secret_scan_context_chars,
+        );
+        let persisted_hits = crate::secret_scan::subgraph_outcome_hits(&outcome);
+        match outcome {
+            crate::secret_scan::SubgraphScanOutcome::Pass => {}
+            crate::secret_scan::SubgraphScanOutcome::Reject { details } => {
+                // The handler carries one Subgraph per request, so failing
+                // here naturally satisfies the "fail the entire subgraph"
+                // contract — no node is persisted, no edges are created.
+                return Err((StatusCode::BAD_REQUEST, details.render_message()));
+            }
+            crate::secret_scan::SubgraphScanOutcome::Redact { .. }
+            | crate::secret_scan::SubgraphScanOutcome::Flag { .. } => {
+                // Properties were either mutated (Redact) or left intact
+                // (Flag); in both cases the audit JSON rides along on the
+                // imported node so downstream queries see the marker.
+                if let Some((action, hits_json)) =
+                    crate::secret_scan::persisted_scan_properties(&persisted_hits, state.secret_scan_policy)
+                {
+                    request.subgraph.properties.insert(
+                        crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
+                        grafeo::Value::String(action.to_owned().into()),
+                    );
+                    request.subgraph.properties.insert(
+                        crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
+                        grafeo::Value::String(hits_json.into()),
+                    );
+                }
+            }
+        }
+    }
+
     let manager = lock_manager(&state)?;
-    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
-    check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
         (
@@ -3840,7 +3916,7 @@ mod tests {
                     Some(registry) => registry.current_embedding_config_id().unwrap_or(None),
                     None => None,
                 };
-                let (secret_scan_policy, secret_scan_context_chars) = match manager.registry() {
+                let (secret_scan_policy, secret_scan_context_chars, sync_scan_enabled) = match manager.registry() {
                     Some(registry) => (
                         registry
                             .load_secret_scan_policy()
@@ -3848,10 +3924,12 @@ mod tests {
                         registry
                             .load_secret_scan_context_chars()
                             .unwrap_or(elastane_secret_scanner::DEFAULT_CONTEXT_CHARS),
+                        registry.load_sync_scan_enabled().unwrap_or(false),
                     ),
                     None => (
                         SecretScanPolicy::default(),
                         elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+                        false,
                     ),
                 };
                 let state = AppState {
@@ -3865,6 +3943,7 @@ mod tests {
                     embedding_config_id,
                     secret_scan_policy,
                     secret_scan_context_chars,
+                    sync_scan_enabled,
                 };
                 // Mirrors the production posture split in `router()`. Keep these
                 // two sub-routers in sync with the production builders so 47.3
@@ -5283,6 +5362,253 @@ mod tests {
             property_string(props, "secret_scan_hits_json")
                 .unwrap()
                 .contains("aws-access-token")
+        );
+    }
+
+    /// Posts to `/sync/export-subgraph` and returns the parsed `subgraph`
+    /// payload so import-subgraph tests can assert against the persisted
+    /// node's properties.
+    fn export_subgraph_node(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        layer_id: &str,
+        canonical_id: &str,
+    ) -> Option<serde_json::Value> {
+        let resp = client
+            .post(format!("{}/sync/export-subgraph", server.base_url))
+            .json(&serde_json::json!({
+                "layer_id": layer_id,
+                "canonical_id": canonical_id,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        body.get("subgraph").cloned().filter(|v| !v.is_null())
+    }
+
+    fn import_subgraph_payload(canonical_id: &str, body: &str) -> serde_json::Value {
+        serde_json::json!({
+            "layer_id": "alice",
+            "subgraph": {
+                "canonical_id": canonical_id,
+                "label": "Memory",
+                "properties": {
+                    "canonical_id": { "String": canonical_id },
+                    "body": { "String": body }
+                },
+                "edges": []
+            },
+            "metadata": {}
+        })
+    }
+
+    #[test]
+    fn import_subgraph_skips_scan_by_default() {
+        // Default (scan_on_sync = false): even with a Reject policy stored,
+        // sync-import passes content through untouched. This is the
+        // trust-the-peer stance.
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                manager
+                    .registry()
+                    .unwrap()
+                    .store_secret_scan_policy(SecretScanPolicy::Reject)
+                    .unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let payload = import_subgraph_payload(
+            "imported-default-skip",
+            &format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\""),
+        );
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+
+        let stored = export_subgraph_node(&server, &client, "alice", "imported-default-skip")
+            .expect("imported node should be present");
+        let body_str = stored["properties"]["body"]["String"].as_str().unwrap();
+        assert!(
+            body_str.contains(SYNTHETIC_AKIA_KEY),
+            "default skip must persist text untouched"
+        );
+        // No scanner-authored properties when the scan did not run.
+        assert!(stored["properties"].get("secret_scan_action").is_none());
+        assert!(stored["properties"].get("secret_scan_hits_json").is_none());
+    }
+
+    #[test]
+    fn import_subgraph_rejects_when_scan_on_sync_and_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                let registry = manager.registry().unwrap();
+                registry.store_secret_scan_policy(SecretScanPolicy::Reject).unwrap();
+                registry.store_sync_scan_enabled(true).unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let payload = import_subgraph_payload(
+            "imported-rejected",
+            &format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\""),
+        );
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        // The exact rule id depends on which gitleaks rule fires earliest in
+        // the property text; what matters is that *some* rule fired, the doc
+        // locator names the canonical id and property, and no matched bytes
+        // leak into the response.
+        assert!(body.contains("rule_id="), "body: {body}");
+        assert!(
+            body.contains("doc=imported-rejected.body"),
+            "doc locator must include the canonical id and property; body: {body}"
+        );
+        assert!(body.contains("[...]"), "body: {body}");
+        assert_no_match_bytes(&body, SYNTHETIC_AKIA_KEY);
+
+        // The node must not have been persisted — entire-subgraph failure
+        // is the loud, all-or-nothing contract.
+        assert!(
+            export_subgraph_node(&server, &client, "alice", "imported-rejected").is_none(),
+            "rejected node must not be persisted"
+        );
+    }
+
+    #[test]
+    fn import_subgraph_redacts_when_scan_on_sync_and_redact() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                let registry = manager.registry().unwrap();
+                registry.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
+                registry.store_sync_scan_enabled(true).unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let payload = import_subgraph_payload(
+            "imported-redacted",
+            &format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\""),
+        );
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+
+        let stored = export_subgraph_node(&server, &client, "alice", "imported-redacted")
+            .expect("imported node should be present");
+        let stored_body = stored["properties"]["body"]["String"].as_str().unwrap();
+        assert!(
+            !stored_body.contains(SYNTHETIC_AKIA_KEY),
+            "redact must strip matched bytes from persisted text"
+        );
+        // Accept any `[REDACTED:<rule_id>]` marker — multiple gitleaks rules
+        // can fire on the same content, and any of them satisfies the
+        // contract.
+        assert!(stored_body.contains("[REDACTED:"), "body: {stored_body}");
+        assert_eq!(
+            stored["properties"]["secret_scan_action"]["String"].as_str(),
+            Some("redacted")
+        );
+        let hits_json = stored["properties"]["secret_scan_hits_json"]["String"]
+            .as_str()
+            .unwrap();
+        assert!(hits_json.contains("rule_id"));
+        assert!(hits_json.contains("\"source\":\"subgraph\""));
+        assert_no_match_bytes(hits_json, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn import_subgraph_flags_when_scan_on_sync_and_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                let registry = manager.registry().unwrap();
+                registry.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
+                registry.store_sync_scan_enabled(true).unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let original_body = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let payload = import_subgraph_payload("imported-flagged", &original_body);
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let stored = export_subgraph_node(&server, &client, "alice", "imported-flagged")
+            .expect("imported node should be present");
+        let stored_body = stored["properties"]["body"]["String"].as_str().unwrap();
+        assert_eq!(stored_body, original_body, "flag preserves original text");
+        assert_eq!(
+            stored["properties"]["secret_scan_action"]["String"].as_str(),
+            Some("flagged")
+        );
+        let hits_json = stored["properties"]["secret_scan_hits_json"]["String"]
+            .as_str()
+            .unwrap();
+        assert!(hits_json.contains("rule_id"));
+        assert!(hits_json.contains("\"source\":\"subgraph\""));
+    }
+
+    #[test]
+    fn import_subgraph_does_not_scan_provenance_keys_when_enabled() {
+        // A peer-supplied `_provenance_*` property carrying a synthetic key
+        // must not produce a hit: those keys are sync-set metadata, not
+        // user content. Test by enabling Reject + scan_on_sync and
+        // confirming the import succeeds despite the synthetic bytes
+        // sitting in a `_provenance_sync_source_layer` slot.
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                let registry = manager.registry().unwrap();
+                registry.store_secret_scan_policy(SecretScanPolicy::Reject).unwrap();
+                registry.store_sync_scan_enabled(true).unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let payload = serde_json::json!({
+            "layer_id": "alice",
+            "subgraph": {
+                "canonical_id": "imported-prov-skipped",
+                "label": "Memory",
+                "properties": {
+                    "canonical_id": { "String": "imported-prov-skipped" },
+                    "body": { "String": "no secret here" },
+                    "_provenance_sync_source_layer": { "String": format!("payload-{SYNTHETIC_AKIA_KEY}") }
+                },
+                "edges": []
+            },
+            "metadata": {}
+        });
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "provenance-keyed payload must not trigger a hit; body: {}",
+            resp.text().unwrap_or_default()
         );
     }
 

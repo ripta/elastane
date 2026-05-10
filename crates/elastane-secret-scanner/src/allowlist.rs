@@ -86,13 +86,16 @@ impl std::error::Error for ParsePatternKindError {}
 
 /// A compiled allowlist entry — pattern parsed once at construction so the
 /// scan-time suppression check is cheap.
-#[derive(Debug)]
+///
+/// `Clone` is cheap: regex matchers carry their compiled state behind an
+/// internal `Arc`, so cloning an entry copies a string and bumps a refcount.
+#[derive(Debug, Clone)]
 pub struct CompiledAllowlistEntry {
     rule_id: String,
     matcher: Matcher,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Matcher {
     Literal(String),
     Regex(Regex),
@@ -142,7 +145,7 @@ impl CompiledAllowlistEntry {
 ///
 /// Pass via [`crate::scan_with_allowlist`] to suppress matching hits before
 /// they leave the scanner.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Allowlist {
     entries: Vec<CompiledAllowlistEntry>,
 }

@@ -774,14 +774,16 @@ impl LayerRegistry {
     /// Persists the per-instance secret-scan action policy.
     ///
     /// Stored as a singleton `_SecretScanConfig` node carrying the policy as
-    /// its lowercase string form (`"reject"` | `"redact"` | `"flag"`) and the
-    /// elision context size as an i64. Replaces any existing config; one
-    /// policy node per database instance. Preserves any previously-stored
-    /// context_chars value so callers that only set the policy don't reset
-    /// the context size as a side effect of the DELETE+INSERT.
+    /// its lowercase string form (`"reject"` | `"redact"` | `"flag"`), the
+    /// elision context size as an i64, and the sync-import scan opt-in as
+    /// an i64 boolean. Replaces any existing config; one policy node per
+    /// database instance. Preserves the previously-stored context_chars and
+    /// scan_on_sync values so callers that only set the policy don't reset
+    /// the sibling fields as a side effect of the DELETE+INSERT.
     pub fn store_secret_scan_policy(&self, policy: SecretScanPolicy) -> Result<()> {
         let existing_chars = self.load_secret_scan_context_chars()?;
-        self.upsert_secret_scan_config(policy, existing_chars)
+        let existing_sync = self.load_sync_scan_enabled()?;
+        self.upsert_secret_scan_config(policy, existing_chars, existing_sync)
     }
 
     /// Loads the persisted secret-scan policy, defaulting to
@@ -803,11 +805,12 @@ impl LayerRegistry {
     }
 
     /// Persists the per-instance elision context size in characters,
-    /// preserving the existing policy value. See
+    /// preserving the existing policy and scan_on_sync values. See
     /// [`store_secret_scan_policy`] for the storage shape.
     pub fn store_secret_scan_context_chars(&self, chars: usize) -> Result<()> {
         let existing_policy = self.load_secret_scan_policy()?;
-        self.upsert_secret_scan_config(existing_policy, chars)
+        let existing_sync = self.load_sync_scan_enabled()?;
+        self.upsert_secret_scan_config(existing_policy, chars, existing_sync)
     }
 
     /// Loads the persisted elision context size in characters, defaulting to
@@ -828,17 +831,54 @@ impl LayerRegistry {
         }
     }
 
+    /// Persists the per-instance sync-import scan opt-in, preserving the
+    /// existing policy and context_chars values. See
+    /// [`store_secret_scan_policy`] for the storage shape.
+    pub fn store_sync_scan_enabled(&self, enabled: bool) -> Result<()> {
+        let existing_policy = self.load_secret_scan_policy()?;
+        let existing_chars = self.load_secret_scan_context_chars()?;
+        self.upsert_secret_scan_config(existing_policy, existing_chars, enabled)
+    }
+
+    /// Loads the persisted sync-import scan opt-in, defaulting to `false`
+    /// when no config node exists or the property is absent. The default
+    /// is the proposal's safe stance (Q6): trust the peer's scanner unless
+    /// the operator explicitly opts in to defense-in-depth.
+    pub fn load_sync_scan_enabled(&self) -> Result<bool> {
+        let session = self.db.session();
+        let result = session.execute("MATCH (n:_SecretScanConfig) RETURN n.scan_on_sync")?;
+        if result.is_empty() {
+            return Ok(false);
+        }
+        let row = &result.rows()[0];
+        match &row[0] {
+            Value::Int64(n) => Ok(*n != 0),
+            // Missing property or unexpected type — fall back to the default.
+            _ => Ok(false),
+        }
+    }
+
     /// Internal helper that does the DELETE+INSERT for the singleton
-    /// `_SecretScanConfig` node, writing both the policy and the context
-    /// size in one atomic-from-the-caller's-perspective pair of statements.
-    fn upsert_secret_scan_config(&self, policy: SecretScanPolicy, context_chars: usize) -> Result<()> {
+    /// `_SecretScanConfig` node, writing the policy, context size, and
+    /// sync-import opt-in in one atomic-from-the-caller's-perspective pair
+    /// of statements.
+    fn upsert_secret_scan_config(
+        &self,
+        policy: SecretScanPolicy,
+        context_chars: usize,
+        scan_on_sync: bool,
+    ) -> Result<()> {
         let session = self.db.session();
         session.execute("MATCH (n:_SecretScanConfig) DELETE n")?;
 
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(policy.as_str().into()));
         params.insert("p1".to_owned(), Value::Int64(context_chars as i64));
-        session.execute_with_params("INSERT (:_SecretScanConfig {policy: $p0, context_chars: $p1})", params)?;
+        params.insert("p2".to_owned(), Value::Int64(if scan_on_sync { 1 } else { 0 }));
+        session.execute_with_params(
+            "INSERT (:_SecretScanConfig {policy: $p0, context_chars: $p1, scan_on_sync: $p2})",
+            params,
+        )?;
         Ok(())
     }
 
@@ -2523,6 +2563,50 @@ mod tests {
         reg.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
         reg.store_secret_scan_context_chars(40).unwrap();
         assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Flag);
+        assert_eq!(reg.load_secret_scan_context_chars().unwrap(), 40);
+    }
+
+    #[test]
+    fn load_sync_scan_enabled_defaults_to_false() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(!reg.load_sync_scan_enabled().unwrap());
+    }
+
+    #[test]
+    fn store_and_load_sync_scan_enabled_roundtrip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_sync_scan_enabled(true).unwrap();
+        assert!(reg.load_sync_scan_enabled().unwrap());
+        reg.store_sync_scan_enabled(false).unwrap();
+        assert!(!reg.load_sync_scan_enabled().unwrap());
+    }
+
+    #[test]
+    fn store_sync_scan_enabled_preserves_policy_and_context_chars() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
+        reg.store_secret_scan_context_chars(64).unwrap();
+        reg.store_sync_scan_enabled(true).unwrap();
+        assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Flag);
+        assert_eq!(reg.load_secret_scan_context_chars().unwrap(), 64);
+        assert!(reg.load_sync_scan_enabled().unwrap());
+    }
+
+    #[test]
+    fn store_secret_scan_policy_preserves_sync_scan_enabled() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_sync_scan_enabled(true).unwrap();
+        reg.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
+        assert!(reg.load_sync_scan_enabled().unwrap());
+        assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Redact);
+    }
+
+    #[test]
+    fn store_secret_scan_context_chars_preserves_sync_scan_enabled() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_sync_scan_enabled(true).unwrap();
+        reg.store_secret_scan_context_chars(40).unwrap();
+        assert!(reg.load_sync_scan_enabled().unwrap());
         assert_eq!(reg.load_secret_scan_context_chars().unwrap(), 40);
     }
 

@@ -18,6 +18,7 @@
 //! markers and tuples are recorded; under `Flag` text is preserved and the
 //! hit list rides on document metadata.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use elastane_core::{AllowlistRecord, LayerId, allowlist_scope_applies, compile_in_scope_allowlist};
@@ -25,6 +26,7 @@ use elastane_inference::ExtractionResult;
 use elastane_secret_scanner::{
     Allowlist, Hit, RedactionTuple, Ruleset, SecretScanPolicy, elide_context, redact_text, scan_with_allowlist,
 };
+use grafeo::Value;
 
 /// Filters a slice of registry-loaded allowlist records to those that apply
 /// to a scan with the given layer and canonical-id context, then compiles
@@ -467,6 +469,34 @@ pub(crate) fn enforce_document_scan(
     }
 }
 
+/// Converts a [`SubgraphScanOutcome`] into the persistable hit list, when
+/// the outcome carries hits. Returns `[]` for `Pass` and `Reject`.
+pub(crate) fn subgraph_outcome_hits(outcome: &SubgraphScanOutcome) -> Vec<PersistedScanHit> {
+    match outcome {
+        SubgraphScanOutcome::Pass | SubgraphScanOutcome::Reject { .. } => Vec::new(),
+        SubgraphScanOutcome::Redact { tuples } => tuples
+            .iter()
+            .map(|t| PersistedScanHit {
+                source: "subgraph",
+                field: Some(t.field.clone()),
+                rule_id: t.rule_id.clone(),
+                offset: t.original_offset,
+                redacted_offset: Some(t.redacted_offset),
+            })
+            .collect(),
+        SubgraphScanOutcome::Flag { tuples } => tuples
+            .iter()
+            .map(|t| PersistedScanHit {
+                source: "subgraph",
+                field: Some(t.field.clone()),
+                rule_id: t.rule_id.clone(),
+                offset: t.offset,
+                redacted_offset: None,
+            })
+            .collect(),
+    }
+}
+
 /// Outcome of applying [`SecretScanPolicy`] to a memory-level hit list.
 #[derive(Debug, Clone)]
 pub(crate) enum MemoryScanOutcome {
@@ -578,6 +608,174 @@ pub(crate) fn enforce_memory_scan(
                     field: mh.field.to_string(),
                     rule_id: mh.hit.rule_id,
                     offset: mh.hit.start,
+                })
+                .collect(),
+        },
+    }
+}
+
+/// A secret-scan hit produced by the subgraph-level pass over an
+/// imported [`Subgraph`]'s string-typed properties.
+///
+/// `property_key` identifies which property tripped the rule (e.g.,
+/// `body`, `title`); the inner `Hit` carries the rule id and byte offsets
+/// *within that property's string*. Like [`MemoryHit`], this never carries
+/// the matched bytes themselves.
+#[derive(Debug, Clone)]
+pub(crate) struct SubgraphHit {
+    pub property_key: String,
+    pub hit: Hit,
+}
+
+/// Property-name prefixes that the subgraph-level scan deliberately
+/// skips. Provenance keys are stamped by the layer's `import_subgraph`
+/// implementation (or by an upstream sync); scanner keys are written by
+/// the redact/flag paths themselves. Neither carries user content from
+/// the peer instance, so scanning them would only produce noise.
+const SKIP_PROPERTY_PREFIXES: &[&str] = &["_provenance_", "secret_scan_"];
+
+fn property_should_be_scanned(key: &str) -> bool {
+    !SKIP_PROPERTY_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// Scan every string-typed property of a subgraph node against the vendored
+/// ruleset with an in-scope allowlist, returning all hits in property-key
+/// order.
+///
+/// Each property is routed through the same size-threshold logic as
+/// [`scan_document_text`]: properties at or below
+/// [`LARGE_DOC_THRESHOLD_BYTES`] scan synchronously on the request thread;
+/// larger ones move to `tokio::task::spawn_blocking` so the runtime is not
+/// stalled on a multi-MB property body. The same threading model used for
+/// the ingest pipeline applies here.
+///
+/// Properties keyed by [`SKIP_PROPERTY_PREFIXES`] are not user content
+/// from the peer (they are scanner- or sync-set), so they are excluded
+/// from the scan to keep noise out of the diagnostic surface.
+pub(crate) async fn scan_subgraph_properties(
+    properties: &HashMap<String, Value>,
+    allowlist: &Allowlist,
+) -> Result<Vec<SubgraphHit>, String> {
+    // Collect (key, &str) pairs in deterministic order so the first hit
+    // (the one used for Reject diagnostics) is stable across runs and is
+    // easier to reason about in tests.
+    let mut entries: Vec<(&str, &str)> = properties
+        .iter()
+        .filter_map(|(k, v)| match v {
+            Value::String(s) if property_should_be_scanned(k) => Some((k.as_str(), s.as_ref())),
+            _ => None,
+        })
+        .collect();
+    entries.sort_by_key(|(k, _)| *k);
+
+    let mut hits = Vec::new();
+    for (key, text) in entries {
+        let property_hits = if text.len() <= LARGE_DOC_THRESHOLD_BYTES {
+            scan_with_allowlist(text, Ruleset::vendored(), allowlist)
+        } else {
+            let owned = text.to_owned();
+            let allowlist = allowlist.clone();
+            tokio::task::spawn_blocking(move || scan_with_allowlist(&owned, Ruleset::vendored(), &allowlist))
+                .await
+                .map_err(|e| format!("secret scan task failed: {e}"))?
+        };
+        for hit in property_hits {
+            hits.push(SubgraphHit {
+                property_key: key.to_owned(),
+                hit,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Outcome of applying [`SecretScanPolicy`] to a subgraph-level hit list.
+#[derive(Debug, Clone)]
+pub(crate) enum SubgraphScanOutcome {
+    /// No hits across any scanned property.
+    Pass,
+    /// `Reject` policy fired. `details.document` is set to
+    /// `"<canonical_id>.<property_key>"` so the operator-facing diagnostic
+    /// pinpoints both the offending node and the offending property.
+    Reject { details: RejectionDetails },
+    /// `Redact` policy fired; the supplied `properties` map has been
+    /// mutated in place with redacted strings, and `tuples` lists every
+    /// redaction in deterministic property-key order. Each tuple's
+    /// `original_offset` / `redacted_offset` are *within the property's
+    /// own text*, mirroring [`MemoryScanOutcome::Redact`].
+    Redact { tuples: Vec<MemoryRedactionTuple> },
+    /// `Flag` policy fired; the supplied `properties` map is unchanged,
+    /// and `tuples` lists the per-property hits.
+    Flag { tuples: Vec<MemoryFlagTuple> },
+}
+
+/// Apply `policy` to a subgraph node's `properties` and its `hits`,
+/// producing the outcome the persist layer should act on.
+///
+/// Mutates `properties` in place under `Redact`. `canonical_id` is used
+/// only as part of the document locator on a `Reject` outcome — the
+/// persist layer's own canonical-id stamping is unaffected.
+pub(crate) fn enforce_subgraph_scan(
+    properties: &mut HashMap<String, Value>,
+    hits: Vec<SubgraphHit>,
+    policy: SecretScanPolicy,
+    canonical_id: &str,
+    context_chars: usize,
+) -> SubgraphScanOutcome {
+    if hits.is_empty() {
+        return SubgraphScanOutcome::Pass;
+    }
+    match policy {
+        SecretScanPolicy::Reject => {
+            let first = &hits[0];
+            // The property's own text is the source for the elided context,
+            // since hit offsets are within-property. If the property has gone
+            // missing (shouldn't happen — the hit was produced from it), fall
+            // back to an empty string so elide_context returns just `[...]`.
+            let property_text = match properties.get(&first.property_key) {
+                Some(Value::String(s)) => s.to_string(),
+                _ => String::new(),
+            };
+            let document = format!("{canonical_id}.{}", first.property_key);
+            let details = RejectionDetails::from_hit(&property_text, &first.hit, document, context_chars);
+            SubgraphScanOutcome::Reject { details }
+        }
+        SecretScanPolicy::Redact => {
+            // Group hits by property so we redact each property's text in one
+            // pass. BTreeMap keys on the property name to keep emission order
+            // deterministic.
+            use std::collections::BTreeMap;
+            let mut by_property: BTreeMap<String, Vec<Hit>> = BTreeMap::new();
+            for sh in hits {
+                by_property.entry(sh.property_key).or_default().push(sh.hit);
+            }
+
+            let mut tuples = Vec::new();
+            for (property_key, property_hits) in by_property {
+                let original = match properties.get(&property_key) {
+                    Some(Value::String(s)) => s.to_string(),
+                    _ => continue,
+                };
+                let (redacted, redaction_tuples) = redact_text(&original, &property_hits);
+                properties.insert(property_key.clone(), Value::String(redacted.into()));
+                for t in redaction_tuples {
+                    tuples.push(MemoryRedactionTuple {
+                        field: property_key.clone(),
+                        rule_id: t.rule_id,
+                        original_offset: t.original_offset,
+                        redacted_offset: t.redacted_offset,
+                    });
+                }
+            }
+            SubgraphScanOutcome::Redact { tuples }
+        }
+        SecretScanPolicy::Flag => SubgraphScanOutcome::Flag {
+            tuples: hits
+                .into_iter()
+                .map(|sh| MemoryFlagTuple {
+                    field: sh.property_key,
+                    rule_id: sh.hit.rule_id,
+                    offset: sh.hit.start,
                 })
                 .collect(),
         },
@@ -1005,6 +1203,199 @@ mod tests {
             }
             other => panic!("expected Flag, got {other:?}"),
         }
+    }
+
+    // ── Subgraph-level scan tests ───────────────────────────────────
+
+    fn subgraph_props() -> HashMap<String, Value> {
+        let mut p = HashMap::new();
+        p.insert(
+            "canonical_id".to_owned(),
+            Value::String("imported-node".to_owned().into()),
+        );
+        p
+    }
+
+    #[tokio::test]
+    async fn scan_subgraph_properties_returns_no_hits_on_clean_node() {
+        let mut p = subgraph_props();
+        p.insert("body".to_owned(), Value::String("just a normal note".to_owned().into()));
+        let hits = scan_subgraph_properties(&p, &Allowlist::empty()).await.unwrap();
+        assert!(hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_subgraph_properties_detects_hit_in_string_property() {
+        let mut p = subgraph_props();
+        p.insert(
+            "body".to_owned(),
+            Value::String(format!("config: {SYNTHETIC_AKIA_KEY}").into()),
+        );
+        let hits = scan_subgraph_properties(&p, &Allowlist::empty()).await.unwrap();
+        assert_eq!(hits.len(), 1, "expected one hit, got {hits:?}");
+        assert_eq!(hits[0].property_key, "body");
+        assert_eq!(hits[0].hit.rule_id, "aws-access-token");
+    }
+
+    #[tokio::test]
+    async fn scan_subgraph_properties_skips_provenance_and_scanner_keys() {
+        let mut p = subgraph_props();
+        // A `_provenance_*` key carrying a synthetic key must not produce a
+        // hit — it is sync-set metadata, not user content from the peer.
+        p.insert(
+            "_provenance_sync_source_layer".to_owned(),
+            Value::String(format!("payload-{SYNTHETIC_AKIA_KEY}").into()),
+        );
+        // Likewise for scanner-set audit keys.
+        p.insert(
+            "secret_scan_hits_json".to_owned(),
+            Value::String(format!("[{SYNTHETIC_AKIA_KEY}]").into()),
+        );
+        let hits = scan_subgraph_properties(&p, &Allowlist::empty()).await.unwrap();
+        assert!(
+            hits.is_empty(),
+            "expected provenance and scanner keys to be skipped; got {hits:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_subgraph_properties_ignores_non_string_values() {
+        let mut p = subgraph_props();
+        p.insert("count".to_owned(), Value::Int64(42));
+        p.insert("body".to_owned(), Value::String("clean".to_owned().into()));
+        let hits = scan_subgraph_properties(&p, &Allowlist::empty()).await.unwrap();
+        assert!(hits.is_empty());
+    }
+
+    fn aws_subgraph_hit(property_key: &str, start: usize, end: usize) -> SubgraphHit {
+        SubgraphHit {
+            property_key: property_key.to_owned(),
+            hit: aws_hit(start, end),
+        }
+    }
+
+    #[test]
+    fn enforce_subgraph_scan_pass_when_no_hits() {
+        let mut p = subgraph_props();
+        let outcome = enforce_subgraph_scan(
+            &mut p,
+            Vec::new(),
+            SecretScanPolicy::Reject,
+            "imported-node",
+            TEST_CONTEXT_CHARS,
+        );
+        assert!(matches!(outcome, SubgraphScanOutcome::Pass));
+    }
+
+    #[test]
+    fn enforce_subgraph_scan_reject_uses_canonical_id_and_property_in_document_label() {
+        let body_text = format!("config: {SYNTHETIC_AKIA_KEY}");
+        let start = body_text.find(SYNTHETIC_AKIA_KEY).unwrap();
+        let end = start + SYNTHETIC_AKIA_KEY.len();
+        let mut p = subgraph_props();
+        p.insert("body".to_owned(), Value::String(body_text.clone().into()));
+
+        let outcome = enforce_subgraph_scan(
+            &mut p,
+            vec![aws_subgraph_hit("body", start, end)],
+            SecretScanPolicy::Reject,
+            "imported-node",
+            TEST_CONTEXT_CHARS,
+        );
+        match outcome {
+            SubgraphScanOutcome::Reject { details } => {
+                assert_eq!(details.rule_id, "aws-access-token");
+                assert_eq!(details.document, "imported-node.body");
+                assert_eq!(details.offset, start);
+                assert!(details.context.contains("[...]"));
+                assert!(!details.context.contains(SYNTHETIC_AKIA_KEY));
+            }
+            other => panic!("expected Reject, got {other:?}"),
+        }
+        // Reject does not mutate the property.
+        match p.get("body") {
+            Some(Value::String(s)) => assert_eq!(s.to_string(), body_text),
+            _ => panic!("body property missing"),
+        }
+    }
+
+    #[test]
+    fn enforce_subgraph_scan_redact_mutates_property_and_records_tuples() {
+        let body_text = format!("config: {SYNTHETIC_AKIA_KEY}");
+        let start = body_text.find(SYNTHETIC_AKIA_KEY).unwrap();
+        let end = start + SYNTHETIC_AKIA_KEY.len();
+        let mut p = subgraph_props();
+        p.insert("body".to_owned(), Value::String(body_text.into()));
+
+        let outcome = enforce_subgraph_scan(
+            &mut p,
+            vec![aws_subgraph_hit("body", start, end)],
+            SecretScanPolicy::Redact,
+            "imported-node",
+            TEST_CONTEXT_CHARS,
+        );
+        match outcome {
+            SubgraphScanOutcome::Redact { tuples } => {
+                assert_eq!(tuples.len(), 1);
+                assert_eq!(tuples[0].field, "body");
+                assert_eq!(tuples[0].rule_id, "aws-access-token");
+                let body = match p.get("body") {
+                    Some(Value::String(s)) => s.to_string(),
+                    _ => panic!("body property missing"),
+                };
+                assert!(!body.contains(SYNTHETIC_AKIA_KEY));
+                assert!(body.contains("[REDACTED:aws-access-token]"));
+            }
+            other => panic!("expected Redact, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enforce_subgraph_scan_flag_keeps_property_and_records_tuples() {
+        let body_text = format!("config: {SYNTHETIC_AKIA_KEY}");
+        let start = body_text.find(SYNTHETIC_AKIA_KEY).unwrap();
+        let end = start + SYNTHETIC_AKIA_KEY.len();
+        let original = body_text.clone();
+        let mut p = subgraph_props();
+        p.insert("body".to_owned(), Value::String(body_text.into()));
+
+        let outcome = enforce_subgraph_scan(
+            &mut p,
+            vec![aws_subgraph_hit("body", start, end)],
+            SecretScanPolicy::Flag,
+            "imported-node",
+            TEST_CONTEXT_CHARS,
+        );
+        match outcome {
+            SubgraphScanOutcome::Flag { tuples } => {
+                assert_eq!(tuples.len(), 1);
+                assert_eq!(tuples[0].field, "body");
+                assert_eq!(tuples[0].rule_id, "aws-access-token");
+                assert_eq!(tuples[0].offset, start);
+                match p.get("body") {
+                    Some(Value::String(s)) => assert_eq!(s.to_string(), original),
+                    _ => panic!("body property missing"),
+                }
+            }
+            other => panic!("expected Flag, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn subgraph_outcome_hits_tags_source_subgraph() {
+        let outcome = SubgraphScanOutcome::Flag {
+            tuples: vec![MemoryFlagTuple {
+                field: "body".to_owned(),
+                rule_id: "aws-access-token".to_owned(),
+                offset: 7,
+            }],
+        };
+        let hits = subgraph_outcome_hits(&outcome);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source, "subgraph");
+        assert_eq!(hits[0].field.as_deref(), Some("body"));
+        assert_eq!(hits[0].rule_id, "aws-access-token");
+        assert!(hits[0].redacted_offset.is_none());
     }
 
     // ── RejectionDetails tests ──────────────────────────────────────
