@@ -113,6 +113,8 @@ the data it operates on:
 | `policy get` | Local-or-remote |
 | `policy list` | Local-or-remote |
 | `policy delete` | Local-or-remote |
+| `secret-allowlist <action>` | Local-or-remote |
+| `secret-rules <action>` | Local-only (bundled ruleset, no DB) |
 | `memory <action>` (all subcommands) | Local-or-remote |
 | `credential store` | Filesystem / keychain |
 | `credential delete` | Filesystem / keychain |
@@ -196,6 +198,12 @@ A `local://` instance writes nodes directly without embeddings. An `http(s)://`
 instance routes through the server's batch endpoint, which generates
 embeddings as part of the upsert. See
 [operations/remote-ingestion-setup.md](operations/remote-ingestion-setup.md).
+
+Both ingest paths run the secret scanner before the pre-embed batch call;
+ingest fails per-item with `secret detected: …` when a hit fires under the
+default `reject` policy. See
+[operations/secret-scanning.md](operations/secret-scanning.md) for the
+triage flow.
 
 ### elastane ingest-commits
 
@@ -493,6 +501,125 @@ Remove a tier-level authorization policy (reverts to defaults).
 ```
 elastane policy delete --db-dir PATH TIER
 ```
+
+### elastane secret-allowlist
+
+Manage the per-instance allowlist that suppresses confirmed false-positive
+secret-scan hits. Entries live in `_registry.db` and are scoped per
+instance, per layer, or per canonical id. See
+[operations/secret-scanning.md](operations/secret-scanning.md) for the
+triage flow and [architecture/secret-scanning.md](architecture/secret-scanning.md)
+for how scoping interacts with the scanner.
+
+All subcommands accept `--db-dir PATH` for direct local access or
+`--instance URI` for an admin-API call against a server, plus
+`--project PATH` for `.elastane.toml` resolution. Remote calls require an
+`admin`-principal token.
+
+#### secret-allowlist add
+
+Insert an entry that suppresses a confirmed false-positive hit.
+
+```
+elastane secret-allowlist add RULE_ID PATTERN --reason TEXT \
+    [--kind literal|regex] [--scope SCOPE] [--expires-at-ms N] \
+    [--db-dir PATH | --instance URI] [--project PATH]
+```
+
+| Flag | Description |
+|------|-------------|
+| `RULE_ID` | Scanner rule to suppress (e.g., `aws-access-token`). |
+| `PATTERN` | Literal string (default) or regex when `--kind regex`. |
+| `--reason` | Required, non-empty rationale recorded with the entry. |
+| `--kind` | `literal` (default) or `regex`. Regex patterns are validated at add time. |
+| `--scope` | `instance` (default), `layer:<id>`, or `canonical_id:<id>`. |
+| `--expires-at-ms` | Optional epoch-millisecond expiry. Omit for permanent. |
+
+The command prints the minted `entry_id`, used by `remove`.
+
+#### secret-allowlist remove
+
+Delete an entry by its `entry_id`. Exits non-zero if no entry matches.
+
+```
+elastane secret-allowlist remove ENTRY_ID [--db-dir PATH | --instance URI]
+```
+
+#### secret-allowlist list
+
+List allowlist entries.
+
+```
+elastane secret-allowlist list [--format table|json|toml] \
+    [--db-dir PATH | --instance URI]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--format` | `table` (default), `json`, or `toml`. The TOML form matches the `import` shape. |
+
+#### secret-allowlist export
+
+Dump every entry as TOML for sharing or backup.
+
+```
+elastane secret-allowlist export [--file PATH] \
+    [--db-dir PATH | --instance URI]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--file` | Write the TOML to this path. Use `-` or omit for stdout. |
+
+The export's first line is a header comment marking it as informational —
+re-importing the file mints fresh `entry_id` values, so a hand-edited copy
+is not authoritative against the live registry.
+
+#### secret-allowlist import
+
+Apply a TOML file produced by `export` or `list --format toml`.
+
+```
+elastane secret-allowlist import --file PATH [--replace] \
+    [--db-dir PATH | --instance URI]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--file` | TOML to read. Use `-` for stdin. Required. |
+| `--replace` | Wipe existing entries before insert. Without this flag, imported entries append. |
+
+### elastane secret-rules
+
+Surface the embedded gitleaks ruleset bundled with the binary. Both
+subcommands read in-memory data; no instance, database, or network access
+is required.
+
+#### secret-rules info
+
+Show the ruleset's upstream tag, commit SHA, vendor date, source URL, and
+rule count.
+
+```
+elastane secret-rules info [--format text|json]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--format` | `text` (default) or `json`. |
+
+#### secret-rules list
+
+Enumerate every rule in the embedded ruleset by `rule_id` and description,
+sorted alphabetically.
+
+```
+elastane secret-rules list [--format table|json]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--format` | `table` (default) or `json`. |
 
 ### elastane memory
 

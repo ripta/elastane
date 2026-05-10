@@ -145,6 +145,11 @@ The wire payload's `argv` field contains only whitelisted flags
   `--catch-up` against a remote instance sends every commit (or every
   doc) and relies on server-side upsert dedup, which is correct under
   deterministic IDs but slower for large repos on the first run.
+- **`secret detected: …` errors.** The server runs the secret scanner
+  before the pre-embed batch call; under the default `reject` policy,
+  hits fail per-item and the rest of the batch proceeds. Triage the hit
+  using [secret-scanning.md](secret-scanning.md) — rotate a real
+  credential, or allowlist a confirmed false positive.
 
 ## Rollback
 

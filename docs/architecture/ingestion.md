@@ -13,6 +13,12 @@ The operations runbooks
 cover the operator-facing how-tos. This document is the explanation of how
 the pieces fit together.
 
+Secret scanning runs as part of both ingest paths before the pre-embed
+batch call. See [secret-scanning.md](secret-scanning.md) for placement,
+policy modes, and the on-hit contract;
+[operations/secret-scanning.md](../operations/secret-scanning.md) for
+triage and allowlist management.
+
 ## Local mode vs remote mode
 
 Both commands resolve an instance URI before doing anything else. The two
