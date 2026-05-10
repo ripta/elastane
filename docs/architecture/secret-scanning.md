@@ -41,11 +41,10 @@ stake.
 | `redact` | The matched span is replaced with a marker; the redacted text is stored. | Stored content + `secret_scan_action="redacted"` + `secret_scan_hits_json` carrying `{rule_id, offset, redacted_offset}` per hit. The matched bytes are never persisted. |
 | `flag` | The original text is stored unchanged with a marker that downstream queries can filter on. | Original content + `secret_scan_action="flagged"` + `secret_scan_hits_json` carrying `{rule_id, offset}` per hit. |
 
-There is currently no operator-facing CLI to change the policy or to read it
-back; the registry accessors `store_secret_scan_policy` and
-`load_secret_scan_policy` are reachable from server code only. Until a
-management surface ships, every instance ships with the safe default
-(`reject`).
+Inspect or change the policy with `elastane secret-policy {get, set}`. The
+running server caches the policy at startup, so a `set` change does not
+take effect until the next `elastane serve` restart — the CLI prints that
+reminder after every successful set.
 
 ## On-hit contract
 
@@ -134,8 +133,9 @@ many less-trusted edges) can enable `scan_on_sync` per-instance in
 that the source instance allowlists may still fire on the target. Enabling
 it accepts that lossiness in exchange for defense-in-depth.
 
-There is currently no operator-facing CLI to toggle `scan_on_sync`; like the
-policy, it can only be set programmatically. Defaults are: scan disabled.
+Toggle `scan_on_sync` with `elastane secret-policy set --scan-on-sync true`
+(or `false`). Like the policy, the running server caches the value at
+startup, so the change only takes effect after a restart.
 
 ## Ruleset provenance
 

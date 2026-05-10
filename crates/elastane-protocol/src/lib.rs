@@ -1090,6 +1090,45 @@ pub struct AdminAllowlistImportResponse {
     pub replaced: bool,
 }
 
+/// Snapshot of the per-instance secret-scan configuration.
+///
+/// The values reflect what the registry will hand to the next server-startup
+/// load; in-flight server processes cache these at startup and require a
+/// restart to pick up changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSecretPolicyGetResponse {
+    pub policy: String,
+    pub scan_on_sync: bool,
+    pub context_chars: usize,
+}
+
+/// Partial update to the per-instance secret-scan configuration. Each field
+/// is optional; absent fields are preserved by the registry's
+/// store-with-merge accessors. Sending an empty object is rejected by the
+/// server (use `get` to inspect without changing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSecretPolicySetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_on_sync: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_chars: Option<usize>,
+}
+
+/// Effective configuration after the partial update lands. Mirrors
+/// [`AdminSecretPolicyGetResponse`] so callers can confirm the persisted
+/// state without a follow-up `get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSecretPolicySetResponse {
+    pub policy: String,
+    pub scan_on_sync: bool,
+    pub context_chars: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -31,9 +31,10 @@ use elastane_protocol::{
     AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
     AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest,
     AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
-    AdminPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
-    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse,
-    FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
+    AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
+    AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
+    AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse, FilteredLayer,
+    IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
     LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
     LayerStatsDto, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest,
     ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest,
@@ -603,6 +604,8 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/allowlist/remove", post(admin_allowlist_remove))
         .route("/admin/allowlist/list", post(admin_allowlist_list))
         .route("/admin/allowlist/import", post(admin_allowlist_import))
+        .route("/admin/secret-policy/get", post(admin_secret_policy_get))
+        .route("/admin/secret-policy/set", post(admin_secret_policy_set))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_middleware,
@@ -1192,6 +1195,76 @@ async fn admin_allowlist_import(
     Ok(Json(AdminAllowlistImportResponse {
         imported,
         replaced: req.replace,
+    }))
+}
+
+async fn admin_secret_policy_get(State(state): State<AppState>) -> ApiResult<AdminSecretPolicyGetResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let policy = registry.load_secret_scan_policy().map_err(map_core_error)?;
+    let scan_on_sync = registry.load_sync_scan_enabled().map_err(map_core_error)?;
+    let context_chars = registry.load_secret_scan_context_chars().map_err(map_core_error)?;
+    Ok(Json(AdminSecretPolicyGetResponse {
+        policy: policy.as_str().to_owned(),
+        scan_on_sync,
+        context_chars,
+    }))
+}
+
+async fn admin_secret_policy_set(
+    State(state): State<AppState>,
+    Json(req): Json<AdminSecretPolicySetRequest>,
+) -> ApiResult<AdminSecretPolicySetResponse> {
+    if req.policy.is_none() && req.scan_on_sync.is_none() && req.context_chars.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "at least one of policy, scan_on_sync, context_chars must be set".to_string(),
+        ));
+    }
+    let parsed_policy = match req.policy.as_deref() {
+        Some(s) => Some(
+            s.parse::<SecretScanPolicy>()
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+        ),
+        None => None,
+    };
+    if let Some(chars) = req.context_chars
+        && chars == 0
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "context_chars must be greater than 0".to_string(),
+        ));
+    }
+
+    let (policy, scan_on_sync, context_chars) = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+
+        if let Some(p) = parsed_policy {
+            registry.store_secret_scan_policy(p).map_err(map_core_error)?;
+        }
+        if let Some(s) = req.scan_on_sync {
+            registry.store_sync_scan_enabled(s).map_err(map_core_error)?;
+        }
+        if let Some(c) = req.context_chars {
+            registry.store_secret_scan_context_chars(c).map_err(map_core_error)?;
+        }
+        (
+            registry.load_secret_scan_policy().map_err(map_core_error)?,
+            registry.load_sync_scan_enabled().map_err(map_core_error)?,
+            registry.load_secret_scan_context_chars().map_err(map_core_error)?,
+        )
+    };
+
+    Ok(Json(AdminSecretPolicySetResponse {
+        policy: policy.as_str().to_owned(),
+        scan_on_sync,
+        context_chars,
     }))
 }
 
@@ -3835,6 +3908,8 @@ mod tests {
             .route("/admin/allowlist/remove", post(admin_allowlist_remove))
             .route("/admin/allowlist/list", post(admin_allowlist_list))
             .route("/admin/allowlist/import", post(admin_allowlist_import))
+            .route("/admin/secret-policy/get", post(admin_secret_policy_get))
+            .route("/admin/secret-policy/set", post(admin_secret_policy_set))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),

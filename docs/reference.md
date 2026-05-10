@@ -114,6 +114,7 @@ the data it operates on:
 | `policy list` | Local-or-remote |
 | `policy delete` | Local-or-remote |
 | `secret-allowlist <action>` | Local-or-remote |
+| `secret-policy <action>` | Local-or-remote |
 | `secret-rules <action>` | Local-only (bundled ruleset, no DB) |
 | `memory <action>` (all subcommands) | Local-or-remote |
 | `credential store` | Filesystem / keychain |
@@ -588,6 +589,53 @@ elastane secret-allowlist import --file PATH [--replace] \
 |------|-------------|
 | `--file` | TOML to read. Use `-` for stdin. Required. |
 | `--replace` | Wipe existing entries before insert. Without this flag, imported entries append. |
+
+### elastane secret-policy
+
+Inspect or update the per-instance secret-scan configuration: the action
+policy (`reject` | `redact` | `flag`), the `scan_on_sync` opt-in for
+`/sync/import-subgraph`, and the elision context window size. Values live
+in `_registry.db`. See [operations/secret-scanning.md](operations/secret-scanning.md)
+for when to use each policy and the server-restart caveat.
+
+Both subcommands accept `--db-dir PATH` for direct local access or
+`--instance URI` for an admin-API call against a server, plus
+`--project PATH` for `.elastane.toml` resolution. Remote calls require an
+`admin`-principal token.
+
+#### secret-policy get
+
+Show the currently-stored policy, sync opt-in, and context window.
+
+```
+elastane secret-policy get [--format text|json] \
+    [--db-dir PATH | --instance URI] [--project PATH]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--format` | `text` (default) or `json`. |
+
+#### secret-policy set
+
+Update one or more fields. At least one of `--policy`, `--scan-on-sync`,
+`--context-chars` is required. Unset flags are preserved.
+
+```
+elastane secret-policy set [--policy reject|redact|flag] \
+    [--scan-on-sync true|false] [--context-chars N] \
+    [--db-dir PATH | --instance URI] [--project PATH]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--policy` | Action on a hit. `reject` is the safe default. |
+| `--scan-on-sync` | Toggle scanning of `/sync/import-subgraph` payloads. |
+| `--context-chars` | Characters of surrounding text in the elided rejection context window. Must be greater than 0. |
+
+The registry update is atomic, but a running `elastane serve` caches all
+three values at startup — restart the server for the change to take
+effect.
 
 ### elastane secret-rules
 

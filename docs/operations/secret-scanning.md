@@ -140,7 +140,49 @@ values per row, so a hand-edited copy is not load-bearing against the
 source instance. Use `--replace` only when you intend to wipe the target's
 existing entries before insert; the default is append.
 
-## Step 3 — Inspect the embedded ruleset
+## Step 3 — Inspect or change the policy
+
+`elastane secret-policy {get, set}` reads and writes the per-instance
+secret-scan configuration: the action policy on a hit (`reject` | `redact`
+| `flag`), the `scan_on_sync` opt-in, and the elision context window size.
+
+```sh
+elastane secret-policy get --instance https://elastane.corp.example.com
+```
+
+Prints something like:
+
+```
+Policy:        reject
+Scan on sync:  false
+Context chars: 20 (default)
+```
+
+`set` updates one or more fields in a single call; unset flags are
+preserved. At least one of `--policy`, `--scan-on-sync`, `--context-chars`
+must be supplied.
+
+```sh
+elastane secret-policy set \
+    --policy redact \
+    --scan-on-sync true \
+    --instance https://elastane.corp.example.com
+```
+
+The running server caches all three values at startup, so a `set` change
+does **not** take effect until the next `elastane serve` restart. The CLI
+prints that reminder after every successful `set`. Plan the change window
+accordingly — the registry update is atomic, but the active server keeps
+running with the cached values until it's bounced.
+
+`reject` is the safe default: loud failure beats silent corruption when a
+credential is at stake. `redact` accepts ingest from sources known to
+occasionally include keys (e.g., log streams where dropping the matched
+bytes is acceptable). `flag` preserves the original text and writes a
+marker that downstream queries can filter on — useful for security teams
+instrumenting visibility before changing behavior.
+
+## Step 4 — Inspect the embedded ruleset
 
 `elastane secret-rules` surfaces the vendored gitleaks ruleset bundled with
 the binary. There is no per-instance configuration — every binary carries
@@ -173,7 +215,7 @@ when:
   the `info` output's commit SHA, then diff `list`).
 - Release notes mention a ruleset bump and you want to confirm it landed.
 
-## Step 4 — Decide whether to enable `scan_on_sync`
+## Step 5 — Decide whether to enable `scan_on_sync`
 
 Sync-import scanning is per-instance opt-in and defaults to disabled. The
 default reflects the sync model: you trust the peer's scan at its own
@@ -198,9 +240,16 @@ operator must either remediate at the source or allowlist on the target
 before retry. Under `redact` or `flag`, the per-node behavior matches the
 ingest pipeline.
 
-There is no operator-facing CLI to toggle `scan_on_sync` in the current
-release; the registry accessor is reachable from server code only. Plan
-accordingly if you need to enable it before a management surface ships.
+Toggle the opt-in via `elastane secret-policy`:
+
+```sh
+elastane secret-policy set --scan-on-sync true --instance https://elastane.corp.example.com
+```
+
+The change persists in `_registry.db` immediately, but the running server
+caches the value at startup — restart `elastane serve` for the new setting
+to take effect on incoming sync imports. The CLI prints that reminder after
+every successful `set`.
 
 ## Sharing an allowlist across personal instances
 

@@ -16,6 +16,7 @@ mod memory_cmd;
 mod policy_cmd;
 mod project_config;
 mod secret_allowlist_cmd;
+mod secret_policy_cmd;
 mod secret_rules_cmd;
 mod secret_scan;
 mod serve;
@@ -291,6 +292,12 @@ enum Command {
     SecretAllowlist {
         #[command(subcommand)]
         action: secret_allowlist_cmd::SecretAllowlistAction,
+    },
+
+    /// Inspect or update the per-instance secret-scan policy.
+    SecretPolicy {
+        #[command(subcommand)]
+        action: secret_policy_cmd::SecretPolicyAction,
     },
 
     /// Inspect the embedded secret-scan ruleset.
@@ -933,6 +940,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Policy { action } => policy_cmd::run_policy(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),
+        Command::SecretPolicy { action } => secret_policy_cmd::run_secret_policy(action),
         Command::SecretRules { action } => secret_rules_cmd::run_secret_rules(action),
     }
 }
