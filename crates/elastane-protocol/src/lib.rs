@@ -1176,6 +1176,122 @@ pub struct AdminGcScanResponse {
     pub applied: bool,
 }
 
+/// One lineage-detection candidate carried over the wire. Mirrors
+/// `elastane_engine::lineage::HeuristicCandidate` and flattens
+/// `LineageHeuristicInputs` to top-level fields so clients consume one DTO
+/// per candidate without nested re-typing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageCandidateDto {
+    pub orphan_canonical_id: String,
+    pub namespace_source_dir: String,
+    pub namespace_relative_path: String,
+    /// `None` when `method == "no-match"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub successor_canonical_id: Option<String>,
+    /// One of `"anchor-stem"`, `"body-similarity"`, `"no-match"`,
+    /// `"embedding"`.
+    pub method: String,
+    pub orphan_section_anchor: String,
+    pub orphan_anchor_stem: String,
+    pub live_candidates_considered: u64,
+    pub anchor_stem_matches: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_similarity_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_similarity_runner_up_score: Option<f64>,
+}
+
+/// Request to scan one layer for `SUPERSEDES` lineage candidates and,
+/// unless `dry_run` is set, emit the corresponding edges. When the scan
+/// would emit more than the layer's flat-count threshold of edges,
+/// `force = false` makes the server skip emission and return the candidate
+/// list with `applied: false`; `force = true` overrides the gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcLineageRequest {
+    pub layer_id: LayerId,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of one heuristic-lineage invocation. Always carries the full
+/// candidate list and threshold inputs so a caller can reason about the
+/// gate without a second round-trip; `edges_emitted` /
+/// `orphans_already_linked` / `orphans_no_match` are zero unless the
+/// server actually applied the edge-insertion pass (`applied == true`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcLineageResponse {
+    pub layer_id: LayerId,
+    pub total_orphans: u64,
+    pub successor_count: u64,
+    pub no_match_count: u64,
+    pub candidates: Vec<LineageCandidateDto>,
+    pub threshold_count_cap: u64,
+    pub would_exceed_threshold: bool,
+    pub edges_emitted: u64,
+    pub orphans_no_match: u64,
+    pub orphans_already_linked: u64,
+    pub dry_run: bool,
+    pub applied: bool,
+}
+
+/// Request to scan one layer for cross-namespace `SUPERSEDES` candidates
+/// using the embedding-similarity pass. Server-mode only — the server
+/// returns 503 when no embedding provider is configured. The pass operates
+/// on orphans the heuristic could not classify (`method == "no-match"`),
+/// keeping its output disjoint from the heuristic pass.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcLineageEmbeddingRequest {
+    pub layer_id: LayerId,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub force: bool,
+    /// Optional override for the cosine-similarity threshold. `None` falls
+    /// back to the engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity_threshold: Option<f64>,
+}
+
+/// One embedding-pass candidate carried over the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageEmbeddingCandidateDto {
+    pub orphan_canonical_id: String,
+    pub namespace_source_dir: String,
+    pub namespace_relative_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub successor_canonical_id: Option<String>,
+    /// Cosine-similarity score against the chosen successor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity_score: Option<f64>,
+    /// Runner-up score, when at least two live candidates were scored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runner_up_score: Option<f64>,
+}
+
+/// Result of one embedding-lineage invocation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcLineageEmbeddingResponse {
+    pub layer_id: LayerId,
+    pub no_match_orphans_considered: u64,
+    pub candidates: Vec<LineageEmbeddingCandidateDto>,
+    pub threshold_count_cap: u64,
+    pub would_exceed_threshold: bool,
+    pub similarity_threshold: f64,
+    pub edges_emitted: u64,
+    pub orphans_no_match: u64,
+    pub orphans_already_linked: u64,
+    pub dry_run: bool,
+    pub applied: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

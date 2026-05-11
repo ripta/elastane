@@ -26,26 +26,28 @@ use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvide
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
-    AdminAllowlistRemoveResponse, AdminGcScanRequest, AdminGcScanResponse, AdminIdentityDeleteAttributeRequest,
-    AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse,
-    AdminIdentityListResponse, AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse,
-    AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse,
-    AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse,
-    AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest,
-    AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
-    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse,
-    FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
-    LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
-    LayerStatsDto, LayerTimelineAfterRequest, ListLayersRequest, ListLayersResponse, ListTiersRequest,
-    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest,
-    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
-    MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
-    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse,
-    MemoryListItem, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
-    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
-    MemoryUpdateResponse, OptionalSubgraphResponse, OrphanCandidateDto, RankedHitDto, RemovedNodeResponse,
-    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse,
-    TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminAllowlistRemoveResponse, AdminGcLineageEmbeddingRequest, AdminGcLineageEmbeddingResponse,
+    AdminGcLineageRequest, AdminGcLineageResponse, AdminGcScanRequest, AdminGcScanResponse,
+    AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest,
+    AdminIdentityDeleteMapResponse, AdminIdentityListResponse, AdminIdentityMapAttributeRequest,
+    AdminIdentityMapAttributeResponse, AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest,
+    AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry,
+    AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse,
+    AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
+    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto,
+    CanonicalIdsResponse, FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest,
+    InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
+    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
+    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
+    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
+    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
+    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
+    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
+    OptionalSubgraphResponse, OrphanCandidateDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
+    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -607,6 +609,8 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/secret-policy/get", post(admin_secret_policy_get))
         .route("/admin/secret-policy/set", post(admin_secret_policy_set))
         .route("/admin/gc/scan", post(admin_gc_scan))
+        .route("/admin/gc/lineage", post(admin_gc_lineage))
+        .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_middleware,
@@ -1323,6 +1327,164 @@ async fn admin_gc_scan(
         would_exceed_threshold: scan.would_exceed_threshold,
         marked,
         already_retired,
+        dry_run: req.dry_run,
+        applied: should_apply,
+    }))
+}
+
+async fn admin_gc_lineage(
+    State(state): State<AppState>,
+    Json(req): Json<AdminGcLineageRequest>,
+) -> ApiResult<AdminGcLineageResponse> {
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let layer = stack.get_layer(req.layer_id.as_str()).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", req.layer_id.as_str()),
+        )
+    })?;
+
+    let scan =
+        elastane_engine::lineage::scan_layer_lineage(layer, &elastane_engine::lineage::LineageScanConfig::default())
+            .map_err(map_error)?;
+
+    let candidates: Vec<LineageCandidateDto> = scan
+        .candidates
+        .iter()
+        .map(|c| LineageCandidateDto {
+            orphan_canonical_id: c.orphan_canonical_id.clone(),
+            namespace_source_dir: c.namespace_source_dir.clone(),
+            namespace_relative_path: c.namespace_relative_path.clone(),
+            successor_canonical_id: c.successor_canonical_id.clone(),
+            method: c.method.to_owned(),
+            orphan_section_anchor: c.inputs.orphan_section_anchor.clone(),
+            orphan_anchor_stem: c.inputs.orphan_anchor_stem.clone(),
+            live_candidates_considered: c.inputs.live_candidates_considered as u64,
+            anchor_stem_matches: c.inputs.anchor_stem_matches as u64,
+            body_similarity_score: c.inputs.body_similarity_score,
+            body_similarity_runner_up_score: c.inputs.body_similarity_runner_up_score,
+        })
+        .collect();
+
+    let gated = scan.would_exceed_threshold && !req.force;
+    let should_apply = !req.dry_run && !gated;
+
+    let (edges_emitted, orphans_no_match, orphans_already_linked) = if should_apply {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+        let result = elastane_engine::lineage::apply_lineage_edges(
+            &stack,
+            &scan,
+            elastane_engine::lineage::GC_LINEAGE_ACTOR,
+            &elastane_engine::lineage::LineageApplyConfig { now_ms },
+        )
+        .map_err(map_error)?;
+        (
+            result.edges_emitted,
+            result.orphans_no_match,
+            result.orphans_already_linked,
+        )
+    } else {
+        (0, 0, 0)
+    };
+
+    Ok(Json(AdminGcLineageResponse {
+        layer_id: scan.layer_id,
+        total_orphans: scan.total_orphans,
+        successor_count: scan.successor_count,
+        no_match_count: scan.no_match_count,
+        candidates,
+        threshold_count_cap: scan.threshold_count_cap,
+        would_exceed_threshold: scan.would_exceed_threshold,
+        edges_emitted,
+        orphans_no_match,
+        orphans_already_linked,
+        dry_run: req.dry_run,
+        applied: should_apply,
+    }))
+}
+
+async fn admin_gc_lineage_embedding(
+    State(state): State<AppState>,
+    Json(req): Json<AdminGcLineageEmbeddingRequest>,
+) -> ApiResult<AdminGcLineageEmbeddingResponse> {
+    let provider = state.embedding_provider.clone().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "embedding provider not configured".to_string(),
+        )
+    })?;
+
+    let stack = {
+        let manager = lock_manager(&state)?;
+        manager.build_layer_stack().map_err(map_error)?
+    };
+    let layer = stack.get_layer(req.layer_id.as_str()).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", req.layer_id.as_str()),
+        )
+    })?;
+
+    let mut config = elastane_engine::lineage_embedding::LineageEmbeddingConfig::default();
+    if let Some(threshold) = req.similarity_threshold {
+        config.similarity_threshold = threshold;
+    }
+
+    let scan = elastane_engine::lineage_embedding::scan_layer_lineage_embedding(layer, provider.as_ref(), &config)
+        .await
+        .map_err(map_error)?;
+
+    let candidates: Vec<LineageEmbeddingCandidateDto> = scan
+        .candidates
+        .iter()
+        .map(|c| LineageEmbeddingCandidateDto {
+            orphan_canonical_id: c.orphan_canonical_id.clone(),
+            namespace_source_dir: c.namespace_source_dir.clone(),
+            namespace_relative_path: c.namespace_relative_path.clone(),
+            successor_canonical_id: c.successor_canonical_id.clone(),
+            similarity_score: c.similarity_score,
+            runner_up_score: c.runner_up_score,
+        })
+        .collect();
+
+    let gated = scan.would_exceed_threshold && !req.force;
+    let should_apply = !req.dry_run && !gated;
+
+    let (edges_emitted, orphans_no_match, orphans_already_linked) = if should_apply {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+        let result = elastane_engine::lineage_embedding::apply_embedding_lineage_edges(
+            &stack,
+            &scan,
+            elastane_engine::lineage_embedding::GC_LINEAGE_EMBEDDING_ACTOR,
+            &elastane_engine::lineage_embedding::LineageEmbeddingApplyConfig { now_ms },
+        )
+        .map_err(map_error)?;
+        (
+            result.edges_emitted,
+            result.orphans_no_match,
+            result.orphans_already_linked,
+        )
+    } else {
+        (0, 0, 0)
+    };
+
+    Ok(Json(AdminGcLineageEmbeddingResponse {
+        layer_id: scan.layer_id,
+        no_match_orphans_considered: scan.no_match_orphans_considered,
+        candidates,
+        threshold_count_cap: scan.threshold_count_cap,
+        would_exceed_threshold: scan.would_exceed_threshold,
+        similarity_threshold: scan.similarity_threshold,
+        edges_emitted,
+        orphans_no_match,
+        orphans_already_linked,
         dry_run: req.dry_run,
         applied: should_apply,
     }))
@@ -3971,6 +4133,8 @@ mod tests {
             .route("/admin/secret-policy/get", post(admin_secret_policy_get))
             .route("/admin/secret-policy/set", post(admin_secret_policy_set))
             .route("/admin/gc/scan", post(admin_gc_scan))
+            .route("/admin/gc/lineage", post(admin_gc_lineage))
+            .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),

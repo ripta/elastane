@@ -3,6 +3,7 @@ mod error;
 pub mod gc;
 mod layer_stack;
 pub mod lineage;
+pub mod lineage_embedding;
 pub mod reembed;
 mod sync;
 

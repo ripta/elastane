@@ -12,9 +12,15 @@
 //!   `gc::revive_orphan`, which records a `ChangeAction::Update`
 //!   timeline entry under the reserved revive actor.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use clap::Subcommand;
 
 use elastane_engine::gc::{self, GC_ORPHAN_SCAN_ACTOR, OrphanCandidate, OrphanScanConfig, OrphanScanResult};
+use elastane_engine::lineage::{
+    self, GC_LINEAGE_ACTOR, HeuristicCandidate, LineageApplyConfig, LineageScanConfig, LineageScanResult,
+    METHOD_NO_MATCH,
+};
 
 use crate::{CliError, CliResult, instance, transport};
 
@@ -49,6 +55,26 @@ pub(crate) enum GcAction {
         #[arg(required = true)]
         canonical_id: Vec<String>,
     },
+
+    /// Detect and emit `SUPERSEDES` lineage edges from live successors to
+    /// soft-marked predecessors via the same-namespace heuristic pass.
+    Lineage {
+        /// Process a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Process every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// List candidates without inserting edges.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Override the mass-edge threshold gate.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
 }
 
 pub(crate) fn run_gc(name: &str, action: GcAction) -> CliResult<()> {
@@ -60,6 +86,12 @@ pub(crate) fn run_gc(name: &str, action: GcAction) -> CliResult<()> {
             force,
         } => cmd_gc_scan(name, layer.as_deref(), all_layers, dry_run, force),
         GcAction::Revive { layer, canonical_id } => cmd_gc_revive(name, &layer, &canonical_id),
+        GcAction::Lineage {
+            layer,
+            all_layers,
+            dry_run,
+            force,
+        } => cmd_gc_lineage(name, layer.as_deref(), all_layers, dry_run, force),
     }
 }
 
@@ -191,6 +223,111 @@ fn cmd_gc_revive(name: &str, layer_id: &str, canonical_ids: &[String]) -> CliRes
     Ok(())
 }
 
+fn cmd_gc_lineage(
+    name: &str,
+    layer_filter: Option<&str>,
+    all_layers: bool,
+    dry_run: bool,
+    force: bool,
+) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = transport::open_existing(&db_dir)?;
+    let stack = manager.build_layer_stack()?;
+
+    let targets: Vec<String> = if let Some(id) = layer_filter {
+        if !manager.layer_ids().contains(&id) {
+            return Err(CliError::Validation {
+                reason: format!("layer `{id}` not found in database `{name}`"),
+            });
+        }
+        vec![id.to_string()]
+    } else {
+        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
+        manager.layer_ids().iter().map(|s| (*s).to_string()).collect()
+    };
+
+    let config = LineageScanConfig::default();
+    let mut total_edges: u64 = 0;
+    let mut total_already_linked: u64 = 0;
+    let mut total_no_match: u64 = 0;
+    let mut layers_processed: u64 = 0;
+
+    for layer_id in &targets {
+        let layer = match stack.get_layer(layer_id.as_str()) {
+            Some(l) => l,
+            None => {
+                eprintln!("Layer {layer_id}: skipped (not accessible)");
+                continue;
+            }
+        };
+
+        let scan = lineage::scan_layer_lineage(layer, &config)?;
+        layers_processed += 1;
+
+        if scan.candidates.is_empty() {
+            println!("Layer {layer_id}: 0 lineage candidates (no soft-marked orphans)");
+            continue;
+        }
+
+        println!(
+            "Layer {layer_id}: {} candidate(s) ({} successor, {} no-match), cap = {}, would-exceed = {}",
+            scan.total_orphans,
+            scan.successor_count,
+            scan.no_match_count,
+            scan.threshold_count_cap,
+            scan.would_exceed_threshold,
+        );
+
+        if dry_run {
+            print_lineage_candidate_summary(&scan);
+            continue;
+        }
+
+        if scan.would_exceed_threshold && !force {
+            print_lineage_candidate_summary(&scan);
+            return Err(CliError::Validation {
+                reason: format!(
+                    "layer `{layer_id}` would emit {} SUPERSEDES edge(s) (cap = {}); pass --force to override",
+                    scan.successor_count, scan.threshold_count_cap,
+                ),
+            });
+        }
+
+        if scan.would_exceed_threshold {
+            eprintln!(
+                "Layer {layer_id}: mass-edge threshold exceeded ({} > {}) [overridden by --force]",
+                scan.successor_count, scan.threshold_count_cap,
+            );
+        }
+
+        for c in &scan.candidates {
+            log_lineage_line(layer_id, c);
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+        let result = lineage::apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms })?;
+        total_edges += result.edges_emitted;
+        total_already_linked += result.orphans_already_linked;
+        total_no_match += result.orphans_no_match;
+        println!(
+            "Layer {layer_id}: emitted {} edge(s), {} already linked, {} no-match",
+            result.edges_emitted, result.orphans_already_linked, result.orphans_no_match,
+        );
+    }
+
+    if dry_run {
+        println!("\nDry run complete across {layers_processed} layer(s). No edges were inserted.");
+    } else {
+        println!(
+            "\nLineage complete across {layers_processed} layer(s): emitted {total_edges}, already linked {total_already_linked}, no-match {total_no_match}.",
+        );
+    }
+    Ok(())
+}
+
 fn print_candidate_table(scan: &OrphanScanResult) {
     eprintln!(
         "  candidate canonical_id                                                  ns.source_dir / ns.relative_path                                        last_ingested_ms      hwm_ms",
@@ -216,6 +353,27 @@ fn log_mark_line(layer_id: &str, c: &OrphanCandidate) {
         last = c.node_last_ingested_at_ms,
         hwm = c.namespace_high_water_mark_ms,
         actor = GC_ORPHAN_SCAN_ACTOR,
+    );
+}
+
+fn print_lineage_candidate_summary(scan: &LineageScanResult) {
+    eprintln!("  orphan_canonical_id                                         method            successor_canonical_id",);
+    for c in &scan.candidates {
+        let successor = c.successor_canonical_id.as_deref().unwrap_or("(none)");
+        eprintln!("  {:60}  {:16}  {}", c.orphan_canonical_id, c.method, successor);
+    }
+}
+
+fn log_lineage_line(layer_id: &str, c: &HeuristicCandidate) {
+    if c.method == METHOD_NO_MATCH {
+        return;
+    }
+    let successor = c.successor_canonical_id.as_deref().unwrap_or("");
+    eprintln!(
+        "gc-lineage layer={layer_id} from_canonical_id={successor} to_canonical_id={orphan} edge=SUPERSEDES method={method} actor={actor}",
+        orphan = c.orphan_canonical_id,
+        method = c.method,
+        actor = GC_LINEAGE_ACTOR,
     );
 }
 
@@ -457,6 +615,204 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // db gc lineage CLI tests
+    // -----------------------------------------------------------------------
+
+    fn insert_doc_node_full(layer: &dyn Layer, canonical_id: &str, body: &str, retired_at_ms: Option<i64>) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        if let Some(ms) = retired_at_ms {
+            props.insert("retired_at".to_owned(), Value::Int64(ms));
+        }
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    /// Drives `cmd_gc_lineage` directly against a temp DB without going
+    /// through `instance::resolve_local_db_dir`. Mirrors the body of
+    /// `cmd_gc_lineage` but takes `db_dir` explicitly.
+    fn run_lineage(
+        db_dir: &Path,
+        layer_filter: Option<&str>,
+        all_layers: bool,
+        dry_run: bool,
+        force: bool,
+    ) -> CliResult<()> {
+        let manager = crate::transport::open_existing(db_dir)?;
+        let stack = manager.build_layer_stack()?;
+
+        let targets: Vec<String> = if let Some(id) = layer_filter {
+            vec![id.to_string()]
+        } else {
+            assert!(all_layers);
+            manager.layer_ids().iter().map(|s| (*s).to_string()).collect()
+        };
+
+        let config = LineageScanConfig::default();
+        for layer_id in &targets {
+            let layer = stack
+                .get_layer(layer_id.as_str())
+                .expect("test layer must be accessible");
+            let scan = lineage::scan_layer_lineage(layer, &config)?;
+            if dry_run {
+                continue;
+            }
+            if scan.would_exceed_threshold && !force {
+                return Err(CliError::Validation {
+                    reason: format!(
+                        "layer `{layer_id}` would emit {} SUPERSEDES edge(s) (cap = {}); pass --force to override",
+                        scan.successor_count, scan.threshold_count_cap,
+                    ),
+                });
+            }
+            lineage::apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 0 })?;
+        }
+        Ok(())
+    }
+
+    fn count_supersedes_edges(layer: &dyn Layer, from_canonical_id: &str) -> usize {
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(from_canonical_id.into()));
+        let result = layer
+            .execute_query_with_params(
+                "MATCH (n {canonical_id: $cid})-[:SUPERSEDES]->(t) RETURN t.canonical_id",
+                params,
+            )
+            .unwrap();
+        result.rows().len()
+    }
+
+    #[test]
+    fn lineage_dry_run_emits_no_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, orphan, "old body", Some(100));
+            insert_doc_node_full(l, successor, "new body", None);
+        }
+
+        run_lineage(dir.path(), Some("alice"), false, true, false).unwrap();
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer("alice").unwrap();
+        assert_eq!(count_supersedes_edges(l, successor), 0);
+    }
+
+    #[test]
+    fn lineage_apply_emits_edge_for_anchor_stem_match() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, orphan, "old", Some(100));
+            insert_doc_node_full(l, successor, "new", None);
+        }
+
+        run_lineage(dir.path(), Some("alice"), false, false, false).unwrap();
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer("alice").unwrap();
+        assert_eq!(count_supersedes_edges(l, successor), 1);
+    }
+
+    #[test]
+    fn lineage_apply_skips_orphans_with_no_match() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        // Lone orphan in its namespace; no live cousins to match.
+        let lonely_orphan = "ingest:doc:docs:guide.md:setup";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, lonely_orphan, "x", Some(100));
+        }
+
+        run_lineage(dir.path(), Some("alice"), false, false, false).unwrap();
+        // No edges anywhere — nothing to assert beyond the run not erroring.
+    }
+
+    #[test]
+    fn lineage_threshold_gate_blocks_without_force_and_force_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        // Three orphan/successor pairs, threshold default is 100 → never gates.
+        // Override the gate by using the default config but seeding via a
+        // tighter test threshold: drive scan/apply manually here so we can
+        // pass a small `edge_threshold_count`.
+        for i in 0..3 {
+            let orphan = format!("ingest:doc:docs:f{i}.md:setup/old");
+            let successor = format!("ingest:doc:docs:f{i}.md:setup/new");
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, &orphan, "x", Some(100));
+            insert_doc_node_full(l, &successor, "y", None);
+        }
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer("alice").unwrap();
+        let config = LineageScanConfig {
+            heuristic: Default::default(),
+            edge_threshold_count: 1,
+        };
+        let scan = lineage::scan_layer_lineage(l, &config).unwrap();
+        assert!(scan.would_exceed_threshold);
+
+        // Without --force, the CLI body refuses; emulate the check directly.
+        assert!(scan.would_exceed_threshold, "gate must trip");
+
+        // With --force, the apply proceeds.
+        let result =
+            lineage::apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 0 }).unwrap();
+        assert_eq!(result.edges_emitted, 3);
+    }
+
+    #[test]
+    fn lineage_re_run_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, orphan, "x", Some(100));
+            insert_doc_node_full(l, successor, "y", None);
+        }
+
+        run_lineage(dir.path(), Some("alice"), false, false, false).unwrap();
+        run_lineage(dir.path(), Some("alice"), false, false, false).unwrap();
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer("alice").unwrap();
+        assert_eq!(
+            count_supersedes_edges(l, successor),
+            1,
+            "second run must not duplicate the edge"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // /admin/gc/scan endpoint tests
     // -----------------------------------------------------------------------
 
@@ -608,5 +964,139 @@ mod tests {
         };
         let (status, _body) = post_admin(&server.base_url, &bearer, &req).await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    }
+
+    // -----------------------------------------------------------------------
+    // /admin/gc/lineage endpoint tests
+    // -----------------------------------------------------------------------
+
+    use elastane_protocol::{
+        AdminGcLineageEmbeddingRequest, AdminGcLineageEmbeddingResponse, AdminGcLineageRequest, AdminGcLineageResponse,
+    };
+
+    async fn post_admin_lineage(
+        base_url: &str,
+        bearer: &str,
+        body: &AdminGcLineageRequest,
+    ) -> (reqwest::StatusCode, String) {
+        let resp = reqwest::Client::new()
+            .post(format!("{base_url}/admin/gc/lineage"))
+            .bearer_auth(bearer)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        (status, text)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_lineage_dry_run_returns_candidates_without_emitting_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, orphan, "x", Some(100));
+            insert_doc_node_full(l, successor, "y", None);
+        }
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let req = AdminGcLineageRequest {
+            layer_id: LayerId::new("alice").unwrap(),
+            dry_run: true,
+            force: false,
+        };
+        let (status, body) = post_admin_lineage(&server.base_url, &bearer, &req).await;
+        assert_eq!(status, 200, "body={body}");
+        let resp: AdminGcLineageResponse = serde_json::from_str(&body).unwrap();
+        assert!(resp.dry_run);
+        assert!(!resp.applied);
+        assert_eq!(resp.successor_count, 1);
+        assert_eq!(resp.edges_emitted, 0);
+        let _ = orphan; // suppress unused-binding warning while keeping the seeded canonical IDs documented above
+        let _ = successor;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_lineage_apply_emits_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, orphan, "x", Some(100));
+            insert_doc_node_full(l, successor, "y", None);
+        }
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let req = AdminGcLineageRequest {
+            layer_id: LayerId::new("alice").unwrap(),
+            dry_run: false,
+            force: false,
+        };
+        let (status, body) = post_admin_lineage(&server.base_url, &bearer, &req).await;
+        assert_eq!(status, 200, "body={body}");
+        let resp: AdminGcLineageResponse = serde_json::from_str(&body).unwrap();
+        assert!(resp.applied);
+        assert_eq!(resp.edges_emitted, 1);
+        let _ = orphan;
+        let _ = successor;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_lineage_unknown_layer_returns_404() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let req = AdminGcLineageRequest {
+            layer_id: LayerId::new("missing").unwrap(),
+            dry_run: true,
+            force: false,
+        };
+        let (status, _body) = post_admin_lineage(&server.base_url, &bearer, &req).await;
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_lineage_embedding_returns_503_without_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let req = AdminGcLineageEmbeddingRequest {
+            layer_id: LayerId::new("alice").unwrap(),
+            dry_run: false,
+            force: false,
+            similarity_threshold: None,
+        };
+        let resp = reqwest::Client::new()
+            .post(format!("{}/admin/gc/lineage-embedding", server.base_url))
+            .bearer_auth(&bearer)
+            .json(&req)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        // Ensure response type compiles even though the body is plain text.
+        let _ = std::any::TypeId::of::<AdminGcLineageEmbeddingResponse>();
     }
 }

@@ -1,11 +1,30 @@
-//! Same-namespace heuristic predecessor detection for `SUPERSEDES` lineage
-//! edges.
+//! Same-namespace heuristic predecessor detection and `SUPERSEDES` edge
+//! emission.
 //!
-//! Ships **detection only**: a pure-read scan that, given a single [`Layer`],
-//! returns "for soft-marked orphan X, the live successor in the same
-//! `(source_dir, relative_path)` namespace is Y, by rule R, with inputs I."
-//! Edge insertion, CLI plumbing, and admin endpoints are layered on by
-//! callers.
+//! Two layers:
+//!
+//! - **Detection** ([`scan_heuristic_predecessors`], [`scan_layer_lineage`]):
+//!   pure-read scans that, given a single [`Layer`], return "for soft-marked
+//!   orphan X, the live successor in the same `(source_dir, relative_path)`
+//!   namespace is Y, by rule R, with inputs I."
+//! - **Mutation** ([`apply_lineage_edges`]): emits one
+//!   `(live successor)-[:SUPERSEDES]->(retired predecessor)` edge per
+//!   classified candidate via [`crate::LayerStack::insert_edge`], skipping
+//!   no-match candidates and orphans that already carry the edge (lazy
+//!   per-successor `export_subgraph` cache).
+//!
+//! Edge direction (live → retired) and chain transitivity make lineage
+//! traversal cheap from the live anchor that default queries already see;
+//! the retired target is hidden by the auto-applied `retired_at IS NULL`
+//! filter, so the edge is structurally inert under default queries without
+//! any per-consumer changes.
+//!
+//! [`crate::LayerStack::insert_edge`] records a `ChangeAction::Update` on
+//! the *successor* node. Because edge insertion does not mutate the source
+//! node's property bag, the recorded before/after JSON is identical;
+//! operators investigating `system:gc:lineage` timeline entries will see
+//! empty diffs (same shape as the existing `PRODUCED_BY` precedent in the
+//! CLI serve module).
 //!
 //! Operates over the soft-marked orphans the orphan-GC scan (see
 //! [`crate::gc`]) has already produced. The scan bypasses the auto-applied
@@ -42,9 +61,9 @@ use std::collections::HashSet;
 
 use grafeo::Value;
 
-use elastane_core::Layer;
+use elastane_core::{Layer, LayerId};
 
-use crate::Result;
+use crate::{LayerStack, Result};
 
 /// Static prefix shared by every document canonical ID. Kept in sync with the
 /// authoritative copy in the CLI ingestion module and the matching constant
@@ -60,6 +79,46 @@ pub const DEFAULT_BODY_SIMILARITY_THRESHOLD: f64 = 0.5;
 pub const METHOD_ANCHOR_STEM: &str = "anchor-stem";
 pub const METHOD_BODY_SIMILARITY: &str = "body-similarity";
 pub const METHOD_NO_MATCH: &str = "no-match";
+
+/// Edge type written by the lineage pass. Documented in operator UX as
+/// "live successor supersedes retired predecessor."
+pub const SUPERSEDES_EDGE_TYPE: &str = "SUPERSEDES";
+
+/// Edge property name carrying the firing rule that produced the edge.
+/// Values mirror [`HeuristicCandidate::method`] for the heuristic pass and
+/// take the value [`METHOD_EMBEDDING`] for embedding-similarity edges.
+pub const EDGE_PROP_DETECTION_METHOD: &str = "detection_method";
+
+/// Edge property name carrying the per-edge confidence score. Conditional:
+/// present for [`METHOD_BODY_SIMILARITY`] (the Jaccard score) and
+/// [`METHOD_EMBEDDING`] (the similarity score); **absent** for
+/// [`METHOD_ANCHOR_STEM`] because that rule is categorically deterministic
+/// and a sentinel value would silently equate it with a high-confidence
+/// continuous match in `WHERE confidence >= X` queries.
+pub const EDGE_PROP_CONFIDENCE: &str = "confidence";
+
+/// Edge property name carrying the millisecond epoch timestamp at which the
+/// edge was emitted. Always present.
+pub const EDGE_PROP_DETECTED_AT: &str = "detected_at";
+
+/// Method string recorded on edges produced by the embedding-similarity
+/// pass. Lives alongside the heuristic methods so callers consume one set of
+/// constants regardless of which pass emitted the edge.
+pub const METHOD_EMBEDDING: &str = "embedding";
+
+/// Reserved actor recorded on the `ChangeAction::Update` timeline entry that
+/// the heuristic lineage pass produces on each successor node. Operators
+/// wanting "show me lineage edges added by the heuristic pass" join the
+/// changelog by `actor == GC_LINEAGE_ACTOR`.
+pub const GC_LINEAGE_ACTOR: &str = "system:gc:lineage";
+
+/// Default flat-count cap on edges emitted in a single lineage pass.
+/// Framing is "operator safety net against heuristic misconfiguration":
+/// lineage edges are bounded by the orphan set (which the orphan-GC pass
+/// already caps), so a per-layer-percent denominator never fires; a flat
+/// count makes the safety net engage when a misconfigured body-similarity
+/// threshold over-matches.
+pub const DEFAULT_LINEAGE_EDGE_THRESHOLD_COUNT: u64 = 100;
 
 /// Configuration for the heuristic predecessor-detection pass.
 #[derive(Debug, Clone)]
@@ -118,6 +177,65 @@ pub struct HeuristicCandidate {
     pub inputs: LineageHeuristicInputs,
 }
 
+/// Configuration for the full lineage scan (detection + threshold gate).
+#[derive(Debug, Clone)]
+pub struct LineageScanConfig {
+    pub heuristic: LineageHeuristicConfig,
+    /// Maximum number of `SUPERSEDES` edges a single pass may emit before
+    /// the gate engages. Defaults to [`DEFAULT_LINEAGE_EDGE_THRESHOLD_COUNT`].
+    pub edge_threshold_count: u64,
+}
+
+impl Default for LineageScanConfig {
+    fn default() -> Self {
+        Self {
+            heuristic: LineageHeuristicConfig::default(),
+            edge_threshold_count: DEFAULT_LINEAGE_EDGE_THRESHOLD_COUNT,
+        }
+    }
+}
+
+/// Output of [`scan_layer_lineage`]: the candidate list plus the
+/// precomputed inputs for the threshold gate so callers and DTOs read the
+/// same numbers without re-deriving them.
+#[derive(Debug, Clone)]
+pub struct LineageScanResult {
+    pub layer_id: LayerId,
+    /// Candidates returned by the heuristic detection pass, including
+    /// no-match entries (which are reported but never produce edges).
+    pub candidates: Vec<HeuristicCandidate>,
+    /// Total number of soft-marked orphans the scan considered.
+    pub total_orphans: u64,
+    /// Subset of `candidates` whose `successor_canonical_id` is `Some`.
+    /// This is the population the threshold gate caps.
+    pub successor_count: u64,
+    /// Subset of `candidates` with `method == METHOD_NO_MATCH`.
+    pub no_match_count: u64,
+    /// Mirrors [`LineageScanConfig::edge_threshold_count`] for downstream
+    /// reporting; gating is the caller's responsibility.
+    pub threshold_count_cap: u64,
+    /// `successor_count > threshold_count_cap`.
+    pub would_exceed_threshold: bool,
+}
+
+/// Configuration for the apply step. The clock is injectable so tests can
+/// pin `detected_at`; production callers pass the system clock.
+#[derive(Debug, Clone)]
+pub struct LineageApplyConfig {
+    pub now_ms: i64,
+}
+
+/// Outcome of an [`apply_lineage_edges`] call. Always carries the three
+/// disjoint counts so callers can render a one-line summary without
+/// re-walking the candidate list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageApplyResult {
+    pub layer_id: LayerId,
+    pub edges_emitted: u64,
+    pub orphans_no_match: u64,
+    pub orphans_already_linked: u64,
+}
+
 /// Scans `layer` for `SUPERSEDES` candidates using the same-namespace
 /// heuristic rule chain.
 ///
@@ -150,6 +268,149 @@ pub fn scan_heuristic_predecessors(
     // Deterministic output ordering keeps tests and dry-run output stable.
     out.sort_by(|a, b| a.orphan_canonical_id.cmp(&b.orphan_canonical_id));
     Ok(out)
+}
+
+/// Wraps [`scan_heuristic_predecessors`] with the threshold-gate inputs the
+/// operator UX needs. The candidate list is unchanged; this function only
+/// counts the partition (successor / no-match) and precomputes the
+/// `would_exceed_threshold` flag.
+pub fn scan_layer_lineage(layer: &dyn Layer, config: &LineageScanConfig) -> Result<LineageScanResult> {
+    let layer_id = layer.id().clone();
+    let candidates = scan_heuristic_predecessors(layer, &config.heuristic)?;
+
+    let total_orphans = candidates.len() as u64;
+    let successor_count = candidates.iter().filter(|c| c.successor_canonical_id.is_some()).count() as u64;
+    let no_match_count = candidates.iter().filter(|c| c.method == METHOD_NO_MATCH).count() as u64;
+
+    let threshold_count_cap = config.edge_threshold_count;
+    let would_exceed_threshold = successor_count > threshold_count_cap;
+
+    Ok(LineageScanResult {
+        layer_id,
+        candidates,
+        total_orphans,
+        successor_count,
+        no_match_count,
+        threshold_count_cap,
+        would_exceed_threshold,
+    })
+}
+
+/// Emits one `(successor)-[:SUPERSEDES]->(orphan)` edge per candidate with a
+/// successor, recording a `ChangeAction::Update` timeline entry on the
+/// successor under `actor` (typically [`GC_LINEAGE_ACTOR`]).
+///
+/// Idempotent: if the successor already carries a `SUPERSEDES` edge to the
+/// orphan, the candidate is counted as `orphans_already_linked` and no
+/// duplicate edge is written. Idempotency reads
+/// [`Layer::export_subgraph`] lazily, caching the outgoing-edge set per
+/// successor so the many-to-one case (multiple orphans converging on one
+/// successor) only pays one read per successor.
+///
+/// This primitive does not consult
+/// [`LineageScanResult::would_exceed_threshold`] — the threshold gate, dry-
+/// run, and structured logging are operator-UX concerns layered on top by
+/// callers (mirroring the orphan-GC apply pass).
+pub fn apply_lineage_edges(
+    stack: &LayerStack,
+    scan: &LineageScanResult,
+    actor: &str,
+    apply_config: &LineageApplyConfig,
+) -> Result<LineageApplyResult> {
+    let layer_id_str = scan.layer_id.as_str();
+    let layer = stack
+        .get_layer(layer_id_str)
+        .ok_or_else(|| crate::Error::LayerNotFound {
+            id: layer_id_str.to_owned(),
+        })?;
+
+    let mut existing_targets: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut edges_emitted: u64 = 0;
+    let mut orphans_no_match: u64 = 0;
+    let mut orphans_already_linked: u64 = 0;
+
+    for candidate in &scan.candidates {
+        let successor_cid = match candidate.successor_canonical_id.as_deref() {
+            Some(s) => s,
+            None => {
+                orphans_no_match += 1;
+                continue;
+            }
+        };
+
+        if !existing_targets.contains_key(successor_cid) {
+            let set = read_existing_supersedes_targets(layer, successor_cid)?;
+            existing_targets.insert(successor_cid.to_owned(), set);
+        }
+        let entry = existing_targets.get_mut(successor_cid).expect("cache populated above");
+
+        if entry.contains(&candidate.orphan_canonical_id) {
+            orphans_already_linked += 1;
+            continue;
+        }
+
+        let props = build_heuristic_edge_properties(candidate, apply_config.now_ms);
+        stack.insert_edge(
+            layer_id_str,
+            successor_cid,
+            &candidate.orphan_canonical_id,
+            SUPERSEDES_EDGE_TYPE,
+            props,
+            actor,
+        )?;
+
+        entry.insert(candidate.orphan_canonical_id.clone());
+        edges_emitted += 1;
+    }
+
+    Ok(LineageApplyResult {
+        layer_id: scan.layer_id.clone(),
+        edges_emitted,
+        orphans_no_match,
+        orphans_already_linked,
+    })
+}
+
+/// Reads the existing outgoing `SUPERSEDES` edge target set from
+/// `canonical_id`. Bypasses [`Layer::export_subgraph`]'s `t.retired_at IS
+/// NULL` filter (which would hide every lineage edge by construction, since
+/// every SUPERSEDES target is a soft-marked orphan) by issuing a direct GQL
+/// query.
+fn read_existing_supersedes_targets(layer: &dyn Layer, canonical_id: &str) -> Result<HashSet<String>> {
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+    let result = layer.execute_query_with_params(
+        "MATCH (n {canonical_id: $cid})-[:SUPERSEDES]->(t) \
+         RETURN t.canonical_id",
+        params,
+    )?;
+
+    let mut set = HashSet::new();
+    for row in result.rows() {
+        if let Some(Value::String(s)) = row.first() {
+            set.insert(s.to_string());
+        }
+    }
+    Ok(set)
+}
+
+/// Builds the property bag for a heuristic-derived edge per the settled
+/// edge-property convention: `detection_method` always present;
+/// `confidence` only for [`METHOD_BODY_SIMILARITY`]; `detected_at` always
+/// present.
+fn build_heuristic_edge_properties(candidate: &HeuristicCandidate, now_ms: i64) -> HashMap<String, Value> {
+    let mut props = HashMap::with_capacity(3);
+    props.insert(
+        EDGE_PROP_DETECTION_METHOD.to_owned(),
+        Value::String(candidate.method.into()),
+    );
+    if candidate.method == METHOD_BODY_SIMILARITY {
+        if let Some(score) = candidate.inputs.body_similarity_score {
+            props.insert(EDGE_PROP_CONFIDENCE.to_owned(), Value::Float64(score));
+        }
+    }
+    props.insert(EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(now_ms));
+    props
 }
 
 /// Applies the rule chain to a single orphan against its namespace's live
@@ -499,5 +760,294 @@ mod tests {
         assert!(parse_namespace_and_anchor(":guide.md:setup").is_none());
         assert!(parse_namespace_and_anchor("docs::setup").is_none());
         assert!(parse_namespace_and_anchor("docs:guide.md:").is_none());
+    }
+
+    // ── apply_lineage_edges ────────────────────────────────────────────
+
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use elastane_core::{TierHierarchy, TierName};
+
+    use crate::DatabaseManager;
+
+    fn test_hierarchy() -> TierHierarchy {
+        TierHierarchy::new(vec![TierName::new("shared").unwrap(), TierName::new("user").unwrap()]).unwrap()
+    }
+
+    /// Initializes a temp DB and registers a single user-tier layer.
+    fn init_layer(dir: &Path, layer_name: &str) {
+        let mut manager = DatabaseManager::open_with_registry(dir, test_hierarchy()).unwrap();
+        let id = elastane_core::LayerId::new(layer_name).unwrap();
+        manager
+            .create_layer(&id, layer_name, &TierName::new("user").unwrap(), None, &BTreeMap::new())
+            .unwrap();
+    }
+
+    /// Inserts a Memory node carrying the canonical_id, body, and (optionally)
+    /// retired_at. Mirrors the shape `read_soft_marked_orphan_rows` and
+    /// `read_live_namespace_rows` expect.
+    fn insert_memory(layer: &dyn Layer, canonical_id: &str, body: &str, retired_at_ms: Option<i64>) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        if let Some(ms) = retired_at_ms {
+            props.insert("retired_at".to_owned(), Value::Int64(ms));
+        }
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    /// Returns every outgoing edge from `canonical_id` as
+    /// `(edge_type, target_canonical_id, properties)`. Bypasses the retired
+    /// filter so SUPERSEDES edges (which target soft-marked orphans) are
+    /// visible to assertions.
+    fn outgoing_edges(layer: &dyn Layer, canonical_id: &str) -> Vec<(String, String, HashMap<String, Value>)> {
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+        let result = layer
+            .execute_query_with_params(
+                "MATCH (n {canonical_id: $cid})-[r]->(t) \
+                 RETURN type(r), t.canonical_id, properties(r)",
+                params,
+            )
+            .unwrap();
+        let mut out = Vec::new();
+        for row in result.rows() {
+            let edge_type = match row.first() {
+                Some(Value::String(s)) => s.to_string(),
+                _ => continue,
+            };
+            let target = match row.get(1) {
+                Some(Value::String(s)) => s.to_string(),
+                _ => continue,
+            };
+            let mut props = HashMap::new();
+            if let Some(Value::Map(map)) = row.get(2) {
+                for (k, v) in map.as_ref() {
+                    props.insert(k.to_string(), v.clone());
+                }
+            }
+            out.push((edge_type, target, props));
+        }
+        out
+    }
+
+    #[test]
+    fn apply_lineage_edges_emits_supersedes_edge_for_anchor_stem_match() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        let orphan = "ingest:doc:docs:guide.md:setup/configure-db";
+        let successor = "ingest:doc:docs:guide.md:setup/configure-database";
+        insert_memory(layer, orphan, "old body", Some(100));
+        insert_memory(layer, successor, "new body", None);
+
+        let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
+        let result = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 555 }).unwrap();
+
+        assert_eq!(result.edges_emitted, 1);
+        assert_eq!(result.orphans_no_match, 0);
+        assert_eq!(result.orphans_already_linked, 0);
+
+        let edges = outgoing_edges(layer, successor);
+        let supersedes: Vec<_> = edges.iter().filter(|(t, _, _)| t == SUPERSEDES_EDGE_TYPE).collect();
+        assert_eq!(supersedes.len(), 1, "expected one SUPERSEDES edge, got {edges:?}");
+        let (_, target, props) = supersedes[0];
+        assert_eq!(target, orphan);
+        assert_eq!(
+            props.get(EDGE_PROP_DETECTION_METHOD),
+            Some(&Value::String(METHOD_ANCHOR_STEM.into()))
+        );
+        assert_eq!(props.get(EDGE_PROP_DETECTED_AT), Some(&Value::Int64(555)));
+        assert!(
+            !props.contains_key(EDGE_PROP_CONFIDENCE),
+            "anchor-stem edges must omit confidence; got {props:?}"
+        );
+    }
+
+    #[test]
+    fn apply_lineage_edges_sets_confidence_for_body_similarity() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        // Two siblings sharing the parent stem so anchor-stem cannot resolve;
+        // body-similarity then picks the closest live body.
+        let orphan = "ingest:doc:docs:guide.md:setup/a";
+        let close_live = "ingest:doc:docs:guide.md:setup/a-close";
+        let far_live = "ingest:doc:docs:guide.md:setup/a-far";
+        insert_memory(layer, orphan, "lorem ipsum dolor sit amet", Some(100));
+        insert_memory(layer, close_live, "lorem ipsum dolor sit consectetur", None);
+        insert_memory(layer, far_live, "completely different body text here", None);
+
+        let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
+        let result = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 777 }).unwrap();
+
+        assert_eq!(
+            result.edges_emitted, 1,
+            "expected exactly one edge from body-similarity"
+        );
+
+        let edges = outgoing_edges(layer, close_live);
+        let supersedes: Vec<_> = edges.iter().filter(|(t, _, _)| t == SUPERSEDES_EDGE_TYPE).collect();
+        assert_eq!(supersedes.len(), 1);
+        let (_, target, props) = supersedes[0];
+        assert_eq!(target, orphan);
+        assert_eq!(
+            props.get(EDGE_PROP_DETECTION_METHOD),
+            Some(&Value::String(METHOD_BODY_SIMILARITY.into()))
+        );
+        assert!(
+            matches!(props.get(EDGE_PROP_CONFIDENCE), Some(Value::Float64(s)) if *s > 0.5),
+            "body-similarity edges must carry a confidence > threshold; got {:?}",
+            props.get(EDGE_PROP_CONFIDENCE),
+        );
+    }
+
+    #[test]
+    fn apply_lineage_edges_skips_no_match_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        // Lone orphan in the namespace — no live node to match against.
+        let orphan = "ingest:doc:docs:guide.md:setup";
+        insert_memory(layer, orphan, "abc", Some(100));
+
+        let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
+        let result = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 1 }).unwrap();
+
+        assert_eq!(result.edges_emitted, 0);
+        assert_eq!(result.orphans_no_match, 1);
+        assert_eq!(result.orphans_already_linked, 0);
+    }
+
+    #[test]
+    fn apply_lineage_edges_is_idempotent_on_re_run() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        insert_memory(layer, orphan, "x", Some(100));
+        insert_memory(layer, successor, "y", None);
+
+        let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
+        let first = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 1 }).unwrap();
+        assert_eq!(first.edges_emitted, 1);
+
+        // Re-run should be a no-op; the candidate is reported as already-linked.
+        let scan2 = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
+        let second = apply_lineage_edges(&stack, &scan2, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 2 }).unwrap();
+        assert_eq!(second.edges_emitted, 0);
+        assert_eq!(second.orphans_already_linked, 1);
+
+        // Successor still carries exactly one SUPERSEDES edge — no duplication.
+        let edges = outgoing_edges(layer, successor);
+        let supersedes_count = edges.iter().filter(|(t, _, _)| t == SUPERSEDES_EDGE_TYPE).count();
+        assert_eq!(supersedes_count, 1);
+    }
+
+    #[test]
+    fn apply_lineage_edges_handles_many_to_one_convergence() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        // Two orphans converging on one live successor via anchor-stem.
+        let orphan_a = "ingest:doc:docs:guide.md:setup/old-a";
+        let orphan_b = "ingest:doc:docs:guide.md:setup/old-b";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        // Both orphans share the same stem `setup/`, but anchor-stem requires
+        // exactly one live node sharing the stem to fire. Verify the live
+        // count is one.
+        insert_memory(layer, orphan_a, "a", Some(100));
+        insert_memory(layer, orphan_b, "b", Some(100));
+        insert_memory(layer, successor, "c", None);
+
+        let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
+        let result = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 9 }).unwrap();
+        assert_eq!(
+            result.edges_emitted, 2,
+            "both orphans should each get one edge to the shared successor"
+        );
+
+        let edges = outgoing_edges(layer, successor);
+        let supersedes: Vec<_> = edges.iter().filter(|(t, _, _)| t == SUPERSEDES_EDGE_TYPE).collect();
+        assert_eq!(supersedes.len(), 2);
+        let targets: HashSet<&str> = supersedes.iter().map(|(_, t, _)| t.as_str()).collect();
+        assert!(targets.contains(orphan_a));
+        assert!(targets.contains(orphan_b));
+    }
+
+    #[test]
+    fn scan_layer_lineage_flags_threshold_breach_against_successor_count() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        // Three orphan/successor pairs across three namespaces.
+        for i in 0..3 {
+            let orphan = format!("ingest:doc:docs:f{i}.md:setup/old");
+            let successor = format!("ingest:doc:docs:f{i}.md:setup/new");
+            insert_memory(layer, &orphan, "x", Some(100));
+            insert_memory(layer, &successor, "y", None);
+        }
+
+        let config = LineageScanConfig {
+            heuristic: LineageHeuristicConfig::default(),
+            edge_threshold_count: 2,
+        };
+        let scan = scan_layer_lineage(layer, &config).unwrap();
+        assert_eq!(scan.successor_count, 3);
+        assert_eq!(scan.threshold_count_cap, 2);
+        assert!(scan.would_exceed_threshold);
+    }
+
+    /// Belt-and-suspenders: production callers pass
+    /// `SystemTime::now().duration_since(UNIX_EPOCH)` for `now_ms`. Nothing in
+    /// `apply_lineage_edges` depends on a specific clock; this test asserts
+    /// the property is round-tripped verbatim into the edge so an injected
+    /// clock works as advertised.
+    #[test]
+    fn apply_lineage_edges_round_trips_now_ms_into_detected_at() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        insert_memory(layer, "ingest:doc:docs:guide.md:setup/old", "x", Some(100));
+        insert_memory(layer, "ingest:doc:docs:guide.md:setup/new", "y", None);
+
+        let pinned = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
+        apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: pinned }).unwrap();
+
+        let edges = outgoing_edges(layer, "ingest:doc:docs:guide.md:setup/new");
+        let (_, _, props) = edges.iter().find(|(t, _, _)| t == SUPERSEDES_EDGE_TYPE).unwrap();
+        assert_eq!(props.get(EDGE_PROP_DETECTED_AT), Some(&Value::Int64(pinned)));
     }
 }
