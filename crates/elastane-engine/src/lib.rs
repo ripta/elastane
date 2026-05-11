@@ -2,6 +2,7 @@ mod database_manager;
 mod error;
 pub mod gc;
 mod layer_stack;
+pub mod lineage;
 pub mod reembed;
 mod sync;
 
