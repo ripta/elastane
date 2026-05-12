@@ -64,6 +64,16 @@ pub trait Layer: Send + Sync {
         properties: HashMap<String, Value>,
     ) -> Result<()>;
 
+    /// Hard-deletes every directed edge of type `edge_type` from
+    /// `from_canonical_id` to `to_canonical_id`.
+    ///
+    /// Returns the number of edges actually removed — `0` when no matching
+    /// edge exists, normally `1`, and `>1` only in the fringe case of a
+    /// duplicate-edge graph state. The match must not filter on
+    /// `retired_at`: lineage and other successor→predecessor edge types
+    /// intentionally point at soft-marked targets.
+    fn remove_edge(&self, from_canonical_id: &str, to_canonical_id: &str, edge_type: &str) -> Result<u64>;
+
     /// Soft-deletes a node by setting a `retired_at` timestamp property.
     ///
     /// Returns `Ok(true)` if the node was found and retired, `Ok(false)` if

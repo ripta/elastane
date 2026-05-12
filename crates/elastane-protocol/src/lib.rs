@@ -1217,6 +1217,16 @@ pub struct AdminGcLineageRequest {
     pub force: bool,
 }
 
+/// One `(successor, orphan)` pair the apply pass skipped because the
+/// successor already carried a `SUPERSEDES` edge to the orphan. Carried in
+/// apply responses so dry-run operators can see exactly what was skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkippedLineageDto {
+    pub successor_canonical_id: String,
+    pub orphan_canonical_id: String,
+}
+
 /// Result of one heuristic-lineage invocation. Always carries the full
 /// candidate list and threshold inputs so a caller can reason about the
 /// gate without a second round-trip; `edges_emitted` /
@@ -1235,6 +1245,8 @@ pub struct AdminGcLineageResponse {
     pub edges_emitted: u64,
     pub orphans_no_match: u64,
     pub orphans_already_linked: u64,
+    #[serde(default)]
+    pub skipped_already_linked: Vec<SkippedLineageDto>,
     pub dry_run: bool,
     pub applied: bool,
 }
@@ -1288,8 +1300,42 @@ pub struct AdminGcLineageEmbeddingResponse {
     pub edges_emitted: u64,
     pub orphans_no_match: u64,
     pub orphans_already_linked: u64,
+    #[serde(default)]
+    pub skipped_already_linked: Vec<SkippedLineageDto>,
     pub dry_run: bool,
     pub applied: bool,
+}
+
+/// Request to drop one or more `SUPERSEDES` lineage edges in `layer_id`.
+/// When `to_canonical_id` is absent every outgoing `SUPERSEDES` edge from
+/// `from_canonical_id` is dropped; otherwise only the single
+/// `from -[:SUPERSEDES]-> to` edge is dropped. Records a timeline entry
+/// per drop under the reserved lineage-revert actor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcLineageRevertRequest {
+    pub layer_id: LayerId,
+    pub from_canonical_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_canonical_id: Option<String>,
+}
+
+/// One edge dropped by an [`AdminGcLineageRevertRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DroppedLineageEdgeDto {
+    pub from_canonical_id: String,
+    pub to_canonical_id: String,
+}
+
+/// Result of a lineage-revert invocation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcLineageRevertResponse {
+    pub layer_id: LayerId,
+    pub edges_dropped: u64,
+    pub not_found: u64,
+    pub dropped: Vec<DroppedLineageEdgeDto>,
 }
 
 #[cfg(test)]

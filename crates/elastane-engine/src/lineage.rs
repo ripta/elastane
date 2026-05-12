@@ -112,6 +112,13 @@ pub const METHOD_EMBEDDING: &str = "embedding";
 /// changelog by `actor == GC_LINEAGE_ACTOR`.
 pub const GC_LINEAGE_ACTOR: &str = "system:gc:lineage";
 
+/// Reserved actor recorded on the `ChangeAction::Update` timeline entry that
+/// the lineage-revert operator command produces on the source node of each
+/// dropped `SUPERSEDES` edge. A distinct actor from [`GC_LINEAGE_ACTOR`] so
+/// operators can filter the changelog to "edges added by a pass" vs "edges
+/// dropped by a revert."
+pub const GC_LINEAGE_REVERT_ACTOR: &str = "system:gc:lineage-revert";
+
 /// Default flat-count cap on edges emitted in a single lineage pass.
 /// Framing is "operator safety net against heuristic misconfiguration":
 /// lineage edges are bounded by the orphan set (which the orphan-GC pass
@@ -219,21 +226,71 @@ pub struct LineageScanResult {
 }
 
 /// Configuration for the apply step. The clock is injectable so tests can
-/// pin `detected_at`; production callers pass the system clock.
+/// pin `detected_at`; production callers pass the system clock. When
+/// `dry_run` is `true` the apply function walks candidates and populates the
+/// result as if it applied, but skips every edge-insertion call.
 #[derive(Debug, Clone)]
 pub struct LineageApplyConfig {
     pub now_ms: i64,
+    /// When `true`, no edges are inserted but the result is populated as
+    /// though they were (so dry-run output still surfaces what a real apply
+    /// would emit and what it would skip as already-linked).
+    pub dry_run: bool,
+}
+
+impl Default for LineageApplyConfig {
+    fn default() -> Self {
+        Self {
+            now_ms: 0,
+            dry_run: false,
+        }
+    }
+}
+
+/// One orphan skipped by the apply pass because its successor already
+/// carries a `SUPERSEDES` edge to it. Structured so callers can render
+/// dry-run output and structured logs without re-walking the input
+/// candidate list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedOrphan {
+    pub successor_canonical_id: String,
+    pub orphan_canonical_id: String,
 }
 
 /// Outcome of an [`apply_lineage_edges`] call. Always carries the three
 /// disjoint counts so callers can render a one-line summary without
-/// re-walking the candidate list.
+/// re-walking the candidate list. `skipped_already_linked` preserves the
+/// (successor, orphan) pairs that the idempotency check skipped so the
+/// operator UX layer can surface them in dry-run output and logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineageApplyResult {
     pub layer_id: LayerId,
     pub edges_emitted: u64,
     pub orphans_no_match: u64,
     pub orphans_already_linked: u64,
+    pub skipped_already_linked: Vec<SkippedOrphan>,
+}
+
+/// Outcome of a [`revert_lineage_edges`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageRevertResult {
+    pub layer_id: LayerId,
+    pub edges_dropped: u64,
+    /// Count of `(from, to)` requests where no matching edge existed. The
+    /// targeted-revert path increments this by 1 when the requested edge
+    /// was absent; the bulk path increments it only when the source node
+    /// carries no outgoing `SUPERSEDES` edges at all.
+    pub not_found: u64,
+    /// The specific `(from, to)` pairs actually dropped, in the order they
+    /// were removed. Empty when `edges_dropped == 0`.
+    pub dropped: Vec<DroppedLineageEdge>,
+}
+
+/// One edge dropped by [`revert_lineage_edges`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedLineageEdge {
+    pub from_canonical_id: String,
+    pub to_canonical_id: String,
 }
 
 /// Scans `layer` for `SUPERSEDES` candidates using the same-namespace
@@ -328,6 +385,7 @@ pub fn apply_lineage_edges(
     let mut edges_emitted: u64 = 0;
     let mut orphans_no_match: u64 = 0;
     let mut orphans_already_linked: u64 = 0;
+    let mut skipped_already_linked: Vec<SkippedOrphan> = Vec::new();
 
     for candidate in &scan.candidates {
         let successor_cid = match candidate.successor_canonical_id.as_deref() {
@@ -346,18 +404,24 @@ pub fn apply_lineage_edges(
 
         if entry.contains(&candidate.orphan_canonical_id) {
             orphans_already_linked += 1;
+            skipped_already_linked.push(SkippedOrphan {
+                successor_canonical_id: successor_cid.to_owned(),
+                orphan_canonical_id: candidate.orphan_canonical_id.clone(),
+            });
             continue;
         }
 
-        let props = build_heuristic_edge_properties(candidate, apply_config.now_ms);
-        stack.insert_edge(
-            layer_id_str,
-            successor_cid,
-            &candidate.orphan_canonical_id,
-            SUPERSEDES_EDGE_TYPE,
-            props,
-            actor,
-        )?;
+        if !apply_config.dry_run {
+            let props = build_heuristic_edge_properties(candidate, apply_config.now_ms);
+            stack.insert_edge(
+                layer_id_str,
+                successor_cid,
+                &candidate.orphan_canonical_id,
+                SUPERSEDES_EDGE_TYPE,
+                props,
+                actor,
+            )?;
+        }
 
         entry.insert(candidate.orphan_canonical_id.clone());
         edges_emitted += 1;
@@ -368,6 +432,90 @@ pub fn apply_lineage_edges(
         edges_emitted,
         orphans_no_match,
         orphans_already_linked,
+        skipped_already_linked,
+    })
+}
+
+/// Drops `SUPERSEDES` edges starting at `from_canonical_id` in `layer_id`,
+/// recording a `ChangeAction::Update` timeline entry on the source node for
+/// each drop under [`GC_LINEAGE_REVERT_ACTOR`]. Two call shapes:
+///
+/// - `to_canonical_id = Some(t)`: drop the single
+///   `from -[:SUPERSEDES]-> t` edge. `not_found` is `1` if no such edge
+///   exists.
+/// - `to_canonical_id = None`: drop every outgoing `SUPERSEDES` edge from
+///   `from`. `not_found` is `1` only if the source node has no such edges
+///   to start with (one count per revert request, not one per absent edge).
+///
+/// Idempotent: re-running is a no-op once every matching edge has been
+/// dropped (the timeline stays quiet because [`LayerStack::remove_edge`]
+/// skips the entry when the drop count is 0).
+pub fn revert_lineage_edges(
+    stack: &LayerStack,
+    layer_id: &str,
+    from_canonical_id: &str,
+    to_canonical_id: Option<&str>,
+) -> Result<LineageRevertResult> {
+    let layer = stack.get_layer(layer_id).ok_or_else(|| crate::Error::LayerNotFound {
+        id: layer_id.to_owned(),
+    })?;
+    let layer_id_typed = layer.id().clone();
+
+    let mut dropped: Vec<DroppedLineageEdge> = Vec::new();
+    let mut edges_dropped: u64 = 0;
+    let mut not_found: u64 = 0;
+
+    match to_canonical_id {
+        Some(to_cid) => {
+            let removed = stack.remove_edge(
+                layer_id,
+                from_canonical_id,
+                to_cid,
+                SUPERSEDES_EDGE_TYPE,
+                GC_LINEAGE_REVERT_ACTOR,
+            )?;
+            if removed == 0 {
+                not_found += 1;
+            } else {
+                edges_dropped += removed;
+                dropped.push(DroppedLineageEdge {
+                    from_canonical_id: from_canonical_id.to_owned(),
+                    to_canonical_id: to_cid.to_owned(),
+                });
+            }
+        }
+        None => {
+            let targets = read_existing_supersedes_targets(layer, from_canonical_id)?;
+            if targets.is_empty() {
+                not_found += 1;
+            } else {
+                let mut ordered: Vec<String> = targets.into_iter().collect();
+                ordered.sort();
+                for to_cid in ordered {
+                    let removed = stack.remove_edge(
+                        layer_id,
+                        from_canonical_id,
+                        &to_cid,
+                        SUPERSEDES_EDGE_TYPE,
+                        GC_LINEAGE_REVERT_ACTOR,
+                    )?;
+                    if removed > 0 {
+                        edges_dropped += removed;
+                        dropped.push(DroppedLineageEdge {
+                            from_canonical_id: from_canonical_id.to_owned(),
+                            to_canonical_id: to_cid,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(LineageRevertResult {
+        layer_id: layer_id_typed,
+        edges_dropped,
+        not_found,
+        dropped,
     })
 }
 
@@ -848,7 +996,16 @@ mod tests {
         insert_memory(layer, successor, "new body", None);
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
-        let result = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 555 }).unwrap();
+        let result = apply_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: 555,
+                dry_run: false,
+            },
+        )
+        .unwrap();
 
         assert_eq!(result.edges_emitted, 1);
         assert_eq!(result.orphans_no_match, 0);
@@ -889,7 +1046,16 @@ mod tests {
         insert_memory(layer, far_live, "completely different body text here", None);
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
-        let result = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 777 }).unwrap();
+        let result = apply_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: 777,
+                dry_run: false,
+            },
+        )
+        .unwrap();
 
         assert_eq!(
             result.edges_emitted, 1,
@@ -926,7 +1092,16 @@ mod tests {
         insert_memory(layer, orphan, "abc", Some(100));
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
-        let result = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 1 }).unwrap();
+        let result = apply_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: 1,
+                dry_run: false,
+            },
+        )
+        .unwrap();
 
         assert_eq!(result.edges_emitted, 0);
         assert_eq!(result.orphans_no_match, 1);
@@ -948,12 +1123,30 @@ mod tests {
         insert_memory(layer, successor, "y", None);
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
-        let first = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 1 }).unwrap();
+        let first = apply_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: 1,
+                dry_run: false,
+            },
+        )
+        .unwrap();
         assert_eq!(first.edges_emitted, 1);
 
         // Re-run should be a no-op; the candidate is reported as already-linked.
         let scan2 = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
-        let second = apply_lineage_edges(&stack, &scan2, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 2 }).unwrap();
+        let second = apply_lineage_edges(
+            &stack,
+            &scan2,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: 2,
+                dry_run: false,
+            },
+        )
+        .unwrap();
         assert_eq!(second.edges_emitted, 0);
         assert_eq!(second.orphans_already_linked, 1);
 
@@ -984,7 +1177,16 @@ mod tests {
         insert_memory(layer, successor, "c", None);
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
-        let result = apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 9 }).unwrap();
+        let result = apply_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: 9,
+                dry_run: false,
+            },
+        )
+        .unwrap();
         assert_eq!(
             result.edges_emitted, 2,
             "both orphans should each get one edge to the shared successor"
@@ -1044,7 +1246,16 @@ mod tests {
 
         let pinned = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
-        apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: pinned }).unwrap();
+        apply_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: pinned,
+                dry_run: false,
+            },
+        )
+        .unwrap();
 
         let edges = outgoing_edges(layer, "ingest:doc:docs:guide.md:setup/new");
         let (_, _, props) = edges.iter().find(|(t, _, _)| t == SUPERSEDES_EDGE_TYPE).unwrap();

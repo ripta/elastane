@@ -241,6 +241,41 @@ impl Layer for SeparateDbLayer {
         Ok(())
     }
 
+    fn remove_edge(
+        &self,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+    ) -> elastane_core::Result<u64> {
+        let mut probe_params = HashMap::new();
+        probe_params.insert("from_cid".to_owned(), Value::String(from_canonical_id.into()));
+        probe_params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
+        let probe = self.execute_query_with_params(
+            &format!(
+                "MATCH (a {{canonical_id: $from_cid}})-[r:{edge_type}]->(b {{canonical_id: $to_cid}}) \
+                 RETURN type(r)"
+            ),
+            probe_params,
+        )?;
+        let count = probe.rows().len() as u64;
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("from_cid".to_owned(), Value::String(from_canonical_id.into()));
+        delete_params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
+        let session = self.db.session();
+        session.execute_with_params(
+            &format!(
+                "MATCH (a {{canonical_id: $from_cid}})-[r:{edge_type}]->(b {{canonical_id: $to_cid}}) \
+                 DELETE r"
+            ),
+            delete_params,
+        )?;
+        Ok(count)
+    }
+
     fn remove_node(&self, canonical_id: &str) -> elastane_core::Result<bool> {
         if self.node_by_canonical_id(canonical_id)?.is_none() {
             return Ok(false);

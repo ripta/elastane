@@ -18,8 +18,8 @@ use clap::Subcommand;
 
 use elastane_engine::gc::{self, GC_ORPHAN_SCAN_ACTOR, OrphanCandidate, OrphanScanConfig, OrphanScanResult};
 use elastane_engine::lineage::{
-    self, GC_LINEAGE_ACTOR, HeuristicCandidate, LineageApplyConfig, LineageScanConfig, LineageScanResult,
-    METHOD_NO_MATCH,
+    self, GC_LINEAGE_ACTOR, GC_LINEAGE_REVERT_ACTOR, HeuristicCandidate, LineageApplyConfig, LineageScanConfig,
+    LineageScanResult, METHOD_ANCHOR_STEM, METHOD_BODY_SIMILARITY, METHOD_NO_MATCH, SkippedOrphan,
 };
 
 use crate::{CliError, CliResult, instance, transport};
@@ -75,6 +75,26 @@ pub(crate) enum GcAction {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+
+    /// Drop `SUPERSEDES` lineage edges from a source node. When
+    /// `<to_canonical_id>` is supplied, only that single edge is removed;
+    /// otherwise every outgoing `SUPERSEDES` edge from the source is
+    /// dropped. Records a timeline entry per drop under the reserved
+    /// lineage-revert actor.
+    LineageRevert {
+        /// Layer holding the edge(s) to drop.
+        #[arg(long)]
+        layer: String,
+
+        /// Canonical ID of the source node (the live successor carrying
+        /// the `SUPERSEDES` edge).
+        from_canonical_id: String,
+
+        /// Canonical ID of the target node (the soft-marked orphan). When
+        /// omitted, every outgoing `SUPERSEDES` edge from
+        /// `<from_canonical_id>` is dropped.
+        to_canonical_id: Option<String>,
+    },
 }
 
 pub(crate) fn run_gc(name: &str, action: GcAction) -> CliResult<()> {
@@ -92,6 +112,11 @@ pub(crate) fn run_gc(name: &str, action: GcAction) -> CliResult<()> {
             dry_run,
             force,
         } => cmd_gc_lineage(name, layer.as_deref(), all_layers, dry_run, force),
+        GcAction::LineageRevert {
+            layer,
+            from_canonical_id,
+            to_canonical_id,
+        } => cmd_gc_lineage_revert(name, &layer, &from_canonical_id, to_canonical_id.as_deref()),
     }
 }
 
@@ -278,11 +303,6 @@ fn cmd_gc_lineage(
             scan.would_exceed_threshold,
         );
 
-        if dry_run {
-            print_lineage_candidate_summary(&scan);
-            continue;
-        }
-
         if scan.would_exceed_threshold && !force {
             print_lineage_candidate_summary(&scan);
             return Err(CliError::Validation {
@@ -293,28 +313,41 @@ fn cmd_gc_lineage(
             });
         }
 
-        if scan.would_exceed_threshold {
+        if !dry_run && scan.would_exceed_threshold {
             eprintln!(
                 "Layer {layer_id}: mass-edge threshold exceeded ({} > {}) [overridden by --force]",
                 scan.successor_count, scan.threshold_count_cap,
             );
         }
 
-        for c in &scan.candidates {
-            log_lineage_line(layer_id, c);
+        if dry_run {
+            print_lineage_candidate_summary(&scan);
+        } else {
+            for c in &scan.candidates {
+                log_lineage_line(layer_id, c);
+            }
         }
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock before UNIX epoch")
             .as_millis() as i64;
-        let result = lineage::apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms })?;
+        let result =
+            lineage::apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms, dry_run })?;
+
+        for skipped in &result.skipped_already_linked {
+            log_lineage_skip_line(layer_id, skipped);
+        }
+
         total_edges += result.edges_emitted;
         total_already_linked += result.orphans_already_linked;
         total_no_match += result.orphans_no_match;
         println!(
-            "Layer {layer_id}: emitted {} edge(s), {} already linked, {} no-match",
-            result.edges_emitted, result.orphans_already_linked, result.orphans_no_match,
+            "Layer {layer_id}: {verb} {} edge(s), {} already linked, {} no-match",
+            result.edges_emitted,
+            result.orphans_already_linked,
+            result.orphans_no_match,
+            verb = if dry_run { "would emit" } else { "emitted" },
         );
     }
 
@@ -325,6 +358,49 @@ fn cmd_gc_lineage(
             "\nLineage complete across {layers_processed} layer(s): emitted {total_edges}, already linked {total_already_linked}, no-match {total_no_match}.",
         );
     }
+    Ok(())
+}
+
+fn cmd_gc_lineage_revert(
+    name: &str,
+    layer_id: &str,
+    from_canonical_id: &str,
+    to_canonical_id: Option<&str>,
+) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = transport::open_existing(&db_dir)?;
+    let stack = manager.build_layer_stack()?;
+
+    if stack.get_layer(layer_id).is_none() {
+        return Err(CliError::Validation {
+            reason: format!("layer `{layer_id}` not found in database `{name}`"),
+        });
+    }
+
+    let result = lineage::revert_lineage_edges(&stack, layer_id, from_canonical_id, to_canonical_id)?;
+
+    for dropped in &result.dropped {
+        eprintln!(
+            "gc-lineage-revert layer={layer_id} from_canonical_id={from} to_canonical_id={to} edge=SUPERSEDES actor={actor}",
+            from = dropped.from_canonical_id,
+            to = dropped.to_canonical_id,
+            actor = GC_LINEAGE_REVERT_ACTOR,
+        );
+    }
+
+    if result.not_found > 0 {
+        let to_fragment = to_canonical_id
+            .map(|t| format!(" to_canonical_id={t}"))
+            .unwrap_or_default();
+        eprintln!(
+            "gc-lineage-revert layer={layer_id} from_canonical_id={from_canonical_id}{to_fragment} result=not-found",
+        );
+    }
+
+    println!(
+        "Layer {layer_id}: dropped {}, not-found {}",
+        result.edges_dropped, result.not_found,
+    );
     Ok(())
 }
 
@@ -357,10 +433,26 @@ fn log_mark_line(layer_id: &str, c: &OrphanCandidate) {
 }
 
 fn print_lineage_candidate_summary(scan: &LineageScanResult) {
-    eprintln!("  orphan_canonical_id                                         method            successor_canonical_id",);
+    eprintln!(
+        "  orphan_canonical_id                                           method            successor_canonical_id                                         stem_matches  body_score  runner_up",
+    );
     for c in &scan.candidates {
         let successor = c.successor_canonical_id.as_deref().unwrap_or("(none)");
-        eprintln!("  {:60}  {:16}  {}", c.orphan_canonical_id, c.method, successor);
+        let stem_matches = c.inputs.anchor_stem_matches.to_string();
+        let body_score = c
+            .inputs
+            .body_similarity_score
+            .map(|s| format!("{s:.3}"))
+            .unwrap_or_else(|| "-".to_owned());
+        let runner_up = c
+            .inputs
+            .body_similarity_runner_up_score
+            .map(|s| format!("{s:.3}"))
+            .unwrap_or_else(|| "-".to_owned());
+        eprintln!(
+            "  {:60}  {:16}  {:60}  {:>12}  {:>10}  {:>9}",
+            c.orphan_canonical_id, c.method, successor, stem_matches, body_score, runner_up,
+        );
     }
 }
 
@@ -369,11 +461,36 @@ fn log_lineage_line(layer_id: &str, c: &HeuristicCandidate) {
         return;
     }
     let successor = c.successor_canonical_id.as_deref().unwrap_or("");
+    let inputs_fragment = match c.method {
+        m if m == METHOD_ANCHOR_STEM => format!(" anchor_stem_matches={}", c.inputs.anchor_stem_matches),
+        m if m == METHOD_BODY_SIMILARITY => {
+            let score = c
+                .inputs
+                .body_similarity_score
+                .map(|s| format!("{s:.6}"))
+                .unwrap_or_else(|| "-".to_owned());
+            let runner_up = c
+                .inputs
+                .body_similarity_runner_up_score
+                .map(|s| format!("{s:.6}"))
+                .unwrap_or_else(|| "-".to_owned());
+            format!(" body_similarity_score={score} body_similarity_runner_up_score={runner_up}")
+        }
+        _ => String::new(),
+    };
     eprintln!(
-        "gc-lineage layer={layer_id} from_canonical_id={successor} to_canonical_id={orphan} edge=SUPERSEDES method={method} actor={actor}",
+        "gc-lineage layer={layer_id} from_canonical_id={successor} to_canonical_id={orphan} edge=SUPERSEDES method={method}{inputs_fragment} actor={actor}",
         orphan = c.orphan_canonical_id,
         method = c.method,
         actor = GC_LINEAGE_ACTOR,
+    );
+}
+
+fn log_lineage_skip_line(layer_id: &str, s: &SkippedOrphan) {
+    eprintln!(
+        "gc-lineage layer={layer_id} from_canonical_id={from} to_canonical_id={to} edge=SUPERSEDES result=already-linked",
+        from = s.successor_canonical_id,
+        to = s.orphan_canonical_id,
     );
 }
 
@@ -665,7 +782,15 @@ mod tests {
                     ),
                 });
             }
-            lineage::apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 0 })?;
+            lineage::apply_lineage_edges(
+                &stack,
+                &scan,
+                GC_LINEAGE_ACTOR,
+                &LineageApplyConfig {
+                    now_ms: 0,
+                    dry_run: false,
+                },
+            )?;
         }
         Ok(())
     }
@@ -779,8 +904,16 @@ mod tests {
         assert!(scan.would_exceed_threshold, "gate must trip");
 
         // With --force, the apply proceeds.
-        let result =
-            lineage::apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms: 0 }).unwrap();
+        let result = lineage::apply_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: 0,
+                dry_run: false,
+            },
+        )
+        .unwrap();
         assert_eq!(result.edges_emitted, 3);
     }
 
@@ -1020,9 +1153,18 @@ mod tests {
         assert!(resp.dry_run);
         assert!(!resp.applied);
         assert_eq!(resp.successor_count, 1);
-        assert_eq!(resp.edges_emitted, 0);
-        let _ = orphan; // suppress unused-binding warning while keeping the seeded canonical IDs documented above
-        let _ = successor;
+        // Dry-run reports the would-emit count by walking candidates with
+        // `dry_run=true`; the actual edge is NOT inserted (verified below
+        // via a fresh scan showing the successor still has no outgoing
+        // SUPERSEDES edge).
+        assert_eq!(resp.edges_emitted, 1);
+        drop(server);
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer("alice").unwrap();
+        assert_eq!(count_supersedes_edges(l, successor), 0, "dry-run must not insert edges");
+        let _ = orphan; // keep the seeded canonical IDs documented inline
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1071,6 +1213,172 @@ mod tests {
             force: false,
         };
         let (status, _body) = post_admin_lineage(&server.base_url, &bearer, &req).await;
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    }
+
+    // -----------------------------------------------------------------------
+    // /admin/gc/lineage-revert endpoint + engine-wired CLI revert tests
+    // -----------------------------------------------------------------------
+
+    use elastane_protocol::{AdminGcLineageRevertRequest, AdminGcLineageRevertResponse};
+
+    /// Drives `cmd_gc_lineage_revert` against a temp DB without going through
+    /// `instance::resolve_local_db_dir`. Mirrors `run_lineage`.
+    fn run_lineage_revert(
+        db_dir: &Path,
+        layer_id: &str,
+        from_canonical_id: &str,
+        to_canonical_id: Option<&str>,
+    ) -> CliResult<lineage::LineageRevertResult> {
+        let manager = crate::transport::open_existing(db_dir)?;
+        let stack = manager.build_layer_stack()?;
+        let result = lineage::revert_lineage_edges(&stack, layer_id, from_canonical_id, to_canonical_id)?;
+        Ok(result)
+    }
+
+    #[test]
+    fn cli_revert_drops_specific_edge_and_is_noop_on_re_run() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, orphan, "x", Some(100));
+            insert_doc_node_full(l, successor, "y", None);
+        }
+        run_lineage(dir.path(), Some("alice"), false, false, false).unwrap();
+
+        let first = run_lineage_revert(dir.path(), "alice", successor, Some(orphan)).unwrap();
+        assert_eq!(first.edges_dropped, 1);
+        assert_eq!(first.not_found, 0);
+        assert_eq!(first.dropped.len(), 1);
+
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            assert_eq!(count_supersedes_edges(l, successor), 0);
+        }
+
+        let second = run_lineage_revert(dir.path(), "alice", successor, Some(orphan)).unwrap();
+        assert_eq!(second.edges_dropped, 0);
+        assert_eq!(second.not_found, 1);
+    }
+
+    #[test]
+    fn cli_dry_run_populates_skipped_already_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, orphan, "x", Some(100));
+            insert_doc_node_full(l, successor, "y", None);
+        }
+        run_lineage(dir.path(), Some("alice"), false, false, false).unwrap();
+
+        // Dry-run the lineage pass again; the single emitted edge should
+        // surface in `skipped_already_linked`.
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer("alice").unwrap();
+        let scan = lineage::scan_layer_lineage(l, &LineageScanConfig::default()).unwrap();
+        let result = lineage::apply_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig {
+                now_ms: 0,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.edges_emitted, 0);
+        assert_eq!(result.orphans_already_linked, 1);
+        assert_eq!(result.skipped_already_linked.len(), 1);
+        assert_eq!(result.skipped_already_linked[0].successor_canonical_id, successor);
+        assert_eq!(result.skipped_already_linked[0].orphan_canonical_id, orphan);
+    }
+
+    async fn post_admin_lineage_revert(
+        base_url: &str,
+        bearer: &str,
+        body: &AdminGcLineageRevertRequest,
+    ) -> (reqwest::StatusCode, String) {
+        let resp = reqwest::Client::new()
+            .post(format!("{base_url}/admin/gc/lineage-revert"))
+            .bearer_auth(bearer)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        (status, text)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_lineage_revert_drops_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let orphan = "ingest:doc:docs:guide.md:setup/old";
+        let successor = "ingest:doc:docs:guide.md:setup/new";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node_full(l, orphan, "x", Some(100));
+            insert_doc_node_full(l, successor, "y", None);
+        }
+        run_lineage(dir.path(), Some("alice"), false, false, false).unwrap();
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let req = AdminGcLineageRevertRequest {
+            layer_id: LayerId::new("alice").unwrap(),
+            from_canonical_id: successor.to_owned(),
+            to_canonical_id: Some(orphan.to_owned()),
+        };
+        let (status, body) = post_admin_lineage_revert(&server.base_url, &bearer, &req).await;
+        assert_eq!(status, 200, "body={body}");
+        let resp: AdminGcLineageRevertResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(resp.edges_dropped, 1);
+        assert_eq!(resp.not_found, 0);
+        assert_eq!(resp.dropped.len(), 1);
+        assert_eq!(resp.dropped[0].from_canonical_id, successor);
+        assert_eq!(resp.dropped[0].to_canonical_id, orphan);
+        drop(server);
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer("alice").unwrap();
+        assert_eq!(count_supersedes_edges(l, successor), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_lineage_revert_unknown_layer_returns_404() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let req = AdminGcLineageRevertRequest {
+            layer_id: LayerId::new("missing").unwrap(),
+            from_canonical_id: "ingest:doc:x:y:z".to_owned(),
+            to_canonical_id: None,
+        };
+        let (status, _body) = post_admin_lineage_revert(&server.base_url, &bearer, &req).await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
     }
 

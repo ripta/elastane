@@ -108,20 +108,35 @@ pub struct LineageEmbeddingScanResult {
 
 /// Outcome of an [`apply_embedding_lineage_edges`] call. Same shape as the
 /// heuristic pass's apply result so operator UX layers consume one struct
-/// type regardless of which pass produced the report.
+/// type regardless of which pass produced the report. `skipped_already_linked`
+/// mirrors the heuristic pass's field so dry-run output and structured logs
+/// can surface skipped orphans without re-walking inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineageEmbeddingApplyResult {
     pub layer_id: LayerId,
     pub edges_emitted: u64,
     pub orphans_no_match: u64,
     pub orphans_already_linked: u64,
+    pub skipped_already_linked: Vec<crate::lineage::SkippedOrphan>,
 }
 
 /// Configuration for the apply step. The clock is injectable so tests can
-/// pin `detected_at`.
+/// pin `detected_at`. When `dry_run` is `true` the apply function walks
+/// candidates and populates the result as if it applied, but skips every
+/// edge-insertion call (mirrors [`crate::lineage::LineageApplyConfig`]).
 #[derive(Debug, Clone)]
 pub struct LineageEmbeddingApplyConfig {
     pub now_ms: i64,
+    pub dry_run: bool,
+}
+
+impl Default for LineageEmbeddingApplyConfig {
+    fn default() -> Self {
+        Self {
+            now_ms: 0,
+            dry_run: false,
+        }
+    }
 }
 
 /// Scans `layer` for cross-namespace `SUPERSEDES` candidates using the
@@ -207,6 +222,7 @@ pub fn apply_embedding_lineage_edges(
     let mut edges_emitted: u64 = 0;
     let mut orphans_no_match: u64 = 0;
     let mut orphans_already_linked: u64 = 0;
+    let mut skipped_already_linked: Vec<crate::lineage::SkippedOrphan> = Vec::new();
 
     for candidate in &scan.candidates {
         let successor_cid = match candidate.successor_canonical_id.as_deref() {
@@ -225,27 +241,33 @@ pub fn apply_embedding_lineage_edges(
 
         if entry.contains(&candidate.orphan_canonical_id) {
             orphans_already_linked += 1;
+            skipped_already_linked.push(crate::lineage::SkippedOrphan {
+                successor_canonical_id: successor_cid.to_owned(),
+                orphan_canonical_id: candidate.orphan_canonical_id.clone(),
+            });
             continue;
         }
 
-        let mut props = HashMap::with_capacity(3);
-        props.insert(
-            EDGE_PROP_DETECTION_METHOD.to_owned(),
-            Value::String(METHOD_EMBEDDING.into()),
-        );
-        if let Some(score) = candidate.similarity_score {
-            props.insert(EDGE_PROP_CONFIDENCE.to_owned(), Value::Float64(score));
-        }
-        props.insert(EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(apply_config.now_ms));
+        if !apply_config.dry_run {
+            let mut props = HashMap::with_capacity(3);
+            props.insert(
+                EDGE_PROP_DETECTION_METHOD.to_owned(),
+                Value::String(METHOD_EMBEDDING.into()),
+            );
+            if let Some(score) = candidate.similarity_score {
+                props.insert(EDGE_PROP_CONFIDENCE.to_owned(), Value::Float64(score));
+            }
+            props.insert(EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(apply_config.now_ms));
 
-        stack.insert_edge(
-            layer_id_str,
-            successor_cid,
-            &candidate.orphan_canonical_id,
-            SUPERSEDES_EDGE_TYPE,
-            props,
-            actor,
-        )?;
+            stack.insert_edge(
+                layer_id_str,
+                successor_cid,
+                &candidate.orphan_canonical_id,
+                SUPERSEDES_EDGE_TYPE,
+                props,
+                actor,
+            )?;
+        }
 
         entry.insert(candidate.orphan_canonical_id.clone());
         edges_emitted += 1;
@@ -256,6 +278,7 @@ pub fn apply_embedding_lineage_edges(
         edges_emitted,
         orphans_no_match,
         orphans_already_linked,
+        skipped_already_linked,
     })
 }
 
@@ -561,7 +584,10 @@ mod tests {
             &stack,
             &scan,
             GC_LINEAGE_EMBEDDING_ACTOR,
-            &LineageEmbeddingApplyConfig { now_ms: 42 },
+            &LineageEmbeddingApplyConfig {
+                now_ms: 42,
+                dry_run: false,
+            },
         )
         .unwrap();
         assert_eq!(result.edges_emitted, 1);

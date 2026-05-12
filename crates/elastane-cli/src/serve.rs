@@ -27,27 +27,28 @@ use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
     AdminAllowlistRemoveResponse, AdminGcLineageEmbeddingRequest, AdminGcLineageEmbeddingResponse,
-    AdminGcLineageRequest, AdminGcLineageResponse, AdminGcScanRequest, AdminGcScanResponse,
-    AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest,
-    AdminIdentityDeleteMapResponse, AdminIdentityListResponse, AdminIdentityMapAttributeRequest,
-    AdminIdentityMapAttributeResponse, AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest,
-    AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry,
-    AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse,
-    AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
-    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto,
-    CanonicalIdsResponse, FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest,
-    InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
-    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
-    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest,
-    MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
-    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
-    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
-    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
-    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    OptionalSubgraphResponse, OrphanCandidateDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
-    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminGcLineageRequest, AdminGcLineageResponse, AdminGcLineageRevertRequest, AdminGcLineageRevertResponse,
+    AdminGcScanRequest, AdminGcScanResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
+    AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
+    AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
+    AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest,
+    AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
+    AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
+    AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
+    AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse, DroppedLineageEdgeDto,
+    FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
+    LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
+    LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
+    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
+    MemoryAddRejection, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
+    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
+    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
+    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, OptionalSubgraphResponse, OrphanCandidateDto,
+    RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
+    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -611,6 +612,7 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/gc/scan", post(admin_gc_scan))
         .route("/admin/gc/lineage", post(admin_gc_lineage))
         .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
+        .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_middleware,
@@ -1369,8 +1371,9 @@ async fn admin_gc_lineage(
 
     let gated = scan.would_exceed_threshold && !req.force;
     let should_apply = !req.dry_run && !gated;
+    let should_walk = should_apply || req.dry_run;
 
-    let (edges_emitted, orphans_no_match, orphans_already_linked) = if should_apply {
+    let (edges_emitted, orphans_no_match, orphans_already_linked, skipped_already_linked) = if should_walk {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock before UNIX epoch")
@@ -1379,16 +1382,28 @@ async fn admin_gc_lineage(
             &stack,
             &scan,
             elastane_engine::lineage::GC_LINEAGE_ACTOR,
-            &elastane_engine::lineage::LineageApplyConfig { now_ms },
+            &elastane_engine::lineage::LineageApplyConfig {
+                now_ms,
+                dry_run: !should_apply,
+            },
         )
         .map_err(map_error)?;
+        let skipped: Vec<SkippedLineageDto> = result
+            .skipped_already_linked
+            .into_iter()
+            .map(|s| SkippedLineageDto {
+                successor_canonical_id: s.successor_canonical_id,
+                orphan_canonical_id: s.orphan_canonical_id,
+            })
+            .collect();
         (
             result.edges_emitted,
             result.orphans_no_match,
             result.orphans_already_linked,
+            skipped,
         )
     } else {
-        (0, 0, 0)
+        (0, 0, 0, Vec::new())
     };
 
     Ok(Json(AdminGcLineageResponse {
@@ -1402,6 +1417,7 @@ async fn admin_gc_lineage(
         edges_emitted,
         orphans_no_match,
         orphans_already_linked,
+        skipped_already_linked,
         dry_run: req.dry_run,
         applied: should_apply,
     }))
@@ -1453,8 +1469,9 @@ async fn admin_gc_lineage_embedding(
 
     let gated = scan.would_exceed_threshold && !req.force;
     let should_apply = !req.dry_run && !gated;
+    let should_walk = should_apply || req.dry_run;
 
-    let (edges_emitted, orphans_no_match, orphans_already_linked) = if should_apply {
+    let (edges_emitted, orphans_no_match, orphans_already_linked, skipped_already_linked) = if should_walk {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock before UNIX epoch")
@@ -1463,16 +1480,28 @@ async fn admin_gc_lineage_embedding(
             &stack,
             &scan,
             elastane_engine::lineage_embedding::GC_LINEAGE_EMBEDDING_ACTOR,
-            &elastane_engine::lineage_embedding::LineageEmbeddingApplyConfig { now_ms },
+            &elastane_engine::lineage_embedding::LineageEmbeddingApplyConfig {
+                now_ms,
+                dry_run: !should_apply,
+            },
         )
         .map_err(map_error)?;
+        let skipped: Vec<SkippedLineageDto> = result
+            .skipped_already_linked
+            .into_iter()
+            .map(|s| SkippedLineageDto {
+                successor_canonical_id: s.successor_canonical_id,
+                orphan_canonical_id: s.orphan_canonical_id,
+            })
+            .collect();
         (
             result.edges_emitted,
             result.orphans_no_match,
             result.orphans_already_linked,
+            skipped,
         )
     } else {
-        (0, 0, 0)
+        (0, 0, 0, Vec::new())
     };
 
     Ok(Json(AdminGcLineageEmbeddingResponse {
@@ -1485,8 +1514,47 @@ async fn admin_gc_lineage_embedding(
         edges_emitted,
         orphans_no_match,
         orphans_already_linked,
+        skipped_already_linked,
         dry_run: req.dry_run,
         applied: should_apply,
+    }))
+}
+
+async fn admin_gc_lineage_revert(
+    State(state): State<AppState>,
+    Json(req): Json<AdminGcLineageRevertRequest>,
+) -> ApiResult<AdminGcLineageRevertResponse> {
+    let manager = lock_manager(&state)?;
+    let stack = manager.build_layer_stack().map_err(map_error)?;
+    if stack.get_layer(req.layer_id.as_str()).is_none() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("layer `{}` not found", req.layer_id.as_str()),
+        ));
+    }
+
+    let result = elastane_engine::lineage::revert_lineage_edges(
+        &stack,
+        req.layer_id.as_str(),
+        &req.from_canonical_id,
+        req.to_canonical_id.as_deref(),
+    )
+    .map_err(map_error)?;
+
+    let dropped: Vec<DroppedLineageEdgeDto> = result
+        .dropped
+        .into_iter()
+        .map(|d| DroppedLineageEdgeDto {
+            from_canonical_id: d.from_canonical_id,
+            to_canonical_id: d.to_canonical_id,
+        })
+        .collect();
+
+    Ok(Json(AdminGcLineageRevertResponse {
+        layer_id: result.layer_id,
+        edges_dropped: result.edges_dropped,
+        not_found: result.not_found,
+        dropped,
     }))
 }
 
@@ -4135,6 +4203,7 @@ mod tests {
             .route("/admin/gc/scan", post(admin_gc_scan))
             .route("/admin/gc/lineage", post(admin_gc_lineage))
             .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
+            .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),

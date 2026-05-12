@@ -323,6 +323,51 @@ impl LayerStack {
         Ok(())
     }
 
+    /// Hard-deletes every `from_canonical_id -[:edge_type]-> to_canonical_id`
+    /// edge in `layer_id` and records a `ChangeAction::Update` timeline entry
+    /// on the source node. Timeline recording is skipped when no edge was
+    /// removed (policy matches [`Self::unretire_node`]: no spurious changelog
+    /// entries on idempotent no-ops).
+    ///
+    /// Returns the number of edges removed. The underlying
+    /// [`Layer::remove_edge`] does not filter on `retired_at`, so edges
+    /// pointing at soft-marked targets (lineage's `SUPERSEDES` is the
+    /// canonical case) are removable here.
+    pub fn remove_edge(
+        &self,
+        layer_id: &str,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        actor: &str,
+    ) -> Result<u64> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let before = layer
+            .export_subgraph(from_canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        let removed = layer.remove_edge(from_canonical_id, to_canonical_id, edge_type)?;
+        if removed > 0 {
+            self.record_timeline_entry(
+                actor,
+                layer.id(),
+                ChangeAction::Update,
+                from_canonical_id,
+                before,
+                || {
+                    layer
+                        .export_subgraph(from_canonical_id)
+                        .ok()
+                        .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+                },
+            );
+        }
+        Ok(removed)
+    }
+
     /// Soft-deletes a node and records a changelog entry when a timeline is configured.
     pub fn remove_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
         let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
