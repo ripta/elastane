@@ -168,7 +168,10 @@ pub(crate) async fn run_server(db_dir: PathBuf, bind: String, insecure: bool) ->
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
-    axum::serve(listener, router(db_dir, insecure)?)
+    let app = router(db_dir, insecure)?;
+    eprintln!("info: serve listening on `{bind}`; SIGTERM/SIGINT triggers graceful shutdown");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("server error: {e}"))
 }
@@ -179,9 +182,47 @@ pub(crate) async fn run_server_unix(db_dir: PathBuf, insecure: bool) -> Result<(
     let _ = std::fs::remove_file(&sock_path);
     let listener = tokio::net::UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind `{}`: {e}", sock_path.display()))?;
-    axum::serve(listener, router(db_dir, insecure)?.into_make_service())
+    let app = router(db_dir, insecure)?.into_make_service();
+    eprintln!(
+        "info: serve listening on unix socket `{}`; SIGTERM/SIGINT triggers graceful shutdown",
+        sock_path.display()
+    );
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("server error: {e}"))
+}
+
+/// Future that completes when the server should shut down gracefully.
+///
+/// Waits for SIGINT (Ctrl-C) or SIGTERM (systemd/Docker/Kubernetes). On signal
+/// receipt, emits an explicit shutdown log line and resolves;
+/// `axum::serve(...).with_graceful_shutdown(...)` then drains in-flight
+/// requests and closes the listener, after which the [`DatabaseManager`]
+/// inside [`AppState`] drops and releases its advisory lock.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    let terminate = async {
+        match signal(SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                eprintln!("warning: failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = ctrl_c => eprintln!("info: received SIGINT; shutting down gracefully"),
+        _ = terminate => eprintln!("info: received SIGTERM; shutting down gracefully"),
+    }
 }
 
 pub(crate) fn build_embedding_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
