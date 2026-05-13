@@ -7,6 +7,8 @@ pub mod bedrock;
 mod embedding;
 mod error;
 mod extraction;
+#[cfg(feature = "test-fakes")]
+mod fakes;
 pub mod mistral;
 pub mod openai;
 mod rate_limit;
@@ -20,4 +22,6 @@ pub use error::{Error, Result};
 pub use extraction::{
     Entity, ExtractionContext, ExtractionProvider, ExtractionResult, Fact, MemoryType, Relation, default_prompt_for,
 };
+#[cfg(feature = "test-fakes")]
+pub use fakes::{FakeEmbeddingProvider, FakeExtractionProvider};
 pub use rate_limit::{RateLimitConfig, RateLimited};

@@ -40,3 +40,6 @@ elastane-layer = { path = "../elastane-layer" }
 reqwest.workspace = true
 tempfile = "3"
 trybuild = { workspace = true }
+
+[features]
+test-fakes = ["elastane-inference/test-fakes"]

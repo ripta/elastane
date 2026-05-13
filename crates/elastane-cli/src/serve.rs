@@ -192,6 +192,13 @@ pub(crate) fn build_embedding_provider(registry: &LayerRegistry) -> Result<Optio
         return Ok(None);
     };
 
+    #[cfg(feature = "test-fakes")]
+    if config.provider == "fake" {
+        return Ok(Some(Arc::new(elastane_inference::FakeEmbeddingProvider::new(
+            config.dimensions,
+        ))));
+    }
+
     let api_key = std::env::var(&config.api_key_env)
         .map_err(|_| format!("embedding API key env var `{}` not set", config.api_key_env))?;
 
@@ -221,6 +228,11 @@ fn build_extraction_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn 
     let Some(config) = config else {
         return Ok(None);
     };
+
+    #[cfg(feature = "test-fakes")]
+    if config.provider == "fake" {
+        return Ok(Some(Arc::new(elastane_inference::FakeExtractionProvider)));
+    }
 
     let api_key = std::env::var(&config.api_key_env)
         .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))?;

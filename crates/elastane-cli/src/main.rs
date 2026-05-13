@@ -1323,6 +1323,8 @@ fn cmd_db_embedding(
     // Validate provider name.
     match provider {
         "openai" | "mistral" | "voyage" | "bedrock" => {}
+        #[cfg(feature = "test-fakes")]
+        "fake" => {}
         _ => {
             return Err(CliError::Validation {
                 reason: format!(

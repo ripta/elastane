@@ -12,9 +12,13 @@ aws-types = "1"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-stream = "0.1"
 
 [dev-dependencies]
 wiremock = "0.6"
+
+[features]
+test-fakes = ["dep:sha2"]
