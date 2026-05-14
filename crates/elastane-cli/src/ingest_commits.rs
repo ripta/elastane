@@ -623,6 +623,7 @@ fn build_commit_canonical_id(repo_identity: &str, commit_sha: &str) -> CliResult
 // ---------------------------------------------------------------------------
 
 /// Entry point: run the ingest-commits pipeline.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     repo_path: &Path,
     mode: IngestMode,
@@ -631,6 +632,7 @@ pub(crate) fn run(
     repo_name_override: Option<&str>,
     instance_override: Option<&str>,
     argv_subset: Vec<String>,
+    json: bool,
 ) -> CliResult<()> {
     let repo_path = repo_path.canonicalize().map_err(|e| CliError::IngestCommits {
         reason: format!("invalid repo path `{}`: {e}", repo_path.display()),
@@ -688,7 +690,11 @@ pub(crate) fn run(
     // Read commits.
     let all_commits = read_commits(&repo_path, revision_range.as_deref())?;
     if all_commits.is_empty() {
-        println!("No commits to ingest.");
+        if json {
+            emit_run_json_local(0, 0, 0, &[])?;
+        } else {
+            println!("No commits to ingest.");
+        }
         return Ok(());
     }
 
@@ -699,10 +705,14 @@ pub(crate) fn run(
     let total = filtered.len();
 
     if dry_run {
-        for (idx, commit) in filtered.iter().enumerate() {
-            println!("[{}/{}] {} {}", idx + 1, total, &commit.sha[..7], commit.subject);
+        if json {
+            emit_run_json_local(total, 0, skipped, &[])?;
+        } else {
+            for (idx, commit) in filtered.iter().enumerate() {
+                println!("[{}/{}] {} {}", idx + 1, total, &commit.sha[..7], commit.subject);
+            }
+            println!("\nDry run: {total} commits would be ingested, {skipped} skipped");
         }
-        println!("\nDry run: {total} commits would be ingested, {skipped} skipped");
         return Ok(());
     }
 
@@ -715,6 +725,7 @@ pub(crate) fn run(
             &latest_sha,
             &state_path,
             skipped,
+            json,
         ),
         ResolvedInstance::Remote { base_url } => {
             let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestCommits {
@@ -731,9 +742,66 @@ pub(crate) fn run(
                 &state_path,
                 &latest_sha,
                 skipped,
+                json,
             ))
         }
     }
+}
+
+#[derive(Serialize)]
+struct IngestCommitsOutput<'a> {
+    processed: usize,
+    already_ingested: usize,
+    skipped: usize,
+    errors: &'a [String],
+}
+
+#[derive(Serialize)]
+struct IngestCommitsRemoteOutput<'a> {
+    processed: usize,
+    already_ingested: usize,
+    skipped: usize,
+    sub_batches_sent: usize,
+    errors: &'a [String],
+}
+
+fn emit_run_json_local(processed: usize, already_ingested: usize, skipped: usize, errors: &[String]) -> CliResult<()> {
+    let output = IngestCommitsOutput {
+        processed,
+        already_ingested,
+        skipped,
+        errors,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(|e| CliError::IngestCommits {
+            reason: format!("failed to serialize ingest report as JSON: {e}"),
+        })?,
+    );
+    Ok(())
+}
+
+fn emit_run_json_remote(
+    processed: usize,
+    already_ingested: usize,
+    skipped: usize,
+    sub_batches_sent: usize,
+    errors: &[String],
+) -> CliResult<()> {
+    let output = IngestCommitsRemoteOutput {
+        processed,
+        already_ingested,
+        skipped,
+        sub_batches_sent,
+        errors,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(|e| CliError::IngestCommits {
+            reason: format!("failed to serialize ingest report as JSON: {e}"),
+        })?,
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -749,11 +817,14 @@ fn run_local(
     latest_sha: &str,
     state_path: &Path,
     skipped: usize,
+    json: bool,
 ) -> CliResult<()> {
-    println!(
-        "Note: local-mode ingestion does not generate embeddings. \
-         Use --instance http(s)://... or run a separate embedding pass for these memories to be searchable."
-    );
+    if !json {
+        println!(
+            "Note: local-mode ingestion does not generate embeddings. \
+             Use --instance http(s)://... or run a separate embedding pass for these memories to be searchable."
+        );
+    }
 
     let mut manager = transport::open_existing(db_dir)?;
     let layer_id = resolve_target_layer(&manager)?;
@@ -823,24 +894,30 @@ fn run_local(
             }
         };
 
-        println!(
-            "[{}/{}] {} {}{}",
-            idx + 1,
-            total,
-            &commit.sha[..7],
-            commit.subject,
-            outcome
-        );
+        if !json {
+            println!(
+                "[{}/{}] {} {}{}",
+                idx + 1,
+                total,
+                &commit.sha[..7],
+                commit.subject,
+                outcome
+            );
+        }
     }
 
     // Save commit state (both bulk and catch-up).
     save_commit_state(state_path, latest_sha)?;
 
-    println!("\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped");
-    if !errors.is_empty() {
-        eprintln!("{} error(s):", errors.len());
-        for err in &errors {
-            eprintln!("  {err}");
+    if json {
+        emit_run_json_local(processed, already_ingested, skipped, &errors)?;
+    } else {
+        println!("\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped");
+        if !errors.is_empty() {
+            eprintln!("{} error(s):", errors.len());
+            for err in &errors {
+                eprintln!("  {err}");
+            }
         }
     }
 
@@ -863,6 +940,7 @@ async fn run_remote(
     state_path: &Path,
     latest_sha: &str,
     skipped: usize,
+    json: bool,
 ) -> CliResult<()> {
     let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
     let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
@@ -904,10 +982,12 @@ async fn run_remote(
     let mut already_ingested = 0usize;
     let mut sub_batches_sent = 0usize;
 
-    eprintln!(
-        "elastane: posting {total} commits to {base_url}/memory/add-batch (run_uuid={})",
-        ingestion_run.run_uuid
-    );
+    if !json {
+        eprintln!(
+            "elastane: posting {total} commits to {base_url}/memory/add-batch (run_uuid={})",
+            ingestion_run.run_uuid
+        );
+    }
 
     for batch in items.chunks(REMOTE_BATCH_SIZE) {
         let request = MemoryAddBatchRequest {
@@ -940,9 +1020,13 @@ async fn run_remote(
     // `?`), so persisting `latest_sha` reflects the actual server state.
     save_commit_state(state_path, latest_sha)?;
 
-    println!(
-        "\nDone: {chunk_count} commits ingested, {already_ingested} already ingested, {skipped} skipped ({sub_batches_sent} sub-batches)"
-    );
+    if json {
+        emit_run_json_remote(chunk_count, already_ingested, skipped, sub_batches_sent, &[])?;
+    } else {
+        println!(
+            "\nDone: {chunk_count} commits ingested, {already_ingested} already ingested, {skipped} skipped ({sub_batches_sent} sub-batches)"
+        );
+    }
 
     Ok(())
 }

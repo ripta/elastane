@@ -35,7 +35,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use elastane_core::{
@@ -65,6 +65,11 @@ enum Command {
         /// Project directory (defaults to current directory).
         #[arg(long)]
         project_dir: Option<PathBuf>,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Reclassify legacy layers into proper tiers.
@@ -138,6 +143,11 @@ enum Command {
         /// Replay only source timeline entries after the stored sync cursor.
         #[arg(long)]
         incremental: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run a shared HTTP server for remote sync and future connection flows.
@@ -187,6 +197,11 @@ enum Command {
         /// Instance URI override (e.g. local://slug, https://host:port).
         #[arg(long)]
         instance: Option<String>,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Ingest git commit history into the knowledge base.
@@ -219,6 +234,11 @@ enum Command {
         /// Instance URI override (e.g. local://slug, https://host:port).
         #[arg(long)]
         instance: Option<String>,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Database management commands.
@@ -340,7 +360,8 @@ enum DbAction {
         #[arg(short, long)]
         project: Option<PathBuf>,
 
-        /// Emit structured JSON instead of the default table.
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
         #[arg(long)]
         json: bool,
     },
@@ -363,7 +384,8 @@ enum DbAction {
         #[arg(short, long)]
         project: Option<PathBuf>,
 
-        /// Emit structured JSON instead of the default table.
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
         #[arg(long)]
         json: bool,
     },
@@ -393,6 +415,11 @@ enum DbAction {
         /// Override the embedding model lock (required when changing provider/model/dimensions).
         #[arg(long, default_value_t = false)]
         force: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Backfill embedding_config_id on existing Memory nodes.
@@ -431,6 +458,11 @@ enum DbAction {
         /// Override sync source ordering warnings.
         #[arg(long, default_value_t = false)]
         force: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Inspect or trigger consensus materialization.
@@ -512,6 +544,11 @@ enum CredentialAction {
         /// Remote server URL.
         #[arg(long)]
         server: String,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -728,7 +765,11 @@ fn main() {
 
 fn run(cli: Cli) -> CliResult<()> {
     match cli.command {
-        Command::Init { agent, project_dir } => cmd_init(agent.as_deref(), project_dir.as_deref()),
+        Command::Init {
+            agent,
+            project_dir,
+            json,
+        } => cmd_init(agent.as_deref(), project_dir.as_deref(), json),
         Command::Migrate {
             db_dir,
             plan,
@@ -746,6 +787,7 @@ fn run(cli: Cli) -> CliResult<()> {
             target_layer,
             conflict,
             incremental,
+            json,
         } => {
             if run_config {
                 cmd_sync_run_config(config.as_deref(), once)
@@ -765,6 +807,7 @@ fn run(cli: Cli) -> CliResult<()> {
                     } else {
                         SyncMode::Full
                     },
+                    json,
                 )
             }
         }
@@ -781,6 +824,7 @@ fn run(cli: Cli) -> CliResult<()> {
             directory,
             dry_run,
             instance,
+            json,
         } => {
             let mode = if catch_up {
                 ingest_docs::IngestMode::CatchUp
@@ -797,7 +841,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 argv.push("--instance".to_string());
                 argv.push(inst.clone());
             }
-            ingest_docs::run(&directory, mode, dry_run, instance.as_deref(), argv)
+            ingest_docs::run(&directory, mode, dry_run, instance.as_deref(), argv, json)
         }
         Command::IngestCommits {
             bulk: _,
@@ -807,6 +851,7 @@ fn run(cli: Cli) -> CliResult<()> {
             no_filter,
             dry_run,
             instance,
+            json,
         } => {
             let mode = if catch_up {
                 ingest_commits::IngestMode::CatchUp
@@ -829,6 +874,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 repo_name.as_deref(),
                 instance.as_deref(),
                 argv,
+                json,
             )
         }
         Command::Db { action } => match action {
@@ -853,7 +899,8 @@ fn run(cli: Cli) -> CliResult<()> {
                 dimensions,
                 api_key_env,
                 force,
-            } => cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force),
+                json,
+            } => cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force, json),
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
             DbAction::Reembed {
                 name,
@@ -862,7 +909,8 @@ fn run(cli: Cli) -> CliResult<()> {
                 rebuild_index,
                 dry_run,
                 force,
-            } => cmd_db_reembed(&name, layer.as_deref(), all_layers, rebuild_index, dry_run, force),
+                json,
+            } => cmd_db_reembed(&name, layer.as_deref(), all_layers, rebuild_index, dry_run, force, json),
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status {
                     canonical_id,
@@ -940,10 +988,25 @@ fn run(cli: Cli) -> CliResult<()> {
                 eprintln!("Credential deleted for {server}");
                 Ok(())
             }
-            CredentialAction::Show { server } => {
-                match credential::resolve_remote_credential(&server) {
-                    Some(_) => println!("Credential found for {server}"),
-                    None => println!("No credential found for {server}"),
+            CredentialAction::Show { server, json } => {
+                let found = credential::resolve_remote_credential(&server).is_some();
+                if json {
+                    #[derive(Serialize)]
+                    struct CredentialShowOutput<'a> {
+                        server: &'a str,
+                        found: bool,
+                    }
+                    let output = CredentialShowOutput { server: &server, found };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                            reason: format!("failed to serialize credential lookup as JSON: {e}"),
+                        })?,
+                    );
+                } else if found {
+                    println!("Credential found for {server}");
+                } else {
+                    println!("No credential found for {server}");
                 }
                 Ok(())
             }
@@ -963,7 +1026,7 @@ fn require_sync_arg<T>(value: Option<T>, flag: &str) -> CliResult<T> {
     })
 }
 
-fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>) -> CliResult<()> {
+fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>, json: bool) -> CliResult<()> {
     let project_dir = match project_dir {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().map_err(|e| CliError::Init {
@@ -977,19 +1040,48 @@ fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>) -> CliResu
 
     let result = init::run_init(&project_dir, agent_override, &mut reader, &mut writer)?;
 
+    let mut db_created = false;
     if let Some(ref slug) = result.db_slug {
-        let created = init::ensure_local_database(slug)?;
-        if created {
+        db_created = init::ensure_local_database(slug)?;
+        if db_created && !json {
             let db_dir = instance::resolve_local_db_dir(slug);
             eprintln!("Created database `{}` at {}", slug, db_dir.display());
         }
     }
 
     init::write_init_result(&result)?;
-    eprintln!("Wrote {}", result.project_toml_path.display());
 
-    eprintln!("\nAdd this to your {} MCP config:\n", result.agent);
-    println!("{}", result.mcp_json);
+    if json {
+        #[derive(Serialize)]
+        struct InitOutput {
+            agent: String,
+            project_toml_path: String,
+            db_slug: Option<String>,
+            db_created: bool,
+            mcp_config: serde_json::Value,
+        }
+
+        let mcp_config = serde_json::from_str::<serde_json::Value>(&result.mcp_json).map_err(|e| CliError::Server {
+            reason: format!("failed to parse mcp config as JSON: {e}"),
+        })?;
+        let output = InitOutput {
+            agent: result.agent.to_string(),
+            project_toml_path: result.project_toml_path.display().to_string(),
+            db_slug: result.db_slug.clone(),
+            db_created,
+            mcp_config,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize init output as JSON: {e}"),
+            })?,
+        );
+    } else {
+        eprintln!("Wrote {}", result.project_toml_path.display());
+        eprintln!("\nAdd this to your {} MCP config:\n", result.agent);
+        println!("{}", result.mcp_json);
+    }
 
     Ok(())
 }
@@ -1319,6 +1411,7 @@ fn cmd_db_embedding(
     dimensions: usize,
     api_key_env: &str,
     force: bool,
+    json: bool,
 ) -> CliResult<()> {
     // Validate provider name.
     match provider {
@@ -1355,12 +1448,39 @@ fn cmd_db_embedding(
 
     let config_id = registry.store_embedding_config(&config)?;
 
-    println!("Embedding configuration saved for database `{name}`:");
-    println!("  Provider:    {provider}");
-    println!("  Model:       {model}");
-    println!("  Dimensions:  {dimensions}");
-    println!("  API key env: {api_key_env}");
-    println!("  Config ID:   {config_id}");
+    if json {
+        #[derive(Serialize)]
+        struct EmbeddingOutput<'a> {
+            database: &'a str,
+            provider: &'a str,
+            model: &'a str,
+            dimensions: usize,
+            api_key_env: &'a str,
+            config_id: i64,
+        }
+
+        let output = EmbeddingOutput {
+            database: name,
+            provider,
+            model,
+            dimensions,
+            api_key_env,
+            config_id,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize embedding config as JSON: {e}"),
+            })?,
+        );
+    } else {
+        println!("Embedding configuration saved for database `{name}`:");
+        println!("  Provider:    {provider}");
+        println!("  Model:       {model}");
+        println!("  Dimensions:  {dimensions}");
+        println!("  API key env: {api_key_env}");
+        println!("  Config ID:   {config_id}");
+    }
 
     Ok(())
 }
@@ -1466,6 +1586,7 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_db_reembed(
     name: &str,
     layer_filter: Option<&str>,
@@ -1473,6 +1594,7 @@ fn cmd_db_reembed(
     rebuild_index: bool,
     dry_run: bool,
     force: bool,
+    json: bool,
 ) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
 
@@ -1562,6 +1684,17 @@ fn cmd_db_reembed(
     let mut total_migrated: u64 = 0;
     let mut layers_processed: u64 = 0;
 
+    #[derive(Serialize)]
+    struct ReembedLayerOutput {
+        layer_id: String,
+        nodes_pending: u64,
+        nodes_migrated: u64,
+        nodes_skipped: u64,
+        dimension_change: bool,
+        index_rebuilt: bool,
+    }
+    let mut layers_json: Vec<ReembedLayerOutput> = Vec::new();
+
     for layer_reg in targets {
         let layer = match stack.get_layer(layer_reg.layer_id.as_str()) {
             Some(l) => l,
@@ -1583,7 +1716,16 @@ fn cmd_db_reembed(
         total_pending += result.nodes_pending;
         total_migrated += result.nodes_migrated;
 
-        if dry_run {
+        if json {
+            layers_json.push(ReembedLayerOutput {
+                layer_id: layer_reg.layer_id.as_str().to_owned(),
+                nodes_pending: result.nodes_pending,
+                nodes_migrated: result.nodes_migrated,
+                nodes_skipped: result.nodes_skipped,
+                dimension_change: result.dimension_change,
+                index_rebuilt: result.index_rebuilt,
+            });
+        } else if dry_run {
             println!(
                 "Layer {}: {} node(s) would be reembedded, {} already at config ID {target_config_id}",
                 layer_reg.layer_id, result.nodes_pending, result.nodes_skipped,
@@ -1605,7 +1747,31 @@ fn cmd_db_reembed(
         }
     }
 
-    if dry_run {
+    if json {
+        #[derive(Serialize)]
+        struct ReembedOutput {
+            dry_run: bool,
+            target_config_id: i64,
+            layers_processed: u64,
+            total_pending: u64,
+            total_migrated: u64,
+            layers: Vec<ReembedLayerOutput>,
+        }
+        let output = ReembedOutput {
+            dry_run,
+            target_config_id,
+            layers_processed,
+            total_pending,
+            total_migrated,
+            layers: layers_json,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize reembed report as JSON: {e}"),
+            })?,
+        );
+    } else if dry_run {
         println!("\nDry run complete. {total_pending} node(s) would be reembedded across {layers_processed} layer(s).");
     } else {
         println!("\nReembedding complete: {total_migrated} node(s) reembedded across {layers_processed} layer(s).");
@@ -2063,6 +2229,7 @@ fn cmd_sync(
     target_layer: &str,
     conflict: SyncConflictStrategy,
     mode: SyncMode,
+    json: bool,
 ) -> CliResult<()> {
     let options = SyncOptions {
         source_db_dir: source_db_dir.to_path_buf(),
@@ -2075,28 +2242,79 @@ fn cmd_sync(
     };
 
     let report = sync_local_layers(&options)?;
+    let mode_str = match mode {
+        SyncMode::Full => "full",
+        SyncMode::Incremental => "incremental",
+    };
 
-    println!(
-        "Synced layer `{}` from {} to layer `{}` in {} ({})",
-        source_layer,
-        source_db_dir.display(),
-        target_layer,
-        target_db_dir.display(),
-        match mode {
-            SyncMode::Full => "full",
-            SyncMode::Incremental => "incremental",
+    if json {
+        #[derive(Serialize)]
+        struct DroppedEdge<'a> {
+            source: &'a str,
+            target: &'a str,
         }
-    );
-    println!(
-        "Scanned: {}, imported: {}, skipped: {}, overwritten: {}, deleted: {}, edges imported: {}, dropped edges: {}",
-        report.scanned,
-        report.imported,
-        report.skipped,
-        report.overwritten,
-        report.deleted,
-        report.edges_imported,
-        report.dropped_edges.len()
-    );
+
+        #[derive(Serialize)]
+        struct SyncOutput<'a> {
+            source_db_dir: String,
+            source_layer: &'a str,
+            target_db_dir: String,
+            target_layer: &'a str,
+            mode: &'a str,
+            scanned: usize,
+            imported: usize,
+            skipped: usize,
+            overwritten: usize,
+            deleted: usize,
+            edges_imported: usize,
+            dropped_edges: Vec<DroppedEdge<'a>>,
+        }
+
+        let dropped_edges = report
+            .dropped_edges
+            .iter()
+            .map(|(s, t)| DroppedEdge { source: s, target: t })
+            .collect();
+        let output = SyncOutput {
+            source_db_dir: source_db_dir.display().to_string(),
+            source_layer,
+            target_db_dir: target_db_dir.display().to_string(),
+            target_layer,
+            mode: mode_str,
+            scanned: report.scanned,
+            imported: report.imported,
+            skipped: report.skipped,
+            overwritten: report.overwritten,
+            deleted: report.deleted,
+            edges_imported: report.edges_imported,
+            dropped_edges,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize sync report as JSON: {e}"),
+            })?,
+        );
+    } else {
+        println!(
+            "Synced layer `{}` from {} to layer `{}` in {} ({})",
+            source_layer,
+            source_db_dir.display(),
+            target_layer,
+            target_db_dir.display(),
+            mode_str,
+        );
+        println!(
+            "Scanned: {}, imported: {}, skipped: {}, overwritten: {}, deleted: {}, edges imported: {}, dropped edges: {}",
+            report.scanned,
+            report.imported,
+            report.skipped,
+            report.overwritten,
+            report.deleted,
+            report.edges_imported,
+            report.dropped_edges.len()
+        );
+    }
 
     Ok(())
 }
@@ -2690,6 +2908,7 @@ mod tests {
                 run_config,
                 config,
                 once,
+                ..
             } => {
                 assert!(!run_config);
                 assert_eq!(config, None);
@@ -4367,6 +4586,7 @@ new_parent_layer_id = "shared"
                         rebuild_index,
                         dry_run,
                         force,
+                        ..
                     },
             } => {
                 assert_eq!(name, "mydb");

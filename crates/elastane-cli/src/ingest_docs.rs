@@ -676,6 +676,7 @@ pub(crate) fn run(
     dry_run: bool,
     instance_override: Option<&str>,
     argv_subset: Vec<String>,
+    json: bool,
 ) -> CliResult<()> {
     let directory = directory.canonicalize().map_err(|e| CliError::IngestDocs {
         reason: format!("invalid directory `{}`: {e}", directory.display()),
@@ -704,7 +705,11 @@ pub(crate) fn run(
     // Discover documents.
     let mut all_files = discover_documents(&directory, "**/*.md")?;
     if all_files.is_empty() {
-        println!("No markdown files found in {}.", directory.display());
+        if json {
+            emit_run_json_local(0, 0, 0, 0, &[])?;
+        } else {
+            println!("No markdown files found in {}.", directory.display());
+        }
         return Ok(());
     }
 
@@ -744,15 +749,19 @@ pub(crate) fn run(
     let total = to_process.len();
 
     if to_process.is_empty() {
-        println!(
-            "No {}files to ingest ({} already up-to-date).",
-            if matches!(mode, IngestMode::CatchUp) {
-                "changed "
-            } else {
-                ""
-            },
-            files_skipped
-        );
+        if json {
+            emit_run_json_local(0, 0, 0, files_skipped, &[])?;
+        } else {
+            println!(
+                "No {}files to ingest ({} already up-to-date).",
+                if matches!(mode, IngestMode::CatchUp) {
+                    "changed "
+                } else {
+                    ""
+                },
+                files_skipped
+            );
+        }
         return Ok(());
     }
 
@@ -775,7 +784,7 @@ pub(crate) fn run(
             });
         }
 
-        if dry_run {
+        if dry_run && !json {
             println!(
                 "[{}/{}] {} ({} chunks)",
                 prepared.len() + 1,
@@ -794,10 +803,14 @@ pub(crate) fn run(
     }
 
     if dry_run {
-        println!(
-            "\nDry run: {} files, {} chunks would be ingested, {} skipped",
-            total, total_chunks, files_skipped
-        );
+        if json {
+            emit_run_json_local(total, total_chunks, 0, files_skipped, &[])?;
+        } else {
+            println!(
+                "\nDry run: {} files, {} chunks would be ingested, {} skipped",
+                total, total_chunks, files_skipped
+            );
+        }
         return Ok(());
     }
 
@@ -809,6 +822,7 @@ pub(crate) fn run(
             &mut doc_state,
             &state_path,
             files_skipped,
+            json,
         ),
         ResolvedInstance::Remote { base_url } => {
             let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestDocs {
@@ -824,9 +838,77 @@ pub(crate) fn run(
                 &mut doc_state,
                 &state_path,
                 files_skipped,
+                json,
             ))
         }
     }
+}
+
+#[derive(Serialize)]
+struct IngestDocsOutput<'a> {
+    processed: usize,
+    chunks: usize,
+    already_ingested: usize,
+    skipped: usize,
+    errors: &'a [String],
+}
+
+#[derive(Serialize)]
+struct IngestDocsRemoteOutput<'a> {
+    processed: usize,
+    chunks: usize,
+    already_ingested: usize,
+    skipped: usize,
+    sub_batches_sent: usize,
+    errors: &'a [String],
+}
+
+fn emit_run_json_local(
+    processed: usize,
+    chunks: usize,
+    already_ingested: usize,
+    skipped: usize,
+    errors: &[String],
+) -> CliResult<()> {
+    let output = IngestDocsOutput {
+        processed,
+        chunks,
+        already_ingested,
+        skipped,
+        errors,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(|e| CliError::IngestDocs {
+            reason: format!("failed to serialize ingest report as JSON: {e}"),
+        })?,
+    );
+    Ok(())
+}
+
+fn emit_run_json_remote(
+    processed: usize,
+    chunks: usize,
+    already_ingested: usize,
+    skipped: usize,
+    sub_batches_sent: usize,
+    errors: &[String],
+) -> CliResult<()> {
+    let output = IngestDocsRemoteOutput {
+        processed,
+        chunks,
+        already_ingested,
+        skipped,
+        sub_batches_sent,
+        errors,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(|e| CliError::IngestDocs {
+            reason: format!("failed to serialize ingest report as JSON: {e}"),
+        })?,
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -840,11 +922,14 @@ fn run_local(
     doc_state: &mut DocState,
     state_path: &Path,
     files_skipped: usize,
+    json: bool,
 ) -> CliResult<()> {
-    println!(
-        "Note: local-mode ingestion does not generate embeddings. \
-         Use --instance http(s)://... or run a separate embedding pass for these memories to be searchable."
-    );
+    if !json {
+        println!(
+            "Note: local-mode ingestion does not generate embeddings. \
+             Use --instance http(s)://... or run a separate embedding pass for these memories to be searchable."
+        );
+    }
 
     let mut manager = transport::open_existing(db_dir)?;
     let layer_id = resolve_target_layer(&manager)?;
@@ -914,26 +999,32 @@ fn run_local(
             doc_state.files.insert(rel_key, doc.hash.clone());
         }
 
-        println!(
-            "[{}/{}] {} ({} chunks)",
-            idx + 1,
-            total,
-            doc.relative_path.display(),
-            doc.chunks.len()
-        );
+        if !json {
+            println!(
+                "[{}/{}] {} ({} chunks)",
+                idx + 1,
+                total,
+                doc.relative_path.display(),
+                doc.chunks.len()
+            );
+        }
         processed += 1;
     }
 
     save_doc_state(state_path, doc_state)?;
 
-    println!(
-        "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped",
-        processed, chunk_count, already_ingested, files_skipped
-    );
-    if !errors.is_empty() {
-        eprintln!("{} error(s):", errors.len());
-        for err in &errors {
-            eprintln!("  {err}");
+    if json {
+        emit_run_json_local(processed, chunk_count, already_ingested, files_skipped, &errors)?;
+    } else {
+        println!(
+            "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped",
+            processed, chunk_count, already_ingested, files_skipped
+        );
+        if !errors.is_empty() {
+            eprintln!("{} error(s):", errors.len());
+            for err in &errors {
+                eprintln!("  {err}");
+            }
         }
     }
 
@@ -955,6 +1046,7 @@ async fn run_remote(
     doc_state: &mut DocState,
     state_path: &Path,
     files_skipped: usize,
+    json: bool,
 ) -> CliResult<()> {
     let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
     let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
@@ -996,11 +1088,13 @@ async fn run_remote(
     let mut already_ingested = 0usize;
     let mut sub_batches_sent = 0usize;
 
-    eprintln!(
-        "elastane: posting {total_chunks} chunks across {total_files} files to {base_url}/memory/add-batch \
-         (run_uuid={})",
-        ingestion_run.run_uuid
-    );
+    if !json {
+        eprintln!(
+            "elastane: posting {total_chunks} chunks across {total_files} files to {base_url}/memory/add-batch \
+             (run_uuid={})",
+            ingestion_run.run_uuid
+        );
+    }
 
     for batch in items.chunks(REMOTE_BATCH_SIZE) {
         let request = MemoryAddBatchRequest {
@@ -1041,10 +1135,21 @@ async fn run_remote(
     }
     save_doc_state(state_path, doc_state)?;
 
-    println!(
-        "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped ({} sub-batches)",
-        total_files, chunk_count, already_ingested, files_skipped, sub_batches_sent
-    );
+    if json {
+        emit_run_json_remote(
+            total_files,
+            chunk_count,
+            already_ingested,
+            files_skipped,
+            sub_batches_sent,
+            &[],
+        )?;
+    } else {
+        println!(
+            "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped ({} sub-batches)",
+            total_files, chunk_count, already_ingested, files_skipped, sub_batches_sent
+        );
+    }
 
     Ok(())
 }
