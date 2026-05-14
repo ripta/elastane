@@ -1061,6 +1061,7 @@ dependencies = [
  "elastane-engine",
  "escargot",
  "insta",
+ "libc",
  "predicates",
  "serde_json",
  "tempfile",

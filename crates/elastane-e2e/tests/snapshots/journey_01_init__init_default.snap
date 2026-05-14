@@ -1,0 +1,23 @@
+---
+source: crates/elastane-e2e/tests/journey_01_init.rs
+assertion_line: 49
+expression: parsed
+---
+{
+  "agent": "claude-code",
+  "db_created": true,
+  "db_slug": "project-alpha",
+  "mcp_config": {
+    "mcpServers": {
+      "elastane": {
+        "args": [
+          "connect",
+          "--project",
+          "[PROJECT_DIR]/.elastane.toml"
+        ],
+        "command": "elastane"
+      }
+    }
+  },
+  "project_toml_path": "[PROJECT_DIR]/.elastane.toml"
+}

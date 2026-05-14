@@ -6,11 +6,11 @@
 //! Not a v1 journey — exists so 53.1's harness scaffold is self-verifying
 //! before journey tests start landing in 53.2.
 
-use elastane_e2e::Project;
+use elastane_e2e::{Project, tempdir};
 
 #[test]
 fn bootstrap_then_db_embedding_succeeds() {
-    let tmp = tempfile::tempdir().expect("create tempdir");
+    let tmp = tempdir();
     let project = Project::bootstrap(tmp.path());
 
     let assert = project

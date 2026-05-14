@@ -1,0 +1,13 @@
+---
+source: crates/elastane-e2e/tests/journey_02_db_embedding.rs
+assertion_line: 47
+expression: embed_json
+---
+{
+  "api_key_env": "UNUSED_FOR_FAKE",
+  "config_id": "[CONFIG_ID]",
+  "database": "e2e",
+  "dimensions": 16,
+  "model": "fake-embedding",
+  "provider": "fake"
+}
