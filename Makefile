@@ -1,4 +1,4 @@
-.PHONY: build build-rust bench-rust fmt fmt-rust lint lint-rust fix fix-rust test test-rust test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process help
+.PHONY: build build-rust bench-rust fmt fmt-rust lint lint-rust fix fix-rust test test-rust test-e2e test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
 
 build: build-rust ## Build all components
 
@@ -30,6 +30,12 @@ test-cli-compile-fail-overwrite: ## Regenerate trybuild .stderr snapshots (commi
 
 test-cli-multi-process: ## Run elastane-cli multi-process advisory-lock contention tests
 	cargo test -p elastane-cli --test multi_process_lock
+
+install-nextest: ## Install cargo-nextest (required for the e2e suite)
+	cargo install --locked cargo-nextest
+
+test-e2e: ## Run end-to-end CLI tests (requires cargo-nextest; see install-nextest)
+	cargo nextest run -p elastane-e2e
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings

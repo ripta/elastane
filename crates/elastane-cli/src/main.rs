@@ -755,6 +755,15 @@ enum ValidatedActionKind {
 }
 
 fn main() {
+    #[cfg(feature = "test-fakes")]
+    {
+        // Route all keyring::Entry operations through the in-memory mock
+        // backend so e2e tests can store, get, and delete credentials
+        // without touching the real OS keychain. Compile-time gating
+        // guarantees the mock never ships in release builds.
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+    }
+
     let cli = Cli::parse();
 
     if let Err(e) = run(cli) {
