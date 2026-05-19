@@ -22,7 +22,7 @@ The rest of this guide covers the local-first path.
 Build and install from source:
 
 ```sh
-cargo install --path crates/elastane-cli
+cargo install --locked --path crates/elastane-cli
 ```
 
 Verify the installation:

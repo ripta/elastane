@@ -25,7 +25,7 @@ consensus-driven materialization.
 
 ```sh
 # 1. Install
-cargo install --path crates/elastane-cli
+cargo install --locked --path crates/elastane-cli
 
 # 2. Set your embedding provider API key
 export OPENAI_API_KEY="sk-..."
