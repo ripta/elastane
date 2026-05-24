@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "elastane"
+path = "src/main.rs"
+
 [dependencies]
 axum.workspace = true
 clap = { version = "4", features = ["derive"] }
