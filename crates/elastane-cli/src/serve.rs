@@ -108,7 +108,7 @@ struct AppState {
     /// across the server's lifetime; updates require a server restart.
     sync_scan_enabled: bool,
     /// Per-instance search-time graph-expansion config, resolved at startup
-    /// from `_registry.db` (default OFF). State-preserving: it only changes how
+    /// from `_registry.db` (default ON). State-preserving: it only changes how
     /// future searches behave and makes no claim about persisted state, so the
     /// admin mutator hot-reloads it in place via [`refresh_graph_expansion`]
     /// rather than requiring a restart.
@@ -5597,11 +5597,16 @@ mod tests {
     }
 
     #[test]
-    fn search_expansion_off_by_default_returns_only_direct_hit() {
+    fn search_expansion_on_by_default_injects_neighbor() {
         let dir = tempfile::tempdir().unwrap();
+        // No stored config: the instance falls back to the ON-by-default policy.
         let server = spawn_expansion_server(dir.path(), |_| {});
         let ids = search_json_ids(&server.base_url, None, None);
-        assert_eq!(ids, vec!["fact-json"], "default OFF should not inject neighbors");
+        assert!(ids.contains(&"fact-json".to_string()), "direct hit present: {ids:?}");
+        assert!(
+            ids.contains(&"fact-replication".to_string()),
+            "default ON should inject the shared-entity neighbor: {ids:?}"
+        );
     }
 
     #[test]
@@ -5627,7 +5632,17 @@ mod tests {
     #[test]
     fn search_expansion_per_request_forces_on_over_off_config() {
         let dir = tempfile::tempdir().unwrap();
-        let server = spawn_expansion_server(dir.path(), |_| {});
+        // Store an explicit OFF instance config (the default is now ON) so this
+        // exercises a per-request enable overriding an OFF instance default.
+        let server = spawn_expansion_server(dir.path(), |registry| {
+            registry
+                .store_graph_expansion_config(GraphExpansionConfig {
+                    enabled: false,
+                    decay: 0.5,
+                    max_per_anchor: 3,
+                })
+                .unwrap();
+        });
         let ids = search_json_ids(&server.base_url, Some(serde_json::json!({ "enabled": true })), None);
         assert!(
             ids.contains(&"fact-replication".to_string()),
@@ -5661,10 +5676,20 @@ mod tests {
         // Seed an admin token before the server opens the registry so the admin
         // mutator is reachable; the data plane stays open under insecure mode.
         let token = store_admin_token(dir.path(), "admin@test");
-        let server = spawn_expansion_server(dir.path(), |_| {});
+        // Start from an explicit OFF config (the default is now ON) so the admin
+        // set drives a real OFF→ON transition.
+        let server = spawn_expansion_server(dir.path(), |registry| {
+            registry
+                .store_graph_expansion_config(GraphExpansionConfig {
+                    enabled: false,
+                    decay: 0.5,
+                    max_per_anchor: 3,
+                })
+                .unwrap();
+        });
         let client = reqwest::blocking::Client::new();
 
-        // Default OFF: only the direct hit.
+        // Explicit OFF: only the direct hit.
         assert_eq!(search_json_ids(&server.base_url, None, Some(&token)), vec!["fact-json"]);
 
         // Flip the gate on via the admin endpoint on the running server.

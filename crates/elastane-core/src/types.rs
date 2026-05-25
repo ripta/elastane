@@ -774,9 +774,11 @@ pub struct ExpansionPolicy {
 /// and persisted as a singleton registry node.
 ///
 /// `enabled` is the gate; `decay` / `max_per_anchor` are the [`ExpansionPolicy`]
-/// parameters applied when the gate is on. The default is OFF: expansion alters
-/// recall composition, so it ships opt-in and is flipped on only after the decay
-/// and cap values are validated against a measured recall/precision harness.
+/// parameters applied when the gate is on. The default is ON with `decay` and
+/// `max_per_anchor` chosen by the validation harness
+/// (`benches/expansion_validation.rs`), which measured expansion as net-positive
+/// on recall (and precision) within the latency bound before the gate was
+/// flipped — so the on-by-default values are validated, not hand-picked.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphExpansionConfig {
     /// Whether search-time graph expansion runs by default on this instance.
@@ -789,12 +791,12 @@ pub struct GraphExpansionConfig {
 
 impl Default for GraphExpansionConfig {
     fn default() -> Self {
-        // OFF by default; the decay/cap are provisional placeholders that only
-        // take effect once expansion is enabled. They are tuned and the default
-        // gate is flipped by the validation harness, not hand-picked here.
+        // ON by default. The decay/cap come from the validation harness's
+        // recommended grid point, and the gate was flipped on only because that
+        // run was net-positive on recall within the precision/latency bounds.
         Self {
-            enabled: false,
-            decay: 0.5,
+            enabled: true,
+            decay: 0.3,
             max_per_anchor: 3,
         }
     }
@@ -1123,10 +1125,16 @@ mod tests {
     }
 
     #[test]
-    fn graph_expansion_config_default_is_off() {
+    fn graph_expansion_config_default_is_on() {
         let cfg = GraphExpansionConfig::default();
-        assert!(!cfg.enabled);
-        assert_eq!(cfg.to_policy(), None);
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.to_policy(),
+            Some(ExpansionPolicy {
+                decay: 0.3,
+                max_per_anchor: 3,
+            })
+        );
     }
 
     #[test]

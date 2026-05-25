@@ -326,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn local_get_reports_off_default() {
+    fn local_get_reports_default() {
         let dir = tempfile::tempdir().unwrap();
         seed_db(dir.path());
         cmd_get_local(dir.path(), InfoFormat::Text).unwrap();
@@ -375,12 +375,12 @@ mod tests {
         let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
         let transport = build_remote_transport(server.base_url.clone(), Some(bearer));
 
-        // Default state: OFF.
+        // Default state: ON.
         let body = post_json(&transport, "/admin/graph-expansion/get", &serde_json::json!({}), None)
             .await
             .unwrap();
         let initial: AdminGraphExpansionGetResponse = serde_json::from_slice(&body).unwrap();
-        assert!(!initial.enabled);
+        assert!(initial.enabled);
 
         cmd_set_remote(&transport, Some(true), Some(0.7), Some(5))
             .await

@@ -104,6 +104,50 @@ dropped before MMR runs. Useful when the caller has calibrated what
 "relevant enough" looks like for a corpus and wants to avoid low-confidence
 filler.
 
+## Graph expansion
+
+After cross-layer fusion produces the ranked survivors, search walks the
+resolved entity graph one hop to pull in *connected* facts the text/vector
+pass missed — the GraphRAG pattern: facts for recall, graph edges to reach
+neighbors. This runs **after stage-2 fusion but before MMR**, so it sees a
+real fused score to discount and diversity reranks the union.
+
+For each surviving hit (the anchor), the engine walks that hit's layer-local
+`MENTIONS`/relation edges to its neighbor facts and injects them as
+**discounted candidates**:
+
+- **Decayed score.** A neighbor enters at `decay × the anchor's fused score`,
+  so it always ranks below the hit that pulled it in. A neighbor reachable
+  from several anchors takes the highest decayed score.
+- **Per-anchor cap.** At most `max_per_anchor` neighbors are injected per
+  anchor, so expansion never drowns direct relevance.
+- **`canonical_id` dedup.** A neighbor already present as a direct hit (or as
+  another anchor's neighbor) is dropped, not double-counted — the direct hit
+  already represents it at full, non-decayed score.
+- **MMR interaction.** When `diversity` is active, MMR reranks the union of
+  direct hits and injected neighbors on the decayed relevance score, naturally
+  suppressing near-duplicate neighbors. When MMR is inactive (no vector query),
+  the cap and the discount are the only bounds.
+
+Expansion is **within-layer by construction** — edges live inside a single
+layer's database and cannot point across layers — while cross-layer breadth
+still comes from the federated fan-out plus shared-`canonical_id` fusion above.
+
+### Configuration
+
+Expansion is **on by default**, with `decay = 0.3` and `max_per_anchor = 3`.
+Those values, and the decision to default it on, were chosen from a measured
+recall/precision/latency harness rather than hand-picked — expansion was
+net-positive on recall (and precision) within the latency bound before the
+gate was flipped on.
+
+The gate is a per-instance policy persisted in the registry; operators can
+change it (or its decay/cap) via the admin API and CLI, and the change
+hot-reloads without a restart. A search request may also carry a per-request
+`expansion` override. Precedence is: **per-request override > instance config
+> the on-by-default convention**. A request can force expansion off (or on
+with its own decay/cap) regardless of the instance setting.
+
 ## When to override the defaults
 
 The defaults (`Rrf { k: 60 }` for both stages, no diversity, no

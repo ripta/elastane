@@ -1,11 +1,12 @@
 //! Expansion-quality validation harness.
 //!
-//! Search-time graph expansion ships OFF with provisional `decay`/`max_per_anchor`
-//! placeholders; those values (and the eventual default flip) must be chosen from
-//! a measured report, not hand-picked. This harness builds a deterministic
-//! ground-truth graph corpus and sweeps a `decay` × `cap` grid, reporting
-//! expansion-off-vs-on recall, precision, and latency so the defaults can be read
-//! off real numbers.
+//! Search-time graph expansion's `decay`/`max_per_anchor` defaults (and the
+//! OFF→ON default flip) had to be chosen from a measured report, not hand-picked.
+//! This harness builds a deterministic ground-truth graph corpus and sweeps a
+//! `decay` × `cap` grid, reporting expansion-off-vs-on recall, precision, and
+//! latency so the defaults can be read off real numbers. Its recommendation
+//! (decay=0.3, max_per_anchor=3, net-positive within the precision/latency
+//! bounds) is the on-by-default policy now baked into `GraphExpansionConfig`.
 //!
 //! The corpus seeds three fact roles per scenario:
 //!

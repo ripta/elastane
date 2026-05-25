@@ -906,7 +906,7 @@ impl LayerRegistry {
     }
 
     /// Loads the persisted graph-expansion config, defaulting to
-    /// [`GraphExpansionConfig::default`] (expansion OFF) when no config node
+    /// [`GraphExpansionConfig::default`] (expansion ON) when no config node
     /// exists. A missing or wrongly-typed property falls back to the field
     /// default rather than failing loudly: a registry-corruption scenario
     /// should not block search behind a parser error.
@@ -2558,11 +2558,11 @@ mod tests {
     // ── Graph-expansion config tests ──────────────────────────────
 
     #[test]
-    fn load_graph_expansion_config_when_empty_returns_off_default() {
+    fn load_graph_expansion_config_when_empty_returns_on_default() {
         let reg = LayerRegistry::in_memory().unwrap();
         let cfg = reg.load_graph_expansion_config().unwrap();
         assert_eq!(cfg, GraphExpansionConfig::default());
-        assert!(!cfg.enabled);
+        assert!(cfg.enabled);
     }
 
     #[test]
