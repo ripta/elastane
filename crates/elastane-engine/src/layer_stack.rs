@@ -3828,6 +3828,7 @@ mod tests {
             per_layer_fusion: None,
             include_derivations: false,
             diversity,
+            expansion: None,
         }
     }
 
@@ -3877,6 +3878,7 @@ mod tests {
             per_layer_fusion: None,
             include_derivations: false,
             diversity: Some(DiversityPolicy::default()),
+            expansion: None,
         };
 
         let mut stack = super::LayerStack::new();

@@ -7,6 +7,7 @@
 mod connect;
 mod credential;
 mod gc_cmd;
+mod graph_expansion_cmd;
 mod hooks;
 mod identity_cmd;
 mod ingest_commits;
@@ -319,6 +320,12 @@ enum Command {
     SecretPolicy {
         #[command(subcommand)]
         action: secret_policy_cmd::SecretPolicyAction,
+    },
+
+    /// Inspect or update the per-instance graph-expansion config.
+    GraphExpansion {
+        #[command(subcommand)]
+        action: graph_expansion_cmd::GraphExpansionAction,
     },
 
     /// Inspect the embedded secret-scan ruleset.
@@ -1057,6 +1064,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Memory { action } => memory_cmd::run_memory(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),
         Command::SecretPolicy { action } => secret_policy_cmd::run_secret_policy(action),
+        Command::GraphExpansion { action } => graph_expansion_cmd::run_graph_expansion(action),
         Command::SecretRules { action } => secret_rules_cmd::run_secret_rules(action),
     }
 }

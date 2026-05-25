@@ -81,6 +81,7 @@ fn text_request(query: &str, k: usize) -> SearchRequest {
         per_layer_fusion: None,
         include_derivations: false,
         diversity: None,
+        expansion: None,
     }
 }
 
@@ -296,6 +297,7 @@ fn mmr_reranks_the_union_including_injected_neighbors() {
             lambda: 0.2,
             fetch_k: None,
         }),
+        expansion: None,
     };
 
     // Sanity: the neighbor is not a direct hit (it would be deduped if it were).

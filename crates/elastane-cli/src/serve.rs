@@ -16,10 +16,11 @@ use axum::{Json, Router};
 #[cfg(test)]
 use elastane_core::TierHierarchy;
 use elastane_core::{
-    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, ImportMetadata, LayerId,
-    LayerRegistry, OperatorIdentity, OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope,
-    TierName, TierPolicy, WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token,
-    resolve_effective_policy, resolve_identity_selectors, resolve_operator_identity,
+    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, GraphExpansionConfig,
+    ImportMetadata, LayerId, LayerRegistry, OperatorIdentity, OperatorIdentitySource, PrincipalType,
+    ProjectActivationConfig, ReadScope, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
+    filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
+    resolve_operator_identity,
 };
 use elastane_engine::{DatabaseManager, RelatedQuery, TraversalAnchor, UpsertOutcome};
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
@@ -28,7 +29,8 @@ use elastane_protocol::{
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
     AdminAllowlistRemoveResponse, AdminGcLineageEmbeddingRequest, AdminGcLineageEmbeddingResponse,
     AdminGcLineageRequest, AdminGcLineageResponse, AdminGcLineageRevertRequest, AdminGcLineageRevertResponse,
-    AdminGcScanRequest, AdminGcScanResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
+    AdminGcScanRequest, AdminGcScanResponse, AdminGraphExpansionGetResponse, AdminGraphExpansionSetRequest,
+    AdminGraphExpansionSetResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
     AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
     AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
     AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest,
@@ -105,6 +107,12 @@ struct AppState {
     /// less-trusted edges) can flip this on as defense-in-depth. Read-only
     /// across the server's lifetime; updates require a server restart.
     sync_scan_enabled: bool,
+    /// Per-instance search-time graph-expansion config, resolved at startup
+    /// from `_registry.db` (default OFF). State-preserving: it only changes how
+    /// future searches behave and makes no claim about persisted state, so the
+    /// admin mutator hot-reloads it in place via [`refresh_graph_expansion`]
+    /// rather than requiring a restart.
+    graph_expansion: Arc<RwLock<GraphExpansionConfig>>,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -371,6 +379,14 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         ),
     };
 
+    // Resolve the per-instance graph-expansion config. Defaults to OFF when no
+    // config node exists. Unlike the secret-scan trio this is hot-reloadable,
+    // so it lives behind an RwLock the admin mutator refreshes in place.
+    let graph_expansion = match manager.registry() {
+        Some(registry) => registry.load_graph_expansion_config().unwrap_or_default(),
+        None => GraphExpansionConfig::default(),
+    };
+
     let state = AppState {
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -383,6 +399,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         secret_scan_policy,
         secret_scan_context_chars,
         sync_scan_enabled,
+        graph_expansion: Arc::new(RwLock::new(graph_expansion)),
     };
 
     // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
@@ -663,6 +680,8 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/allowlist/import", post(admin_allowlist_import))
         .route("/admin/secret-policy/get", post(admin_secret_policy_get))
         .route("/admin/secret-policy/set", post(admin_secret_policy_set))
+        .route("/admin/graph-expansion/get", post(admin_graph_expansion_get))
+        .route("/admin/graph-expansion/set", post(admin_graph_expansion_set))
         .route("/admin/gc/scan", post(admin_gc_scan))
         .route("/admin/gc/lineage", post(admin_gc_lineage))
         .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
@@ -1329,6 +1348,77 @@ async fn admin_secret_policy_set(
     }))
 }
 
+async fn admin_graph_expansion_get(State(state): State<AppState>) -> ApiResult<AdminGraphExpansionGetResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let config = registry.load_graph_expansion_config().map_err(map_core_error)?;
+    Ok(Json(AdminGraphExpansionGetResponse {
+        enabled: config.enabled,
+        decay: config.decay,
+        max_per_anchor: config.max_per_anchor,
+    }))
+}
+
+async fn admin_graph_expansion_set(
+    State(state): State<AppState>,
+    Json(req): Json<AdminGraphExpansionSetRequest>,
+) -> ApiResult<AdminGraphExpansionSetResponse> {
+    if req.enabled.is_none() && req.decay.is_none() && req.max_per_anchor.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "at least one of enabled, decay, max_per_anchor must be set".to_string(),
+        ));
+    }
+    if let Some(decay) = req.decay
+        && !(0.0..=1.0).contains(&decay)
+    {
+        return Err((StatusCode::BAD_REQUEST, "decay must be within 0.0..=1.0".to_string()));
+    }
+    if let Some(cap) = req.max_per_anchor
+        && cap == 0
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "max_per_anchor must be greater than 0".to_string(),
+        ));
+    }
+
+    let config = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+
+        // Merge the partial update over the existing config so unset fields are
+        // preserved across the registry's full-replace store.
+        let mut config = registry.load_graph_expansion_config().map_err(map_core_error)?;
+        if let Some(enabled) = req.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(decay) = req.decay {
+            config.decay = decay;
+        }
+        if let Some(cap) = req.max_per_anchor {
+            config.max_per_anchor = cap;
+        }
+        registry
+            .store_graph_expansion_config(config.clone())
+            .map_err(map_core_error)?;
+        config
+    };
+
+    // Hot-reload the cached value so the change is live without a restart.
+    refresh_graph_expansion(&state)?;
+
+    Ok(Json(AdminGraphExpansionSetResponse {
+        enabled: config.enabled,
+        decay: config.decay,
+        max_per_anchor: config.max_per_anchor,
+    }))
+}
+
 /// Scans `layer_id` for orphan candidates and, unless `dry_run` is set,
 /// applies the soft-mark via `apply_orphan_marks`. The mass-mark threshold
 /// gate suppresses marking when more than the layer's threshold fraction
@@ -1663,6 +1753,29 @@ fn refresh_auth_required(state: &AppState) -> HandlerResult<()> {
     state
         .auth_required
         .store(compute_auth_required(state.insecure, active), Ordering::Release);
+    Ok(())
+}
+
+/// Re-reads the graph-expansion config from the registry into the cached
+/// `AppState` value. Called after the admin mutator writes so the change takes
+/// effect on the next search without a restart. Safe to hot-reload because the
+/// config is state-preserving: it governs future query behavior only and makes
+/// no claim about persisted state.
+fn refresh_graph_expansion(state: &AppState) -> HandlerResult<()> {
+    let config = {
+        let manager = lock_manager(state)?;
+        match manager.registry() {
+            Some(registry) => registry.load_graph_expansion_config().map_err(map_core_error)?,
+            None => GraphExpansionConfig::default(),
+        }
+    };
+    let mut cached = state.graph_expansion.write().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("expansion lock poisoned: {e}"),
+        )
+    })?;
+    *cached = config;
     Ok(())
 }
 
@@ -2618,7 +2731,24 @@ async fn memory_search(
         stack.retain_tiers(&tiers);
     }
 
-    let hits = stack.search(&engine_request).map_err(map_error)?;
+    // Resolve the effective expansion policy: a per-request override wins; else
+    // the hot-reloadable instance config decides; else off.
+    let expansion = {
+        let config = state.graph_expansion.read().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("expansion lock poisoned: {e}"),
+            )
+        })?;
+        match &engine_request.expansion {
+            Some(request) => request.resolve(&config),
+            None => config.to_policy(),
+        }
+    };
+
+    let hits = stack
+        .search_with_expansion(&engine_request, expansion.as_ref())
+        .map_err(map_error)?;
     let dto_hits: Vec<RankedHitDto> = if let Some(threshold) = min_score {
         hits.into_iter()
             .filter(|h| h.score >= threshold)
@@ -4601,6 +4731,8 @@ mod tests {
             .route("/admin/allowlist/import", post(admin_allowlist_import))
             .route("/admin/secret-policy/get", post(admin_secret_policy_get))
             .route("/admin/secret-policy/set", post(admin_secret_policy_set))
+            .route("/admin/graph-expansion/get", post(admin_graph_expansion_get))
+            .route("/admin/graph-expansion/set", post(admin_graph_expansion_set))
             .route("/admin/gc/scan", post(admin_gc_scan))
             .route("/admin/gc/lineage", post(admin_gc_lineage))
             .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
@@ -4702,6 +4834,10 @@ mod tests {
                         false,
                     ),
                 };
+                let graph_expansion = match manager.registry() {
+                    Some(registry) => registry.load_graph_expansion_config().unwrap_or_default(),
+                    None => GraphExpansionConfig::default(),
+                };
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -4714,6 +4850,7 @@ mod tests {
                     secret_scan_policy,
                     secret_scan_context_chars,
                     sync_scan_enabled,
+                    graph_expansion: Arc::new(RwLock::new(graph_expansion)),
                 };
                 // Mirrors the production posture split in `router()`. Keep these
                 // two sub-routers in sync with the production builders so 47.3
@@ -5394,6 +5531,156 @@ mod tests {
         assert!(
             text.contains(&company),
             "candidate listing should name the Company entity: {text}"
+        );
+    }
+
+    // ── search-time graph-expansion gate tests ───────────────────────
+
+    /// Seeds two facts sharing one entity: `fact-json` matches a "json" text
+    /// query directly, `fact-replication` does not. With expansion on, the
+    /// shared entity pulls `fact-replication` in as a discounted neighbor.
+    /// Returns a server with the `Memory.body` text index created in its
+    /// manager (in-memory indexes don't survive re-open).
+    fn spawn_expansion_server(dir: &Path, setup_registry: impl FnOnce(&LayerRegistry) + Send + 'static) -> TestServer {
+        init_search_db(dir);
+        let entity = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir, "shared", |layer| {
+            insert_searchable_node(layer, "fact-json", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-replication", "postgres supports logical streaming");
+            insert_entity_node(layer, &entity, "Postgres", "Technology");
+            mention(layer, "fact-json", &entity);
+            mention(layer, "fact-replication", &entity);
+        });
+        spawn_server_with_setup(dir.to_path_buf(), move |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            // The query fans across every active layer, so each needs the index
+            // even when empty, or its per-layer text search errors.
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+            if let Some(registry) = manager.registry() {
+                setup_registry(registry);
+            }
+        })
+    }
+
+    fn search_json_ids(base_url: &str, expansion: Option<serde_json::Value>, bearer: Option<&str>) -> Vec<String> {
+        let mut body = serde_json::json!({
+            "label": "Memory",
+            "text": { "property": "body", "query_text": "json" },
+            "k": 10
+        });
+        if let Some(exp) = expansion {
+            body["expansion"] = exp;
+        }
+        let mut builder = reqwest::blocking::Client::new()
+            .post(format!("{base_url}/search"))
+            .json(&body);
+        if let Some(token) = bearer {
+            builder = builder.bearer_auth(token);
+        }
+        let resp = builder.send().unwrap();
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "search failed: {text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        parsed["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["canonical_id"].as_str().map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn search_expansion_off_by_default_returns_only_direct_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = spawn_expansion_server(dir.path(), |_| {});
+        let ids = search_json_ids(&server.base_url, None, None);
+        assert_eq!(ids, vec!["fact-json"], "default OFF should not inject neighbors");
+    }
+
+    #[test]
+    fn search_expansion_on_at_startup_injects_neighbor() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = spawn_expansion_server(dir.path(), |registry| {
+            registry
+                .store_graph_expansion_config(GraphExpansionConfig {
+                    enabled: true,
+                    decay: 0.5,
+                    max_per_anchor: 3,
+                })
+                .unwrap();
+        });
+        let ids = search_json_ids(&server.base_url, None, None);
+        assert!(ids.contains(&"fact-json".to_string()), "direct hit present: {ids:?}");
+        assert!(
+            ids.contains(&"fact-replication".to_string()),
+            "instance config ON should inject the shared-entity neighbor: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn search_expansion_per_request_forces_on_over_off_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = spawn_expansion_server(dir.path(), |_| {});
+        let ids = search_json_ids(&server.base_url, Some(serde_json::json!({ "enabled": true })), None);
+        assert!(
+            ids.contains(&"fact-replication".to_string()),
+            "per-request enable should override the OFF instance default: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn search_expansion_per_request_forces_off_over_on_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = spawn_expansion_server(dir.path(), |registry| {
+            registry
+                .store_graph_expansion_config(GraphExpansionConfig {
+                    enabled: true,
+                    decay: 0.5,
+                    max_per_anchor: 3,
+                })
+                .unwrap();
+        });
+        let ids = search_json_ids(&server.base_url, Some(serde_json::json!({ "enabled": false })), None);
+        assert_eq!(
+            ids,
+            vec!["fact-json"],
+            "per-request disable should override the ON instance default"
+        );
+    }
+
+    #[test]
+    fn search_expansion_admin_set_hot_reloads_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed an admin token before the server opens the registry so the admin
+        // mutator is reachable; the data plane stays open under insecure mode.
+        let token = store_admin_token(dir.path(), "admin@test");
+        let server = spawn_expansion_server(dir.path(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        // Default OFF: only the direct hit.
+        assert_eq!(search_json_ids(&server.base_url, None, Some(&token)), vec!["fact-json"]);
+
+        // Flip the gate on via the admin endpoint on the running server.
+        let resp = client
+            .post(format!("{}/admin/graph-expansion/set", server.base_url))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "admin set failed: {}", resp.text().unwrap());
+
+        // Same server, no restart: expansion now injects the neighbor.
+        let ids = search_json_ids(&server.base_url, None, Some(&token));
+        assert!(
+            ids.contains(&"fact-replication".to_string()),
+            "hot-reload should make the gate live without a restart: {ids:?}"
         );
     }
 

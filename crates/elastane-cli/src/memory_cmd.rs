@@ -776,6 +776,7 @@ async fn cmd_search(
         per_layer_fusion: fusion,
         include_derivations,
         diversity,
+        expansion: None,
         tier_names: tier,
         min_score,
     };

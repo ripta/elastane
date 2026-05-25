@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
-    ActivationContext, DiversityPolicy, ImportMetadata, LayerId, PathLanguageContext, PerLayerFusion,
+    ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, PathLanguageContext, PerLayerFusion,
     ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
     VectorQuery,
 };
@@ -580,6 +580,20 @@ pub struct DiversityPolicyDto {
     pub fetch_k: Option<usize>,
 }
 
+/// Per-request override of the instance graph-expansion config. When present it
+/// is authoritative: `enabled=false` forces expansion off for this request,
+/// `enabled=true` forces it on. Omitted `decay` / `max_per_anchor` fall back to
+/// the instance config's values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpansionRequestDto {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_anchor: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemorySearchRequest {
@@ -597,6 +611,8 @@ pub struct MemorySearchRequest {
     pub include_derivations: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diversity: Option<DiversityPolicyDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<ExpansionRequestDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_names: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -800,6 +816,11 @@ impl MemorySearchRequest {
             diversity: self.diversity.map(|d| DiversityPolicy {
                 lambda: d.lambda,
                 fetch_k: d.fetch_k,
+            }),
+            expansion: self.expansion.map(|e| ExpansionRequest {
+                enabled: e.enabled,
+                decay: e.decay,
+                max_per_anchor: e.max_per_anchor,
             }),
         }
     }
@@ -1156,6 +1177,42 @@ pub struct AdminSecretPolicySetResponse {
     pub policy: String,
     pub scan_on_sync: bool,
     pub context_chars: usize,
+}
+
+/// Snapshot of the per-instance graph-expansion configuration. Because the
+/// config is state-preserving, a running server hot-reloads these values on
+/// mutation, so the snapshot reflects the live behavior, not a pending restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGraphExpansionGetResponse {
+    pub enabled: bool,
+    pub decay: f64,
+    pub max_per_anchor: usize,
+}
+
+/// Partial update to the per-instance graph-expansion configuration. Each field
+/// is optional; absent fields are preserved. Sending an empty object is
+/// rejected by the server (use `get` to inspect without changing).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGraphExpansionSetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_anchor: Option<usize>,
+}
+
+/// Effective configuration after the partial update lands. Mirrors
+/// [`AdminGraphExpansionGetResponse`] so callers can confirm the persisted
+/// state without a follow-up `get`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGraphExpansionSetResponse {
+    pub enabled: bool,
+    pub decay: f64,
+    pub max_per_anchor: usize,
 }
 
 /// One orphan-scan candidate carried over the wire. Mirrors

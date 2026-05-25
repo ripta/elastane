@@ -461,6 +461,7 @@ async fn handle_memory_search(
         per_layer_fusion,
         include_derivations: false,
         diversity,
+        expansion: None,
         tier_names,
         min_score,
     };
