@@ -2835,10 +2835,11 @@ async fn memory_add(
                 .map_err(map_error)?;
         }
 
-        persist_entities_and_mentions(
+        persist_entities_relations_and_mentions(
             &stack,
             layer_id.as_str(),
             &result.entities,
+            &result.relations,
             &fact_canonical_ids,
             &request.actor,
         )?;
@@ -4006,10 +4007,11 @@ async fn memory_summarize(
             .map_err(map_error)?;
     }
 
-    persist_entities_and_mentions(
+    persist_entities_relations_and_mentions(
         &stack,
         layer_id.as_str(),
         &result.entities,
+        &result.relations,
         &fact_canonical_ids,
         "summarize",
     )?;
@@ -4088,40 +4090,39 @@ async fn memory_import(
     Ok(Json(MemoryImportResponse { canonical_id, layer_id }))
 }
 
-/// Persists extracted entities as `Entity` nodes and links each fact to every
-/// entity in the same extraction result via a `(fact) -[MENTIONS]-> (Entity)`
-/// peer edge (content node points at its referent, as `PRODUCED_BY` does).
+/// Persists extracted entities/relations and links facts to entities.
+///
+/// Entities become `Entity` nodes; each fact links to every entity in the same
+/// extraction result via a `(fact) -[MENTIONS]-> (Entity)` peer edge; each
+/// relation becomes a `(source Entity) -[RELATES_TO]-> (target Entity)` edge.
+/// All edges follow the content → referent direction of the `PRODUCED_BY`
+/// precedent.
 ///
 /// Entity identity is the provisional deterministic [`entity_canonical_id`]
 /// key, with check-then-skip idempotency: re-extracting an entity already
 /// present in the layer is a deliberate no-op, not a strict-insert collision.
 /// Entity nodes carry no embedding, so they fall outside the `Memory`-scoped
-/// fact indexes. The caller must already hold the manager lock.
-fn persist_entities_and_mentions(
+/// fact indexes.
+///
+/// Relation endpoints are matched to entities by name-slug; an endpoint absent
+/// from the `entities` array is mint-then-linked (minted with an empty
+/// `entity_type`, since relations carry no type) so no relation is dropped. The
+/// raw `relation_type` is stored as a parameterized edge property rather than as
+/// the edge label, because the edge label is interpolated into the query
+/// unparameterized and an LLM-supplied label would be unsafe.
+///
+/// The caller must already hold the manager lock.
+fn persist_entities_relations_and_mentions(
     stack: &elastane_engine::LayerStack,
     layer_id: &str,
     entities: &[elastane_inference::Entity],
+    relations: &[elastane_inference::Relation],
     fact_canonical_ids: &[String],
     actor: &str,
 ) -> HandlerResult<()> {
-    // Dedup entities that slug to the same key (preserving first-seen order) and
-    // drop any whose name slugs to empty — no stable identity is possible.
-    let mut entity_cids: Vec<String> = Vec::new();
-    let mut unique: Vec<(String, &elastane_inference::Entity)> = Vec::new();
-    for entity in entities {
-        let cid = entity_canonical_id(&entity.name, &entity.entity_type, layer_id);
-        if cid.starts_with("entity::") {
-            continue;
-        }
-        if entity_cids.contains(&cid) {
-            continue;
-        }
-        entity_cids.push(cid.clone());
-        unique.push((cid, entity));
-    }
-
-    // Mint entity nodes (check-then-skip).
-    for (cid, entity) in &unique {
+    // Mint an `Entity` node under the deterministic key if absent (check-then-
+    // skip; re-extraction is a deliberate no-op, not a strict-insert collision).
+    let mint_entity = |cid: &str, name: &str, entity_type: &str| -> HandlerResult<()> {
         let exists = {
             let layer = stack.get_layer(layer_id).ok_or_else(|| {
                 (
@@ -4133,34 +4134,91 @@ fn persist_entities_and_mentions(
         };
         if !exists {
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-            properties.insert("canonical_id".to_owned(), grafeo::Value::String(cid.clone().into()));
-            properties.insert("name".to_owned(), grafeo::Value::String(entity.name.clone().into()));
+            properties.insert("canonical_id".to_owned(), grafeo::Value::String(cid.to_owned().into()));
+            properties.insert("name".to_owned(), grafeo::Value::String(name.to_owned().into()));
             properties.insert(
                 "entity_type".to_owned(),
-                grafeo::Value::String(entity.entity_type.clone().into()),
+                grafeo::Value::String(entity_type.to_owned().into()),
             );
             stack
                 .insert_node(layer_id, "Entity", properties, actor)
                 .map_err(map_error)?;
         }
+        Ok(())
+    };
+
+    // Dedup entities that slug to the same key (preserving first-seen order) and
+    // drop any whose name slugs to empty — no stable identity is possible. The
+    // name-slug → cid map lets relation endpoints (which carry only names) reuse
+    // an already-minted entity rather than minting a typeless duplicate.
+    let mut entity_cids: Vec<String> = Vec::new();
+    let mut slug_to_cid: HashMap<String, String> = HashMap::new();
+    for entity in entities {
+        let cid = entity_canonical_id(&entity.name, &entity.entity_type, layer_id);
+        if cid.starts_with("entity::") {
+            continue;
+        }
+        if entity_cids.contains(&cid) {
+            continue;
+        }
+        mint_entity(&cid, &entity.name, &entity.entity_type)?;
+        slug_to_cid
+            .entry(crate::slug::slug_heading(&entity.name))
+            .or_insert_with(|| cid.clone());
+        entity_cids.push(cid);
     }
 
-    // Attach MENTIONS edges. Bypass `stack.insert_edge` deliberately (matching
-    // the PRODUCED_BY precedent): it records a node-Update timeline entry on the
-    // source fact for every edge, which would churn the fresh fact's history
-    // with one entry per mentioned entity.
+    // Bypass `stack.insert_edge` deliberately (matching the PRODUCED_BY
+    // precedent): it records a node-Update timeline entry on the source for
+    // every edge, which would churn fresh nodes' history with one entry per
+    // attached edge.
     let edge_layer = stack.get_layer(layer_id).ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("layer missing from stack: {layer_id}"),
         )
     })?;
+
+    // Attach MENTIONS edges: every fact mentions every entity in the result.
     for fact_cid in fact_canonical_ids {
         for entity_cid in &entity_cids {
             edge_layer
                 .insert_edge(fact_cid, entity_cid, "MENTIONS", HashMap::new())
                 .map_err(map_core_error)?;
         }
+    }
+
+    // Persist relation edges between entity nodes. Resolve each endpoint by
+    // name-slug; mint-then-link any name absent from the entities array.
+    for relation in relations {
+        let mut resolve = |name: &str| -> HandlerResult<Option<String>> {
+            let slug = crate::slug::slug_heading(name);
+            if slug.is_empty() {
+                return Ok(None);
+            }
+            if let Some(cid) = slug_to_cid.get(&slug) {
+                return Ok(Some(cid.clone()));
+            }
+            let cid = entity_canonical_id(name, "", layer_id);
+            mint_entity(&cid, name, "")?;
+            slug_to_cid.insert(slug, cid.clone());
+            Ok(Some(cid))
+        };
+
+        let (Some(source_cid), Some(target_cid)) = (resolve(&relation.source)?, resolve(&relation.target)?) else {
+            // An endpoint that slugs to empty has no stable identity; skip the
+            // whole relation rather than anchor it to a degenerate node.
+            continue;
+        };
+
+        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+        properties.insert(
+            "relation_type".to_owned(),
+            grafeo::Value::String(relation.relation_type.clone().into()),
+        );
+        edge_layer
+            .insert_edge(&source_cid, &target_cid, "RELATES_TO", properties)
+            .map_err(map_core_error)?;
     }
 
     Ok(())
@@ -5861,6 +5919,118 @@ mod tests {
             .post(format!("{}/memory/add", server.base_url))
             .json(&serde_json::json!({
                 "content": "rust ownership prevents data races",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "re-extraction body: {}",
+            resp.text().unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn persist_relation_edges_between_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // `Rust` and `Ownership` are in the entities array; `Borrow Checker`
+        // appears only as a relation endpoint, exercising mint-then-link.
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "rust enforces ownership".to_owned(),
+                }],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Rust".to_owned(),
+                        entity_type: "Language".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "Ownership".to_owned(),
+                        entity_type: "Concept".to_owned(),
+                    },
+                ],
+                relations: vec![
+                    elastane_inference::Relation {
+                        source: "Rust".to_owned(),
+                        target: "Ownership".to_owned(),
+                        relation_type: "enforces".to_owned(),
+                    },
+                    elastane_inference::Relation {
+                        source: "Rust".to_owned(),
+                        target: "Borrow Checker".to_owned(),
+                        relation_type: "has".to_owned(),
+                    },
+                ],
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust enforces ownership via the borrow checker",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+
+        // Relation/entity nodes and edges are inert to fact retrieval: the
+        // Memory-scoped listing still returns only the single fact.
+        let listing = list_memories(&server, &client);
+        assert_eq!(listing["memories"].as_array().unwrap().len(), 1, "listing: {listing}");
+
+        let rust_eid = format!("entity:rust:language:{layer_id}");
+        let ownership_eid = format!("entity:ownership:concept:{layer_id}");
+        // The mint-then-linked endpoint carries an empty entity_type slug.
+        let borrow_eid = format!("entity:borrow-checker::{layer_id}");
+
+        // Rust RELATES_TO both Ownership and the mint-then-linked Borrow Checker,
+        // with the raw relation_type preserved as an edge property.
+        let rust_sg = export_node_subgraph(&server, &client, &layer_id, &rust_eid);
+        let mut relates: Vec<(&str, &str)> = rust_sg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["edge_type"] == "RELATES_TO")
+            .map(|e| {
+                (
+                    e["target_canonical_id"].as_str().unwrap(),
+                    property_string(&e["properties"], "relation_type").unwrap(),
+                )
+            })
+            .collect();
+        relates.sort_unstable();
+        assert_eq!(
+            relates,
+            vec![(borrow_eid.as_str(), "has"), (ownership_eid.as_str(), "enforces"),]
+        );
+
+        // The mint-then-linked endpoint is a real Entity node with the raw name
+        // and an empty entity_type (relations carry no type).
+        let borrow_sg = export_node_subgraph(&server, &client, &layer_id, &borrow_eid);
+        assert_eq!(borrow_sg["label"], "Entity");
+        assert_eq!(
+            property_string(&borrow_sg["properties"], "name"),
+            Some("Borrow Checker")
+        );
+        assert_eq!(property_string(&borrow_sg["properties"], "entity_type"), Some(""));
+
+        // Re-extraction is a check-then-skip no-op for the entity nodes, not an
+        // `insert_node` "node already exists" failure.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust enforces ownership via the borrow checker",
                 "actor": "alice",
                 "infer": true,
             }))
