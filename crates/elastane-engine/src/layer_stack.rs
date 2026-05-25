@@ -9,15 +9,16 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
-    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, DiversityPolicy, ImportMetadata, ImportResult,
-    Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance,
-    RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
+    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, DiversityPolicy, ExpansionPolicy,
+    ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy,
+    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
+    TierConfigMap, TierName,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
 use crate::error::{Error, Result};
-use crate::graph_traversal::{self, RelatedQuery};
+use crate::graph_traversal::{self, RelatedQuery, TraversalAnchor};
 
 /// Orchestrates cross-layer operations over a set of [`Layer`] instances.
 ///
@@ -1482,6 +1483,22 @@ impl LayerStack {
     /// The returned [`RankedHit`] values carry fused scores that are
     /// comparable across all hits in the result set.
     pub fn search(&self, request: &SearchRequest) -> Result<Vec<RankedHit>> {
+        self.search_with_expansion(request, None)
+    }
+
+    /// As [`LayerStack::search`], but with optional one-hop graph expansion.
+    ///
+    /// When `expansion` is set, the fused top-K survivors are used as anchors:
+    /// each survivor's layer-local `MENTIONS` / `RELATES_TO` neighbors are
+    /// injected as discounted candidates (`decay` × the anchor's fused score),
+    /// capped per anchor and deduped by `canonical_id` against the result set.
+    /// Injection happens post-fusion / pre-MMR, so diversity reranking (when
+    /// active) reranks the union of direct hits and injected neighbors.
+    pub fn search_with_expansion(
+        &self,
+        request: &SearchRequest,
+        expansion: Option<&ExpansionPolicy>,
+    ) -> Result<Vec<RankedHit>> {
         if request.diversity.is_some() && request.vector.is_none() {
             return Err(Error::DiversityRequiresVector);
         }
@@ -1489,11 +1506,64 @@ impl LayerStack {
         let layer_results = self.search_fan_out_for_request(request)?;
         let mut fused = fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations);
 
+        if let Some(policy) = expansion {
+            let neighbors = self.expand_neighbors(&fused, policy)?;
+            fused.extend(neighbors);
+            fused.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
         if let (Some(div), Some(vq)) = (&request.diversity, &request.vector) {
             fused = rerank_mmr(fused, div, &vq.property, &vq.query_vector, request.k);
         }
 
         Ok(fused)
+    }
+
+    /// Walks each fused survivor's layer-local edges and returns the connected
+    /// facts as discounted candidates, ready to inject into the result set.
+    ///
+    /// Reuses [`LayerStack::related_one_hop`] per anchor (which fans across
+    /// active layers, keeps the `retired_at` filter on at every hop, and
+    /// collapses shared `canonical_id`s), capping at `max_per_anchor` and
+    /// scoring each neighbor at `decay` × the anchor's fused score. Neighbors
+    /// already present as direct hits are dropped — the direct hit represents
+    /// them at full score — and a neighbor reached from several anchors keeps
+    /// its highest decayed score.
+    fn expand_neighbors(&self, fused: &[RankedHit], policy: &ExpansionPolicy) -> Result<Vec<RankedHit>> {
+        let direct: HashSet<&str> = fused.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+        let mut injected: HashMap<String, RankedHit> = HashMap::new();
+
+        for anchor in fused {
+            let Some(cid) = anchor.canonical_id.as_deref() else {
+                continue;
+            };
+            let query = RelatedQuery {
+                anchor: TraversalAnchor::Fact(cid.to_string()),
+                entity_type: None,
+                relation_type: None,
+                k: policy.max_per_anchor,
+            };
+            let discounted = policy.decay * anchor.score;
+            for mut neighbor in self.related_one_hop(&query)? {
+                let Some(ncid) = neighbor.canonical_id.clone() else {
+                    continue;
+                };
+                if direct.contains(ncid.as_str()) {
+                    continue;
+                }
+                neighbor.score = discounted;
+                injected
+                    .entry(ncid)
+                    .and_modify(|existing| {
+                        if discounted > existing.score {
+                            existing.score = discounted;
+                        }
+                    })
+                    .or_insert(neighbor);
+            }
+        }
+
+        Ok(injected.into_values().collect())
     }
 
     /// One-hop graph traversal: from an anchor fact (or entity), returns the

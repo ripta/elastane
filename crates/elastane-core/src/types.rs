@@ -754,6 +754,22 @@ impl Default for DiversityPolicy {
     }
 }
 
+/// Policy for post-fusion one-hop graph expansion.
+///
+/// After cross-layer fusion, each surviving hit's layer-local `MENTIONS` /
+/// `RELATES_TO` neighbors are injected as discounted candidates
+/// (`decay` × the anchor's fused score), capped at `max_per_anchor` per anchor
+/// and deduped by `canonical_id`. Expansion runs pre-MMR, so diversity reranks
+/// the union of direct hits and injected neighbors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpansionPolicy {
+    /// Multiplier applied to an anchor's fused score to score its neighbors
+    /// (0.0–1.0). Lower values rank neighbors further below direct hits.
+    pub decay: f64,
+    /// Maximum number of neighbors injected per anchoring hit.
+    pub max_per_anchor: usize,
+}
+
 /// A composable search request specifying what to search and how to rank.
 ///
 /// At least one of `vector` or `text` must be set. When both are set, the
