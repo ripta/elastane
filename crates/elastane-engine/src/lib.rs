@@ -1,4 +1,5 @@
 mod database_manager;
+pub mod entity_fuzzy;
 pub mod entity_merge;
 mod error;
 pub mod gc;
@@ -10,6 +11,10 @@ mod sync;
 
 pub use database_manager::DatabaseManager;
 pub use elastane_protocol::UpsertOutcome;
+pub use entity_fuzzy::{
+    FuzzyCandidate, FuzzyDecision, FuzzyScanConfig, FuzzyScanResult, FuzzyThresholds, TypeBudget, WriteTimeOutcome,
+    classify_pair, fuzzy_scan_layer, fuzzy_score, resolve_fuzzy_write_time,
+};
 pub use entity_merge::{MergeOutcome, merge_entities};
 pub use error::{Error, Result};
 pub use layer_stack::LayerStack;

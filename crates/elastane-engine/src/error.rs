@@ -120,6 +120,20 @@ pub enum Error {
     /// A garbage-collection scan or operation failed.
     #[error("gc failed: {0}")]
     Gc(String),
+
+    /// The batch fuzzy-resolution sweep would compare more pairs within a
+    /// single `entity_type` than the configured budget allows. A loud error
+    /// so the trigger to build a candidate-generation index is a measured
+    /// signal, not silent quadratic blow-up.
+    #[error(
+        "fuzzy budget exceeded for entity_type `{entity_type}`: {entities} entities require {comparisons} comparisons (cap {cap})"
+    )]
+    FuzzyBudgetExceeded {
+        entity_type: String,
+        entities: u64,
+        comparisons: u64,
+        cap: u64,
+    },
 }
 
 #[cfg(test)]

@@ -4153,6 +4153,9 @@ fn persist_entities_relations_and_mentions(
     // an already-minted entity rather than minting a typeless duplicate.
     let mut entity_cids: Vec<String> = Vec::new();
     let mut slug_to_cid: HashMap<String, String> = HashMap::new();
+    // Typed entities to run the write-time fuzzy tier over once their edges are
+    // attached: `(canonical_id, name, entity_type)`.
+    let mut resolvable: Vec<(String, String, String)> = Vec::new();
     for entity in entities {
         let cid = entity_canonical_id(&entity.name, &entity.entity_type, layer_id);
         if cid.starts_with("entity::") {
@@ -4165,6 +4168,7 @@ fn persist_entities_relations_and_mentions(
         slug_to_cid
             .entry(crate::slug::slug_heading(&entity.name))
             .or_insert_with(|| cid.clone());
+        resolvable.push((cid.clone(), entity.name.clone(), entity.entity_type.clone()));
         entity_cids.push(cid);
     }
 
@@ -4219,6 +4223,32 @@ fn persist_entities_relations_and_mentions(
         edge_layer
             .insert_edge(&source_cid, &target_cid, "RELATES_TO", properties)
             .map_err(map_core_error)?;
+    }
+
+    // Write-time fuzzy resolution runs last, after every MENTIONS/RELATES_TO
+    // edge is attached: an auto-merge re-anchors those edges through
+    // `merge_entities`, so no manual remap of the cids above is needed. An
+    // auto-merge-grade hit collapses the pair; a review-band hit records a
+    // `POSSIBLE_DUPLICATE` edge; below the cutoff the minted node stands.
+    let thresholds = elastane_engine::FuzzyThresholds::default();
+    for (cid, name, entity_type) in &resolvable {
+        // Skip an entity an earlier merge in this same batch already retired —
+        // resolving a retired node would otherwise drive a merge of a dead
+        // endpoint.
+        let still_live = {
+            let layer = stack.get_layer(layer_id).ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("layer missing from stack: {layer_id}"),
+                )
+            })?;
+            layer.node_by_canonical_id(cid).map_err(map_core_error)?.is_some()
+        };
+        if !still_live {
+            continue;
+        }
+        elastane_engine::resolve_fuzzy_write_time(stack, layer_id, cid, name, entity_type, actor, &thresholds)
+            .map_err(map_error)?;
     }
 
     Ok(())
@@ -5952,6 +5982,77 @@ mod tests {
             200,
             "re-extraction body: {}",
             resp.text().unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn write_time_fuzzy_collapses_near_duplicate_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Two surface-overlapping names with distinct slugs: the exact tier
+        // keeps them apart, the fuzzy tier collapses them on the write path.
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "postgres is a database".to_owned(),
+                }],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Postgres".to_owned(),
+                        entity_type: "Technology".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "Postgresql".to_owned(),
+                        entity_type: "Technology".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "postgres is a database",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let layer_id = resp.json::<serde_json::Value>().unwrap()["layer_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Equal mentions (one fact mentions both) → lexical-min survives. The
+        // retired loser is hidden by the default `retired_at` filter, so the
+        // proof the merge happened is reachable through the survivor: the fact
+        // now mentions only it, the loser's MENTIONS having been re-anchored.
+        let survivor = format!("entity:postgres:technology:{layer_id}");
+        let survivor_sg = export_node_subgraph(&server, &client, &layer_id, &survivor);
+        assert_eq!(survivor_sg["label"], "Entity", "survivor stays live");
+
+        let listing = list_memories(&server, &client);
+        let fact_cid = listing["memories"].as_array().unwrap()[0]["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let fact_sg = export_node_subgraph(&server, &client, &layer_id, &fact_cid);
+        let mentions: Vec<&str> = fact_sg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["edge_type"] == "MENTIONS")
+            .map(|e| e["target_canonical_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            mentions,
+            vec![survivor.as_str()],
+            "the duplicate collapsed: the fact mentions only the survivor"
         );
     }
 
