@@ -5,6 +5,7 @@ pub mod entity_merge;
 pub mod entity_semantic;
 mod error;
 pub mod gc;
+pub mod graph_traversal;
 mod layer_stack;
 pub mod lineage;
 pub mod lineage_embedding;
@@ -25,6 +26,7 @@ pub use entity_semantic::{
     semantic_scan_layer,
 };
 pub use error::{Error, Result};
+pub use graph_traversal::{RelatedQuery, TraversalAnchor};
 pub use layer_stack::LayerStack;
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};

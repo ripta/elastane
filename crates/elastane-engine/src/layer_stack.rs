@@ -17,6 +17,7 @@ use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
 use crate::error::{Error, Result};
+use crate::graph_traversal::{self, RelatedQuery};
 
 /// Orchestrates cross-layer operations over a set of [`Layer`] instances.
 ///
@@ -1493,6 +1494,47 @@ impl LayerStack {
         }
 
         Ok(fused)
+    }
+
+    /// One-hop graph traversal: from an anchor fact (or entity), returns the
+    /// facts connected through shared entities, plus one `RELATES_TO` hop.
+    ///
+    /// The walk is fanned across all layers in the stack (which the caller has
+    /// already scoped to the session's active layers) and collapsed by
+    /// `canonical_id`, so cross-layer breadth comes from federated fan-out and
+    /// shared-identity fusion rather than from following an edge across a layer
+    /// boundary. The `retired_at IS NULL` filter stays on at every hop, so
+    /// traversal can never surface a node a direct read of the same layers
+    /// would not.
+    pub fn related_one_hop(&self, query: &RelatedQuery) -> Result<Vec<RankedHit>> {
+        let layers = self.layers_by_priority();
+        let entity_type = query.entity_type.as_deref();
+        let relation_type = query.relation_type.as_deref();
+
+        let results: Vec<Result<LayerSearchResult>> = layers
+            .par_iter()
+            .map(|layer| {
+                let hits = graph_traversal::neighbor_hits(*layer, &query.anchor, entity_type, relation_type)?;
+                Ok(LayerSearchResult {
+                    layer_id: layer.id().clone(),
+                    priority: layer.priority(),
+                    hits,
+                })
+            })
+            .collect();
+
+        let mut collected = Vec::with_capacity(results.len());
+        for r in results {
+            collected.push(r?);
+        }
+        collected.sort_by_key(|r| r.priority);
+
+        Ok(fuse_cross_layer(
+            collected,
+            &RankingPolicy::Rrf { k: 60 },
+            query.k,
+            false,
+        ))
     }
 
     /// Fans out a search to all layers in parallel, then deduplicates hits by
