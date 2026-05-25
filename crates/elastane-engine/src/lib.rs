@@ -1,6 +1,7 @@
 mod database_manager;
 pub mod entity_fuzzy;
 pub mod entity_merge;
+pub mod entity_semantic;
 mod error;
 pub mod gc;
 mod layer_stack;
@@ -16,6 +17,11 @@ pub use entity_fuzzy::{
     classify_pair, fuzzy_scan_layer, fuzzy_score, resolve_fuzzy_write_time,
 };
 pub use entity_merge::{MergeOutcome, merge_entities};
+pub use entity_semantic::{
+    ResolutionEmbeddingConfig, ResolutionEmbeddingResult, SemanticCandidate, SemanticDecision, SemanticScanConfig,
+    SemanticScanResult, SemanticThresholds, classify as classify_semantic, generate_resolution_embeddings,
+    semantic_scan_layer,
+};
 pub use error::{Error, Result};
 pub use layer_stack::LayerStack;
 #[doc(hidden)]

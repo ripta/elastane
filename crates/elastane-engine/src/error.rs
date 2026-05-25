@@ -121,6 +121,11 @@ pub enum Error {
     #[error("gc failed: {0}")]
     Gc(String),
 
+    /// A semantic entity-resolution operation failed (resolution-embedding
+    /// generation or the semantic candidate scan).
+    #[error("semantic resolution failed: {0}")]
+    Semantic(String),
+
     /// The batch fuzzy-resolution sweep would compare more pairs within a
     /// single `entity_type` than the configured budget allows. A loud error
     /// so the trigger to build a candidate-generation index is a measured

@@ -201,7 +201,7 @@ pub fn resolve_fuzzy_write_time(
     let mut flagged = Vec::with_capacity(review.len());
     for cand_cid in review {
         let score = fuzzy_score(name, &cand_name_for(&candidates, &cand_cid));
-        if record_possible_duplicate(stack, layer_id, canonical_id, &cand_cid, score, actor)? {
+        if record_possible_duplicate(stack, layer_id, canonical_id, &cand_cid, score, METHOD_FUZZY, actor)? {
             flagged.push(cand_cid);
         }
     }
@@ -408,13 +408,16 @@ fn live_entities(layer: &dyn Layer) -> Result<Vec<(String, String, String)>> {
 
 /// Records a `POSSIBLE_DUPLICATE` edge between two live entities in the
 /// canonical high->low direction, unless one already exists. Returns whether a
-/// new edge was written.
-fn record_possible_duplicate(
+/// new edge was written. `method` is the tier/metric that flagged the pair (e.g.
+/// [`METHOD_FUZZY`]), stored on the edge so review can tell tiers apart. Shared
+/// by the fuzzy and semantic tiers so the edge writer is not duplicated.
+pub(crate) fn record_possible_duplicate(
     stack: &LayerStack,
     layer_id: &str,
     cid_a: &str,
     cid_b: &str,
     score: f64,
+    method: &str,
     actor: &str,
 ) -> Result<bool> {
     let (high, low) = ordered_pair(cid_a, cid_b);
@@ -428,16 +431,13 @@ fn record_possible_duplicate(
     let now_ms = now_millis();
     let mut props = HashMap::with_capacity(3);
     props.insert(EDGE_PROP_SCORE.to_owned(), Value::Float64(score));
-    props.insert(
-        EDGE_PROP_DETECTION_METHOD.to_owned(),
-        Value::String(METHOD_FUZZY.into()),
-    );
+    props.insert(EDGE_PROP_DETECTION_METHOD.to_owned(), Value::String(method.into()));
     props.insert(EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(now_ms));
     stack.insert_edge(layer_id, high, low, POSSIBLE_DUPLICATE_EDGE_TYPE, props, actor)?;
     Ok(true)
 }
 
-fn possible_duplicate_exists(layer: &dyn Layer, high: &str, low: &str) -> Result<bool> {
+pub(crate) fn possible_duplicate_exists(layer: &dyn Layer, high: &str, low: &str) -> Result<bool> {
     let mut params = HashMap::new();
     params.insert("high".to_owned(), Value::String(high.into()));
     params.insert("low".to_owned(), Value::String(low.into()));
@@ -451,7 +451,7 @@ fn possible_duplicate_exists(layer: &dyn Layer, high: &str, low: &str) -> Result
     ))
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
