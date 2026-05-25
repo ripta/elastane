@@ -5702,6 +5702,29 @@ mod tests {
         }
     }
 
+    /// Returns a different canned `ExtractionResult` per call, so a test can
+    /// drive several `infer: true` adds whose extractions differ (e.g. distinct
+    /// surface forms of the same entity across separate requests).
+    struct SequencedExtractionProvider {
+        responses: std::sync::Mutex<std::collections::VecDeque<elastane_inference::ExtractionResult>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ExtractionProvider for SequencedExtractionProvider {
+        async fn extract(
+            &self,
+            _text: &str,
+            _context: &ExtractionContext,
+        ) -> elastane_inference::Result<elastane_inference::ExtractionResult> {
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("no more canned extraction responses"))
+        }
+    }
+
     #[test]
     fn memory_add_rejects_synthetic_aws_key_in_extracted_fact() {
         let dir = tempfile::tempdir().unwrap();
@@ -6042,6 +6065,213 @@ mod tests {
             "re-extraction body: {}",
             resp.text().unwrap_or_default()
         );
+    }
+
+    #[test]
+    fn exact_tier_collapses_surface_variants_within_result() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Two entities differing only by casing/punctuation/whitespace slug to
+        // the same key, so the second is check-then-skipped onto the first.
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "postgres stores the data".to_owned(),
+                }],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Postgres DB".to_owned(),
+                        entity_type: "Database".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "postgres-db".to_owned(),
+                        entity_type: "Database".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "postgres-db stores the data",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 1, "listing: {listing}");
+        let fact_cid = memories[0]["canonical_id"].as_str().unwrap();
+
+        // The fact mentions exactly one entity: both surface variants collapsed
+        // onto the single deterministic `entity:postgres-db:database:{layer}` node.
+        let pg_eid = format!("entity:postgres-db:database:{layer_id}");
+        let sg = export_node_subgraph(&server, &client, &layer_id, fact_cid);
+        let mut mentions: Vec<&str> = sg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["edge_type"] == "MENTIONS")
+            .map(|e| e["target_canonical_id"].as_str().unwrap())
+            .collect();
+        mentions.sort_unstable();
+        mentions.dedup();
+        assert_eq!(mentions, vec![pg_eid.as_str()]);
+
+        // The first-seen surface form wins; the collapsed duplicate did not
+        // overwrite the stored name.
+        let entity_sg = export_node_subgraph(&server, &client, &layer_id, &pg_eid);
+        assert_eq!(entity_sg["label"], "Entity");
+        assert_eq!(property_string(&entity_sg["properties"], "name"), Some("Postgres DB"));
+    }
+
+    #[test]
+    fn exact_tier_collapses_across_reextraction() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Two separate adds, each extracting a different surface form of the same
+        // entity; the second resolves onto the node minted by the first.
+        let provider = Arc::new(SequencedExtractionProvider {
+            responses: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                elastane_inference::ExtractionResult {
+                    facts: vec![elastane_inference::Fact {
+                        text: "postgres stores the data".to_owned(),
+                    }],
+                    entities: vec![elastane_inference::Entity {
+                        name: "Postgres DB".to_owned(),
+                        entity_type: "Database".to_owned(),
+                    }],
+                    ..elastane_inference::ExtractionResult::default()
+                },
+                elastane_inference::ExtractionResult {
+                    facts: vec![elastane_inference::Fact {
+                        text: "the database accepts connections".to_owned(),
+                    }],
+                    entities: vec![elastane_inference::Entity {
+                        name: "postgres-db".to_owned(),
+                        entity_type: "Database".to_owned(),
+                    }],
+                    ..elastane_inference::ExtractionResult::default()
+                },
+            ])),
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let mut layer_id = String::new();
+        for content in ["postgres-db stores the data", "the database accepts connections"] {
+            let resp = client
+                .post(format!("{}/memory/add", server.base_url))
+                .json(&serde_json::json!({
+                    "content": content,
+                    "actor": "alice",
+                    "infer": true,
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+            let add_body: serde_json::Value = resp.json().unwrap();
+            layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+        }
+
+        // Two facts persisted; both MENTION the single collapsed entity node.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2, "listing: {listing}");
+
+        let pg_eid = format!("entity:postgres-db:database:{layer_id}");
+        for mem in memories {
+            let fact_cid = mem["canonical_id"].as_str().unwrap();
+            let sg = export_node_subgraph(&server, &client, &layer_id, fact_cid);
+            let mut mentions: Vec<&str> = sg["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["edge_type"] == "MENTIONS")
+                .map(|e| e["target_canonical_id"].as_str().unwrap())
+                .collect();
+            mentions.sort_unstable();
+            mentions.dedup();
+            assert_eq!(mentions, vec![pg_eid.as_str()], "fact {fact_cid} mentions");
+        }
+
+        // The re-extracted variant resolved onto the original node without
+        // overwriting its first-seen name.
+        let entity_sg = export_node_subgraph(&server, &client, &layer_id, &pg_eid);
+        assert_eq!(property_string(&entity_sg["properties"], "name"), Some("Postgres DB"));
+    }
+
+    #[test]
+    fn exact_tier_respects_entity_type_scoping() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Same name, different types: the type component of the key keeps them as
+        // separate nodes, so the exact tier does not over-collapse distinct
+        // referents that merely share a surface form.
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "postgres the company maintains postgres the database".to_owned(),
+                }],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Postgres".to_owned(),
+                        entity_type: "Technology".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "Postgres".to_owned(),
+                        entity_type: "Company".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "postgres the company maintains postgres the database",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+
+        let listing = list_memories(&server, &client);
+        let fact_cid = listing["memories"].as_array().unwrap()[0]["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let tech_eid = format!("entity:postgres:technology:{layer_id}");
+        let company_eid = format!("entity:postgres:company:{layer_id}");
+        let sg = export_node_subgraph(&server, &client, &layer_id, &fact_cid);
+        let mut mentions: Vec<&str> = sg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["edge_type"] == "MENTIONS")
+            .map(|e| e["target_canonical_id"].as_str().unwrap())
+            .collect();
+        mentions.sort_unstable();
+        assert_eq!(mentions, vec![company_eid.as_str(), tech_eid.as_str()]);
     }
 
     /// Helper: posts to `/memory/list` and returns the parsed memories array
