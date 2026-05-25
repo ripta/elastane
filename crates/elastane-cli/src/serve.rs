@@ -2789,9 +2789,11 @@ async fn memory_add(
         // Store each extracted fact as a separate Memory node.
         let group_id = uuid::Uuid::new_v4().to_string();
         let fact_texts: Vec<String> = result.facts.iter().map(|f| f.text.clone()).collect();
+        let mut fact_canonical_ids: Vec<String> = Vec::with_capacity(result.facts.len());
 
         for (i, fact) in result.facts.iter().enumerate() {
             let canonical_id = uuid::Uuid::new_v4().to_string();
+            fact_canonical_ids.push(canonical_id.clone());
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
             properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
             properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
@@ -2832,6 +2834,14 @@ async fn memory_add(
                 .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
                 .map_err(map_error)?;
         }
+
+        persist_entities_and_mentions(
+            &stack,
+            layer_id.as_str(),
+            &result.entities,
+            &fact_canonical_ids,
+            &request.actor,
+        )?;
 
         Ok(Json(MemoryAddResponse {
             canonical_id: group_id,
@@ -3320,6 +3330,21 @@ async fn memory_list(
 /// sit alongside the rest of the ingestion-derived graph.
 fn ingestion_run_canonical_id(run_uuid: &str, layer_id: &LayerId) -> String {
     format!("ingest:run:{}:{}", run_uuid, layer_id.as_str())
+}
+
+/// Provisional deterministic identity for an extracted entity node.
+///
+/// Both `name` and `entity_type` are slugged so the LLM-supplied strings cannot
+/// inject the `:` delimiter or whitespace into the key; the raw values are
+/// persisted as node properties. The layer is part of the key, matching the
+/// `(layer, slug(name), entity_type)` tuple and the `ingest:run:` precedent.
+fn entity_canonical_id(name: &str, entity_type: &str, layer_id: &str) -> String {
+    format!(
+        "entity:{}:{}:{}",
+        crate::slug::slug_heading(name),
+        crate::slug::slug_heading(entity_type),
+        layer_id
+    )
 }
 
 /// Builds the property map for an `IngestionRun` node.
@@ -3948,8 +3973,10 @@ async fn memory_summarize(
 
     // Insert summarized facts.
     let summarized_count = result.facts.len();
+    let mut fact_canonical_ids: Vec<String> = Vec::with_capacity(result.facts.len());
     for (i, fact) in result.facts.iter().enumerate() {
         let canonical_id = uuid::Uuid::new_v4().to_string();
+        fact_canonical_ids.push(canonical_id.clone());
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
         properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
         properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
@@ -3978,6 +4005,14 @@ async fn memory_summarize(
             .insert_node(layer_id.as_str(), "Memory", properties, "summarize")
             .map_err(map_error)?;
     }
+
+    persist_entities_and_mentions(
+        &stack,
+        layer_id.as_str(),
+        &result.entities,
+        &fact_canonical_ids,
+        "summarize",
+    )?;
 
     Ok(Json(MemorySummarizeResponse {
         original_count,
@@ -4051,6 +4086,84 @@ async fn memory_import(
         .map_err(map_core_error)?;
 
     Ok(Json(MemoryImportResponse { canonical_id, layer_id }))
+}
+
+/// Persists extracted entities as `Entity` nodes and links each fact to every
+/// entity in the same extraction result via a `(fact) -[MENTIONS]-> (Entity)`
+/// peer edge (content node points at its referent, as `PRODUCED_BY` does).
+///
+/// Entity identity is the provisional deterministic [`entity_canonical_id`]
+/// key, with check-then-skip idempotency: re-extracting an entity already
+/// present in the layer is a deliberate no-op, not a strict-insert collision.
+/// Entity nodes carry no embedding, so they fall outside the `Memory`-scoped
+/// fact indexes. The caller must already hold the manager lock.
+fn persist_entities_and_mentions(
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    entities: &[elastane_inference::Entity],
+    fact_canonical_ids: &[String],
+    actor: &str,
+) -> HandlerResult<()> {
+    // Dedup entities that slug to the same key (preserving first-seen order) and
+    // drop any whose name slugs to empty — no stable identity is possible.
+    let mut entity_cids: Vec<String> = Vec::new();
+    let mut unique: Vec<(String, &elastane_inference::Entity)> = Vec::new();
+    for entity in entities {
+        let cid = entity_canonical_id(&entity.name, &entity.entity_type, layer_id);
+        if cid.starts_with("entity::") {
+            continue;
+        }
+        if entity_cids.contains(&cid) {
+            continue;
+        }
+        entity_cids.push(cid.clone());
+        unique.push((cid, entity));
+    }
+
+    // Mint entity nodes (check-then-skip).
+    for (cid, entity) in &unique {
+        let exists = {
+            let layer = stack.get_layer(layer_id).ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("layer missing from stack: {layer_id}"),
+                )
+            })?;
+            layer.node_by_canonical_id(cid).map_err(map_core_error)?.is_some()
+        };
+        if !exists {
+            let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+            properties.insert("canonical_id".to_owned(), grafeo::Value::String(cid.clone().into()));
+            properties.insert("name".to_owned(), grafeo::Value::String(entity.name.clone().into()));
+            properties.insert(
+                "entity_type".to_owned(),
+                grafeo::Value::String(entity.entity_type.clone().into()),
+            );
+            stack
+                .insert_node(layer_id, "Entity", properties, actor)
+                .map_err(map_error)?;
+        }
+    }
+
+    // Attach MENTIONS edges. Bypass `stack.insert_edge` deliberately (matching
+    // the PRODUCED_BY precedent): it records a node-Update timeline entry on the
+    // source fact for every edge, which would churn the fresh fact's history
+    // with one entry per mentioned entity.
+    let edge_layer = stack.get_layer(layer_id).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("layer missing from stack: {layer_id}"),
+        )
+    })?;
+    for fact_cid in fact_canonical_ids {
+        for entity_cid in &entity_cids {
+            edge_layer
+                .insert_edge(fact_cid, entity_cid, "MENTIONS", HashMap::new())
+                .map_err(map_core_error)?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Find which layer owns a node by scanning active layers.
@@ -5640,6 +5753,125 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+    }
+
+    /// Helper: posts to `/sync/export-subgraph` and returns the node's
+    /// subgraph (label, properties, outgoing edges), panicking if absent.
+    fn export_node_subgraph(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        layer_id: &str,
+        canonical_id: &str,
+    ) -> serde_json::Value {
+        let resp = client
+            .post(format!("{}/sync/export-subgraph", server.base_url))
+            .json(&serde_json::json!({ "layer_id": layer_id, "canonical_id": canonical_id }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        body["subgraph"].clone()
+    }
+
+    #[test]
+    fn persist_entities_and_mentions_links_facts_to_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![
+                    elastane_inference::Fact {
+                        text: "rust enforces ownership".to_owned(),
+                    },
+                    elastane_inference::Fact {
+                        text: "ownership prevents data races".to_owned(),
+                    },
+                ],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Rust".to_owned(),
+                        entity_type: "Language".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "Ownership".to_owned(),
+                        entity_type: "Concept".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust ownership prevents data races",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+
+        // The Memory-scoped listing returns only the two facts — entity nodes
+        // carry a distinct label and never leak into fact retrieval.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2, "listing: {listing}");
+        let fact_cids: Vec<String> = memories
+            .iter()
+            .map(|m| m["canonical_id"].as_str().unwrap().to_owned())
+            .collect();
+
+        // Every fact MENTIONS every entity in the same extraction result, keyed
+        // by the deterministic `entity:{slug(name)}:{slug(type)}:{layer}` id.
+        let rust_eid = format!("entity:rust:language:{layer_id}");
+        let ownership_eid = format!("entity:ownership:concept:{layer_id}");
+        for fact_cid in &fact_cids {
+            let sg = export_node_subgraph(&server, &client, &layer_id, fact_cid);
+            let mut mentions: Vec<&str> = sg["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["edge_type"] == "MENTIONS")
+                .map(|e| e["target_canonical_id"].as_str().unwrap())
+                .collect();
+            mentions.sort_unstable();
+            assert_eq!(mentions, vec![ownership_eid.as_str(), rust_eid.as_str()]);
+        }
+
+        // The entity node carries the raw name/type and no fact-retrieval
+        // embedding.
+        let entity_sg = export_node_subgraph(&server, &client, &layer_id, &rust_eid);
+        assert_eq!(entity_sg["label"], "Entity");
+        assert_eq!(property_string(&entity_sg["properties"], "name"), Some("Rust"));
+        assert_eq!(
+            property_string(&entity_sg["properties"], "entity_type"),
+            Some("Language")
+        );
+        assert!(entity_sg["properties"].get("embedding").is_none());
+
+        // Re-extracting the same entities is a check-then-skip no-op, not an
+        // `insert_node` "node already exists" failure.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust ownership prevents data races",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "re-extraction body: {}",
+            resp.text().unwrap_or_default()
+        );
     }
 
     /// Helper: posts to `/memory/list` and returns the parsed memories array
