@@ -1,4 +1,5 @@
 mod database_manager;
+pub mod entity_merge;
 mod error;
 pub mod gc;
 mod layer_stack;
@@ -9,6 +10,7 @@ mod sync;
 
 pub use database_manager::DatabaseManager;
 pub use elastane_protocol::UpsertOutcome;
+pub use entity_merge::{MergeOutcome, merge_entities};
 pub use error::{Error, Result};
 pub use layer_stack::LayerStack;
 #[doc(hidden)]

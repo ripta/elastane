@@ -30,6 +30,12 @@ pub enum Error {
     #[error("node not found in source layer: canonical_id={canonical_id}, layer={layer_id}")]
     NodeNotFound { canonical_id: String, layer_id: String },
 
+    /// An entity-merge operation was requested with invalid arguments (e.g.
+    /// merging a node with itself). Distinct from [`NodeNotFound`](Self::NodeNotFound),
+    /// which covers a merge endpoint that is missing or already retired.
+    #[error("invalid merge: {reason}")]
+    InvalidMerge { reason: String },
+
     /// Failed to create the project database directory.
     #[error("failed to create database directory `{path}`: {reason}")]
     DirectoryCreationFailed { path: String, reason: String },
