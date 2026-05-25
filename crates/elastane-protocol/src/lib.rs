@@ -621,6 +621,35 @@ pub struct MemorySearchResponse {
     pub hits: Vec<RankedHitDto>,
 }
 
+/// Whether a `memory_related` anchor is a fact's `canonical_id` (the value an
+/// agent already holds on a returned hit) or an entity name to resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKindDto {
+    #[default]
+    CanonicalId,
+    EntityName,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRelatedRequest {
+    pub anchor: String,
+    #[serde(default)]
+    pub anchor_kind: AnchorKindDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_type: Option<String>,
+    pub k: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRelatedResponse {
+    pub hits: Vec<RankedHitDto>,
+}
+
 // ---------------------------------------------------------------------------
 // Session protocol DTOs
 // ---------------------------------------------------------------------------

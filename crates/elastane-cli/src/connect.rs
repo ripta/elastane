@@ -4,13 +4,14 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use elastane_protocol::{
-    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, ListLayersRequest, ListLayersResponse,
+    AnchorKindDto, DiversityPolicyDto, InternalizeRequest, InternalizeResponse, ListLayersRequest, ListLayersResponse,
     ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
     MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
     MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
-    MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
-    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
-    MemoryUpdateResponse, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest, TextQueryDto,
+    MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto, RankedHitDto,
+    SessionDestroyRequest, TextQueryDto,
 };
 
 #[cfg(test)]
@@ -117,6 +118,42 @@ fn memory_search_tool_definition() -> serde_json::Value {
                 }
             },
             "required": ["query"]
+        }
+    })
+}
+
+fn memory_related_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "memory_related",
+        "description": "Pivot from a hit or named entity to facts connected through shared entities. Call after a search using a returned hit's canonical_id (default), or pass an entity name. Returns ranked, RankedHit-shaped results so pivots can chain.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "anchor": {
+                    "type": "string",
+                    "description": "The pivot: a fact's canonical_id (the value on a returned hit) or an entity name, per anchor_kind."
+                },
+                "anchor_kind": {
+                    "type": "string",
+                    "enum": ["canonical_id", "entity_name"],
+                    "description": "How to interpret `anchor`. Defaults to canonical_id.",
+                    "default": "canonical_id"
+                },
+                "entity_type": {
+                    "type": "string",
+                    "description": "Disambiguates an entity_name anchor and narrows the bridge entities walked through."
+                },
+                "relation_type": {
+                    "type": "string",
+                    "description": "Filters the one relation hop to edges of this relation_type."
+                },
+                "k": {
+                    "type": "integer",
+                    "description": "Maximum number of related facts to return",
+                    "default": 10
+                }
+            },
+            "required": ["anchor"]
         }
     })
 }
@@ -441,6 +478,72 @@ async fn handle_memory_search(
     })?;
 
     let content: Vec<serde_json::Value> = search_response
+        .hits
+        .iter()
+        .map(|hit| {
+            serde_json::json!({
+                "type": "text",
+                "text": format_hit(hit)
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({ "content": content }))
+}
+
+async fn handle_memory_related(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let anchor = arguments
+        .get("anchor")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| JsonRpcError {
+            code: -32602,
+            message: "missing required parameter `anchor`".to_string(),
+        })?;
+
+    let anchor_kind = match arguments.get("anchor_kind").and_then(|v| v.as_str()) {
+        None | Some("canonical_id") => AnchorKindDto::CanonicalId,
+        Some("entity_name") => AnchorKindDto::EntityName,
+        Some(other) => {
+            return Err(JsonRpcError {
+                code: -32602,
+                message: format!("invalid `anchor_kind`: {other:?} (expected canonical_id or entity_name)"),
+            });
+        }
+    };
+
+    let entity_type = arguments.get("entity_type").and_then(|v| v.as_str()).map(String::from);
+    let relation_type = arguments
+        .get("relation_type")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let k = arguments.get("k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+
+    let related_request = MemoryRelatedRequest {
+        anchor: anchor.to_string(),
+        anchor_kind,
+        entity_type,
+        relation_type,
+        k,
+    };
+
+    let response_bytes = post_json(transport, "/memory/related", &related_request, session_id)
+        .await
+        .map_err(|msg| JsonRpcError {
+            code: -32603,
+            message: msg,
+        })?;
+
+    let related_response: MemoryRelatedResponse =
+        serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
+            code: -32603,
+            message: format!("failed to parse related response: {e}"),
+        })?;
+
+    let content: Vec<serde_json::Value> = related_response
         .hits
         .iter()
         .map(|hit| {
@@ -1125,6 +1228,7 @@ async fn handle_tools_call(
 
     match tool_name {
         "memory_search" => handle_memory_search(transport, session_id, arguments).await,
+        "memory_related" => handle_memory_related(transport, session_id, arguments).await,
         "memory_add" => handle_memory_add(transport, session_id, arguments).await,
         "memory_extract" => handle_memory_extract(transport, session_id, arguments).await,
         "memory_update" => handle_memory_update(transport, session_id, arguments).await,
@@ -1326,6 +1430,7 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
             serde_json::json!({
                 "tools": [
                     memory_search_tool_definition(),
+                    memory_related_tool_definition(),
                     memory_add_tool_definition(),
                     memory_add_batch_tool_definition(),
                     memory_extract_tool_definition(),
@@ -1501,9 +1606,10 @@ mod tests {
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
+        assert!(names.contains(&"memory_related"));
         assert!(names.contains(&"memory_add"));
         assert!(names.contains(&"memory_add_batch"));
         assert!(names.contains(&"memory_extract"));

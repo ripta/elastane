@@ -21,7 +21,7 @@ use elastane_core::{
     TierName, TierPolicy, WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token,
     resolve_effective_policy, resolve_identity_selectors, resolve_operator_identity,
 };
-use elastane_engine::{DatabaseManager, UpsertOutcome};
+use elastane_engine::{DatabaseManager, RelatedQuery, TraversalAnchor, UpsertOutcome};
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
@@ -35,20 +35,20 @@ use elastane_protocol::{
     AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
     AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
     AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
-    AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse, DroppedLineageEdgeDto,
-    FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
-    LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
-    LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
-    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
-    MemoryAddRejection, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
-    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
-    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
-    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, OptionalSubgraphResponse, OrphanCandidateDto,
-    RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
-    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminTokenRevokeResponse, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse,
+    DroppedLineageEdgeDto, FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest,
+    InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
+    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
+    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
+    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
+    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
+    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
+    MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, OptionalSubgraphResponse, OrphanCandidateDto, RankedHitDto, RemovedNodeResponse,
+    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest,
+    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -427,6 +427,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         .route("/memory/summarize", post(memory_summarize))
         .route("/memory/export", post(memory_export))
         .route("/memory/import", post(memory_import))
+        .route("/memory/related", post(memory_related))
         .route("/search", post(memory_search))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state.clone());
@@ -2629,6 +2630,152 @@ async fn memory_search(
     Ok(Json(MemorySearchResponse { hits: dto_hits }))
 }
 
+/// One-hop graph pivot: from an anchor (a fact's `canonical_id` the agent
+/// already holds, or a named entity resolved through the exact tier) return the
+/// facts connected through shared entities. Rides the same traversal primitive
+/// as search-time expansion, inheriting its filter-by-construction safety and
+/// the `retired_at` filter at every hop.
+async fn memory_related(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemoryRelatedRequest>,
+) -> ApiResult<MemoryRelatedResponse> {
+    let manager = lock_manager(&state)?;
+
+    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    let anchor = match request.anchor_kind {
+        AnchorKindDto::CanonicalId => TraversalAnchor::Fact(request.anchor.clone()),
+        AnchorKindDto::EntityName => resolve_entity_anchor(
+            &stack,
+            &search_layer_ids,
+            &request.anchor,
+            request.entity_type.as_deref(),
+        )?,
+    };
+
+    let query = RelatedQuery {
+        anchor,
+        entity_type: request.entity_type,
+        relation_type: request.relation_type,
+        k: request.k,
+    };
+    let hits = stack.related_one_hop(&query).map_err(map_error)?;
+    Ok(Json(MemoryRelatedResponse {
+        hits: hits.into_iter().map(RankedHitDto::from).collect(),
+    }))
+}
+
+/// Resolves an entity name to a single live entity anchor via the exact tier
+/// only (slug match against stored entity keys within the active layers). An
+/// unmatched name is a loud error; an ambiguous name is a loud error
+/// enumerating candidates rather than silently unioning their neighborhoods —
+/// conflating distinct entities is exactly the fragmentation entity resolution
+/// exists to prevent.
+fn resolve_entity_anchor(
+    stack: &elastane_engine::LayerStack,
+    search_layer_ids: &[String],
+    name: &str,
+    entity_type: Option<&str>,
+) -> HandlerResult<TraversalAnchor> {
+    let name_slug = crate::slug::slug_heading(name);
+    if name_slug.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("entity name {name:?} has no stable identity (slugs to empty)"),
+        ));
+    }
+    let prefix = format!("entity:{name_slug}:");
+
+    // Candidates as (canonical_id, entity_type, layer_id), deduped by cid.
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    for layer_id in search_layer_ids {
+        let layer = stack.get_layer(layer_id).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {layer_id}"),
+            )
+        })?;
+        match entity_type {
+            Some(et) => {
+                // The deterministic key is exact; node_by_canonical_id applies
+                // the retired filter, so a merged-loser entity is skipped.
+                let cid = entity_canonical_id(name, et, layer_id);
+                if layer.node_by_canonical_id(&cid).map_err(map_core_error)?.is_some() {
+                    candidates.push((cid, et.to_owned(), layer_id.clone()));
+                }
+            }
+            None => {
+                // Type unknown — the type slug is part of the key, so enumerate
+                // live entities and keep those whose cid carries this name slug.
+                let result = layer
+                    .execute_query_with_params(
+                        "MATCH (e:Entity) WHERE e.retired_at IS NULL RETURN e.canonical_id, e.entity_type",
+                        HashMap::new(),
+                    )
+                    .map_err(map_core_error)?;
+                for row in result.rows() {
+                    let cid = match row.first() {
+                        Some(grafeo::Value::String(s)) => s.to_string(),
+                        _ => continue,
+                    };
+                    if !cid.starts_with(&prefix) {
+                        continue;
+                    }
+                    let et = match row.get(1) {
+                        Some(grafeo::Value::String(s)) => s.to_string(),
+                        _ => String::new(),
+                    };
+                    candidates.push((cid, et, layer_id.clone()));
+                }
+            }
+        }
+    }
+
+    candidates.sort();
+    candidates.dedup_by(|a, b| a.0 == b.0);
+
+    match candidates.len() {
+        0 => Err((StatusCode::NOT_FOUND, format!("no such entity: {name:?}"))),
+        1 => Ok(TraversalAnchor::Entity(candidates.pop().unwrap().0)),
+        _ => {
+            let listing = candidates
+                .iter()
+                .map(|(cid, et, layer)| format!("{cid} (entity_type={et:?}, layer={layer})"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "ambiguous entity {name:?} matches {} candidates: {listing}. \
+                     Re-issue with anchor_kind=canonical_id and a specific canonical_id, \
+                     or pass entity_type to disambiguate.",
+                    candidates.len()
+                ),
+            ))
+        }
+    }
+}
+
 /// Maps a string memory type to the inference enum, defaulting to Semantic.
 fn parse_memory_type(s: Option<&str>) -> MemoryType {
     match s {
@@ -4607,6 +4754,7 @@ mod tests {
                     .route("/memory/summarize", post(memory_summarize))
                     .route("/memory/export", post(memory_export))
                     .route("/memory/import", post(memory_import))
+                    .route("/memory/related", post(memory_related))
                     .route("/search", post(memory_search))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state.clone());
@@ -5089,6 +5237,164 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), 400);
+    }
+
+    // ── memory_related tests ─────────────────────────────────────────
+
+    fn insert_entity_node(layer: &dyn Layer, cid: &str, name: &str, entity_type: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("name".to_owned(), Value::String(name.into()));
+        props.insert("entity_type".to_owned(), Value::String(entity_type.into()));
+        layer.insert_node("Entity", props).unwrap();
+    }
+
+    fn mention(layer: &dyn Layer, fact: &str, entity: &str) {
+        layer.insert_edge(fact, entity, "MENTIONS", HashMap::new()).unwrap();
+    }
+
+    #[test]
+    fn memory_related_entity_name_anchor_returns_connected_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let entity = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-b", "postgres supports logical replication");
+            insert_entity_node(layer, &entity, "Postgres", "Technology");
+            mention(layer, "fact-a", &entity);
+            mention(layer, "fact-b", &entity);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/related", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "Postgres",
+                "anchor_kind": "entity_name",
+                "entity_type": "Technology",
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "related failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["canonical_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"fact-a"), "expected fact-a; got {text}");
+        assert!(ids.contains(&"fact-b"), "expected fact-b; got {text}");
+    }
+
+    #[test]
+    fn memory_related_canonical_id_anchor_returns_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let entity = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-b", "postgres supports logical replication");
+            insert_entity_node(layer, &entity, "Postgres", "Technology");
+            mention(layer, "fact-a", &entity);
+            mention(layer, "fact-b", &entity);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/related", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "fact-a",
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "related failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["canonical_id"].as_str())
+            .collect();
+        // The anchor fact is never returned in its own neighborhood.
+        assert_eq!(ids, vec!["fact-b"], "expected only fact-b; got {text}");
+    }
+
+    #[test]
+    fn memory_related_unmatched_name_is_loud_error() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/related", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "NoSuchEntity",
+                "anchor_kind": "entity_name",
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404, "unmatched name should be a loud 404");
+    }
+
+    #[test]
+    fn memory_related_ambiguous_name_lists_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Same name slug, two distinct entity_types — the conflation entity
+        // resolution exists to prevent. Without a disambiguating entity_type,
+        // this must be a loud error rather than a silent union.
+        let tech = entity_canonical_id("Postgres", "Technology", "shared");
+        let company = entity_canonical_id("Postgres", "Company", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-tech", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-company", "postgres inc raised a round");
+            insert_entity_node(layer, &tech, "Postgres", "Technology");
+            insert_entity_node(layer, &company, "Postgres", "Company");
+            mention(layer, "fact-tech", &tech);
+            mention(layer, "fact-company", &company);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/related", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "Postgres",
+                "anchor_kind": "entity_name",
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 409, "ambiguous name should be a loud 409; got {text}");
+        assert!(
+            text.contains(&tech),
+            "candidate listing should name the Technology entity: {text}"
+        );
+        assert!(
+            text.contains(&company),
+            "candidate listing should name the Company entity: {text}"
+        );
     }
 
     // ── memory_add / memory_extract tests ────────────────────────────
