@@ -22,7 +22,9 @@ use elastane_core::{
     filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
     resolve_operator_identity,
 };
-use elastane_engine::{DatabaseManager, RelatedQuery, TraversalAnchor, UpsertOutcome};
+use elastane_engine::{
+    DatabaseManager, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor, UpsertOutcome,
+};
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
@@ -38,7 +40,8 @@ use elastane_protocol::{
     AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
     AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
     AdminTokenRevokeResponse, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse,
-    DroppedLineageEdgeDto, FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest,
+    DroppedLineageEdgeDto, FilteredLayer, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphPathDto,
+    GraphPathRequest, GraphPathResponse, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest,
     InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
     LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
     ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest,
@@ -48,9 +51,10 @@ use elastane_protocol::{
     MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
     MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse,
     MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
-    MemoryUpdateResponse, OptionalSubgraphResponse, OrphanCandidateDto, RankedHitDto, RemovedNodeResponse,
-    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest,
-    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto,
+    RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto,
+    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
+    VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -445,6 +449,8 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         .route("/memory/export", post(memory_export))
         .route("/memory/import", post(memory_import))
         .route("/memory/related", post(memory_related))
+        .route("/graph/neighbors", post(graph_neighbors))
+        .route("/graph/path", post(graph_path))
         .route("/search", post(memory_search))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state.clone());
@@ -2906,6 +2912,157 @@ fn resolve_entity_anchor(
     }
 }
 
+/// Node-centric multihop neighbors of an anchor (the human/CI `graph neighbors`
+/// query). Executes server-side through the same `LayerStack` read path search
+/// uses, so the `retired_at` filter stays on at every hop — a traversal can
+/// never surface a node a direct read of the same session would not.
+async fn graph_neighbors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GraphNeighborsRequest>,
+) -> ApiResult<GraphNeighborsResponse> {
+    let manager = lock_manager(&state)?;
+    let (stack, search_layer_ids) = build_session_stack(&manager, &state, &headers)?;
+    let anchor = resolve_graph_anchor(
+        &stack,
+        &search_layer_ids,
+        &request.anchor,
+        request.anchor_kind,
+        request.entity_type.as_deref(),
+    )?;
+    let neighbors = stack
+        .graph_neighbors(
+            &anchor,
+            request.depth,
+            request.entity_type.as_deref(),
+            request.relation_type.as_deref(),
+            request.limit,
+        )
+        .map_err(map_error)?;
+    Ok(Json(GraphNeighborsResponse {
+        neighbors: neighbors.into_iter().map(neighbor_node_dto).collect(),
+    }))
+}
+
+/// Shortest connecting path between two anchors (the human/CI `graph path`
+/// query). Both endpoints must resolve to a live node — a missing endpoint is a
+/// loud error, not an empty result. Two existing-but-unconnected nodes yield a
+/// `None` path, which is a legitimate answer rather than an error.
+async fn graph_path(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GraphPathRequest>,
+) -> ApiResult<GraphPathResponse> {
+    let manager = lock_manager(&state)?;
+    let (stack, search_layer_ids) = build_session_stack(&manager, &state, &headers)?;
+    let source = resolve_graph_anchor(&stack, &search_layer_ids, &request.source, request.anchor_kind, None)?;
+    let target = resolve_graph_anchor(&stack, &search_layer_ids, &request.target, request.anchor_kind, None)?;
+    let path = stack
+        .graph_shortest_path(&source, &target, request.max_depth)
+        .map_err(map_error)?;
+    Ok(Json(GraphPathResponse {
+        path: path.map(graph_path_dto),
+    }))
+}
+
+/// Builds the read stack for a structural query: the session's active layers
+/// when a session header is present, otherwise every registered layer — the
+/// same scoping `memory_related` applies. Returns the stack and the layer IDs
+/// it spans (for anchor resolution).
+fn build_session_stack(
+    manager: &DatabaseManager,
+    state: &AppState,
+    headers: &HeaderMap,
+) -> HandlerResult<(elastane_engine::LayerStack, Vec<String>)> {
+    if let Some(sid) = extract_session_id(headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let stack = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        Ok((stack, ids))
+    } else {
+        let stack = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        Ok((stack, ids))
+    }
+}
+
+/// Resolves a structural-query anchor to a `canonical_id`. An `entity_name`
+/// anchor goes through the exact-tier resolver (loud no-such / ambiguous
+/// errors); a `canonical_id` anchor is verified to resolve to a live node in
+/// some active layer — a missing anchor is a loud error, never an empty walk.
+fn resolve_graph_anchor(
+    stack: &elastane_engine::LayerStack,
+    search_layer_ids: &[String],
+    anchor: &str,
+    anchor_kind: AnchorKindDto,
+    entity_type: Option<&str>,
+) -> HandlerResult<String> {
+    match anchor_kind {
+        AnchorKindDto::EntityName => match resolve_entity_anchor(stack, search_layer_ids, anchor, entity_type)? {
+            TraversalAnchor::Entity(cid) | TraversalAnchor::Fact(cid) => Ok(cid),
+        },
+        AnchorKindDto::CanonicalId => {
+            for layer_id in search_layer_ids {
+                let layer = stack.get_layer(layer_id).ok_or_else(|| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("layer not found: {layer_id}"),
+                    )
+                })?;
+                if layer.node_by_canonical_id(anchor).map_err(map_core_error)?.is_some() {
+                    return Ok(anchor.to_owned());
+                }
+            }
+            Err((StatusCode::NOT_FOUND, format!("no such node: {anchor:?}")))
+        }
+    }
+}
+
+fn graph_node_dto(node: GraphNode) -> GraphNodeDto {
+    GraphNodeDto {
+        canonical_id: node.canonical_id,
+        label: node.label,
+        properties: node
+            .properties
+            .into_iter()
+            .filter_map(|(k, v)| serde_json::to_value(&v).ok().map(|jv| (k, jv)))
+            .collect(),
+    }
+}
+
+fn path_edge_dto(edge: PathEdge) -> PathEdgeDto {
+    PathEdgeDto {
+        edge_type: edge.edge_type,
+        relation_type: edge.relation_type,
+    }
+}
+
+fn neighbor_node_dto(neighbor: NeighborNode) -> NeighborNodeDto {
+    NeighborNodeDto {
+        node: graph_node_dto(neighbor.node),
+        depth: neighbor.depth,
+        parent: neighbor.parent,
+        via: path_edge_dto(neighbor.via),
+    }
+}
+
+fn graph_path_dto(path: GraphPath) -> GraphPathDto {
+    GraphPathDto {
+        nodes: path.nodes.into_iter().map(graph_node_dto).collect(),
+        edges: path.edges.into_iter().map(path_edge_dto).collect(),
+    }
+}
+
 /// Maps a string memory type to the inference enum, defaulting to Semantic.
 fn parse_memory_type(s: Option<&str>) -> MemoryType {
     match s {
@@ -4892,6 +5049,8 @@ mod tests {
                     .route("/memory/export", post(memory_export))
                     .route("/memory/import", post(memory_import))
                     .route("/memory/related", post(memory_related))
+                    .route("/graph/neighbors", post(graph_neighbors))
+                    .route("/graph/path", post(graph_path))
                     .route("/search", post(memory_search))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state.clone());
@@ -5532,6 +5691,183 @@ mod tests {
             text.contains(&company),
             "candidate listing should name the Company entity: {text}"
         );
+    }
+
+    // ── graph neighbors / path tests ─────────────────────────────────
+
+    fn relate_entities(layer: &dyn Layer, from: &str, to: &str, relation_type: &str) {
+        let mut props = HashMap::new();
+        props.insert("relation_type".to_owned(), Value::String(relation_type.into()));
+        layer.insert_edge(from, to, "RELATES_TO", props).unwrap();
+    }
+
+    #[test]
+    fn graph_neighbors_canonical_id_anchor_walks_outward() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let pg = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_entity_node(layer, &pg, "Postgres", "Technology");
+            mention(layer, "fact-a", &pg);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/neighbors", server.base_url))
+            .json(&serde_json::json!({ "anchor": "fact-a", "depth": 1, "limit": 50 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "neighbors failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let neighbors = body["neighbors"].as_array().unwrap();
+        assert_eq!(neighbors.len(), 1, "one direct neighbor expected: {text}");
+        assert_eq!(neighbors[0]["node"]["canonical_id"].as_str(), Some(pg.as_str()));
+        assert_eq!(neighbors[0]["depth"].as_u64(), Some(1));
+        assert_eq!(neighbors[0]["via"]["edge_type"].as_str(), Some("MENTIONS"));
+    }
+
+    #[test]
+    fn graph_neighbors_entity_name_anchor_resolves_then_walks() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let pg = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_entity_node(layer, &pg, "Postgres", "Technology");
+            mention(layer, "fact-a", &pg);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/neighbors", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "Postgres",
+                "anchor_kind": "entity_name",
+                "entity_type": "Technology",
+                "depth": 1,
+                "limit": 50
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "neighbors failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["neighbors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["node"]["canonical_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"fact-a"), "expected the mentioning fact; got {text}");
+    }
+
+    #[test]
+    fn graph_neighbors_missing_anchor_is_loud_error() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/neighbors", server.base_url))
+            .json(&serde_json::json!({ "anchor": "no-such-id", "depth": 1, "limit": 50 }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404, "missing anchor should be a loud 404");
+    }
+
+    #[test]
+    fn graph_path_returns_connecting_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let pg = entity_canonical_id("Postgres", "Technology", "shared");
+        let linux = entity_canonical_id("Linux", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-b", "linux ships many distributions");
+            insert_entity_node(layer, &pg, "Postgres", "Technology");
+            insert_entity_node(layer, &linux, "Linux", "Technology");
+            mention(layer, "fact-a", &pg);
+            relate_entities(layer, &pg, &linux, "runs-on");
+            mention(layer, "fact-b", &linux);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/path", server.base_url))
+            .json(&serde_json::json!({ "source": "fact-a", "target": "fact-b", "max_depth": 5 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "path failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["path"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["canonical_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["fact-a", pg.as_str(), linux.as_str(), "fact-b"], "got {text}");
+    }
+
+    #[test]
+    fn graph_path_missing_endpoint_is_loud_error() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/path", server.base_url))
+            .json(&serde_json::json!({ "source": "fact-a", "target": "no-such-id", "max_depth": 5 }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404, "missing endpoint should be a loud 404");
+    }
+
+    #[test]
+    fn graph_path_unconnected_nodes_yield_null_path() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-island", "unrelated note");
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/path", server.base_url))
+            .json(&serde_json::json!({ "source": "fact-a", "target": "fact-island", "max_depth": 5 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "unconnected path should be a legitimate answer: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(body["path"].is_null(), "expected null path; got {text}");
     }
 
     // ── search-time graph-expansion gate tests ───────────────────────

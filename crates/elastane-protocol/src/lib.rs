@@ -667,6 +667,86 @@ pub struct MemoryRelatedResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Structural graph queries — `graph neighbors` / `graph path`
+// ---------------------------------------------------------------------------
+
+/// A node surfaced by a structural graph query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphNodeDto {
+    pub canonical_id: String,
+    pub label: String,
+    pub properties: HashMap<String, serde_json::Value>,
+}
+
+/// One edge in a path or a neighbor's discovery edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathEdgeDto {
+    pub edge_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_type: Option<String>,
+}
+
+/// A node reached by a `graph neighbors` walk, with the BFS depth it was
+/// discovered at, the node it was reached from, and the edge that reached it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeighborNodeDto {
+    pub node: GraphNodeDto,
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub via: PathEdgeDto,
+}
+
+/// A connecting path: `nodes[0]` is the source, `nodes[len-1]` the target;
+/// `edges[i]` connects `nodes[i]` to `nodes[i+1]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPathDto {
+    pub nodes: Vec<GraphNodeDto>,
+    pub edges: Vec<PathEdgeDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphNeighborsRequest {
+    pub anchor: String,
+    #[serde(default)]
+    pub anchor_kind: AnchorKindDto,
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_type: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphNeighborsResponse {
+    pub neighbors: Vec<NeighborNodeDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPathRequest {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub anchor_kind: AnchorKindDto,
+    pub max_depth: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPathResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<GraphPathDto>,
+}
+
+// ---------------------------------------------------------------------------
 // Session protocol DTOs
 // ---------------------------------------------------------------------------
 

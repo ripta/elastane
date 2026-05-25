@@ -1607,6 +1607,77 @@ impl LayerStack {
         ))
     }
 
+    /// Node-centric multihop neighbors of `anchor`, out to `depth` hops, for the
+    /// human/CI `graph neighbors` query. Fans the per-layer walk across the
+    /// stack and collapses shared `canonical_id`s, keeping the **minimum depth**
+    /// at which each node was reached. Edges are layer-local, so cross-layer
+    /// breadth comes from this fan-out and shared-identity merge, never from
+    /// following an edge across a layer boundary. The `retired_at IS NULL`
+    /// filter stays on at every hop inside the per-layer walk.
+    ///
+    /// Results are ordered by `(depth, canonical_id)` and truncated to `limit`.
+    /// Because shallower nodes sort first, truncation drops the deepest nodes
+    /// and never orphans a kept node's parent.
+    pub fn graph_neighbors(
+        &self,
+        anchor: &str,
+        depth: usize,
+        entity_type: Option<&str>,
+        relation_type: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::graph_traversal::NeighborNode>> {
+        let layers = self.layers_by_priority();
+        let per_layer: Vec<Result<Vec<crate::graph_traversal::NeighborNode>>> = layers
+            .par_iter()
+            .map(|layer| graph_traversal::graph_neighbors(*layer, anchor, depth, entity_type, relation_type, limit))
+            .collect();
+
+        let mut best: HashMap<String, crate::graph_traversal::NeighborNode> = HashMap::new();
+        for result in per_layer {
+            for neighbor in result? {
+                match best.get(&neighbor.node.canonical_id) {
+                    Some(existing) if existing.depth <= neighbor.depth => {}
+                    _ => {
+                        best.insert(neighbor.node.canonical_id.clone(), neighbor);
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<crate::graph_traversal::NeighborNode> = best.into_values().collect();
+        out.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| a.node.canonical_id.cmp(&b.node.canonical_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Shortest connecting path from `source` to `target`, bounded by
+    /// `max_depth` hops, for the human/CI `graph path` query. A path lives
+    /// within a single layer (edges cannot span database files), so each layer
+    /// is searched independently and the overall shortest is returned; ties
+    /// keep the higher-priority layer's path. Returns `None` when the two live
+    /// nodes are not connected within the bound — a legitimate answer.
+    pub fn graph_shortest_path(
+        &self,
+        source: &str,
+        target: &str,
+        max_depth: usize,
+    ) -> Result<Option<crate::graph_traversal::GraphPath>> {
+        let mut best: Option<crate::graph_traversal::GraphPath> = None;
+        for layer in self.layers_by_priority() {
+            if let Some(path) = graph_traversal::shortest_path(layer, source, target, max_depth)? {
+                let shorter = best.as_ref().is_none_or(|b| path.edges.len() < b.edges.len());
+                if shorter {
+                    best = Some(path);
+                }
+            }
+        }
+        Ok(best)
+    }
+
     /// Fans out a search to all layers in parallel, then deduplicates hits by
     /// `canonical_id` according to the configured [`ConflictPolicy`].
     ///

@@ -26,7 +26,7 @@ pub use entity_semantic::{
     semantic_scan_layer,
 };
 pub use error::{Error, Result};
-pub use graph_traversal::{RelatedQuery, TraversalAnchor};
+pub use graph_traversal::{GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor};
 pub use layer_stack::LayerStack;
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};

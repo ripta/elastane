@@ -7,6 +7,7 @@
 mod connect;
 mod credential;
 mod gc_cmd;
+mod graph_cmd;
 mod graph_expansion_cmd;
 mod hooks;
 mod identity_cmd;
@@ -308,6 +309,12 @@ enum Command {
     Memory {
         #[command(subcommand)]
         action: memory_cmd::MemoryAction,
+    },
+
+    /// Structural graph queries (neighbors, path).
+    Graph {
+        #[command(subcommand)]
+        action: graph_cmd::GraphAction,
     },
 
     /// Manage the per-instance secret-scan allowlist.
@@ -1062,6 +1069,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Identity { action } => identity_cmd::run_identity(action),
         Command::Policy { action } => policy_cmd::run_policy(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
+        Command::Graph { action } => graph_cmd::run_graph(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),
         Command::SecretPolicy { action } => secret_policy_cmd::run_secret_policy(action),
         Command::GraphExpansion { action } => graph_expansion_cmd::run_graph_expansion(action),
