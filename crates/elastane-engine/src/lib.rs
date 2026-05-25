@@ -1,4 +1,5 @@
 mod database_manager;
+pub mod entity_dedup;
 pub mod entity_fuzzy;
 pub mod entity_merge;
 pub mod entity_semantic;
@@ -12,6 +13,7 @@ mod sync;
 
 pub use database_manager::DatabaseManager;
 pub use elastane_protocol::UpsertOutcome;
+pub use entity_dedup::{DEDUP_ACTOR, DedupConfig, DedupLayerResult, dedup_layer};
 pub use entity_fuzzy::{
     FuzzyCandidate, FuzzyDecision, FuzzyScanConfig, FuzzyScanResult, FuzzyThresholds, TypeBudget, WriteTimeOutcome,
     classify_pair, fuzzy_scan_layer, fuzzy_score, resolve_fuzzy_write_time,

@@ -465,6 +465,31 @@ enum DbAction {
         json: bool,
     },
 
+    /// Deduplicate entities by running the full resolution ladder over a layer.
+    Dedup {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Deduplicate a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Deduplicate every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Preview merges and review flags without writing them. Resolution
+        /// embeddings are still generated so semantic candidates are visible.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Inspect or trigger consensus materialization.
     Materialize {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
@@ -920,6 +945,13 @@ fn run(cli: Cli) -> CliResult<()> {
                 force,
                 json,
             } => cmd_db_reembed(&name, layer.as_deref(), all_layers, rebuild_index, dry_run, force, json),
+            DbAction::Dedup {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+                json,
+            } => cmd_db_dedup(&name, layer.as_deref(), all_layers, dry_run, json),
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status {
                     canonical_id,
@@ -1784,6 +1816,157 @@ fn cmd_db_reembed(
         println!("\nDry run complete. {total_pending} node(s) would be reembedded across {layers_processed} layer(s).");
     } else {
         println!("\nReembedding complete: {total_migrated} node(s) reembedded across {layers_processed} layer(s).");
+    }
+
+    Ok(())
+}
+
+/// Runs the entity-deduplication ladder over one or more layers, auto-merging
+/// high-confidence duplicate entities and recording review-band pairs as
+/// `POSSIBLE_DUPLICATE` edges. Local-only: it holds the exclusive advisory lock
+/// for the full sweep, so it is never exposed over the network.
+fn cmd_db_dedup(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_run: bool, json: bool) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
+
+    // The semantic tier embeds entities with the configured fact provider.
+    let provider = serve::build_embedding_provider(registry)
+        .map_err(|reason| CliError::Validation { reason })?
+        .ok_or_else(|| CliError::Validation {
+            reason: "embedding provider unavailable; run `db embedding` first".to_string(),
+        })?;
+
+    let stack = manager.build_layer_stack()?;
+
+    let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
+        let reg = state
+            .layers
+            .iter()
+            .find(|l| l.layer_id.as_str() == id)
+            .ok_or_else(|| CliError::Validation {
+                reason: format!("layer `{id}` not found in database `{name}`"),
+            })?;
+        vec![reg]
+    } else {
+        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
+        state.layers.iter().collect()
+    };
+
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    let cfg = elastane_engine::DedupConfig {
+        dry_run,
+        ..Default::default()
+    };
+
+    let mut total_merges: u64 = 0;
+    let mut total_reviews: u64 = 0;
+    let mut layers_processed: u64 = 0;
+
+    #[derive(Serialize)]
+    struct DedupLayerOutput {
+        layer_id: String,
+        entities_embedded: u64,
+        fuzzy_auto_merges: u64,
+        fuzzy_reviews: u64,
+        semantic_auto_merges: u64,
+        semantic_reviews: u64,
+        merges_planned: u64,
+        merges_applied: u64,
+        review_edges_planned: u64,
+        review_edges_written: u64,
+    }
+    let mut layers_json: Vec<DedupLayerOutput> = Vec::new();
+
+    for layer_reg in targets {
+        if stack.get_layer(layer_reg.layer_id.as_str()).is_none() {
+            eprintln!("Layer {}: skipped (not accessible)", layer_reg.layer_id);
+            continue;
+        }
+
+        let result = runtime.block_on(elastane_engine::dedup_layer(
+            &stack,
+            layer_reg.layer_id.as_str(),
+            provider.as_ref(),
+            &cfg,
+            None,
+        ))?;
+
+        layers_processed += 1;
+        let merges = if dry_run {
+            result.merges_planned
+        } else {
+            result.merges_applied
+        };
+        let reviews = if dry_run {
+            result.review_edges_planned
+        } else {
+            result.review_edges_written
+        };
+        total_merges += merges;
+        total_reviews += reviews;
+
+        if json {
+            layers_json.push(DedupLayerOutput {
+                layer_id: layer_reg.layer_id.as_str().to_owned(),
+                entities_embedded: result.entities_embedded,
+                fuzzy_auto_merges: result.fuzzy_auto_merges,
+                fuzzy_reviews: result.fuzzy_reviews,
+                semantic_auto_merges: result.semantic_auto_merges,
+                semantic_reviews: result.semantic_reviews,
+                merges_planned: result.merges_planned,
+                merges_applied: result.merges_applied,
+                review_edges_planned: result.review_edges_planned,
+                review_edges_written: result.review_edges_written,
+            });
+        } else if dry_run {
+            println!(
+                "Layer {}: would merge {} pair(s), flag {} for review ({} entities embedded)",
+                layer_reg.layer_id, result.merges_planned, result.review_edges_planned, result.entities_embedded,
+            );
+        } else {
+            println!(
+                "Layer {}: merged {} pair(s), flagged {} for review ({} entities embedded)",
+                layer_reg.layer_id, result.merges_applied, result.review_edges_written, result.entities_embedded,
+            );
+        }
+    }
+
+    if json {
+        #[derive(Serialize)]
+        struct DedupOutput {
+            dry_run: bool,
+            layers_processed: u64,
+            total_merges: u64,
+            total_reviews: u64,
+            layers: Vec<DedupLayerOutput>,
+        }
+        let output = DedupOutput {
+            dry_run,
+            layers_processed,
+            total_merges,
+            total_reviews,
+            layers: layers_json,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize dedup report as JSON: {e}"),
+            })?,
+        );
+    } else if dry_run {
+        println!(
+            "\nDry run complete. Would merge {total_merges} pair(s) and flag {total_reviews} for review across {layers_processed} layer(s)."
+        );
+    } else {
+        println!(
+            "\nDeduplication complete: merged {total_merges} pair(s), flagged {total_reviews} for review across {layers_processed} layer(s)."
+        );
     }
 
     Ok(())
