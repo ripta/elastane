@@ -746,6 +746,21 @@ pub struct GraphPathResponse {
     pub path: Option<GraphPathDto>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphOrphansRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    pub missing: String,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphOrphansResponse {
+    pub orphans: Vec<GraphNodeDto>,
+}
+
 // ---------------------------------------------------------------------------
 // Session protocol DTOs
 // ---------------------------------------------------------------------------

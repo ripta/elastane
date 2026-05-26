@@ -507,6 +507,78 @@ fn reconstruct_path(
     }
 }
 
+/// Scans one layer for the `graph orphans` absence query: returns every live
+/// `Entity` node (optionally narrowed to `entity_type`) as a candidate, plus the
+/// set of candidate `canonical_id`s that participate — in either edge direction
+/// — in an edge matching `missing`. An edge matches when its `relation_type`
+/// property equals `missing` (a `RELATES_TO` relation such as `owns`) or its
+/// grafeo type equals `missing` (a raw edge type such as `MENTIONS`); the engine
+/// stays type-agnostic and encodes no relation policy. The caller subtracts the
+/// has-edge set from the candidates to get the orphans, merging across layers
+/// first so a node with the edge in any layer is not reported. The
+/// `retired_at IS NULL` filter is on for both endpoints at every query, so an
+/// edge into a retired node does not count as having the relation.
+pub fn orphan_scan(
+    layer: &dyn Layer,
+    entity_type: Option<&str>,
+    missing: &str,
+) -> Result<(Vec<GraphNode>, HashSet<String>)> {
+    let mut candidates = Vec::new();
+    let mut params = HashMap::new();
+    let gql = if let Some(et) = entity_type {
+        params.insert("et".to_owned(), Value::String(et.into()));
+        "MATCH (n:Entity) WHERE n.retired_at IS NULL AND n.entity_type = $et \
+         RETURN n.canonical_id, labels(n), properties(n)"
+    } else {
+        "MATCH (n:Entity) WHERE n.retired_at IS NULL RETURN n.canonical_id, labels(n), properties(n)"
+    };
+    let result = layer.execute_query_with_params(gql, params)?;
+    for row in result.rows() {
+        let cid = match row.first() {
+            Some(Value::String(s)) => s.to_string(),
+            _ => continue,
+        };
+        candidates.push(GraphNode {
+            canonical_id: cid,
+            label: first_label(row.get(1)),
+            properties: property_map(row.get(2)),
+        });
+    }
+
+    let mut has_edge: HashSet<String> = HashSet::new();
+    for outgoing in [true, false] {
+        let pattern = if outgoing {
+            "(n:Entity)-[r]->(t)"
+        } else {
+            "(t)-[r]->(n:Entity)"
+        };
+        let gql = format!(
+            "MATCH {pattern} WHERE n.retired_at IS NULL AND t.retired_at IS NULL \
+             RETURN n.canonical_id, type(r), r.relation_type"
+        );
+        let result = layer.execute_query_with_params(&gql, HashMap::new())?;
+        for row in result.rows() {
+            let cid = match row.first() {
+                Some(Value::String(s)) => s.to_string(),
+                _ => continue,
+            };
+            let edge_type = match row.get(1) {
+                Some(Value::String(s)) => s.as_str(),
+                _ => continue,
+            };
+            let edge_relation = match row.get(2) {
+                Some(Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            if edge_type == missing || edge_relation == Some(missing) {
+                has_edge.insert(cid);
+            }
+        }
+    }
+
+    Ok((candidates, has_edge))
+}
+
 /// First label from a `labels(n)` result column.
 fn first_label(value: Option<&Value>) -> String {
     match value {

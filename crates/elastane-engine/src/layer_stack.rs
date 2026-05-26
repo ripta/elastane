@@ -1678,6 +1678,40 @@ impl LayerStack {
         Ok(best)
     }
 
+    /// Live `Entity` nodes (optionally narrowed to `entity_type`) that have no
+    /// edge matching `missing`, for the human/CI `graph orphans` absence query.
+    /// Edges are layer-local, so a node is a *global* orphan only when it is a
+    /// candidate in some layer and has the edge in **no** layer: the per-layer
+    /// candidate sets and has-edge sets are unioned across the stack before the
+    /// subtraction. For a `canonical_id` present in several layers the
+    /// highest-priority layer's node wins. The `retired_at IS NULL` filter is on
+    /// at every per-layer query. Results are ordered by `canonical_id` and
+    /// truncated to `limit`.
+    pub fn graph_orphans(
+        &self,
+        entity_type: Option<&str>,
+        missing: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::graph_traversal::GraphNode>> {
+        let mut candidates: HashMap<String, crate::graph_traversal::GraphNode> = HashMap::new();
+        let mut has_edge: HashSet<String> = HashSet::new();
+        for layer in self.layers_by_priority() {
+            let (layer_candidates, layer_has_edge) = graph_traversal::orphan_scan(layer, entity_type, missing)?;
+            for node in layer_candidates {
+                candidates.entry(node.canonical_id.clone()).or_insert(node);
+            }
+            has_edge.extend(layer_has_edge);
+        }
+
+        let mut out: Vec<crate::graph_traversal::GraphNode> = candidates
+            .into_values()
+            .filter(|node| !has_edge.contains(&node.canonical_id))
+            .collect();
+        out.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     /// Fans out a search to all layers in parallel, then deduplicates hits by
     /// `canonical_id` according to the configured [`ConflictPolicy`].
     ///

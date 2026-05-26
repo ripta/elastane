@@ -5,8 +5,8 @@ use clap::{Subcommand, ValueEnum};
 use serde::Serialize;
 
 use elastane_protocol::{
-    AnchorKindDto, GraphNeighborsRequest, GraphNeighborsResponse, GraphPathDto, GraphPathRequest, GraphPathResponse,
-    NeighborNodeDto, PathEdgeDto,
+    AnchorKindDto, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest,
+    GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, NeighborNodeDto, PathEdgeDto,
 };
 
 use crate::transport::{Transport, connect_transport_with_instance, destroy_session, post_json};
@@ -91,6 +91,31 @@ pub(crate) enum GraphAction {
         #[arg(short, long)]
         instance: Option<String>,
     },
+
+    /// List nodes missing a given edge type (an absence query).
+    Orphans {
+        /// Report entities with no edge of this relation type (a `RELATES_TO`
+        /// relation such as `owns`) or grafeo edge type (such as `MENTIONS`).
+        #[arg(long)]
+        missing: String,
+
+        /// Only scan entities of this type.
+        #[arg(long)]
+        entity_type: Option<String>,
+
+        /// Maximum number of nodes to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        #[arg(short, long, value_enum, default_value_t = GraphOutput::Tree)]
+        output: GraphOutput,
+
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
 }
 
 pub(crate) fn run_graph(action: GraphAction) -> CliResult<()> {
@@ -147,6 +172,13 @@ async fn run_graph_async(action: GraphAction) -> CliResult<()> {
             )
             .await
         }
+        GraphAction::Orphans {
+            missing,
+            entity_type,
+            limit,
+            output,
+            ..
+        } => cmd_orphans(&transport, session_id.as_deref(), &missing, entity_type, limit, output).await,
     };
 
     if let Some(sid) = &session_id {
@@ -159,9 +191,9 @@ async fn run_graph_async(action: GraphAction) -> CliResult<()> {
 /// Extract the common `--project` and `--instance` fields from any variant.
 fn extract_common(action: &GraphAction) -> (Option<&Path>, Option<&str>) {
     match action {
-        GraphAction::Neighbors { project, instance, .. } | GraphAction::Path { project, instance, .. } => {
-            (project.as_deref(), instance.as_deref())
-        }
+        GraphAction::Neighbors { project, instance, .. }
+        | GraphAction::Path { project, instance, .. }
+        | GraphAction::Orphans { project, instance, .. } => (project.as_deref(), instance.as_deref()),
     }
 }
 
@@ -239,6 +271,31 @@ async fn cmd_path(
     Ok(())
 }
 
+async fn cmd_orphans(
+    transport: &Transport,
+    session_id: Option<&str>,
+    missing: &str,
+    entity_type: Option<String>,
+    limit: usize,
+    output: GraphOutput,
+) -> CliResult<()> {
+    let request = GraphOrphansRequest {
+        entity_type,
+        missing: missing.to_string(),
+        limit,
+    };
+    let bytes = post_json(transport, "/graph/orphans", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: GraphOrphansResponse = parse_response(&bytes)?;
+
+    match output {
+        GraphOutput::Json => print_json(&response),
+        GraphOutput::Tree => render_orphans_tree(missing, &response.orphans),
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tree rendering
 // ---------------------------------------------------------------------------
@@ -302,6 +359,19 @@ fn render_path_tree(path: &GraphPathDto) {
             node.canonical_id,
             node.label,
         );
+    }
+}
+
+/// Renders the orphan set as a flat indented list under a header naming the
+/// missing relation. An empty set is an explicit `(none)`, never silent.
+fn render_orphans_tree(missing: &str, orphans: &[GraphNodeDto]) {
+    println!("entities missing `{missing}`:");
+    if orphans.is_empty() {
+        println!("  (none)");
+        return;
+    }
+    for node in orphans {
+        println!("  {} ({})", node.canonical_id, node.label);
     }
 }
 

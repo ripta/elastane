@@ -272,3 +272,112 @@ fn cross_layer_merge_keeps_minimum_depth() {
         .collect();
     assert_eq!(depths.get("entity:shared"), Some(&1), "min depth across layers wins");
 }
+
+// ── Orphans (absence) ────────────────────────────────────────
+
+/// Orphan `canonical_id`s, sorted for stable assertions.
+fn orphans(stack: &LayerStack, entity_type: Option<&str>, missing: &str) -> Vec<String> {
+    let mut out: Vec<String> = stack
+        .graph_orphans(entity_type, missing, 50)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.canonical_id)
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn orphans_flags_entities_without_the_relation_and_excludes_those_with_it() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:owned", "Owned", "Thing");
+    insert_entity(&stack, LAYER, "entity:owner", "Owner", "Person");
+    insert_entity(&stack, LAYER, "entity:lonely", "Lonely", "Thing");
+    relate(&stack, LAYER, "entity:owner", "entity:owned", "owns");
+
+    // Both endpoints of the `owns` edge participate, so only the unrelated
+    // entity is an orphan.
+    assert_eq!(orphans(&stack, None, "owns"), vec!["entity:lonely".to_string()]);
+}
+
+#[test]
+fn orphans_match_is_direction_agnostic() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:a", "A", "Thing");
+    insert_entity(&stack, LAYER, "entity:b", "B", "Thing");
+    relate(&stack, LAYER, "entity:a", "entity:b", "owns");
+
+    // The incoming endpoint (entity:b) is not an orphan even though the edge
+    // points the other way.
+    assert!(orphans(&stack, None, "owns").is_empty());
+}
+
+#[test]
+fn orphans_match_a_raw_edge_type() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:mentioned", "M", "Thing");
+    insert_entity(&stack, LAYER, "entity:unmentioned", "U", "Thing");
+    insert_fact(&stack, LAYER, "fact:1");
+    mention(&stack, LAYER, "fact:1", "entity:mentioned");
+
+    // `missing` matches the grafeo edge type, not just a relation_type.
+    assert_eq!(
+        orphans(&stack, None, "MENTIONS"),
+        vec!["entity:unmentioned".to_string()]
+    );
+}
+
+#[test]
+fn orphans_entity_type_filter_narrows_the_scan() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:svc", "Svc", "Service");
+    insert_entity(&stack, LAYER, "entity:thing", "T", "Thing");
+
+    // Only Service entities are scanned, so the Thing orphan is not reported.
+    assert_eq!(orphans(&stack, Some("Service"), "owns"), vec!["entity:svc".to_string()]);
+}
+
+#[test]
+fn orphans_skip_retired_candidates() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:live", "Live", "Thing");
+    insert_entity(&stack, LAYER, "entity:gone", "Gone", "Thing");
+    retire(&stack, LAYER, "entity:gone");
+
+    assert_eq!(orphans(&stack, None, "owns"), vec!["entity:live".to_string()]);
+}
+
+#[test]
+fn orphans_edge_into_retired_node_does_not_count_as_having_the_relation() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:a", "A", "Thing");
+    insert_entity(&stack, LAYER, "entity:dead", "Dead", "Thing");
+    relate(&stack, LAYER, "entity:a", "entity:dead", "owns");
+    retire(&stack, LAYER, "entity:dead");
+
+    // entity:a's only `owns` edge points at a retired node, so the retired
+    // filter drops it and entity:a is still an orphan.
+    assert_eq!(orphans(&stack, None, "owns"), vec!["entity:a".to_string()]);
+}
+
+#[test]
+fn orphans_not_reported_when_the_edge_exists_in_another_layer() {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
+        LayerId::new("near").unwrap(),
+        Priority::new(5),
+    )));
+    stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
+        LayerId::new("far").unwrap(),
+        Priority::new(9),
+    )));
+
+    // entity:shared is a bare candidate in `near` but carries the `owns` edge
+    // in `far`, so it is not a global orphan.
+    insert_entity(&stack, "near", "entity:shared", "S", "Thing");
+    insert_entity(&stack, "far", "entity:shared", "S", "Thing");
+    insert_entity(&stack, "far", "entity:other", "O", "Thing");
+    relate(&stack, "far", "entity:shared", "entity:other", "owns");
+
+    assert!(!orphans(&stack, None, "owns").contains(&"entity:shared".to_string()));
+}

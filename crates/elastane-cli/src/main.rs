@@ -311,7 +311,7 @@ enum Command {
         action: memory_cmd::MemoryAction,
     },
 
-    /// Structural graph queries (neighbors, path).
+    /// Structural graph queries (neighbors, path, orphans).
     Graph {
         #[command(subcommand)]
         action: graph_cmd::GraphAction,
