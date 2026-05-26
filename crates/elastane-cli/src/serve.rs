@@ -3286,8 +3286,31 @@ async fn memory_add(
         let mut fact_canonical_ids: Vec<String> = Vec::with_capacity(result.facts.len());
 
         for (i, fact) in result.facts.iter().enumerate() {
-            let canonical_id = uuid::Uuid::new_v4().to_string();
+            let canonical_id = fact_canonical_id(layer_id.as_str(), request.memory_type.as_deref(), &fact.text);
             fact_canonical_ids.push(canonical_id.clone());
+
+            // Existence-skip: a verbatim (or trivially-varied) re-add resolves to
+            // an id already present, so leave the first-asserted node — its
+            // provenance, embedding, and timeline — exactly as written rather than
+            // routing through upsert (which would clobber it via the per-request
+            // extraction_group). The id was already pushed to fact_canonical_ids,
+            // so MENTIONS edges still link to it. The insert_node collision check
+            // is the loud backstop.
+            let already_present = stack
+                .get_layer(layer_id.as_str())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("layer missing from stack: {layer_id}"),
+                    )
+                })?
+                .node_by_canonical_id(&canonical_id)
+                .map_err(map_core_error)?
+                .is_some();
+            if already_present {
+                continue;
+            }
+
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
             properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
             properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
@@ -3840,6 +3863,41 @@ fn entity_canonical_id(name: &str, entity_type: &str, layer_id: &str) -> String 
         crate::slug::slug_heading(entity_type),
         layer_id
     )
+}
+
+/// Sentinel `memory_type` segment for facts asserted without an explicit type,
+/// so two untyped re-adds still resolve to the same key. The leading underscore
+/// keeps it out of the space of real type values (`semantic`, `episodic`, ...).
+const FACT_UNTYPED_SENTINEL: &str = "_untyped";
+
+/// Conservative normalization for the fact content-identity key: trim, collapse
+/// internal whitespace runs to a single space, lowercase, and strip trailing
+/// sentence punctuation (`. ! ?`). Deliberately *not* slug-aggressive —
+/// collapsing all non-alphanumerics would strip meaning-bearing negation and
+/// structure, which at this write-time tier (no verification judge) would be a
+/// silent, unrecoverable false-merge. The bias is toward under-merge.
+fn normalize_fact_text(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lowered = collapsed.to_lowercase();
+    lowered.trim_end_matches(['.', '!', '?']).to_owned()
+}
+
+/// Deterministic, content-derived canonical_id for an extracted fact, scoped to
+/// one layer. The greppable prefix `fact:{layer}:` answers "is this a fact node,
+/// and in which layer?" at the shell; the free-form prose is hashed (a slug over
+/// sentence-length text is unbounded and unreadable). `memory_type` is part of
+/// the key — identical text under different types resolves to different nodes —
+/// with a sentinel for the absent case. The type and normalized text are hashed
+/// as separate newline-delimited segments so they cannot be ambiguously
+/// concatenated.
+fn fact_canonical_id(layer_id: &str, memory_type: Option<&str>, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let type_segment = memory_type.unwrap_or(FACT_UNTYPED_SENTINEL);
+    let mut hasher = Sha256::new();
+    hasher.update(type_segment.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(normalize_fact_text(text).as_bytes());
+    format!("fact:{}:{:x}", layer_id, hasher.finalize())
 }
 
 /// Builds the property map for an `IngestionRun` node.
@@ -4825,6 +4883,69 @@ mod tests {
     use elastane_engine::{DatabaseManager, SyncConflictStrategy, SyncEndpoint, SyncMode, SyncRequest, sync_layers};
 
     use super::*;
+
+    #[test]
+    fn fact_canonical_id_is_deterministic() {
+        let a = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        let b = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn fact_canonical_id_collapses_trivial_edits() {
+        let base = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        // Trailing period, extra/leading whitespace, and case are absorbed.
+        assert_eq!(
+            base,
+            fact_canonical_id("shared", Some("semantic"), "  Postgres   is a database.  ")
+        );
+        assert_eq!(
+            base,
+            fact_canonical_id("shared", Some("semantic"), "POSTGRES is a DATABASE!")
+        );
+    }
+
+    #[test]
+    fn fact_canonical_id_preserves_meaning_bearing_chars() {
+        // Negation and internal punctuation carry meaning and must not collapse.
+        assert_ne!(
+            fact_canonical_id("shared", Some("semantic"), "Postgres is a database"),
+            fact_canonical_id("shared", Some("semantic"), "Postgres is not a database")
+        );
+        assert_ne!(
+            fact_canonical_id("shared", Some("semantic"), "a-b"),
+            fact_canonical_id("shared", Some("semantic"), "a b")
+        );
+    }
+
+    #[test]
+    fn fact_canonical_id_scopes_by_memory_type() {
+        let semantic = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        let episodic = fact_canonical_id("shared", Some("episodic"), "Postgres is a database");
+        assert_ne!(semantic, episodic);
+        // Two untyped re-adds share a key via the sentinel.
+        assert_eq!(
+            fact_canonical_id("shared", None, "Postgres is a database"),
+            fact_canonical_id("shared", None, "Postgres is a database")
+        );
+        assert_ne!(semantic, fact_canonical_id("shared", None, "Postgres is a database"));
+    }
+
+    #[test]
+    fn fact_canonical_id_scopes_by_layer() {
+        assert_ne!(
+            fact_canonical_id("shared", Some("semantic"), "Postgres is a database"),
+            fact_canonical_id("user", Some("semantic"), "Postgres is a database")
+        );
+    }
+
+    #[test]
+    fn fact_canonical_id_has_greppable_prefix_and_is_bounded() {
+        let id = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        assert!(id.starts_with("fact:shared:"));
+        // Prefix plus a fixed 64-hex sha256 digest stays far under the 2048-byte cap.
+        assert!(id.len() < 2048);
+    }
 
     fn hierarchy() -> TierHierarchy {
         TierHierarchy::new(
