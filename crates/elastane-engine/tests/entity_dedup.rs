@@ -240,6 +240,29 @@ async fn semantic_review_band_records_possible_duplicate_edge() {
 }
 
 #[tokio::test]
+async fn rejected_pair_is_not_re_flagged_by_the_sweep() {
+    let stack = build_stack();
+    insert_entity(&stack, "e:pg", "Postgres", "Technology");
+    insert_entity(&stack, "e:store", "Storage engine", "Technology");
+    insert_fact(&stack, "f:1", "postgres variant internal details");
+    mention(&stack, "f:1", "e:store");
+
+    // First sweep flags the review-band pair.
+    let first = run(&stack, &DedupConfig::default()).await;
+    assert_eq!(first.review_edges_written, 1);
+
+    // An operator rejects it, then a second sweep must not re-flag it.
+    elastane_engine::reject_duplicate(&stack, LAYER, "e:pg", "e:store", "test").unwrap();
+    let second = run(&stack, &DedupConfig::default()).await;
+    assert_eq!(second.review_edges_written, 0, "the rejected pair is suppressed");
+    assert_eq!(
+        possible_duplicate_method(&stack, "e:pg", "e:store"),
+        None,
+        "no POSSIBLE_DUPLICATE edge is re-created for the rejected pair",
+    );
+}
+
+#[tokio::test]
 async fn chain_of_duplicates_collapses_onto_one_survivor() {
     let stack = build_stack();
     insert_entity(&stack, "e:1", "kubernetes", "Technology");

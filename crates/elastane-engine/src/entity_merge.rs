@@ -106,6 +106,56 @@ pub fn merge_entities(
     let b_refs = inbound_mentions_count(layer, cid_b)?;
     let (survivor, loser) = select_survivor(cid_a, a_refs, cid_b, b_refs);
 
+    merge_with_survivor(stack, layer, layer_id, survivor, loser, actor)
+}
+
+/// Merges `loser` into the operator-chosen `survivor`, bypassing the deterministic
+/// survivor selection [`merge_entities`] applies.
+///
+/// Used by the duplicate-review accept verdict, where the operator holds context
+/// the reference-count heuristic does not and may pick the survivor explicitly.
+/// Validation matches [`merge_entities`]: returns a loud error when the two IDs
+/// are equal or when either endpoint is missing or already retired.
+pub fn merge_entities_with_survivor(
+    stack: &LayerStack,
+    layer_id: &str,
+    survivor: &str,
+    loser: &str,
+    actor: &str,
+) -> Result<MergeOutcome> {
+    if survivor == loser {
+        return Err(Error::InvalidMerge {
+            reason: format!("cannot merge a node with itself: {survivor}"),
+        });
+    }
+
+    let layer = stack.get_layer(layer_id).ok_or_else(|| Error::LayerNotFound {
+        id: layer_id.to_owned(),
+    })?;
+
+    for cid in [survivor, loser] {
+        if layer.node_by_canonical_id(cid)?.is_none() {
+            return Err(Error::NodeNotFound {
+                canonical_id: cid.to_owned(),
+                layer_id: layer_id.to_owned(),
+            });
+        }
+    }
+
+    merge_with_survivor(stack, layer, layer_id, survivor, loser, actor)
+}
+
+/// Re-anchors the loser's edges onto `survivor`, soft-marks the loser, and records
+/// `(survivor)-[:MERGED_FROM]->(loser)`. The survivor must already be chosen and
+/// both endpoints validated live by the caller.
+fn merge_with_survivor(
+    stack: &LayerStack,
+    layer: &dyn Layer,
+    layer_id: &str,
+    survivor: &str,
+    loser: &str,
+    actor: &str,
+) -> Result<MergeOutcome> {
     // Re-anchor while the loser is still live; retire and link last so the
     // MERGED_FROM edge targets the already-retired predecessor.
     let mentions_reanchored = reanchor_mentions(layer, survivor, loser)?;

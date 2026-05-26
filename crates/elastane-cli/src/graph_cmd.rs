@@ -10,8 +10,11 @@ use elastane_protocol::{
     GraphPathDto, GraphPathRequest, GraphPathResponse, NeighborNodeDto, PathEdgeDto,
 };
 
-use crate::transport::{Transport, connect_transport_with_instance, destroy_session, post_json};
-use crate::{CliError, CliResult};
+use crate::transport::{Transport, connect_transport_with_instance, destroy_session, open_existing, post_json};
+use crate::{CliError, CliResult, instance};
+
+/// Actor recorded on timeline entries for operator duplicate-review verdicts.
+const DUPLICATES_ACTOR: &str = "graph-duplicates";
 
 // ---------------------------------------------------------------------------
 // Output format
@@ -171,9 +174,82 @@ pub(crate) enum GraphAction {
         #[arg(short, long)]
         instance: Option<String>,
     },
+
+    /// Review the duplicate candidate pairs the resolution sweep flagged.
+    ///
+    /// Local-only direct-DB maintenance: it opens the database under the
+    /// advisory lock and applies the retired filter itself, so it takes a
+    /// database slug and `--layer` rather than `--instance`.
+    Duplicates {
+        #[command(subcommand)]
+        action: DuplicatesAction,
+    },
+}
+
+/// Verdicts over the `POSSIBLE_DUPLICATE` candidate pairs.
+#[derive(Debug, Subcommand)]
+pub(crate) enum DuplicatesAction {
+    /// List the open candidate pairs awaiting a verdict.
+    List {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer to review.
+        #[arg(long)]
+        layer: String,
+
+        #[arg(short, long, value_enum, default_value_t = GraphOutput::Tree)]
+        output: GraphOutput,
+    },
+
+    /// Confirm a pair is one entity and merge it now.
+    Accept {
+        /// Database slug name.
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer holding the pair.
+        #[arg(long)]
+        layer: String,
+
+        /// First candidate `canonical_id`.
+        cid_a: String,
+
+        /// Second candidate `canonical_id`.
+        cid_b: String,
+
+        /// Force this `canonical_id` (one of the pair) to survive the merge,
+        /// overriding the deterministic survivor selection.
+        #[arg(long)]
+        survivor: Option<String>,
+    },
+
+    /// Confirm a pair is distinct, suppressing it from future review.
+    Reject {
+        /// Database slug name.
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer holding the pair.
+        #[arg(long)]
+        layer: String,
+
+        /// First candidate `canonical_id`.
+        cid_a: String,
+
+        /// Second candidate `canonical_id`.
+        cid_b: String,
+    },
 }
 
 pub(crate) fn run_graph(action: GraphAction) -> CliResult<()> {
+    // The duplicate-review verdicts are local-only direct-DB maintenance: they
+    // open the database directly rather than riding the data-plane transport the
+    // read queries use, so they are routed away before any server connect.
+    if let GraphAction::Duplicates { action } = action {
+        return run_duplicates(action);
+    }
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
         reason: format!("failed to create tokio runtime: {e}"),
     })?;
@@ -255,6 +331,7 @@ async fn run_graph_async(action: GraphAction) -> CliResult<()> {
             )
             .await
         }
+        GraphAction::Duplicates { .. } => unreachable!("Duplicates is routed locally in run_graph"),
     };
 
     if let Some(sid) = &session_id {
@@ -271,6 +348,104 @@ fn extract_common(action: &GraphAction) -> (Option<&Path>, Option<&str>) {
         | GraphAction::Path { project, instance, .. }
         | GraphAction::Orphans { project, instance, .. }
         | GraphAction::Aggregate { project, instance, .. } => (project.as_deref(), instance.as_deref()),
+        GraphAction::Duplicates { .. } => unreachable!("Duplicates is routed locally in run_graph"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate review (local-only direct-DB)
+// ---------------------------------------------------------------------------
+
+fn run_duplicates(action: DuplicatesAction) -> CliResult<()> {
+    match action {
+        DuplicatesAction::List { name, layer, output } => cmd_duplicates_list(&name, &layer, output),
+        DuplicatesAction::Accept {
+            name,
+            layer,
+            cid_a,
+            cid_b,
+            survivor,
+        } => cmd_duplicates_accept(&name, &layer, &cid_a, &cid_b, survivor.as_deref()),
+        DuplicatesAction::Reject {
+            name,
+            layer,
+            cid_a,
+            cid_b,
+        } => cmd_duplicates_reject(&name, &layer, &cid_a, &cid_b),
+    }
+}
+
+fn require_layer<'a>(manager: &elastane_engine::DatabaseManager, name: &str, layer: &'a str) -> CliResult<&'a str> {
+    if manager.layer_ids().contains(&layer) {
+        Ok(layer)
+    } else {
+        Err(CliError::Validation {
+            reason: format!("layer `{layer}` not found in database `{name}`"),
+        })
+    }
+}
+
+fn cmd_duplicates_list(name: &str, layer: &str, output: GraphOutput) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    let pairs = elastane_engine::list_possible_duplicates(&stack, layer)?;
+    match output {
+        GraphOutput::Json => print_json(&pairs),
+        GraphOutput::Tree => render_duplicates_tree(layer, &pairs),
+    }
+    Ok(())
+}
+
+fn cmd_duplicates_accept(name: &str, layer: &str, cid_a: &str, cid_b: &str, survivor: Option<&str>) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    let outcome = elastane_engine::accept_duplicate(&stack, layer, cid_a, cid_b, survivor, DUPLICATES_ACTOR)?;
+    println!(
+        "merged {loser} into {survivor} (mentions re-anchored: {m}, relations re-anchored: {r}, self-loops dropped: {s})",
+        loser = outcome.loser_canonical_id,
+        survivor = outcome.survivor_canonical_id,
+        m = outcome.mentions_reanchored,
+        r = outcome.relations_reanchored,
+        s = outcome.self_loops_dropped,
+    );
+    Ok(())
+}
+
+fn cmd_duplicates_reject(name: &str, layer: &str, cid_a: &str, cid_b: &str) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    elastane_engine::reject_duplicate(&stack, layer, cid_a, cid_b, DUPLICATES_ACTOR)?;
+    println!("recorded {cid_a} and {cid_b} as distinct; they will not re-surface for review");
+    Ok(())
+}
+
+/// Renders the candidate pairs as a flat indented list. An empty set is an
+/// explicit `(none)`, never silent.
+fn render_duplicates_tree(layer: &str, pairs: &[elastane_engine::PossibleDuplicatePair]) {
+    println!("possible duplicates in `{layer}`:");
+    if pairs.is_empty() {
+        println!("  (none)");
+        return;
+    }
+    for pair in pairs {
+        println!(
+            "  {high} ({high_name}) <-> {low} ({low_name})  score={score:.3} method={method}",
+            high = pair.high_canonical_id,
+            high_name = pair.high_name,
+            low = pair.low_canonical_id,
+            low_name = pair.low_name,
+            score = pair.score,
+            method = pair.method,
+        );
     }
 }
 
@@ -530,4 +705,92 @@ fn parse_response<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> CliResult<T> 
 
 fn print_json(value: &impl Serialize) {
     println!("{}", serde_json::to_string_pretty(value).expect("serialize to JSON"));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+    use std::path::Path;
+
+    use grafeo::Value;
+
+    use elastane_core::{Layer, LayerId, TierHierarchy, TierName};
+    use elastane_engine::DatabaseManager;
+    use elastane_engine::entity_fuzzy::POSSIBLE_DUPLICATE_EDGE_TYPE;
+
+    use super::*;
+
+    const LAYER: &str = "team";
+
+    fn hierarchy() -> TierHierarchy {
+        TierHierarchy::new(
+            ["shared", "user"]
+                .into_iter()
+                .map(|name| TierName::new(name).unwrap())
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn init_db(dir: &Path) {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let id = LayerId::new(LAYER).unwrap();
+        manager
+            .create_layer(&id, LAYER, &TierName::new("user").unwrap(), None, &BTreeMap::new())
+            .unwrap();
+    }
+
+    fn insert_entity(layer: &dyn Layer, cid: &str, name: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("name".to_owned(), Value::String(name.into()));
+        props.insert("entity_type".to_owned(), Value::String("Technology".into()));
+        layer.insert_node("Entity", props).unwrap();
+    }
+
+    #[test]
+    fn require_layer_errors_on_unknown_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+        let manager = open_existing(dir.path()).unwrap();
+        assert!(require_layer(&manager, "db", LAYER).is_ok());
+        let err = require_layer(&manager, "db", "ghost").unwrap_err();
+        assert!(matches!(err, CliError::Validation { .. }));
+    }
+
+    #[test]
+    fn reject_then_list_round_trips_through_the_built_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+
+        {
+            let manager = open_existing(dir.path()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let layer = stack.get_layer(LAYER).unwrap();
+            insert_entity(layer, "e:a", "Apple");
+            insert_entity(layer, "e:b", "Apricot");
+            // Stored high->low: "e:b" -> "e:a".
+            stack
+                .insert_edge(
+                    LAYER,
+                    "e:b",
+                    "e:a",
+                    POSSIBLE_DUPLICATE_EDGE_TYPE,
+                    HashMap::new(),
+                    "test",
+                )
+                .unwrap();
+
+            assert_eq!(
+                elastane_engine::list_possible_duplicates(&stack, LAYER).unwrap().len(),
+                1
+            );
+            elastane_engine::reject_duplicate(&stack, LAYER, "e:a", "e:b", DUPLICATES_ACTOR).unwrap();
+            assert!(
+                elastane_engine::list_possible_duplicates(&stack, LAYER)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
 }

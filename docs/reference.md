@@ -919,6 +919,29 @@ both) is a loud error rather than a silent default.
 | `--entity-type T` | Only rank entities of this type |
 | `--limit N` | Maximum nodes to return (default: 50) |
 
+#### graph duplicates
+
+Review the `POSSIBLE_DUPLICATE` candidate pairs the resolution sweep
+(`db dedup`) flags for the review band. Unlike the four read queries above, this
+is **local-only direct-DB maintenance**: it opens the database under the advisory
+lock and applies the retired filter itself, so it takes a database **slug** and
+`--layer` rather than the common `--project` / `--instance` flags, and is not
+reachable remotely.
+
+```
+elastane graph duplicates list [NAME] --layer LAYER [--output tree|json]
+elastane graph duplicates accept [NAME] --layer LAYER CID_A CID_B [--survivor CID]
+elastane graph duplicates reject [NAME] --layer LAYER CID_A CID_B
+```
+
+| Action | Description |
+|--------|-------------|
+| `list` | List the open candidate pairs awaiting a verdict (retired endpoints omitted). `--output json` for scripts |
+| `accept` | Confirm the pair is one entity and merge it now via the same `MERGED_FROM` mechanics as `db dedup`. `--survivor CID` forces one of the pair to survive, overriding the deterministic (most-referenced) selection |
+| `reject` | Confirm the pair is distinct: replace the `POSSIBLE_DUPLICATE` edge with a `NOT_DUPLICATE` edge so later sweeps skip the pair |
+
+`NAME` is the database slug (default: `default`). `--layer` is required.
+
 ### elastane migrate
 
 Reclassify legacy layers into proper tiers.

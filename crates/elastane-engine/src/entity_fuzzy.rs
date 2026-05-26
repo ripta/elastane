@@ -411,6 +411,10 @@ fn live_entities(layer: &dyn Layer) -> Result<Vec<(String, String, String)>> {
 /// new edge was written. `method` is the tier/metric that flagged the pair (e.g.
 /// [`METHOD_FUZZY`]), stored on the edge so review can tell tiers apart. Shared
 /// by the fuzzy and semantic tiers so the edge writer is not duplicated.
+///
+/// A pair an operator has already rejected (a `NOT_DUPLICATE` edge on the
+/// canonically-ordered pair) is skipped here so the suppression holds for both the
+/// batch sweep and the write-time tier through this single writer.
 pub(crate) fn record_possible_duplicate(
     stack: &LayerStack,
     layer_id: &str,
@@ -424,7 +428,7 @@ pub(crate) fn record_possible_duplicate(
     let layer = stack.get_layer(layer_id).ok_or_else(|| Error::LayerNotFound {
         id: layer_id.to_owned(),
     })?;
-    if possible_duplicate_exists(layer, high, low)? {
+    if possible_duplicate_exists(layer, high, low)? || crate::entity_review::not_duplicate_exists(layer, high, low)? {
         return Ok(false);
     }
 

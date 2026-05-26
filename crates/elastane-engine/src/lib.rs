@@ -2,6 +2,7 @@ mod database_manager;
 pub mod entity_dedup;
 pub mod entity_fuzzy;
 pub mod entity_merge;
+pub mod entity_review;
 pub mod entity_semantic;
 mod error;
 pub mod gc;
@@ -19,7 +20,11 @@ pub use entity_fuzzy::{
     FuzzyCandidate, FuzzyDecision, FuzzyScanConfig, FuzzyScanResult, FuzzyThresholds, TypeBudget, WriteTimeOutcome,
     classify_pair, fuzzy_scan_layer, fuzzy_score, resolve_fuzzy_write_time,
 };
-pub use entity_merge::{MergeOutcome, merge_entities};
+pub use entity_merge::{MergeOutcome, merge_entities, merge_entities_with_survivor};
+pub use entity_review::{
+    NOT_DUPLICATE_EDGE_TYPE, PossibleDuplicatePair, accept_duplicate, list_possible_duplicates, not_duplicate_exists,
+    reject_duplicate,
+};
 pub use entity_semantic::{
     ResolutionEmbeddingConfig, ResolutionEmbeddingResult, SemanticCandidate, SemanticDecision, SemanticScanConfig,
     SemanticScanResult, SemanticThresholds, classify as classify_semantic, generate_resolution_embeddings,
