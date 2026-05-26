@@ -23,7 +23,8 @@ use elastane_core::{
     resolve_operator_identity,
 };
 use elastane_engine::{
-    DatabaseManager, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor, UpsertOutcome,
+    AggregateDirection, AggregateEntry, DatabaseManager, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery,
+    TraversalAnchor, UpsertOutcome,
 };
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
 use elastane_protocol::{
@@ -39,22 +40,23 @@ use elastane_protocol::{
     AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
     AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
     AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
-    AdminTokenRevokeResponse, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse,
-    DroppedLineageEdgeDto, FilteredLayer, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto,
-    GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto,
-    IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
-    LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
-    LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
-    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
-    MemoryAddRejection, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
-    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
-    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
-    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
-    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
-    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest,
-    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminTokenRevokeResponse, AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto, AnchorKindDto,
+    AttributeMappingDto, CanonicalIdsResponse, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest,
+    GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest,
+    GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IngestionRunMeta,
+    InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse,
+    LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
+    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
+    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest,
+    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
+    MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
+    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse,
+    MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse,
+    OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -452,6 +454,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         .route("/graph/neighbors", post(graph_neighbors))
         .route("/graph/path", post(graph_path))
         .route("/graph/orphans", post(graph_orphans))
+        .route("/graph/aggregate", post(graph_aggregate))
         .route("/search", post(memory_search))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state.clone());
@@ -2987,6 +2990,26 @@ async fn graph_orphans(
     }))
 }
 
+async fn graph_aggregate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GraphAggregateRequest>,
+) -> ApiResult<GraphAggregateResponse> {
+    let manager = lock_manager(&state)?;
+    let (stack, _search_layer_ids) = build_session_stack(&manager, &state, &headers)?;
+    let entries = stack
+        .graph_aggregate(
+            request.relation.as_deref(),
+            aggregate_direction(request.direction),
+            request.entity_type.as_deref(),
+            request.limit,
+        )
+        .map_err(map_error)?;
+    Ok(Json(GraphAggregateResponse {
+        entries: entries.into_iter().map(aggregate_entry_dto).collect(),
+    }))
+}
+
 /// Builds the read stack for a structural query: the session's active layers
 /// when a session header is present, otherwise every registered layer — the
 /// same scoping `memory_related` applies. Returns the stack and the layer IDs
@@ -3082,6 +3105,21 @@ fn graph_path_dto(path: GraphPath) -> GraphPathDto {
     GraphPathDto {
         nodes: path.nodes.into_iter().map(graph_node_dto).collect(),
         edges: path.edges.into_iter().map(path_edge_dto).collect(),
+    }
+}
+
+fn aggregate_direction(direction: AggregateDirectionDto) -> AggregateDirection {
+    match direction {
+        AggregateDirectionDto::In => AggregateDirection::In,
+        AggregateDirectionDto::Out => AggregateDirection::Out,
+        AggregateDirectionDto::Both => AggregateDirection::Both,
+    }
+}
+
+fn aggregate_entry_dto(entry: AggregateEntry) -> AggregateEntryDto {
+    AggregateEntryDto {
+        node: graph_node_dto(entry.node),
+        count: entry.count,
     }
 }
 
@@ -5074,6 +5112,7 @@ mod tests {
                     .route("/graph/neighbors", post(graph_neighbors))
                     .route("/graph/path", post(graph_path))
                     .route("/graph/orphans", post(graph_orphans))
+                    .route("/graph/aggregate", post(graph_aggregate))
                     .route("/search", post(memory_search))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state.clone());
@@ -5930,6 +5969,54 @@ mod tests {
             ids,
             vec![lonely.as_str()],
             "only the unrelated entity is an orphan: {text}"
+        );
+    }
+
+    #[test]
+    fn graph_aggregate_ranks_nodes_by_inbound_edge_count() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let owner = entity_canonical_id("Alice", "Person", "shared");
+        let popular = entity_canonical_id("Popular", "Service", "shared");
+        let other = entity_canonical_id("Other", "Service", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_entity_node(layer, &owner, "Alice", "Person");
+            insert_entity_node(layer, &popular, "Popular", "Service");
+            insert_entity_node(layer, &other, "Other", "Service");
+            // `popular` is owned twice, `other` once.
+            relate_entities(layer, &owner, &popular, "owns");
+            relate_entities(layer, &other, &popular, "owns");
+            relate_entities(layer, &owner, &other, "owns");
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/aggregate", server.base_url))
+            .json(&serde_json::json!({ "relation": "owns", "direction": "in", "limit": 50 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "aggregate failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ranked: Vec<(&str, u64)> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["node"]["canonical_id"].as_str().unwrap(),
+                    e["count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranked,
+            vec![(popular.as_str(), 2), (other.as_str(), 1)],
+            "ranked by inbound owns, most first: {text}"
         );
     }
 

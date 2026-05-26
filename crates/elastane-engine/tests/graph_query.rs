@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_engine::LayerStack;
+use elastane_engine::{AggregateDirection, LayerStack};
 use elastane_layer::SeparateDbLayer;
 
 const LAYER: &str = "team";
@@ -380,4 +380,181 @@ fn orphans_not_reported_when_the_edge_exists_in_another_layer() {
     relate(&stack, "far", "entity:shared", "entity:other", "owns");
 
     assert!(!orphans(&stack, None, "owns").contains(&"entity:shared".to_string()));
+}
+
+// ── Aggregate (counting / ranking) ───────────────────────────
+
+/// Aggregate `(canonical_id, count)` rows in the server's ranked order (count
+/// descending, `canonical_id` ascending) — not re-sorted, so ordering is tested.
+fn aggregate(
+    stack: &LayerStack,
+    relation: Option<&str>,
+    direction: AggregateDirection,
+    entity_type: Option<&str>,
+) -> Vec<(String, u64)> {
+    stack
+        .graph_aggregate(relation, direction, entity_type, 50)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.node.canonical_id, e.count))
+        .collect()
+}
+
+#[test]
+fn aggregate_in_ranks_by_inbound_edge_count() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:owner", "Owner", "Person");
+    insert_entity(&stack, LAYER, "entity:a", "A", "Thing");
+    insert_entity(&stack, LAYER, "entity:b", "B", "Thing");
+    relate(&stack, LAYER, "entity:owner", "entity:a", "owns");
+    relate(&stack, LAYER, "entity:owner", "entity:b", "owns");
+
+    // Inbound `owns` counts the owned things; the owner (only outbound) is absent.
+    assert_eq!(
+        aggregate(&stack, Some("owns"), AggregateDirection::In, None),
+        vec![("entity:a".to_string(), 1), ("entity:b".to_string(), 1)]
+    );
+}
+
+#[test]
+fn aggregate_out_ranks_by_outbound_edge_count() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:big", "Big", "Person");
+    insert_entity(&stack, LAYER, "entity:small", "Small", "Person");
+    insert_entity(&stack, LAYER, "entity:a", "A", "Thing");
+    insert_entity(&stack, LAYER, "entity:b", "B", "Thing");
+    insert_entity(&stack, LAYER, "entity:c", "C", "Thing");
+    relate(&stack, LAYER, "entity:big", "entity:a", "owns");
+    relate(&stack, LAYER, "entity:big", "entity:b", "owns");
+    relate(&stack, LAYER, "entity:big", "entity:c", "owns");
+    relate(&stack, LAYER, "entity:small", "entity:a", "owns");
+
+    // Outbound `owns` ranks owners by how much they own, most first.
+    assert_eq!(
+        aggregate(&stack, Some("owns"), AggregateDirection::Out, None),
+        vec![("entity:big".to_string(), 3), ("entity:small".to_string(), 1)]
+    );
+}
+
+#[test]
+fn aggregate_both_sums_inbound_and_outbound() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:a", "A", "Thing");
+    insert_entity(&stack, LAYER, "entity:b", "B", "Thing");
+    insert_entity(&stack, LAYER, "entity:c", "C", "Thing");
+    relate(&stack, LAYER, "entity:a", "entity:b", "owns");
+    relate(&stack, LAYER, "entity:b", "entity:c", "owns");
+
+    // entity:b is both a source and a target, so `both` sums its two edges.
+    assert_eq!(
+        aggregate(&stack, Some("owns"), AggregateDirection::Both, None),
+        vec![
+            ("entity:b".to_string(), 2),
+            ("entity:a".to_string(), 1),
+            ("entity:c".to_string(), 1),
+        ]
+    );
+}
+
+#[test]
+fn aggregate_relation_none_counts_every_edge_type() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:a", "A", "Thing");
+    insert_entity(&stack, LAYER, "entity:b", "B", "Thing");
+    insert_fact(&stack, LAYER, "fact:1");
+    relate(&stack, LAYER, "entity:a", "entity:b", "owns");
+    mention(&stack, LAYER, "fact:1", "entity:a");
+
+    // A relation filter counts only `owns`; `--all` (None) counts the inbound
+    // MENTIONS edge into entity:a too.
+    assert_eq!(
+        aggregate(&stack, Some("owns"), AggregateDirection::In, None),
+        vec![("entity:b".to_string(), 1)]
+    );
+    assert_eq!(
+        aggregate(&stack, None, AggregateDirection::In, None),
+        vec![("entity:a".to_string(), 1), ("entity:b".to_string(), 1)]
+    );
+}
+
+#[test]
+fn aggregate_entity_type_filter_constrains_only_entities() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:owner", "Owner", "Person");
+    insert_entity(&stack, LAYER, "entity:svc", "Svc", "Service");
+    insert_entity(&stack, LAYER, "entity:thing", "Thing", "Thing");
+    insert_fact(&stack, LAYER, "fact:1");
+    relate(&stack, LAYER, "entity:owner", "entity:svc", "owns");
+    relate(&stack, LAYER, "entity:owner", "entity:thing", "owns");
+    relate(&stack, LAYER, "entity:owner", "fact:1", "owns");
+
+    // The Service entity is kept and the Thing entity is filtered out; the
+    // non-entity (Memory) subject is unconstrained by the entity-type filter.
+    assert_eq!(
+        aggregate(&stack, Some("owns"), AggregateDirection::In, Some("Service")),
+        vec![("entity:svc".to_string(), 1), ("fact:1".to_string(), 1)]
+    );
+}
+
+#[test]
+fn aggregate_edge_touching_retired_node_does_not_count() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:a", "A", "Thing");
+    insert_entity(&stack, LAYER, "entity:gone", "Gone", "Thing");
+    relate(&stack, LAYER, "entity:a", "entity:gone", "owns");
+    retire(&stack, LAYER, "entity:gone");
+
+    // The only `owns` edge ends at a retired node, so the retired filter drops
+    // it and nothing is counted in either direction.
+    assert!(aggregate(&stack, Some("owns"), AggregateDirection::In, None).is_empty());
+    assert!(aggregate(&stack, Some("owns"), AggregateDirection::Out, None).is_empty());
+}
+
+#[test]
+fn aggregate_sums_counts_across_layers() {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
+        LayerId::new("near").unwrap(),
+        Priority::new(5),
+    )));
+    stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
+        LayerId::new("far").unwrap(),
+        Priority::new(9),
+    )));
+
+    // entity:shared receives one `owns` edge in each layer; the global count is
+    // the sum across layers.
+    insert_entity(&stack, "near", "entity:shared", "S", "Thing");
+    insert_entity(&stack, "near", "entity:x", "X", "Person");
+    relate(&stack, "near", "entity:x", "entity:shared", "owns");
+    insert_entity(&stack, "far", "entity:shared", "S", "Thing");
+    insert_entity(&stack, "far", "entity:y", "Y", "Person");
+    relate(&stack, "far", "entity:y", "entity:shared", "owns");
+
+    let got = aggregate(&stack, Some("owns"), AggregateDirection::In, None);
+    assert!(
+        got.contains(&("entity:shared".to_string(), 2)),
+        "cross-layer counts sum: {got:?}"
+    );
+}
+
+#[test]
+fn aggregate_limit_truncates_by_count_then_canonical_id() {
+    let stack = build_stack();
+    insert_entity(&stack, LAYER, "entity:owner", "Owner", "Person");
+    insert_entity(&stack, LAYER, "entity:a", "A", "Thing");
+    insert_entity(&stack, LAYER, "entity:b", "B", "Thing");
+    insert_entity(&stack, LAYER, "entity:c", "C", "Thing");
+    relate(&stack, LAYER, "entity:owner", "entity:a", "owns");
+    relate(&stack, LAYER, "entity:owner", "entity:b", "owns");
+    relate(&stack, LAYER, "entity:owner", "entity:c", "owns");
+
+    // All three tie at count 1, so the canonical_id tiebreak keeps the first two.
+    let got: Vec<String> = stack
+        .graph_aggregate(Some("owns"), AggregateDirection::In, None, 2)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.node.canonical_id)
+        .collect();
+    assert_eq!(got, vec!["entity:a".to_string(), "entity:b".to_string()]);
 }

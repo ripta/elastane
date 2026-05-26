@@ -5,8 +5,9 @@ use clap::{Subcommand, ValueEnum};
 use serde::Serialize;
 
 use elastane_protocol::{
-    AnchorKindDto, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest,
-    GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, NeighborNodeDto, PathEdgeDto,
+    AggregateDirectionDto, AggregateEntryDto, AnchorKindDto, GraphAggregateRequest, GraphAggregateResponse,
+    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
+    GraphPathDto, GraphPathRequest, GraphPathResponse, NeighborNodeDto, PathEdgeDto,
 };
 
 use crate::transport::{Transport, connect_transport_with_instance, destroy_session, post_json};
@@ -23,6 +24,27 @@ pub(crate) enum GraphOutput {
     #[default]
     Tree,
     Json,
+}
+
+/// Which edge direction(s) count toward a node's `graph aggregate` rank. `In`
+/// (the default) ranks by inbound edges — "most depended-upon"; `Out` by
+/// outbound; `Both` sums them.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub(crate) enum GraphDirection {
+    #[default]
+    In,
+    Out,
+    Both,
+}
+
+impl GraphDirection {
+    fn to_dto(self) -> AggregateDirectionDto {
+        match self {
+            GraphDirection::In => AggregateDirectionDto::In,
+            GraphDirection::Out => AggregateDirectionDto::Out,
+            GraphDirection::Both => AggregateDirectionDto::Both,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +138,39 @@ pub(crate) enum GraphAction {
         #[arg(short, long)]
         instance: Option<String>,
     },
+
+    /// Rank nodes by how many edges of a relation type touch them.
+    Aggregate {
+        /// Relation type to count: a `RELATES_TO` relation (such as `owns`) or a
+        /// grafeo edge type (such as `MENTIONS`). Required unless `--all` is given.
+        relation: Option<String>,
+
+        /// Count every edge type instead of a single relation. Mutually
+        /// exclusive with a `relation` argument; one of the two is required.
+        #[arg(long)]
+        all: bool,
+
+        /// Which edge direction counts toward a node's rank.
+        #[arg(long, value_enum, default_value_t = GraphDirection::In)]
+        direction: GraphDirection,
+
+        /// Only rank entities of this type (does not constrain non-entity nodes).
+        #[arg(long)]
+        entity_type: Option<String>,
+
+        /// Maximum number of nodes to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        #[arg(short, long, value_enum, default_value_t = GraphOutput::Tree)]
+        output: GraphOutput,
+
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
 }
 
 pub(crate) fn run_graph(action: GraphAction) -> CliResult<()> {
@@ -179,6 +234,27 @@ async fn run_graph_async(action: GraphAction) -> CliResult<()> {
             output,
             ..
         } => cmd_orphans(&transport, session_id.as_deref(), &missing, entity_type, limit, output).await,
+        GraphAction::Aggregate {
+            relation,
+            all,
+            direction,
+            entity_type,
+            limit,
+            output,
+            ..
+        } => {
+            cmd_aggregate(
+                &transport,
+                session_id.as_deref(),
+                relation,
+                all,
+                direction,
+                entity_type,
+                limit,
+                output,
+            )
+            .await
+        }
     };
 
     if let Some(sid) = &session_id {
@@ -193,7 +269,8 @@ fn extract_common(action: &GraphAction) -> (Option<&Path>, Option<&str>) {
     match action {
         GraphAction::Neighbors { project, instance, .. }
         | GraphAction::Path { project, instance, .. }
-        | GraphAction::Orphans { project, instance, .. } => (project.as_deref(), instance.as_deref()),
+        | GraphAction::Orphans { project, instance, .. }
+        | GraphAction::Aggregate { project, instance, .. } => (project.as_deref(), instance.as_deref()),
     }
 }
 
@@ -296,6 +373,51 @@ async fn cmd_orphans(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn cmd_aggregate(
+    transport: &Transport,
+    session_id: Option<&str>,
+    relation: Option<String>,
+    all: bool,
+    direction: GraphDirection,
+    entity_type: Option<String>,
+    limit: usize,
+    output: GraphOutput,
+) -> CliResult<()> {
+    // The relation is required as an explicit choice: name a relation or pass
+    // `--all`. Neither (or both) is a loud error rather than a silent default.
+    let relation = match (relation, all) {
+        (Some(_), true) => {
+            return Err(CliError::Server {
+                reason: "pass a relation or --all, not both".to_string(),
+            });
+        }
+        (None, false) => {
+            return Err(CliError::Server {
+                reason: "specify a relation type to count, or --all to count every edge type".to_string(),
+            });
+        }
+        (relation, _) => relation,
+    };
+
+    let request = GraphAggregateRequest {
+        relation: relation.clone(),
+        direction: direction.to_dto(),
+        entity_type,
+        limit,
+    };
+    let bytes = post_json(transport, "/graph/aggregate", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: GraphAggregateResponse = parse_response(&bytes)?;
+
+    match output {
+        GraphOutput::Json => print_json(&response),
+        GraphOutput::Tree => render_aggregate_tree(relation.as_deref(), direction, &response.entries),
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tree rendering
 // ---------------------------------------------------------------------------
@@ -372,6 +494,27 @@ fn render_orphans_tree(missing: &str, orphans: &[GraphNodeDto]) {
     }
     for node in orphans {
         println!("  {} ({})", node.canonical_id, node.label);
+    }
+}
+
+/// Renders the aggregate ranking as a flat list under a header naming the
+/// counted relation (or `all relations`) and the direction. The server returns
+/// rows already ordered by count descending; an empty set is an explicit
+/// `(none)`, never silent.
+fn render_aggregate_tree(relation: Option<&str>, direction: GraphDirection, entries: &[AggregateEntryDto]) {
+    let relation = relation.unwrap_or("all relations");
+    let dir = match direction {
+        GraphDirection::In => "in",
+        GraphDirection::Out => "out",
+        GraphDirection::Both => "both",
+    };
+    println!("ranked by `{relation}` ({dir}):");
+    if entries.is_empty() {
+        println!("  (none)");
+        return;
+    }
+    for entry in entries {
+        println!("  {}  {} ({})", entry.count, entry.node.canonical_id, entry.node.label);
     }
 }
 

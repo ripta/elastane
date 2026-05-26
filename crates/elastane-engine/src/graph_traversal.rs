@@ -288,6 +288,24 @@ pub struct GraphPath {
     pub edges: Vec<PathEdge>,
 }
 
+/// Which edge direction(s) count toward a node's aggregate. For asymmetric
+/// edges `In` and `Out` answer different questions (how many cite this node vs.
+/// how many it cites); `Both` sums the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateDirection {
+    In,
+    Out,
+    Both,
+}
+
+/// One ranked row of a `graph aggregate` result: a node and the number of
+/// matching edges counted toward it.
+#[derive(Debug, Clone)]
+pub struct AggregateEntry {
+    pub node: GraphNode,
+    pub count: u64,
+}
+
 /// One step out of a node: the reached node plus the edge that reached it.
 struct Adjacent {
     node: GraphNode,
@@ -577,6 +595,87 @@ pub fn orphan_scan(
     }
 
     Ok((candidates, has_edge))
+}
+
+/// Scans one layer for the `graph aggregate` counting/ranking query: counts, per
+/// subject node, the edges matching `relation` in the requested direction(s),
+/// returning each subject's materialized node and its per-layer count keyed by
+/// `canonical_id`. The subject node `n` is the one being ranked: `In` counts
+/// edges pointing **at** `n` (`(other)-[r]->(n)`, "most depended-upon"), `Out`
+/// counts edges leaving `n`, and `Both` runs both orientations into the same
+/// accumulator. An edge matches when its `relation_type` property equals
+/// `relation` (a `RELATES_TO` relation such as `owns`) or its grafeo type equals
+/// `relation` (a raw edge type such as `MENTIONS`); `relation = None` counts
+/// every edge. The engine stays type-agnostic — any node label is rankable — and
+/// the `entity_type` filter constrains only `Entity`-labeled subjects, leaving
+/// non-entity subjects unconstrained. The `retired_at IS NULL` filter is on for
+/// both endpoints, so an edge touching a retired node does not count.
+pub fn aggregate_scan(
+    layer: &dyn Layer,
+    relation: Option<&str>,
+    direction: AggregateDirection,
+    entity_type: Option<&str>,
+) -> Result<HashMap<String, (GraphNode, u64)>> {
+    let mut counts: HashMap<String, (GraphNode, u64)> = HashMap::new();
+
+    let count_outgoing = matches!(direction, AggregateDirection::Out | AggregateDirection::Both);
+    let count_incoming = matches!(direction, AggregateDirection::In | AggregateDirection::Both);
+    let orientations = [(true, count_outgoing), (false, count_incoming)];
+
+    for (subject_is_source, enabled) in orientations {
+        if !enabled {
+            continue;
+        }
+        // `n` is the subject being ranked; `o` is the other endpoint.
+        let pattern = if subject_is_source {
+            "(n)-[r]->(o)"
+        } else {
+            "(o)-[r]->(n)"
+        };
+        let gql = format!(
+            "MATCH {pattern} WHERE n.retired_at IS NULL AND o.retired_at IS NULL \
+             RETURN n.canonical_id, labels(n), properties(n), type(r), r.relation_type"
+        );
+        let result = layer.execute_query_with_params(&gql, HashMap::new())?;
+        for row in result.rows() {
+            let cid = match row.first() {
+                Some(Value::String(s)) => s.to_string(),
+                _ => continue,
+            };
+            let label = first_label(row.get(1));
+            let properties = property_map(row.get(2));
+            let edge_type = match row.get(3) {
+                Some(Value::String(s)) => s.as_str(),
+                _ => continue,
+            };
+            let edge_relation = match row.get(4) {
+                Some(Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+
+            if let Some(rel) = relation {
+                if edge_type != rel && edge_relation != Some(rel) {
+                    continue;
+                }
+            }
+            if let Some(et) = entity_type {
+                if label == "Entity" && property_str(&properties, "entity_type").as_deref() != Some(et) {
+                    continue;
+                }
+            }
+
+            counts.entry(cid.clone()).and_modify(|(_, c)| *c += 1).or_insert((
+                GraphNode {
+                    canonical_id: cid,
+                    label,
+                    properties,
+                },
+                1,
+            ));
+        }
+    }
+
+    Ok(counts)
 }
 
 /// First label from a `labels(n)` result column.

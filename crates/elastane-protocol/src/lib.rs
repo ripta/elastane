@@ -761,6 +761,44 @@ pub struct GraphOrphansResponse {
     pub orphans: Vec<GraphNodeDto>,
 }
 
+/// Which edge direction(s) count toward a node's `graph aggregate` rank. For
+/// asymmetric edges `In` and `Out` rank different things; `Both` sums them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregateDirectionDto {
+    #[default]
+    In,
+    Out,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphAggregateRequest {
+    /// Relation type to count. `None` counts every edge type (the `--all` case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(default)]
+    pub direction: AggregateDirectionDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    pub limit: usize,
+}
+
+/// One ranked row: a node and the number of matching edges counted toward it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateEntryDto {
+    pub node: GraphNodeDto,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphAggregateResponse {
+    pub entries: Vec<AggregateEntryDto>,
+}
+
 // ---------------------------------------------------------------------------
 // Session protocol DTOs
 // ---------------------------------------------------------------------------
@@ -1575,6 +1613,20 @@ mod tests {
         let dto: LayerInfoDto = serde_json::from_str(json).unwrap();
         assert_eq!(dto.parent_layer_id, None);
         assert_eq!(dto.name, "Alice");
+    }
+
+    #[test]
+    fn graph_aggregate_request_defaults_direction_and_omits_relation() {
+        // A bare request (no relation, no direction) deserializes to the `--all`,
+        // inbound default; serializing back omits the None relation.
+        let json = r#"{ "limit": 50 }"#;
+        let req: GraphAggregateRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.relation, None);
+        assert_eq!(req.direction, AggregateDirectionDto::In);
+
+        let round_trip = serde_json::to_string(&req).unwrap();
+        assert!(!round_trip.contains("relation"), "None relation omitted: {round_trip}");
+        assert!(round_trip.contains("\"direction\":\"in\""), "got {round_trip}");
     }
 
     #[test]

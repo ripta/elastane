@@ -1712,6 +1712,47 @@ impl LayerStack {
         Ok(out)
     }
 
+    /// Ranks nodes by how many edges matching `relation` touch them in the
+    /// requested `direction`, for the human/CI `graph aggregate` query. Edges are
+    /// layer-local, so a node's global count is the **sum** of its per-layer
+    /// counts: the per-layer maps are merged by `canonical_id` and the counts
+    /// added. For a `canonical_id` present in several layers the highest-priority
+    /// layer's node wins for the materialized properties. `relation = None`
+    /// counts every edge type. The `retired_at IS NULL` filter is on at every
+    /// per-layer query. Results are ordered by count descending, then
+    /// `canonical_id` ascending for a deterministic tiebreak, and truncated to
+    /// `limit`.
+    pub fn graph_aggregate(
+        &self,
+        relation: Option<&str>,
+        direction: crate::graph_traversal::AggregateDirection,
+        entity_type: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::graph_traversal::AggregateEntry>> {
+        let mut totals: HashMap<String, (crate::graph_traversal::GraphNode, u64)> = HashMap::new();
+        for layer in self.layers_by_priority() {
+            let per_layer = graph_traversal::aggregate_scan(layer, relation, direction, entity_type)?;
+            for (cid, (node, count)) in per_layer {
+                totals
+                    .entry(cid)
+                    .and_modify(|(_, c)| *c += count)
+                    .or_insert((node, count));
+            }
+        }
+
+        let mut out: Vec<crate::graph_traversal::AggregateEntry> = totals
+            .into_values()
+            .map(|(node, count)| crate::graph_traversal::AggregateEntry { node, count })
+            .collect();
+        out.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.node.canonical_id.cmp(&b.node.canonical_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+
     /// Fans out a search to all layers in parallel, then deduplicates hits by
     /// `canonical_id` according to the configured [`ConflictPolicy`].
     ///
