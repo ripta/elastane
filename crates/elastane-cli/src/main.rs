@@ -6,6 +6,7 @@
 
 mod connect;
 mod credential;
+mod crossref_cmd;
 mod gc_cmd;
 mod graph_cmd;
 mod graph_expansion_cmd;
@@ -523,6 +524,26 @@ enum DbAction {
         #[command(subcommand)]
         action: gc_cmd::GcAction,
     },
+
+    /// Seed deterministic cross-reference edges from ingested docs to the
+    /// proposals and decision records they cite.
+    Crossref {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Process a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Process every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Preview what would change without writing nodes or edges.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -982,6 +1003,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 } => cmd_materialize_trigger(&name, &canonical_id, &trigger_layer, &actor),
             },
             DbAction::Gc { name, action } => gc_cmd::run_gc(&name, action),
+            DbAction::Crossref {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+            } => crossref_cmd::cmd_db_crossref(&name, layer.as_deref(), all_layers, dry_run),
         },
         Command::InstallHook { repo } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
@@ -4806,6 +4833,35 @@ new_parent_layer_id = "shared"
             }
             other => panic!("expected db reembed command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_db_crossref_with_layer() {
+        let cli = Cli::parse_from(["elastane", "db", "crossref", "mydb", "--layer", "L1", "--dry-run"]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::Crossref {
+                        name,
+                        layer,
+                        all_layers,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(name, "mydb");
+                assert_eq!(layer.as_deref(), Some("L1"));
+                assert!(!all_layers);
+                assert!(dry_run);
+            }
+            other => panic!("expected db crossref command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_db_crossref_without_target() {
+        let result = Cli::try_parse_from(["elastane", "db", "crossref", "mydb"]);
+        assert!(result.is_err(), "one of --layer / --all-layers must be required");
     }
 
     #[test]
