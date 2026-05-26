@@ -5,6 +5,7 @@ pub mod entity_merge;
 pub mod entity_review;
 pub mod entity_semantic;
 mod error;
+pub mod fact_semantic;
 pub mod gc;
 pub mod graph_traversal;
 mod layer_stack;
@@ -31,6 +32,10 @@ pub use entity_semantic::{
     semantic_scan_layer,
 };
 pub use error::{Error, Result};
+pub use fact_semantic::{
+    DEFAULT_FACT_RECALL, FactCandidate, FactRecallConfig, FactSemanticScanResult,
+    METHOD_SEMANTIC as FACT_METHOD_SEMANTIC, fact_semantic_scan_layer,
+};
 pub use graph_traversal::{
     AggregateDirection, AggregateEntry, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor,
 };
