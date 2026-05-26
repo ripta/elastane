@@ -832,6 +832,93 @@ timeline entry with the supplied actor.
 elastane memory import [--file PATH] [--layer ID] [--actor NAME]
 ```
 
+### elastane graph
+
+Structural read queries over the resolved entity graph — the query classes
+embeddings cannot answer (reachability, shortest path, absence, ranking). These
+are a **human and CI operator** surface, not MCP agent tools. For worked
+non-code-knowledge examples (ownership, supersedes, cross-references) see
+[Graph queries](workflows/graph-queries.md).
+
+All four actions are **data-plane reads**, reachable both locally and remotely.
+They run server-side through the same read path as `memory search`, so the
+retired-node filter stays on at every hop — a traversal cannot surface a node
+the equivalent search would not. The engine is **type-agnostic**: it does not
+hardcode which entity or relation types are "code" versus "non-code"; focus a
+query with the `--entity-type` / `--relation-type` filters instead.
+
+Common flags on every subcommand:
+
+| Flag | Description |
+|------|-------------|
+| `--output tree\|json` | Output format (default: `tree`; `json` for CI/scripts) |
+| `--project PATH` | Instance resolution: project directory |
+| `--instance URI` | Instance resolution: explicit instance URI |
+
+#### graph neighbors
+
+Walk outward from an anchor node and print the nodes reachable within a depth,
+as an indented tree.
+
+```
+elastane graph neighbors ANCHOR [flags]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--depth N` | Maximum hops to walk out from the anchor (default: 1) |
+| `--limit N` | Maximum nodes to return (default: 50) |
+| `--entity-type T` | Only traverse to entities of this type |
+| `--relation-type R` | Only walk `RELATES_TO` edges carrying this relation type |
+| `--by-name` | Treat the anchor as an entity name to resolve, not a `canonical_id` |
+
+#### graph path
+
+Find and print the shortest path connecting two nodes. Prints `no path …` when
+none exists within the depth.
+
+```
+elastane graph path SOURCE TARGET [flags]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--max-depth N` | Maximum hops to search before giving up (default: 5) |
+| `--by-name` | Treat both endpoints as entity names to resolve, not `canonical_id`s |
+
+#### graph orphans
+
+List nodes missing a given edge type — an absence query (e.g. entities with no
+owner).
+
+```
+elastane graph orphans --missing REL [flags]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--missing REL` | Required. Report entities with no edge of this type: a `RELATES_TO` relation (such as `owns`) or a grafeo edge type (such as `MENTIONS`) |
+| `--entity-type T` | Only scan entities of this type |
+| `--limit N` | Maximum nodes to return (default: 50) |
+
+#### graph aggregate
+
+Rank nodes by how many edges of a relation type touch them.
+
+```
+elastane graph aggregate [RELATION | --all] [flags]
+```
+
+Exactly one of a `RELATION` argument or `--all` is required — naming neither (or
+both) is a loud error rather than a silent default.
+
+| Flag | Description |
+|------|-------------|
+| `--all` | Count every edge type instead of a single relation (mutually exclusive with a `RELATION` argument) |
+| `--direction in\|out\|both` | Which edge direction counts toward rank (default: `in` — "most depended-upon") |
+| `--entity-type T` | Only rank entities of this type |
+| `--limit N` | Maximum nodes to return (default: 50) |
+
 ### elastane migrate
 
 Reclassify legacy layers into proper tiers.
