@@ -2148,10 +2148,12 @@ fn cmd_db_fact_dedup(
 
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
 
-    let recall = elastane_engine::FactRecallConfig::for_config(config_id);
-    let verify_cfg = elastane_engine::FactVerifyConfig {
-        dry_run,
-        ..Default::default()
+    let dedup_cfg = elastane_engine::FactDedupConfig {
+        recall: elastane_engine::FactRecallConfig::for_config(config_id),
+        verify: elastane_engine::FactVerifyConfig {
+            dry_run,
+            ..Default::default()
+        },
     };
 
     let mut total_merge_eligible: u64 = 0;
@@ -2186,86 +2188,55 @@ fn cmd_db_fact_dedup(
             continue;
         }
 
-        let scan = elastane_engine::fact_semantic_scan_layer(&stack, layer_id, &recall)?;
-        let result = runtime.block_on(elastane_engine::verify_fact_candidates(
+        let result = runtime.block_on(elastane_engine::fact_dedup_layer(
             &stack,
             layer_id,
-            &scan.candidates,
             verifier.as_ref(),
-            &verify_cfg,
+            &dedup_cfg,
         ))?;
 
         layers_processed += 1;
-        total_merge_eligible += result.merge_eligible.len() as u64;
+        total_merge_eligible += result.merge_eligible;
         let reviews = if dry_run {
             result.review_edges_planned
         } else {
             result.review_edges_written
         };
         total_reviews += reviews;
-
-        // Merge the confirmed pairs. A merge retires the loser, so a later pair in
-        // this sweep may name an already-retired endpoint; skip and count those
-        // (merge_facts surfaces a retired endpoint as NodeNotFound) rather than
-        // failing the run. Skipped under dry_run — no mutation.
-        let mut merges_performed = 0u64;
-        let mut merges_skipped = 0u64;
-        let mut mentions_reanchored = 0u64;
-        if !dry_run {
-            for pair in &result.merge_eligible {
-                match elastane_engine::merge_facts(
-                    &stack,
-                    layer_id,
-                    &pair.high_canonical_id,
-                    &pair.low_canonical_id,
-                    elastane_engine::FACT_DEDUP_ACTOR,
-                ) {
-                    Ok(outcome) => {
-                        merges_performed += 1;
-                        mentions_reanchored += outcome.mentions_reanchored;
-                    }
-                    Err(elastane_engine::Error::NodeNotFound { .. }) => merges_skipped += 1,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
-        total_merges_performed += merges_performed;
-        total_merges_skipped += merges_skipped;
+        total_merges_performed += result.merges_applied;
+        total_merges_skipped += result.merges_skipped;
 
         if json {
             layers_json.push(FactDedupLayerOutput {
                 layer_id: layer_id.to_owned(),
-                facts_scanned: scan.facts_scanned,
-                candidates: scan.candidates.len() as u64,
+                facts_scanned: result.facts_scanned,
+                candidates: result.candidates,
                 candidates_verified: result.candidates_verified,
                 same: result.same,
                 contradiction: result.contradiction,
                 unrelated: result.unrelated,
                 ambiguous: result.ambiguous,
-                merge_eligible: result.merge_eligible.len() as u64,
-                merges_performed,
-                merges_skipped,
-                mentions_reanchored,
+                merge_eligible: result.merge_eligible,
+                merges_performed: result.merges_applied,
+                merges_skipped: result.merges_skipped,
+                mentions_reanchored: result.mentions_reanchored,
                 review_edges_planned: result.review_edges_planned,
                 review_edges_written: result.review_edges_written,
             });
         } else if dry_run {
             println!(
                 "Layer {layer_id}: {} merge-eligible (would merge), would flag {reviews} for review ({} candidate(s) over {} fact(s))",
-                result.merge_eligible.len(),
-                scan.candidates.len(),
-                scan.facts_scanned,
+                result.merge_eligible, result.candidates, result.facts_scanned,
             );
         } else {
-            let skipped_note = if merges_skipped > 0 {
-                format!(", {merges_skipped} skipped (endpoint already merged)")
+            let skipped_note = if result.merges_skipped > 0 {
+                format!(", {} skipped (endpoint already merged)", result.merges_skipped)
             } else {
                 String::new()
             };
             println!(
-                "Layer {layer_id}: merged {merges_performed}{skipped_note}, flagged {reviews} for review ({} candidate(s) over {} fact(s))",
-                scan.candidates.len(),
-                scan.facts_scanned,
+                "Layer {layer_id}: merged {}{skipped_note}, flagged {reviews} for review ({} candidate(s) over {} fact(s))",
+                result.merges_applied, result.candidates, result.facts_scanned,
             );
         }
     }
