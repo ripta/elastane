@@ -7,8 +7,8 @@
 //! recall knob, never a merge decision. This module classifies each recalled
 //! pair via a pluggable [`FactVerifier`] and biases toward under-merge:
 //!
-//! - `Same` at or above the confidence threshold → **merge-eligible**, reported
-//!   for the merge tier (a later phase performs the `MERGED_FROM` merge);
+//! - `Same` at or above the confidence threshold → **merge-eligible**, returned
+//!   to the caller, which performs the `MERGED_FROM` merge ([`crate::merge_facts`]);
 //! - `Same` below the threshold, or `Ambiguous` → a `POSSIBLE_DUPLICATE`
 //!   review-band edge, surfaced for human review rather than merged;
 //! - `Contradiction` or `Unrelated` → no action.

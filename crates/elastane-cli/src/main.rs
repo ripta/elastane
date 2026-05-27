@@ -531,6 +531,23 @@ enum DbAction {
         json: bool,
     },
 
+    /// List the fact pairs flagged for review by `fact-dedup` — the ambiguous and
+    /// low-confidence candidates the verifier declined to merge.
+    FactDuplicates {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// The layer to list review-band fact pairs from.
+        #[arg(long)]
+        layer: String,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Inspect or trigger consensus materialization.
     Materialize {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
@@ -1020,6 +1037,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 dry_run,
                 json,
             } => cmd_db_fact_dedup(&name, layer.as_deref(), all_layers, dry_run, json),
+            DbAction::FactDuplicates { name, layer, json } => cmd_db_fact_duplicates(&name, &layer, json),
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status {
                     canonical_id,
@@ -2109,6 +2127,8 @@ fn cmd_db_fact_dedup(
     };
 
     let mut total_merge_eligible: u64 = 0;
+    let mut total_merges_performed: u64 = 0;
+    let mut total_merges_skipped: u64 = 0;
     let mut total_reviews: u64 = 0;
     let mut layers_processed: u64 = 0;
 
@@ -2123,6 +2143,9 @@ fn cmd_db_fact_dedup(
         unrelated: u64,
         ambiguous: u64,
         merge_eligible: u64,
+        merges_performed: u64,
+        merges_skipped: u64,
+        mentions_reanchored: u64,
         review_edges_planned: u64,
         review_edges_written: u64,
     }
@@ -2153,6 +2176,34 @@ fn cmd_db_fact_dedup(
         };
         total_reviews += reviews;
 
+        // Merge the confirmed pairs. A merge retires the loser, so a later pair in
+        // this sweep may name an already-retired endpoint; skip and count those
+        // (merge_facts surfaces a retired endpoint as NodeNotFound) rather than
+        // failing the run. Skipped under dry_run — no mutation.
+        let mut merges_performed = 0u64;
+        let mut merges_skipped = 0u64;
+        let mut mentions_reanchored = 0u64;
+        if !dry_run {
+            for pair in &result.merge_eligible {
+                match elastane_engine::merge_facts(
+                    &stack,
+                    layer_id,
+                    &pair.high_canonical_id,
+                    &pair.low_canonical_id,
+                    elastane_engine::FACT_DEDUP_ACTOR,
+                ) {
+                    Ok(outcome) => {
+                        merges_performed += 1;
+                        mentions_reanchored += outcome.mentions_reanchored;
+                    }
+                    Err(elastane_engine::Error::NodeNotFound { .. }) => merges_skipped += 1,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        total_merges_performed += merges_performed;
+        total_merges_skipped += merges_skipped;
+
         if json {
             layers_json.push(FactDedupLayerOutput {
                 layer_id: layer_id.to_owned(),
@@ -2164,14 +2215,27 @@ fn cmd_db_fact_dedup(
                 unrelated: result.unrelated,
                 ambiguous: result.ambiguous,
                 merge_eligible: result.merge_eligible.len() as u64,
+                merges_performed,
+                merges_skipped,
+                mentions_reanchored,
                 review_edges_planned: result.review_edges_planned,
                 review_edges_written: result.review_edges_written,
             });
-        } else {
-            let review_label = if dry_run { "would flag" } else { "flagged" };
+        } else if dry_run {
             println!(
-                "Layer {layer_id}: {} merge-eligible, {review_label} {reviews} for review ({} candidate(s) over {} fact(s))",
+                "Layer {layer_id}: {} merge-eligible (would merge), would flag {reviews} for review ({} candidate(s) over {} fact(s))",
                 result.merge_eligible.len(),
+                scan.candidates.len(),
+                scan.facts_scanned,
+            );
+        } else {
+            let skipped_note = if merges_skipped > 0 {
+                format!(", {merges_skipped} skipped (endpoint already merged)")
+            } else {
+                String::new()
+            };
+            println!(
+                "Layer {layer_id}: merged {merges_performed}{skipped_note}, flagged {reviews} for review ({} candidate(s) over {} fact(s))",
                 scan.candidates.len(),
                 scan.facts_scanned,
             );
@@ -2184,6 +2248,8 @@ fn cmd_db_fact_dedup(
             dry_run: bool,
             layers_processed: u64,
             total_merge_eligible: u64,
+            total_merges_performed: u64,
+            total_merges_skipped: u64,
             total_reviews: u64,
             layers: Vec<FactDedupLayerOutput>,
         }
@@ -2191,6 +2257,8 @@ fn cmd_db_fact_dedup(
             dry_run,
             layers_processed,
             total_merge_eligible,
+            total_merges_performed,
+            total_merges_skipped,
             total_reviews,
             layers: layers_json,
         };
@@ -2202,15 +2270,73 @@ fn cmd_db_fact_dedup(
         );
     } else if dry_run {
         println!(
-            "\nDry run complete. {total_merge_eligible} merge-eligible pair(s); would flag {total_reviews} for review across {layers_processed} layer(s)."
+            "\nDry run complete. {total_merge_eligible} merge-eligible pair(s) (none merged); would flag {total_reviews} for review across {layers_processed} layer(s)."
         );
     } else {
+        let skipped_note = if total_merges_skipped > 0 {
+            format!(" ({total_merges_skipped} skipped)")
+        } else {
+            String::new()
+        };
         println!(
-            "\nFact resolution complete: {total_merge_eligible} merge-eligible pair(s), flagged {total_reviews} for review across {layers_processed} layer(s)."
+            "\nFact resolution complete: merged {total_merges_performed} pair(s){skipped_note}, flagged {total_reviews} for review across {layers_processed} layer(s)."
         );
     }
 
     Ok(())
+}
+
+fn cmd_db_fact_duplicates(name: &str, layer: &str, json: bool) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+    if !state.layers.iter().any(|l| l.layer_id.as_str() == layer) {
+        return Err(CliError::Validation {
+            reason: format!("layer `{layer}` not found in database `{name}`"),
+        });
+    }
+
+    let stack = manager.build_layer_stack()?;
+    let pairs = elastane_engine::list_fact_duplicates(&stack, layer)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pairs).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize fact duplicates as JSON: {e}"),
+            })?,
+        );
+    } else {
+        println!("possible duplicate facts in `{layer}`:");
+        if pairs.is_empty() {
+            println!("  (none)");
+        }
+        for pair in &pairs {
+            println!(
+                "  {high}  score={score:.3} method={method}",
+                high = pair.high_canonical_id,
+                score = pair.score,
+                method = pair.method,
+            );
+            println!("    high: {}", truncate_body(&pair.high_body));
+            println!("    low:  {}", truncate_body(&pair.low_body));
+        }
+    }
+
+    Ok(())
+}
+
+/// Trims a fact body to a single readable line for the duplicates report.
+fn truncate_body(body: &str) -> String {
+    const MAX: usize = 80;
+    let one_line = body.replace('\n', " ");
+    if one_line.chars().count() > MAX {
+        let truncated: String = one_line.chars().take(MAX).collect();
+        format!("{truncated}…")
+    } else {
+        one_line
+    }
 }
 
 /// Loads sync rules from the default config path. Missing or malformed

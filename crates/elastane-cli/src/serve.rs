@@ -3344,6 +3344,10 @@ async fn memory_add(
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
             properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
             properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
+            // Stamp the assertion time once at first insert. Existence-skip leaves a
+            // re-add untouched, so this records when the claim was first asserted —
+            // the signal fact-merge survivor selection and provenance derivation read.
+            properties.insert("created_at".to_owned(), grafeo::Value::Int64(now_epoch_ms()));
             properties.insert(
                 "extraction_group".to_owned(),
                 grafeo::Value::String(group_id.clone().into()),
@@ -7208,6 +7212,13 @@ mod tests {
                 .collect();
             mentions.sort_unstable();
             assert_eq!(mentions, vec![ownership_eid.as_str(), rust_eid.as_str()]);
+
+            // An extracted fact carries its assertion time, the signal fact-merge
+            // survivor selection and reinforcement provenance read.
+            assert!(
+                sg["properties"]["created_at"]["Int64"].as_i64().is_some(),
+                "extracted fact must carry created_at: {sg}"
+            );
         }
 
         // The entity node carries the raw name/type and no fact-retrieval
