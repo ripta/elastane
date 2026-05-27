@@ -16,6 +16,7 @@ mod ingest_commits;
 mod ingest_docs;
 mod init;
 mod instance;
+mod logging;
 mod memory_cmd;
 mod policy_cmd;
 mod project_config;
@@ -53,6 +54,14 @@ use sync_config::{SyncRule, default_sync_config_path, load_sync_rules};
 #[derive(Parser)]
 #[command(name = "elastane", about = "Layered knowledge management")]
 struct Cli {
+    /// Increase diagnostic verbosity (-v = debug, -vv = trace) for elastane crates.
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    /// Diagnostic log output format. Distinct from a subcommand's --json result flag.
+    #[arg(long, global = true, value_enum)]
+    log_format: Option<logging::LogFormat>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -890,6 +899,7 @@ fn main() {
     }
 
     let cli = Cli::parse();
+    logging::init(cli.verbose, cli.log_format);
 
     if let Err(e) = run(cli) {
         eprintln!("error: {e}");
@@ -4153,6 +4163,18 @@ new_parent_layer_id = "shared"
             }
             other => panic!("expected db info command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_global_verbose_flag() {
+        let cli = Cli::parse_from(["elastane", "-vv", "db", "info"]);
+        assert_eq!(cli.verbose, 2);
+    }
+
+    #[test]
+    fn clap_parses_global_log_format_after_subcommand() {
+        let cli = Cli::parse_from(["elastane", "db", "info", "--log-format", "json"]);
+        assert_eq!(cli.log_format, Some(logging::LogFormat::Json));
     }
 
     #[test]

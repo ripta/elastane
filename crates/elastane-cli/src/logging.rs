@@ -1,0 +1,126 @@
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt;
+
+/// Output format for diagnostic logging. Distinct from a subcommand's `--json`
+/// result flag, which formats command output on stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum LogFormat {
+    Human,
+    Json,
+}
+
+/// First-party crate targets bumped by `-v`/`-vv`. EnvFilter has no glob, so the
+/// elastane crates are enumerated here; third-party noise (tokio, hyper, ...)
+/// stays at the `info` baseline.
+const ELASTANE_CRATES: &[&str] = &[
+    "elastane_cli",
+    "elastane_core",
+    "elastane_engine",
+    "elastane_inference",
+    "elastane_layer",
+    "elastane_protocol",
+    "elastane_query",
+    "elastane_secret_scanner",
+    "elastane_timeline",
+];
+
+/// Resolve EnvFilter directives. Precedence: `ELASTANE_LOG` (verbatim directives)
+/// > `-v`/`-vv` (elastane crates at debug/trace) > default `info`.
+fn resolve_filter_directives(env_log: Option<&str>, verbose: u8) -> String {
+    if let Some(directives) = env_log.map(str::trim).filter(|s| !s.is_empty()) {
+        return directives.to_string();
+    }
+    let level = match verbose {
+        0 => return "info".to_string(),
+        1 => "debug",
+        _ => "trace",
+    };
+    let mut directives = String::from("info");
+    for target in ELASTANE_CRATES {
+        directives.push_str(&format!(",{target}={level}"));
+    }
+    directives
+}
+
+/// Resolve the log format. Precedence mirrors verbosity: `ELASTANE_LOG_FORMAT`
+/// env var > `--log-format` flag > default `Human`. Unrecognized env values fall
+/// through to the flag/default.
+fn resolve_format(env_format: Option<&str>, flag: Option<LogFormat>) -> LogFormat {
+    match env_format.map(str::trim) {
+        Some("json") => return LogFormat::Json,
+        Some("human") => return LogFormat::Human,
+        _ => {}
+    }
+    flag.unwrap_or(LogFormat::Human)
+}
+
+/// Install the process-global tracing subscriber. Called once in `main()` before
+/// dispatch, covering `serve` and every subcommand. Human-readable stderr at
+/// `info` by default (behavior-neutral); JSON is an opt-in.
+pub fn init(verbose: u8, log_format: Option<LogFormat>) {
+    let filter = EnvFilter::new(resolve_filter_directives(
+        std::env::var("ELASTANE_LOG").ok().as_deref(),
+        verbose,
+    ));
+    let format = resolve_format(std::env::var("ELASTANE_LOG_FORMAT").ok().as_deref(), log_format);
+
+    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let _ = match format {
+        LogFormat::Json => builder.json().finish().try_init(),
+        LogFormat::Human => builder.finish().try_init(),
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_directives_are_info() {
+        assert_eq!(resolve_filter_directives(None, 0), "info");
+    }
+
+    #[test]
+    fn single_verbose_bumps_elastane_crates_to_debug() {
+        let directives = resolve_filter_directives(None, 1);
+        assert!(directives.starts_with("info"));
+        assert!(directives.contains("elastane_core=debug"));
+        assert!(directives.contains("elastane_cli=debug"));
+    }
+
+    #[test]
+    fn double_verbose_uses_trace() {
+        let directives = resolve_filter_directives(None, 2);
+        assert!(directives.contains("elastane_engine=trace"));
+        assert!(!directives.contains("debug"));
+    }
+
+    #[test]
+    fn env_log_wins_over_verbose() {
+        let directives = resolve_filter_directives(Some("warn,elastane_engine=trace"), 2);
+        assert_eq!(directives, "warn,elastane_engine=trace");
+    }
+
+    #[test]
+    fn blank_env_log_falls_through_to_verbose() {
+        assert_eq!(resolve_filter_directives(Some("   "), 0), "info");
+        assert!(resolve_filter_directives(Some(""), 1).contains("elastane_core=debug"));
+    }
+
+    #[test]
+    fn env_format_wins_over_flag() {
+        assert_eq!(resolve_format(Some("json"), Some(LogFormat::Human)), LogFormat::Json);
+        assert_eq!(resolve_format(Some("human"), Some(LogFormat::Json)), LogFormat::Human);
+    }
+
+    #[test]
+    fn flag_used_when_env_absent() {
+        assert_eq!(resolve_format(None, Some(LogFormat::Json)), LogFormat::Json);
+    }
+
+    #[test]
+    fn default_format_is_human() {
+        assert_eq!(resolve_format(None, None), LogFormat::Human);
+        assert_eq!(resolve_format(Some("garbage"), None), LogFormat::Human);
+    }
+}

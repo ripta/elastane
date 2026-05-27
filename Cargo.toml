@@ -30,6 +30,8 @@ sha2 = "0.10"
 strsim = "0.11"
 thiserror = "2"
 toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
 axum = { version = "0.8", features = ["json"] }
