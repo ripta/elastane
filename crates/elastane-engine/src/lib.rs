@@ -6,6 +6,7 @@ pub mod entity_review;
 pub mod entity_semantic;
 mod error;
 pub mod fact_merge;
+pub mod fact_reinforcement;
 pub mod fact_review;
 pub mod fact_semantic;
 pub mod fact_verify;
@@ -36,6 +37,7 @@ pub use entity_semantic::{
 };
 pub use error::{Error, Result};
 pub use fact_merge::{FactMergeOutcome, merge_facts, merge_facts_with_survivor};
+pub use fact_reinforcement::{FactProvenanceMember, FactReinforcement, fact_reinforcement};
 pub use fact_review::{FactDuplicatePair, list_fact_duplicates};
 pub use fact_semantic::{
     DEFAULT_FACT_RECALL, FactCandidate, FactRecallConfig, FactSemanticScanResult,

@@ -548,6 +548,28 @@ enum DbAction {
         json: bool,
     },
 
+    /// Show a fact's reinforcement count and provenance, derived on demand by
+    /// walking its `MERGED_FROM` merge chain — "this claim, asserted N times
+    /// across these sources". Nothing is stored; the count is recomputed each read.
+    FactReinforcement {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// The layer holding the fact.
+        #[arg(long)]
+        layer: String,
+
+        /// The canonical_id of the live fact to report on.
+        #[arg(long)]
+        canonical_id: String,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Inspect or trigger consensus materialization.
     Materialize {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
@@ -1038,6 +1060,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 json,
             } => cmd_db_fact_dedup(&name, layer.as_deref(), all_layers, dry_run, json),
             DbAction::FactDuplicates { name, layer, json } => cmd_db_fact_duplicates(&name, &layer, json),
+            DbAction::FactReinforcement {
+                name,
+                layer,
+                canonical_id,
+                json,
+            } => cmd_db_fact_reinforcement(&name, &layer, &canonical_id, json),
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status {
                     canonical_id,
@@ -2321,6 +2349,45 @@ fn cmd_db_fact_duplicates(name: &str, layer: &str, json: bool) -> CliResult<()> 
             );
             println!("    high: {}", truncate_body(&pair.high_body));
             println!("    low:  {}", truncate_body(&pair.low_body));
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_db_fact_reinforcement(name: &str, layer: &str, canonical_id: &str, json: bool) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+    if !state.layers.iter().any(|l| l.layer_id.as_str() == layer) {
+        return Err(CliError::Validation {
+            reason: format!("layer `{layer}` not found in database `{name}`"),
+        });
+    }
+
+    let stack = manager.build_layer_stack()?;
+    let reinforcement = elastane_engine::fact_reinforcement(&stack, layer, canonical_id)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reinforcement).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize fact reinforcement as JSON: {e}"),
+            })?,
+        );
+    } else {
+        println!(
+            "fact `{cid}` in `{layer}`: count={count}",
+            cid = reinforcement.canonical_id,
+            count = reinforcement.count,
+        );
+        for member in &reinforcement.members {
+            println!("  {}", member.canonical_id);
+            println!("    body: {}", truncate_body(&member.body));
+            if let Some(run) = &member.produced_by_run {
+                println!("    run:  {run}");
+            }
         }
     }
 

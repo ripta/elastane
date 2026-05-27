@@ -206,19 +206,33 @@ fn reanchor_mentions(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<u
 }
 
 /// Counts the nodes reachable from `cid` by walking outbound `MERGED_FROM` edges,
-/// i.e. the size of the merge subtree the node already roots. Walks the raw query
-/// path (no auto retired filter) so retired chain members are reached.
+/// i.e. the size of the merge subtree the node already roots, excluding `cid`
+/// itself. The full chain (including `cid`) is one larger.
 fn merged_from_subtree_size(layer: &dyn Layer, cid: &str) -> Result<u64> {
+    Ok(merged_from_chain(layer, cid)?.len() as u64 - 1)
+}
+
+/// Walks the `MERGED_FROM` chain rooted at `cid` and returns every member's
+/// `canonical_id`, **including `cid` itself**, in BFS order. Walks the raw query
+/// path (no auto retired filter) so retired chain members are reached — the
+/// derived reinforcement count and provenance read this directly.
+pub(crate) fn merged_from_chain(layer: &dyn Layer, cid: &str) -> Result<Vec<String>> {
     let mut visited: HashSet<String> = HashSet::new();
+    let mut chain: Vec<String> = Vec::new();
     let mut queue: Vec<String> = vec![cid.to_owned()];
+    visited.insert(cid.to_owned());
     while let Some(node) = queue.pop() {
         for child in outbound_merged_from_targets(layer, &node)? {
             if visited.insert(child.clone()) {
+                chain.push(child.clone());
                 queue.push(child);
             }
         }
     }
-    Ok(visited.len() as u64)
+    let mut all = Vec::with_capacity(chain.len() + 1);
+    all.push(cid.to_owned());
+    all.extend(chain);
+    Ok(all)
 }
 
 fn outbound_mentions_targets(layer: &dyn Layer, cid: &str) -> Result<Vec<String>> {
