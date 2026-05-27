@@ -6,6 +6,7 @@ pub mod entity_review;
 pub mod entity_semantic;
 mod error;
 pub mod fact_semantic;
+pub mod fact_verify;
 pub mod gc;
 pub mod graph_traversal;
 mod layer_stack;
@@ -35,6 +36,9 @@ pub use error::{Error, Result};
 pub use fact_semantic::{
     DEFAULT_FACT_RECALL, FactCandidate, FactRecallConfig, FactSemanticScanResult,
     METHOD_SEMANTIC as FACT_METHOD_SEMANTIC, fact_semantic_scan_layer,
+};
+pub use fact_verify::{
+    DEFAULT_MIN_SAME_CONFIDENCE, FACT_DEDUP_ACTOR, FactVerifyConfig, FactVerifyResult, verify_fact_candidates,
 };
 pub use graph_traversal::{
     AggregateDirection, AggregateEntry, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor,

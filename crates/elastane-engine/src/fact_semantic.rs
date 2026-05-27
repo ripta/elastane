@@ -33,9 +33,9 @@ use elastane_core::Layer;
 use crate::entity_fuzzy::ordered_pair;
 use crate::{Error, LayerStack, Result};
 
-/// `detection_method` value for the semantic fact tier, to be stored on the
-/// `POSSIBLE_DUPLICATE` edges a later phase writes. Distinguishes semantic fact
-/// matches during review.
+/// `detection_method` value for the semantic fact tier, stored on the
+/// `POSSIBLE_DUPLICATE` edges the verification tier writes. Distinguishes
+/// semantic fact matches during review.
 pub const METHOD_SEMANTIC: &str = "semantic-cosine";
 
 /// Node label carrying facts and their retrieval embedding.

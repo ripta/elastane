@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
+use crate::verifier::{FactJudgment, FactVerdict, FactVerifier};
 use crate::{Error, Result};
 
 const PROVIDER: &str = "OpenAI";
@@ -32,6 +33,22 @@ pub struct OpenAiExtractionProvider {
     api_key: String,
     model: String,
 }
+
+/// OpenAI LLM-as-judge fact verifier using JSON-only chat completions. Reuses
+/// the same chat-completions endpoint, model, and credential as extraction; it
+/// adds no new infrastructure or model lock.
+#[derive(Clone, Debug)]
+pub struct OpenAiFactVerifier {
+    client: Client,
+    endpoint: Url,
+    api_key: String,
+    model: String,
+}
+
+/// System prompt instructing the judge to classify two fact statements and
+/// return a strict-JSON verdict with a calibrated confidence. The four labels
+/// match [`FactVerdict`]; `ambiguous` is the explicit escape for uncertainty.
+const VERIFIER_PROMPT: &str = "You compare two factual statements and decide whether they assert the same proposition. Reply with JSON only, exactly these keys: verdict, confidence. verdict is one of: \"same\" (both assert the same proposition, including paraphrases), \"contradiction\" (one negates or conflicts with the other), \"unrelated\" (different propositions), \"ambiguous\" (you cannot tell). confidence is a number from 0 to 1 expressing how certain you are of the verdict. Do not include prose, markdown, or extra keys. Treat a statement and its negation as a contradiction, never as the same.";
 
 impl OpenAiEmbeddingProvider {
     /// Creates a provider using the default OpenAI API base URL.
@@ -143,6 +160,23 @@ impl OpenAiExtractionProvider {
     }
 }
 
+impl OpenAiFactVerifier {
+    /// Creates a verifier using the default OpenAI API base URL.
+    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Result<Self> {
+        Self::builder(api_key, model).build()
+    }
+
+    /// Creates a configurable builder for the verifier.
+    pub fn builder(api_key: impl Into<String>, model: impl Into<String>) -> OpenAiFactVerifierBuilder {
+        OpenAiFactVerifierBuilder {
+            api_key: api_key.into(),
+            model: model.into(),
+            base_url: "https://api.openai.com".to_owned(),
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        }
+    }
+}
+
 #[async_trait]
 impl EmbeddingProvider for OpenAiEmbeddingProvider {
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
@@ -189,6 +223,73 @@ impl BatchedEmbeddingProvider for OpenAiEmbeddingProvider {
     }
 }
 
+/// Issues a JSON-only chat completion against `endpoint` and returns the first
+/// choice's message content. Shared by extraction and verification so the
+/// HTTP/JSON plumbing — auth, `json_object` response format, error-envelope
+/// decoding, empty-content guard — lives in one place.
+async fn chat_completion_json(
+    client: &Client,
+    endpoint: &Url,
+    api_key: &str,
+    model: &str,
+    system: &str,
+    user: String,
+) -> Result<String> {
+    let response = client
+        .post(endpoint.clone())
+        .bearer_auth(api_key)
+        .json(&ChatCompletionRequest {
+            model,
+            response_format: JsonResponseFormat {
+                format_type: "json_object",
+            },
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: system.to_owned(),
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user,
+                },
+            ],
+        })
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let message = response
+            .json::<OpenAiErrorEnvelope>()
+            .await
+            .map(|payload| payload.error.message)
+            .unwrap_or_else(|_| status.canonical_reason().unwrap_or("unknown API error").to_owned());
+        return Err(Error::ExtractionApi {
+            status: status.as_u16(),
+            message,
+        });
+    }
+
+    let payload: ChatCompletionResponse = response.json().await?;
+    let content = payload
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::ExtractionResponse {
+            reason: "response did not contain any choices".to_owned(),
+        })?
+        .message
+        .content;
+
+    if content.trim().is_empty() {
+        return Err(Error::ExtractionResponse {
+            reason: "response content was empty".to_owned(),
+        });
+    }
+
+    Ok(content)
+}
+
 #[async_trait]
 impl ExtractionProvider for OpenAiExtractionProvider {
     async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult> {
@@ -196,66 +297,51 @@ impl ExtractionProvider for OpenAiExtractionProvider {
             return Err(Error::EmptyExtractionInput);
         }
 
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .bearer_auth(&self.api_key)
-            .json(&ChatCompletionRequest {
-                model: &self.model,
-                response_format: JsonResponseFormat {
-                    format_type: "json_object",
-                },
-                messages: vec![
-                    ChatMessage {
-                        role: "system",
-                        content: context.prompt(),
-                    },
-                    ChatMessage {
-                        role: "user",
-                        content: format!(
-                            "memory_type: {}\ntext:\n{}",
-                            context.memory_type.as_prompt_label(),
-                            text
-                        ),
-                    },
-                ],
-            })
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let message = response
-                .json::<OpenAiErrorEnvelope>()
-                .await
-                .map(|payload| payload.error.message)
-                .unwrap_or_else(|_| status.canonical_reason().unwrap_or("unknown API error").to_owned());
-            return Err(Error::ExtractionApi {
-                status: status.as_u16(),
-                message,
-            });
-        }
-
-        let payload: ChatCompletionResponse = response.json().await?;
-        let content = payload
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::ExtractionResponse {
-                reason: "response did not contain any choices".to_owned(),
-            })?
-            .message
-            .content;
-
-        if content.trim().is_empty() {
-            return Err(Error::ExtractionResponse {
-                reason: "response content was empty".to_owned(),
-            });
-        }
+        let content = chat_completion_json(
+            &self.client,
+            &self.endpoint,
+            &self.api_key,
+            &self.model,
+            &context.prompt(),
+            format!(
+                "memory_type: {}\ntext:\n{}",
+                context.memory_type.as_prompt_label(),
+                text
+            ),
+        )
+        .await?;
 
         serde_json::from_str(&content).map_err(|err| Error::ExtractionResponse {
             reason: format!("response content was not valid extraction JSON: {err}"),
         })
+    }
+}
+
+#[async_trait]
+impl FactVerifier for OpenAiFactVerifier {
+    async fn verify(&self, a: &str, b: &str) -> Result<FactJudgment> {
+        if a.trim().is_empty() || b.trim().is_empty() {
+            return Err(Error::EmptyExtractionInput);
+        }
+
+        let content = chat_completion_json(
+            &self.client,
+            &self.endpoint,
+            &self.api_key,
+            &self.model,
+            VERIFIER_PROMPT,
+            format!("statement A:\n{a}\n\nstatement B:\n{b}"),
+        )
+        .await?;
+
+        let parsed: VerdictResponse = serde_json::from_str(&content).map_err(|err| Error::ExtractionResponse {
+            reason: format!("response content was not valid verdict JSON: {err}"),
+        })?;
+
+        Ok(FactJudgment::new(
+            FactVerdict::from_label(&parsed.verdict),
+            parsed.confidence,
+        ))
     }
 }
 
@@ -273,6 +359,15 @@ pub struct OpenAiEmbeddingProviderBuilder {
 /// Builder for [`OpenAiExtractionProvider`].
 #[derive(Clone, Debug)]
 pub struct OpenAiExtractionProviderBuilder {
+    api_key: String,
+    model: String,
+    base_url: String,
+    timeout: Duration,
+}
+
+/// Builder for [`OpenAiFactVerifier`].
+#[derive(Clone, Debug)]
+pub struct OpenAiFactVerifierBuilder {
     api_key: String,
     model: String,
     base_url: String,
@@ -395,6 +490,52 @@ impl OpenAiExtractionProviderBuilder {
     }
 }
 
+impl OpenAiFactVerifierBuilder {
+    /// Overrides the API base URL. Useful for testing or OpenAI-compatible endpoints.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Overrides the HTTP timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Builds the verifier.
+    pub fn build(self) -> Result<OpenAiFactVerifier> {
+        if self.api_key.trim().is_empty() {
+            return Err(Error::InvalidExtractionConfig {
+                reason: "api key must not be empty".to_owned(),
+            });
+        }
+        if self.model.trim().is_empty() {
+            return Err(Error::InvalidExtractionConfig {
+                reason: "model must not be empty".to_owned(),
+            });
+        }
+
+        let mut endpoint = Url::parse(&self.base_url).map_err(|err| Error::InvalidExtractionConfig {
+            reason: format!("invalid base URL: {err}"),
+        })?;
+        endpoint = endpoint
+            .join("v1/chat/completions")
+            .map_err(|err| Error::InvalidExtractionConfig {
+                reason: format!("failed to derive verifier endpoint: {err}"),
+            })?;
+
+        let client = Client::builder().timeout(self.timeout).build()?;
+
+        Ok(OpenAiFactVerifier {
+            client,
+            endpoint,
+            api_key: self.api_key,
+            model: self.model,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct EmbeddingRequest<'a> {
     model: &'a str,
@@ -448,6 +589,17 @@ struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
 }
 
+/// The judge's JSON verdict payload. A missing `verdict` parses to the empty
+/// string (mapped to `Ambiguous`); a missing `confidence` defaults to `0.0`, the
+/// most conservative value under the under-merge bias.
+#[derive(Debug, Deserialize)]
+struct VerdictResponse {
+    #[serde(default)]
+    verdict: String,
+    #[serde(default)]
+    confidence: f64,
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
     message: ChatCompletionMessage,
@@ -467,12 +619,13 @@ mod tests {
     use wiremock::matchers::{body_json_string, header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    use super::{OpenAiEmbeddingProvider, OpenAiExtractionProvider};
+    use super::{OpenAiEmbeddingProvider, OpenAiExtractionProvider, OpenAiFactVerifier};
     use crate::Error;
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
     use crate::extraction::{
         Entity, ExtractionContext, ExtractionProvider, ExtractionResult, Fact, MemoryType, Relation,
     };
+    use crate::verifier::{FactVerdict, FactVerifier};
 
     #[tokio::test]
     async fn embeds_single_batch() {
@@ -783,5 +936,101 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(matches!(error, Error::InvalidExtractionConfig { .. }));
+    }
+
+    async fn verifier_returning(verdict: &str, confidence: f64) -> (MockServer, OpenAiFactVerifier) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::json!({ "verdict": verdict, "confidence": confidence }).to_string()
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let verifier = OpenAiFactVerifier::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+        (server, verifier)
+    }
+
+    #[tokio::test]
+    async fn verifies_same_verdict_with_confidence() {
+        let (_server, verifier) = verifier_returning("same", 0.92).await;
+        let judgment = verifier
+            .verify("Postgres uses MVCC", "Postgres handles concurrency with MVCC")
+            .await
+            .unwrap();
+        assert_eq!(judgment.verdict, FactVerdict::Same);
+        assert_eq!(judgment.confidence, 0.92);
+    }
+
+    #[tokio::test]
+    async fn verifies_contradiction_verdict() {
+        let (_server, verifier) = verifier_returning("contradiction", 0.8).await;
+        let judgment = verifier.verify("X is deprecated", "X is not deprecated").await.unwrap();
+        assert_eq!(judgment.verdict, FactVerdict::Contradiction);
+    }
+
+    #[tokio::test]
+    async fn unknown_verdict_label_maps_to_ambiguous() {
+        let (_server, verifier) = verifier_returning("maybe-same", 0.5).await;
+        let judgment = verifier.verify("a", "b").await.unwrap();
+        assert_eq!(judgment.verdict, FactVerdict::Ambiguous);
+    }
+
+    #[tokio::test]
+    async fn out_of_range_confidence_is_clamped() {
+        let (_server, verifier) = verifier_returning("same", 1.7).await;
+        let judgment = verifier.verify("a", "b").await.unwrap();
+        assert_eq!(judgment.confidence, 1.0);
+    }
+
+    #[tokio::test]
+    async fn verifier_rejects_empty_input() {
+        let verifier = OpenAiFactVerifier::builder("test-key", "gpt-4o-mini").build().unwrap();
+        let error = verifier.verify("   ", "something").await.unwrap_err();
+        assert!(matches!(error, Error::EmptyExtractionInput));
+    }
+
+    #[tokio::test]
+    async fn verifier_rejects_malformed_json_payload() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "not json" } }]
+            })))
+            .mount(&server)
+            .await;
+        let verifier = OpenAiFactVerifier::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+        let error = verifier.verify("a", "b").await.unwrap_err();
+        assert!(matches!(error, Error::ExtractionResponse { .. }));
+    }
+
+    #[tokio::test]
+    async fn verifier_reports_api_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "error": { "message": "rate limited" }
+            })))
+            .mount(&server)
+            .await;
+        let verifier = OpenAiFactVerifier::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+        let error = verifier.verify("a", "b").await.unwrap_err();
+        assert!(matches!(error, Error::ExtractionApi { status: 429, .. }));
     }
 }

@@ -505,6 +505,32 @@ enum DbAction {
         json: bool,
     },
 
+    /// Resolve duplicate facts by recalling semantic candidates and gating
+    /// every merge behind the LLM-as-judge verifier. Ambiguous and
+    /// low-confidence pairs are flagged for review, not merged.
+    FactDedup {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Resolve a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Resolve every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Classify candidates without writing review-band edges.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Inspect or trigger consensus materialization.
     Materialize {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
@@ -987,6 +1013,13 @@ fn run(cli: Cli) -> CliResult<()> {
                 dry_run,
                 json,
             } => cmd_db_dedup(&name, layer.as_deref(), all_layers, dry_run, json),
+            DbAction::FactDedup {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+                json,
+            } => cmd_db_fact_dedup(&name, layer.as_deref(), all_layers, dry_run, json),
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status {
                     canonical_id,
@@ -2009,6 +2042,171 @@ fn cmd_db_dedup(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_ru
     } else {
         println!(
             "\nDeduplication complete: merged {total_merges} pair(s), flagged {total_reviews} for review across {layers_processed} layer(s)."
+        );
+    }
+
+    Ok(())
+}
+
+/// Runs the fact-resolution verifier over one or more layers: recalls semantic
+/// duplicate-candidate pairs over the fact-retrieval embedding, then classifies
+/// each with the LLM-as-judge verifier. Merge-eligible pairs are reported; the
+/// `MERGED_FROM` merge is a separate step. Ambiguous and low-confidence pairs are
+/// recorded as `POSSIBLE_DUPLICATE` review edges. Local-only: it holds the
+/// exclusive advisory lock for the full sweep, so it is never network-exposed.
+fn cmd_db_fact_dedup(
+    name: &str,
+    layer_filter: Option<&str>,
+    all_layers: bool,
+    dry_run: bool,
+    json: bool,
+) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
+
+    // Recall is bound to the active embedding config: cosine is only comparable
+    // within one embedding space.
+    let config_id = registry
+        .current_embedding_config_id()?
+        .ok_or_else(|| CliError::Validation {
+            reason: "no embedding config set for this database; run `db embedding` first".to_string(),
+        })?;
+
+    // The verifier reuses the configured extraction provider.
+    let verifier = serve::build_fact_verifier(registry)
+        .map_err(|reason| CliError::Validation { reason })?
+        .ok_or_else(|| CliError::Validation {
+            reason: "no extraction provider configured; the fact verifier requires one".to_string(),
+        })?;
+
+    let stack = manager.build_layer_stack()?;
+
+    let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
+        let reg = state
+            .layers
+            .iter()
+            .find(|l| l.layer_id.as_str() == id)
+            .ok_or_else(|| CliError::Validation {
+                reason: format!("layer `{id}` not found in database `{name}`"),
+            })?;
+        vec![reg]
+    } else {
+        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
+        state.layers.iter().collect()
+    };
+
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    let recall = elastane_engine::FactRecallConfig::for_config(config_id);
+    let verify_cfg = elastane_engine::FactVerifyConfig {
+        dry_run,
+        ..Default::default()
+    };
+
+    let mut total_merge_eligible: u64 = 0;
+    let mut total_reviews: u64 = 0;
+    let mut layers_processed: u64 = 0;
+
+    #[derive(Serialize)]
+    struct FactDedupLayerOutput {
+        layer_id: String,
+        facts_scanned: u64,
+        candidates: u64,
+        candidates_verified: u64,
+        same: u64,
+        contradiction: u64,
+        unrelated: u64,
+        ambiguous: u64,
+        merge_eligible: u64,
+        review_edges_planned: u64,
+        review_edges_written: u64,
+    }
+    let mut layers_json: Vec<FactDedupLayerOutput> = Vec::new();
+
+    for layer_reg in targets {
+        let layer_id = layer_reg.layer_id.as_str();
+        if stack.get_layer(layer_id).is_none() {
+            eprintln!("Layer {layer_id}: skipped (not accessible)");
+            continue;
+        }
+
+        let scan = elastane_engine::fact_semantic_scan_layer(&stack, layer_id, &recall)?;
+        let result = runtime.block_on(elastane_engine::verify_fact_candidates(
+            &stack,
+            layer_id,
+            &scan.candidates,
+            verifier.as_ref(),
+            &verify_cfg,
+        ))?;
+
+        layers_processed += 1;
+        total_merge_eligible += result.merge_eligible.len() as u64;
+        let reviews = if dry_run {
+            result.review_edges_planned
+        } else {
+            result.review_edges_written
+        };
+        total_reviews += reviews;
+
+        if json {
+            layers_json.push(FactDedupLayerOutput {
+                layer_id: layer_id.to_owned(),
+                facts_scanned: scan.facts_scanned,
+                candidates: scan.candidates.len() as u64,
+                candidates_verified: result.candidates_verified,
+                same: result.same,
+                contradiction: result.contradiction,
+                unrelated: result.unrelated,
+                ambiguous: result.ambiguous,
+                merge_eligible: result.merge_eligible.len() as u64,
+                review_edges_planned: result.review_edges_planned,
+                review_edges_written: result.review_edges_written,
+            });
+        } else {
+            let review_label = if dry_run { "would flag" } else { "flagged" };
+            println!(
+                "Layer {layer_id}: {} merge-eligible, {review_label} {reviews} for review ({} candidate(s) over {} fact(s))",
+                result.merge_eligible.len(),
+                scan.candidates.len(),
+                scan.facts_scanned,
+            );
+        }
+    }
+
+    if json {
+        #[derive(Serialize)]
+        struct FactDedupOutput {
+            dry_run: bool,
+            layers_processed: u64,
+            total_merge_eligible: u64,
+            total_reviews: u64,
+            layers: Vec<FactDedupLayerOutput>,
+        }
+        let output = FactDedupOutput {
+            dry_run,
+            layers_processed,
+            total_merge_eligible,
+            total_reviews,
+            layers: layers_json,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize fact-dedup report as JSON: {e}"),
+            })?,
+        );
+    } else if dry_run {
+        println!(
+            "\nDry run complete. {total_merge_eligible} merge-eligible pair(s); would flag {total_reviews} for review across {layers_processed} layer(s)."
+        );
+    } else {
+        println!(
+            "\nFact resolution complete: {total_merge_eligible} merge-eligible pair(s), flagged {total_reviews} for review across {layers_processed} layer(s)."
         );
     }
 

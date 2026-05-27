@@ -24,6 +24,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+elastane-inference = { path = "../elastane-inference", features = ["test-fakes"] }
 grafeo.workspace = true
 libc = "0.2"
 tempfile = "3"

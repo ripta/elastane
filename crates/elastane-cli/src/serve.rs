@@ -26,7 +26,7 @@ use elastane_engine::{
     AggregateDirection, AggregateEntry, DatabaseManager, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery,
     TraversalAnchor, UpsertOutcome,
 };
-use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
+use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, FactVerifier, MemoryType};
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
@@ -301,6 +301,36 @@ fn build_extraction_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn 
     };
 
     Ok(Some(provider))
+}
+
+/// Builds the fact-resolution verifier from the same extraction config the
+/// `infer` path uses, so it adds no new model lock, infrastructure, or
+/// credential. Returns `Ok(None)` when no extraction config is set.
+pub(crate) fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc<dyn FactVerifier>>, String> {
+    let config = registry
+        .load_extraction_config()
+        .map_err(|e| format!("failed to load extraction config: {e}"))?;
+    let Some(config) = config else {
+        return Ok(None);
+    };
+
+    #[cfg(feature = "test-fakes")]
+    if config.provider == "fake" {
+        return Ok(Some(Arc::new(elastane_inference::FakeFactVerifier)));
+    }
+
+    let api_key = std::env::var(&config.api_key_env)
+        .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))?;
+
+    let verifier: Arc<dyn FactVerifier> = match config.provider.as_str() {
+        "openai" => Arc::new(
+            elastane_inference::openai::OpenAiFactVerifier::new(api_key, &config.model)
+                .map_err(|e| format!("failed to create OpenAI fact verifier: {e}"))?,
+        ),
+        other => return Err(format!("unknown extraction provider: {other}")),
+    };
+
+    Ok(Some(verifier))
 }
 
 pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> {
