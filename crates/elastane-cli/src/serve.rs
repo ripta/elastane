@@ -60,6 +60,7 @@ use elastane_protocol::{
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
+use tracing::{info, warn};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
@@ -183,7 +184,7 @@ pub(crate) async fn run_server(db_dir: PathBuf, bind: String, insecure: bool) ->
         .await
         .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
     let app = router(db_dir, insecure)?;
-    eprintln!("info: serve listening on `{bind}`; SIGTERM/SIGINT triggers graceful shutdown");
+    info!(bind = %bind, "serve listening; graceful shutdown on SIGTERM/SIGINT");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -197,10 +198,7 @@ pub(crate) async fn run_server_unix(db_dir: PathBuf, insecure: bool) -> Result<(
     let listener = tokio::net::UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind `{}`: {e}", sock_path.display()))?;
     let app = router(db_dir, insecure)?.into_make_service();
-    eprintln!(
-        "info: serve listening on unix socket `{}`; SIGTERM/SIGINT triggers graceful shutdown",
-        sock_path.display()
-    );
+    info!(socket = %sock_path.display(), "serve listening on unix socket; graceful shutdown on SIGTERM/SIGINT");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
@@ -227,15 +225,15 @@ async fn shutdown_signal() {
                 s.recv().await;
             }
             Err(e) => {
-                eprintln!("warning: failed to install SIGTERM handler: {e}");
+                warn!(error = %e, "failed to install SIGTERM handler");
                 std::future::pending::<()>().await;
             }
         }
     };
 
     tokio::select! {
-        _ = ctrl_c => eprintln!("info: received SIGINT; shutting down gracefully"),
-        _ = terminate => eprintln!("info: received SIGTERM; shutting down gracefully"),
+        _ = ctrl_c => info!("received SIGINT; shutting down gracefully"),
+        _ = terminate => info!("received SIGTERM; shutting down gracefully"),
     }
 }
 
@@ -342,7 +340,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         Some(registry) => match build_embedding_provider(registry) {
             Ok(provider) => provider,
             Err(msg) => {
-                eprintln!("warning: embedding provider not available: {msg}");
+                warn!(error = %msg, "embedding provider not available");
                 None
             }
         },
@@ -355,7 +353,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         Some(registry) => match build_extraction_provider(registry) {
             Ok(provider) => provider,
             Err(msg) => {
-                eprintln!("warning: extraction provider not available: {msg}");
+                warn!(error = %msg, "extraction provider not available");
                 None
             }
         },
@@ -365,7 +363,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
     // Ensure text and vector indexes exist on all layers.
     let embedding_dims = embedding_provider.as_ref().map(|p| p.dimensions());
     if let Err(msg) = ensure_indexes(&manager, embedding_dims) {
-        eprintln!("warning: failed to create indexes: {msg}");
+        warn!(error = %msg, "failed to create indexes");
     }
 
     // Resolve the data-plane auth posture from the registry state and the
@@ -379,14 +377,14 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
     let auth_required = compute_auth_required(insecure, has_active_tokens);
     match (auth_required, has_active_tokens, insecure) {
         (true, true, _) => {
-            eprintln!("info: authentication enabled (active tokens found in registry)");
+            info!("authentication enabled (active tokens found in registry)");
         }
         (true, false, _) => {
-            eprintln!("info: authentication required by default; data plane returns 401 until a token is created");
-            eprintln!("info: pass `--insecure` to allow unauthenticated data-plane requests (single-user-tool mode)");
+            info!("authentication required by default; data plane returns 401 until a token is created");
+            info!("pass `--insecure` to allow unauthenticated data-plane requests (single-user-tool mode)");
         }
         (false, _, _) => {
-            eprintln!("info: --insecure: data plane allows unauthenticated requests (single-user-tool mode)");
+            warn!("--insecure: data plane allows unauthenticated requests (single-user-tool mode)");
         }
     }
 

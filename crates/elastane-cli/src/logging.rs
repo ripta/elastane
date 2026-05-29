@@ -64,7 +64,9 @@ pub fn init(verbose: u8, log_format: Option<LogFormat>) {
     ));
     let format = resolve_format(std::env::var("ELASTANE_LOG_FORMAT").ok().as_deref(), log_format);
 
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr);
     let _ = match format {
         LogFormat::Json => builder.json().finish().try_init(),
         LogFormat::Human => builder.finish().try_init(),
