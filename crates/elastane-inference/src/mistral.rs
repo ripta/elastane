@@ -74,7 +74,8 @@ impl MistralEmbeddingProvider {
         }
 
         let payload: EmbeddingResponse = response.json().await?;
-        let _usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        crate::usage::emit_usage(crate::usage::PROVIDER_MISTRAL, &self.model, "embed", usage);
         normalize_indexed_embeddings(PROVIDER, texts.len(), self.dimensions, payload.data)
     }
 }
@@ -593,5 +594,40 @@ mod tests {
             .unwrap();
 
         provider.embed(&["alpha"], None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_emits_usage_event_with_reported_zero_completion() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2] }],
+                "usage": { "prompt_tokens": 4, "completion_tokens": 0, "total_tokens": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = MistralEmbeddingProvider::builder("test-key", "mistral-embed", 2)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("mistral"));
+        assert_eq!(event.str("model"), Some("mistral-embed"));
+        assert_eq!(event.str("operation"), Some("embed"));
+        assert_eq!(event.u64("prompt_tokens"), Some(4));
+        assert_eq!(event.u64("completion_tokens"), Some(0));
+        assert_eq!(event.u64("total_tokens"), Some(4));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
     }
 }

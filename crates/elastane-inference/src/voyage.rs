@@ -74,7 +74,8 @@ impl VoyageEmbeddingProvider {
         }
 
         let payload: EmbeddingResponse = response.json().await?;
-        let _usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        crate::usage::emit_usage(crate::usage::PROVIDER_VOYAGE, &self.model, "embed", usage);
         normalize_embeddings(texts.len(), self.dimensions, payload.data)
     }
 }
@@ -519,5 +520,40 @@ mod tests {
             .unwrap();
 
         provider.embed(&["alpha"], None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_emits_usage_event_with_only_total_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2] }],
+                "usage": { "total_tokens": 5 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = VoyageEmbeddingProvider::builder("test-key", "voyage-3", 2)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("voyage"));
+        assert_eq!(event.str("model"), Some("voyage-3"));
+        assert_eq!(event.str("operation"), Some("embed"));
+        assert_eq!(event.u64("total_tokens"), Some(5));
+        assert!(!event.has("prompt_tokens"));
+        assert!(!event.has("completion_tokens"));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
     }
 }

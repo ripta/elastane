@@ -12,6 +12,8 @@ mod fakes;
 pub mod mistral;
 pub mod openai;
 mod rate_limit;
+#[cfg(test)]
+mod test_support;
 mod usage;
 mod verifier;
 pub mod voyage;

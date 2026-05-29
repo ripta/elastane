@@ -101,7 +101,8 @@ impl OpenAiEmbeddingProvider {
         }
 
         let payload: EmbeddingResponse = response.json().await?;
-        let _usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        crate::usage::emit_usage(crate::usage::PROVIDER_OPENAI, &self.model, "embed", usage);
         if payload.data.len() != texts.len() {
             return Err(Error::EmbeddingResponse {
                 provider: PROVIDER,
@@ -236,6 +237,7 @@ async fn chat_completion_json(
     endpoint: &Url,
     api_key: &str,
     model: &str,
+    operation: &'static str,
     system: &str,
     user: String,
 ) -> Result<String> {
@@ -275,7 +277,8 @@ async fn chat_completion_json(
     }
 
     let payload: ChatCompletionResponse = response.json().await?;
-    let _usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+    let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+    crate::usage::emit_usage(crate::usage::PROVIDER_OPENAI, model, operation, usage);
     let content = payload
         .choices
         .into_iter()
@@ -308,6 +311,7 @@ impl ExtractionProvider for OpenAiExtractionProvider {
             &self.endpoint,
             &self.api_key,
             &self.model,
+            "extract",
             &context.prompt(),
             format!(
                 "memory_type: {}\ntext:\n{}",
@@ -335,6 +339,7 @@ impl FactVerifier for OpenAiFactVerifier {
             &self.endpoint,
             &self.api_key,
             &self.model,
+            "verify",
             VERIFIER_PROMPT,
             format!("statement A:\n{a}\n\nstatement B:\n{b}"),
         )
@@ -1194,6 +1199,109 @@ mod tests {
             .unwrap();
 
         provider.embed(&["alpha"], None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_emits_usage_event_with_prompt_and_total() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2, 0.3] }],
+                "usage": { "prompt_tokens": 4, "total_tokens": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiEmbeddingProvider::builder("test-key", "text-embedding-3-small", 3)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("openai"));
+        assert_eq!(event.str("model"), Some("text-embedding-3-small"));
+        assert_eq!(event.str("operation"), Some("embed"));
+        assert_eq!(event.u64("prompt_tokens"), Some(4));
+        assert_eq!(event.u64("total_tokens"), Some(4));
+        assert!(!event.has("completion_tokens"));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
+    }
+
+    #[tokio::test]
+    async fn extract_emits_usage_event_with_tiered_subsets() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"facts\":[],\"entities\":[],\"relations\":[]}" } }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "prompt_tokens_details": { "cached_tokens": 64 },
+                    "completion_tokens_details": { "reasoning_tokens": 8 }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider
+                .extract("anything", &ExtractionContext::new(MemoryType::Semantic))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("openai"));
+        assert_eq!(event.str("model"), Some("gpt-4o-mini"));
+        assert_eq!(event.str("operation"), Some("extract"));
+        assert_eq!(event.u64("prompt_tokens"), Some(100));
+        assert_eq!(event.u64("completion_tokens"), Some(20));
+        assert_eq!(event.u64("total_tokens"), Some(120));
+        assert_eq!(event.u64("cached_prompt_tokens"), Some(64));
+        assert_eq!(event.u64("reasoning_tokens"), Some(8));
+    }
+
+    #[tokio::test]
+    async fn verify_emits_usage_event_with_verify_operation() {
+        let (_server, verifier) = verifier_returning("same", 0.9).await;
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            verifier.verify("a", "b").await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("openai"));
+        assert_eq!(event.str("model"), Some("gpt-4o-mini"));
+        assert_eq!(event.str("operation"), Some("verify"));
+        // The shared verifier mock omits the `usage` block entirely, so every
+        // token field stays absent.
+        assert!(!event.has("prompt_tokens"));
+        assert!(!event.has("completion_tokens"));
+        assert!(!event.has("total_tokens"));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
     }
 
     #[tokio::test]

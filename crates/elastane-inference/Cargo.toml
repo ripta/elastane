@@ -19,6 +19,7 @@ tokio-stream = "0.1"
 tracing.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 wiremock = "0.6"
 
 [features]

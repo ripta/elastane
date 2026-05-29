@@ -125,7 +125,8 @@ impl BedrockEmbeddingProvider {
                     provider: PROVIDER,
                     reason: format!("response body was not valid embedding JSON: {err}"),
                 })?;
-            let _usage = Usage::from(&payload);
+            let usage = Usage::from(&payload);
+            crate::usage::emit_usage(crate::usage::PROVIDER_BEDROCK, &self.model, "embed", usage);
 
             if payload.embedding.len() != self.dimensions {
                 return Err(Error::EmbeddingResponse {
@@ -495,5 +496,32 @@ mod tests {
 
         let embeddings = provider.embed(&["alpha"], None).await.unwrap();
         assert_eq!(embeddings, vec![vec![0.1, 0.2, 0.3]]);
+    }
+
+    #[tokio::test]
+    async fn embed_emits_usage_event_with_only_prompt_tokens() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 9
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("bedrock"));
+        assert_eq!(event.str("model"), Some("amazon.titan-embed-text-v2:0"));
+        assert_eq!(event.str("operation"), Some("embed"));
+        assert_eq!(event.u64("prompt_tokens"), Some(9));
+        assert!(!event.has("completion_tokens"));
+        assert!(!event.has("total_tokens"));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
     }
 }

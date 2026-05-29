@@ -35,6 +35,38 @@ impl Usage {
     };
 }
 
+// Bounded `provider` label values for the usage event. They match the
+// lowercase strings the existing `#[tracing::instrument]` decorators already
+// record on the embed/extract spans, so span-context and event-context joins
+// (the downstream metrics layer) see the same value.
+pub(crate) const PROVIDER_OPENAI: &str = "openai";
+pub(crate) const PROVIDER_VOYAGE: &str = "voyage";
+pub(crate) const PROVIDER_MISTRAL: &str = "mistral";
+pub(crate) const PROVIDER_BEDROCK: &str = "bedrock";
+
+/// Emits one structured usage event at a provider parse site.
+///
+/// The event carries `provider`, `model`, and `operation` plus the five token
+/// fields. `Option<u32>` is recorded as-is: `Some(x)` becomes the integer, and
+/// `None` is omitted entirely (`tracing`'s `Value` impl for `Option<T>` skips
+/// the field), so a not-reported value is never confused with a reported zero.
+/// The target `elastane::llm::usage` is the per-target filter knob for both
+/// operators and the downstream metrics layer; the level is `debug` so the
+/// default `info` `EnvFilter` elides the event until verbosity is raised.
+pub(crate) fn emit_usage(provider: &'static str, model: &str, operation: &'static str, usage: Usage) {
+    tracing::debug!(
+        target: "elastane::llm::usage",
+        provider,
+        model,
+        operation,
+        prompt_tokens = usage.prompt_tokens,
+        completion_tokens = usage.completion_tokens,
+        total_tokens = usage.total_tokens,
+        cached_prompt_tokens = usage.cached_prompt_tokens,
+        reasoning_tokens = usage.reasoning_tokens,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::Usage;
