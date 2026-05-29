@@ -1,0 +1,10 @@
+# Inject axum-prometheus metric names at build time so option_env!() inside
+# that crate's pub const declarations resolves to the elastane-namespaced
+# names. with_prefix() alone cannot achieve "_in_flight" or singular
+# "_request_duration_seconds"; only build-time env overrides can.
+# Consumed by crates/elastane-cli/src/serve.rs::install_metrics_listener.
+
+[env]
+AXUM_HTTP_REQUESTS_TOTAL = "elastane_http_requests_total"
+AXUM_HTTP_REQUESTS_DURATION_SECONDS = "elastane_http_request_duration_seconds"
+AXUM_HTTP_REQUESTS_PENDING = "elastane_http_requests_in_flight"

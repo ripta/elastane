@@ -116,8 +116,15 @@ fn http_get(url: &str) -> (u16, String) {
 /// the test scrapes `/metrics`. Any request shape is fine — auth might 401,
 /// the route might 404 — what matters is the layer sees it.
 fn warm_recorder(dp_addr: &str) {
+    warm_recorder_path(dp_addr, "/session/create");
+}
+
+/// Variant of [`warm_recorder`] that targets a caller-specified path. Used by
+/// tests that need to observe a specific `endpoint` label (a real route, or
+/// an unmatched URI that should collapse to the sentinel).
+fn warm_recorder_path(dp_addr: &str, path: &str) {
     let _ = reqwest::blocking::Client::new()
-        .post(format!("http://{dp_addr}/session/create"))
+        .post(format!("http://{dp_addr}{path}"))
         .timeout(Duration::from_secs(5))
         .body("{}")
         .send();
@@ -174,6 +181,115 @@ fn metrics_path_not_on_data_plane() {
         !body.contains("# HELP") && !body.contains("# TYPE"),
         "data plane returned Prometheus exposition body — /metrics leaked into merged router"
     );
+}
+
+#[test]
+fn http_red_metrics_recorded_under_elastane_namespace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, db_dir) = bootstrap_project(tmp.path());
+
+    let dp_port = ephemeral_port();
+    let m_port = ephemeral_port();
+    let dp_addr = format!("127.0.0.1:{dp_port}");
+    let m_addr = format!("127.0.0.1:{m_port}");
+
+    let _guard = spawn_serve(&home, &db_dir, &dp_addr, Some(&m_addr));
+    wait_until_listening(&dp_addr, Duration::from_secs(10));
+    wait_until_listening(&m_addr, Duration::from_secs(10));
+
+    warm_recorder_path(&dp_addr, "/session/create");
+
+    let (status, body) = http_get(&format!("http://{m_addr}/metrics"));
+    assert_eq!(status, 200, "expected 200 from /metrics; got {status}");
+
+    for needle in [
+        "elastane_http_requests_total",
+        "elastane_http_request_duration_seconds_bucket",
+        "elastane_http_requests_in_flight",
+        "endpoint=\"/session/create\"",
+    ] {
+        assert!(
+            body.contains(needle),
+            "expected `{needle}` in /metrics body; first 600 chars: {:?}",
+            &body.chars().take(600).collect::<String>()
+        );
+    }
+}
+
+#[test]
+fn unmatched_path_collapses_to_sentinel_endpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, db_dir) = bootstrap_project(tmp.path());
+
+    let dp_port = ephemeral_port();
+    let m_port = ephemeral_port();
+    let dp_addr = format!("127.0.0.1:{dp_port}");
+    let m_addr = format!("127.0.0.1:{m_port}");
+
+    let _guard = spawn_serve(&home, &db_dir, &dp_addr, Some(&m_addr));
+    wait_until_listening(&dp_addr, Duration::from_secs(10));
+    wait_until_listening(&m_addr, Duration::from_secs(10));
+
+    // A distinctive raw path that, if leaked verbatim into the `endpoint`
+    // label, would be easy to grep for in the scrape body.
+    let raw = "/not-a-real-endpoint-xyz";
+    warm_recorder_path(&dp_addr, raw);
+
+    let (status, body) = http_get(&format!("http://{m_addr}/metrics"));
+    assert_eq!(status, 200, "expected 200 from /metrics; got {status}");
+    assert!(
+        body.contains("endpoint=\"<unmatched>\""),
+        "expected unmatched-path sentinel `endpoint=\"<unmatched>\"` in /metrics body; \
+         first 600 chars: {:?}",
+        &body.chars().take(600).collect::<String>()
+    );
+    assert!(
+        !body.contains("not-a-real-endpoint-xyz"),
+        "raw unmatched URI leaked into a metric label — cardinality guard failed"
+    );
+}
+
+#[test]
+fn duration_histogram_uses_library_default_buckets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, db_dir) = bootstrap_project(tmp.path());
+
+    let dp_port = ephemeral_port();
+    let m_port = ephemeral_port();
+    let dp_addr = format!("127.0.0.1:{dp_port}");
+    let m_addr = format!("127.0.0.1:{m_port}");
+
+    let _guard = spawn_serve(&home, &db_dir, &dp_addr, Some(&m_addr));
+    wait_until_listening(&dp_addr, Duration::from_secs(10));
+    wait_until_listening(&m_addr, Duration::from_secs(10));
+
+    warm_recorder(&dp_addr);
+
+    let (status, body) = http_get(&format!("http://{m_addr}/metrics"));
+    assert_eq!(status, 200, "expected 200 from /metrics; got {status}");
+
+    // Library-default bucket set from axum_prometheus::utils::SECONDS_DURATION_BUCKETS,
+    // rendered the way the Prometheus exposition format strips trailing `.0`.
+    for boundary in [
+        "le=\"0.005\"",
+        "le=\"0.01\"",
+        "le=\"0.025\"",
+        "le=\"0.05\"",
+        "le=\"0.1\"",
+        "le=\"0.25\"",
+        "le=\"0.5\"",
+        "le=\"1\"",
+        "le=\"2.5\"",
+        "le=\"5\"",
+        "le=\"10\"",
+    ] {
+        assert!(
+            body.contains(boundary),
+            "expected duration-histogram bucket `{boundary}` in /metrics body; \
+             first 800 chars: {:?}",
+            &body.chars().take(800).collect::<String>()
+        );
+    }
 }
 
 #[test]

@@ -226,29 +226,72 @@ pub(crate) async fn run_server_unix(
         .map_err(|e| format!("server error: {e}"))
 }
 
+/// Sentinel `endpoint` label value reported for requests whose URI did not
+/// match any registered route. Collapsing 404s to a fixed string is the
+/// cardinality guard for the one externally-mintable label vector — every
+/// registered route is a static path with no parameters, so unmatched URIs
+/// from a path-scanner are the only way to grow the label cache without
+/// bound.
+const UNMATCHED_ENDPOINT_LABEL: &str = "<unmatched>";
+
+/// Free function (not a closure) so it coerces to the
+/// `for<'f> fn(&'f str) -> String` pointer type
+/// `EndpointLabel::MatchedPathWithFallbackFn` requires.
+fn unmatched_endpoint_fallback(_path: &str) -> String {
+    UNMATCHED_ENDPOINT_LABEL.to_string()
+}
+
 /// Install the Prometheus recorder + `/metrics` TCP listener and produce the
 /// HTTP-recording tower layer to attach to the data-plane router.
 ///
-/// Returns `Ok(None)` when no `--metrics-bind` is supplied — no recorder install,
-/// no listener, no layer. When `Some(addr)`, the `metrics-exporter-prometheus`
-/// builder owns the `/metrics` listener on its own TCP bind, separate from the
-/// data-plane router. The returned [`axum_prometheus::BaseMetricLayer`] feeds
-/// HTTP RED data into the global recorder installed here.
+/// Returns `Ok(None)` when no `--metrics-bind` is supplied — no recorder
+/// install, no listener, no layer, zero recording overhead. When `Some(addr)`:
+///
+/// - The `metrics-exporter-prometheus` builder owns the `/metrics` listener on
+///   its own TCP bind, separate from the data-plane router. The duration
+///   histogram is pinned to `axum-prometheus`'s library-default bucket set
+///   so HTTP latencies report consistently regardless of build configuration.
+/// - The returned [`axum_prometheus::GenericMetricLayer`] is built in
+///   layer-only mode (no second recorder install) and configured to collapse
+///   unmatched-path requests to a fixed sentinel `endpoint` label.
+///
+/// The metric names emitted by the layer
+/// (`elastane_http_requests_total`, `elastane_http_request_duration_seconds`,
+/// `elastane_http_requests_in_flight`) are determined at compile time by the
+/// workspace `.cargo/config.toml` `[env]` block that overrides the
+/// `AXUM_HTTP_REQUESTS_*` constants inside `axum-prometheus`.
 fn install_metrics_listener(
     metrics_bind: Option<&str>,
-) -> Result<Option<axum_prometheus::BaseMetricLayer<'static>>, String> {
+) -> Result<
+    Option<axum_prometheus::GenericMetricLayer<'static, metrics_exporter_prometheus::PrometheusHandle, axum_prometheus::Handle>>,
+    String,
+> {
     let Some(addr) = metrics_bind else {
         return Ok(None);
     };
     let socket_addr: std::net::SocketAddr = addr
         .parse()
         .map_err(|e| format!("invalid --metrics-bind `{addr}`: {e}"))?;
+
     metrics_exporter_prometheus::PrometheusBuilder::new()
         .with_http_listener(socket_addr)
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(
+                axum_prometheus::AXUM_HTTP_REQUESTS_DURATION_SECONDS.to_string(),
+            ),
+            axum_prometheus::utils::SECONDS_DURATION_BUCKETS,
+        )
+        .map_err(|e| format!("failed to configure duration histogram buckets: {e}"))?
         .install()
         .map_err(|e| format!("failed to install metrics exporter on `{addr}`: {e}"))?;
     info!(bind = %addr, "metrics exporter listening on /metrics");
-    Ok(Some(axum_prometheus::BaseMetricLayer::new()))
+
+    let layer = axum_prometheus::PrometheusMetricLayerBuilder::new()
+        .with_endpoint_label_type(axum_prometheus::EndpointLabel::MatchedPathWithFallbackFn(
+            unmatched_endpoint_fallback,
+        ))
+        .build();
+    Ok(Some(layer))
 }
 
 /// Future that completes when the server should shut down gracefully.
