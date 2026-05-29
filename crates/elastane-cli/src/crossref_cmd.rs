@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use elastane_core::Layer;
 use grafeo::Value;
 use regex::Regex;
+use tracing::warn;
 
 use crate::{CliError, CliResult, instance, transport};
 
@@ -150,7 +151,7 @@ fn seed_layer(stack: &elastane_engine::LayerStack, layer_id: &str, dry_run: bool
 
     let docs = {
         let Some(layer) = stack.get_layer(layer_id) else {
-            eprintln!("Layer {layer_id}: skipped (not accessible)");
+            warn!(layer_id = %layer_id, "skipped: layer not accessible");
             return Ok(counts);
         };
         let result =

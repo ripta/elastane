@@ -41,6 +41,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::{error, warn};
 
 use elastane_core::{
     ContextTree, EmbeddingConfig, LayerId, LayerRegistration, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
@@ -902,7 +903,7 @@ fn main() {
     logging::init(cli.verbose, cli.log_format);
 
     if let Err(e) = run(cli) {
-        eprintln!("error: {e}");
+        error!(error = %e, "command failed");
         process::exit(1);
     }
 }
@@ -1616,7 +1617,7 @@ fn cmd_db_embedding(
     // Check embedding model lock before overwriting.
     let existing = registry.load_embedding_config()?;
     if let Some(warning) = check_embedding_lock(existing.as_ref(), &config, force)? {
-        eprintln!("{warning}");
+        warn!("{warning}");
     }
 
     let config_id = registry.store_embedding_config(&config)?;
@@ -1684,13 +1685,15 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
         let (provider, model) = current_entry
             .map(|e| (e.provider.as_str(), e.model.as_str()))
             .unwrap_or(("unknown", "unknown"));
-        eprintln!(
-            "WARNING: This database has had {} embedding config change(s).\n\
-             The backfill assumes all existing vectors match the current config\n\
-             (ID {config_id}, provider={provider}, model={model}).\n\
-             If an earlier config was used to embed some nodes, those nodes will\n\
-             be mislabeled. Use `db reembed` after backfill to correct them.",
-            entries.len() - 1,
+        warn!(
+            prior_config_changes = entries.len() - 1,
+            config_id,
+            provider,
+            model,
+            "this database has had prior embedding config change(s); the backfill assumes all \
+             existing vectors match the current config. If an earlier config was used to embed \
+             some nodes, those nodes will be mislabeled. Use `db reembed` after backfill to \
+             correct them.",
         );
     }
 
@@ -1832,13 +1835,14 @@ fn cmd_db_reembed(
     }
 
     if !all_warnings.is_empty() {
+        let overridden = !dry_run && force;
         for w in &all_warnings {
-            let suffix = if !dry_run && force {
-                " [overridden by --force]"
-            } else {
-                ""
-            };
-            eprintln!("Layer {}: {}{}", w.target_layer, w.render(), suffix);
+            warn!(
+                layer_id = %w.target_layer,
+                overridden_by_force = overridden,
+                "{}",
+                w.render(),
+            );
         }
         if !dry_run && !force {
             return Err(sync_check::warnings_to_validation_error(&all_warnings));
@@ -1872,7 +1876,7 @@ fn cmd_db_reembed(
         let layer = match stack.get_layer(layer_reg.layer_id.as_str()) {
             Some(l) => l,
             None => {
-                eprintln!("Layer {}: skipped (not accessible)", layer_reg.layer_id);
+                warn!(layer_id = %layer_reg.layer_id, "skipped: layer not accessible");
                 continue;
             }
         };
@@ -2017,7 +2021,7 @@ fn cmd_db_dedup(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_ru
 
     for layer_reg in targets {
         if stack.get_layer(layer_reg.layer_id.as_str()).is_none() {
-            eprintln!("Layer {}: skipped (not accessible)", layer_reg.layer_id);
+            warn!(layer_id = %layer_reg.layer_id, "skipped: layer not accessible");
             continue;
         }
 
@@ -2194,7 +2198,7 @@ fn cmd_db_fact_dedup(
     for layer_reg in targets {
         let layer_id = layer_reg.layer_id.as_str();
         if stack.get_layer(layer_id).is_none() {
-            eprintln!("Layer {layer_id}: skipped (not accessible)");
+            warn!(layer_id = %layer_id, "skipped: layer not accessible");
             continue;
         }
 
@@ -2398,9 +2402,10 @@ fn load_sync_rules_best_effort() -> Vec<SyncRule> {
     match load_sync_rules(&path) {
         Ok(rules) => rules,
         Err(e) => {
-            eprintln!(
-                "warning: could not load sync rules from `{}`: {e}; skipping sync source verification",
-                path.display()
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "could not load sync rules; skipping sync source verification",
             );
             Vec::new()
         }

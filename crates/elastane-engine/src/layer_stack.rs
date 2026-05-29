@@ -16,6 +16,7 @@ use elastane_core::{
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
+use tracing::warn;
 
 use crate::error::{Error, Result};
 use crate::graph_traversal::{self, RelatedQuery, TraversalAnchor};
@@ -463,7 +464,7 @@ impl LayerStack {
     {
         if let Some(ref timeline) = self.timeline {
             if let Err(e) = timeline.record(actor, layer_id, action, EntityKind::Node, entity_id, before, after()) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
     }
@@ -666,7 +667,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -975,7 +976,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -1218,7 +1219,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -2166,7 +2167,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -2254,7 +2255,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 

@@ -15,11 +15,12 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
+use tracing::{info, warn};
 
 use elastane_engine::gc::{self, GC_ORPHAN_SCAN_ACTOR, OrphanCandidate, OrphanScanConfig, OrphanScanResult};
 use elastane_engine::lineage::{
     self, GC_LINEAGE_ACTOR, GC_LINEAGE_REVERT_ACTOR, HeuristicCandidate, LineageApplyConfig, LineageScanConfig,
-    LineageScanResult, METHOD_ANCHOR_STEM, METHOD_BODY_SIMILARITY, METHOD_NO_MATCH, SkippedOrphan,
+    LineageScanResult, METHOD_NO_MATCH, SkippedOrphan,
 };
 
 use crate::{CliError, CliResult, instance, transport};
@@ -146,7 +147,7 @@ fn cmd_gc_scan(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_run
         let layer = match stack.get_layer(layer_id.as_str()) {
             Some(l) => l,
             None => {
-                eprintln!("Layer {layer_id}: skipped (not accessible)");
+                warn!(layer_id = %layer_id, "skipped: layer not accessible");
                 continue;
             }
         };
@@ -188,10 +189,11 @@ fn cmd_gc_scan(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_run
         }
 
         if scan.would_exceed_threshold {
-            eprintln!(
-                "Layer {layer_id}: mass-mark threshold exceeded ({} > {}) [overridden by --force]",
-                scan.candidates.len(),
-                scan.threshold_count_cap,
+            warn!(
+                layer_id = %layer_id,
+                candidates = scan.candidates.len(),
+                threshold_count_cap = scan.threshold_count_cap,
+                "mass-mark threshold exceeded; overridden by --force",
             );
         }
 
@@ -235,13 +237,20 @@ fn cmd_gc_revive(name: &str, layer_id: &str, canonical_ids: &[String]) -> CliRes
         let unretired = gc::revive_orphan(&stack, layer_id, cid)?;
         if unretired {
             revived += 1;
-            eprintln!(
-                "gc-revive layer={layer_id} canonical_id={cid} actor={}",
-                elastane_engine::gc::GC_REVIVE_ACTOR,
+            info!(
+                layer_id = %layer_id,
+                canonical_id = %cid,
+                actor = elastane_engine::gc::GC_REVIVE_ACTOR,
+                "gc-revive",
             );
         } else {
             no_op += 1;
-            eprintln!("gc-revive layer={layer_id} canonical_id={cid} result=not-retired");
+            info!(
+                layer_id = %layer_id,
+                canonical_id = %cid,
+                result = "not-retired",
+                "gc-revive",
+            );
         }
     }
     println!("Layer {layer_id}: revived {revived}, no-op {no_op}");
@@ -281,7 +290,7 @@ fn cmd_gc_lineage(
         let layer = match stack.get_layer(layer_id.as_str()) {
             Some(l) => l,
             None => {
-                eprintln!("Layer {layer_id}: skipped (not accessible)");
+                warn!(layer_id = %layer_id, "skipped: layer not accessible");
                 continue;
             }
         };
@@ -314,9 +323,11 @@ fn cmd_gc_lineage(
         }
 
         if !dry_run && scan.would_exceed_threshold {
-            eprintln!(
-                "Layer {layer_id}: mass-edge threshold exceeded ({} > {}) [overridden by --force]",
-                scan.successor_count, scan.threshold_count_cap,
+            warn!(
+                layer_id = %layer_id,
+                successor_count = scan.successor_count,
+                threshold_count_cap = scan.threshold_count_cap,
+                "mass-edge threshold exceeded; overridden by --force",
             );
         }
 
@@ -380,20 +391,23 @@ fn cmd_gc_lineage_revert(
     let result = lineage::revert_lineage_edges(&stack, layer_id, from_canonical_id, to_canonical_id)?;
 
     for dropped in &result.dropped {
-        eprintln!(
-            "gc-lineage-revert layer={layer_id} from_canonical_id={from} to_canonical_id={to} edge=SUPERSEDES actor={actor}",
-            from = dropped.from_canonical_id,
-            to = dropped.to_canonical_id,
+        info!(
+            layer_id = %layer_id,
+            from_canonical_id = %dropped.from_canonical_id,
+            to_canonical_id = %dropped.to_canonical_id,
+            edge = "SUPERSEDES",
             actor = GC_LINEAGE_REVERT_ACTOR,
+            "gc-lineage-revert",
         );
     }
 
     if result.not_found > 0 {
-        let to_fragment = to_canonical_id
-            .map(|t| format!(" to_canonical_id={t}"))
-            .unwrap_or_default();
-        eprintln!(
-            "gc-lineage-revert layer={layer_id} from_canonical_id={from_canonical_id}{to_fragment} result=not-found",
+        info!(
+            layer_id = %layer_id,
+            from_canonical_id = %from_canonical_id,
+            to_canonical_id = to_canonical_id.unwrap_or(""),
+            result = "not-found",
+            "gc-lineage-revert",
         );
     }
 
@@ -421,14 +435,15 @@ fn print_candidate_table(scan: &OrphanScanResult) {
 }
 
 fn log_mark_line(layer_id: &str, c: &OrphanCandidate) {
-    eprintln!(
-        "gc-mark layer={layer_id} canonical_id={cid} source_dir={src} relative_path={rel} last_ingested_at_ms={last} namespace_high_water_mark_ms={hwm} actor={actor}",
-        cid = c.canonical_id,
-        src = c.namespace_source_dir,
-        rel = c.namespace_relative_path,
-        last = c.node_last_ingested_at_ms,
-        hwm = c.namespace_high_water_mark_ms,
+    info!(
+        layer_id = %layer_id,
+        canonical_id = %c.canonical_id,
+        source_dir = %c.namespace_source_dir,
+        relative_path = %c.namespace_relative_path,
+        last_ingested_at_ms = c.node_last_ingested_at_ms,
+        namespace_high_water_mark_ms = c.namespace_high_water_mark_ms,
         actor = GC_ORPHAN_SCAN_ACTOR,
+        "gc-mark",
     );
 }
 
@@ -461,36 +476,28 @@ fn log_lineage_line(layer_id: &str, c: &HeuristicCandidate) {
         return;
     }
     let successor = c.successor_canonical_id.as_deref().unwrap_or("");
-    let inputs_fragment = match c.method {
-        m if m == METHOD_ANCHOR_STEM => format!(" anchor_stem_matches={}", c.inputs.anchor_stem_matches),
-        m if m == METHOD_BODY_SIMILARITY => {
-            let score = c
-                .inputs
-                .body_similarity_score
-                .map(|s| format!("{s:.6}"))
-                .unwrap_or_else(|| "-".to_owned());
-            let runner_up = c
-                .inputs
-                .body_similarity_runner_up_score
-                .map(|s| format!("{s:.6}"))
-                .unwrap_or_else(|| "-".to_owned());
-            format!(" body_similarity_score={score} body_similarity_runner_up_score={runner_up}")
-        }
-        _ => String::new(),
-    };
-    eprintln!(
-        "gc-lineage layer={layer_id} from_canonical_id={successor} to_canonical_id={orphan} edge=SUPERSEDES method={method}{inputs_fragment} actor={actor}",
-        orphan = c.orphan_canonical_id,
-        method = c.method,
+    info!(
+        layer_id = %layer_id,
+        from_canonical_id = %successor,
+        to_canonical_id = %c.orphan_canonical_id,
+        edge = "SUPERSEDES",
+        method = %c.method,
+        anchor_stem_matches = c.inputs.anchor_stem_matches,
+        body_similarity_score = ?c.inputs.body_similarity_score,
+        body_similarity_runner_up_score = ?c.inputs.body_similarity_runner_up_score,
         actor = GC_LINEAGE_ACTOR,
+        "gc-lineage",
     );
 }
 
 fn log_lineage_skip_line(layer_id: &str, s: &SkippedOrphan) {
-    eprintln!(
-        "gc-lineage layer={layer_id} from_canonical_id={from} to_canonical_id={to} edge=SUPERSEDES result=already-linked",
-        from = s.successor_canonical_id,
-        to = s.orphan_canonical_id,
+    info!(
+        layer_id = %layer_id,
+        from_canonical_id = %s.successor_canonical_id,
+        to_canonical_id = %s.orphan_canonical_id,
+        edge = "SUPERSEDES",
+        result = "already-linked",
+        "gc-lineage",
     );
 }
 

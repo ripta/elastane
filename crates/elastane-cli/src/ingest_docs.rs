@@ -6,6 +6,7 @@ use std::sync::Arc;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tracing::info;
 
 use elastane_core::LayerId;
 use elastane_engine::DatabaseManager;
@@ -1089,10 +1090,12 @@ async fn run_remote(
     let mut sub_batches_sent = 0usize;
 
     if !json {
-        eprintln!(
-            "elastane: posting {total_chunks} chunks across {total_files} files to {base_url}/memory/add-batch \
-             (run_uuid={})",
-            ingestion_run.run_uuid
+        info!(
+            chunks = total_chunks,
+            files = total_files,
+            base_url = %base_url,
+            run_uuid = %ingestion_run.run_uuid,
+            "posting chunks to /memory/add-batch",
         );
     }
 
