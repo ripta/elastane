@@ -36,6 +36,9 @@ tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-m
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace"] }
 axum = { version = "0.8", features = ["json"] }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
+axum-prometheus = "0.10"
 http = "1"
 keyring = { version = "3", features = ["apple-native", "linux-native"] }
 rpassword = "5"

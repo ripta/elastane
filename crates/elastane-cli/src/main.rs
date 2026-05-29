@@ -180,6 +180,12 @@ enum Command {
         /// Allow unauthenticated data-plane requests (single-user-tool mode).
         #[arg(long, default_value_t = false)]
         insecure: bool,
+
+        /// Address to bind the Prometheus /metrics scrape endpoint, such as
+        /// 127.0.0.1:9100. When omitted, no metrics listener is started and no
+        /// HTTP recording layer is installed (zero overhead).
+        #[arg(long)]
+        metrics_bind: Option<String>,
     },
 
     /// Bridge MCP stdio to an elastane server.
@@ -961,7 +967,8 @@ fn run(cli: Cli) -> CliResult<()> {
             bind,
             socket,
             insecure,
-        } => cmd_serve(&db_dir, &bind, socket, insecure),
+            metrics_bind,
+        } => cmd_serve(&db_dir, &bind, socket, insecure, metrics_bind.as_deref()),
         Command::Connect { project } => cmd_connect(project.as_deref()),
         Command::IngestDocs {
             bulk: _,
@@ -3015,15 +3022,21 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
         .map_err(|e| CliError::Server { reason: e.to_string() })
 }
 
-fn cmd_serve(db_dir: &Path, bind: &str, socket: bool, insecure: bool) -> CliResult<()> {
+fn cmd_serve(db_dir: &Path, bind: &str, socket: bool, insecure: bool, metrics_bind: Option<&str>) -> CliResult<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+    let metrics_bind = metrics_bind.map(str::to_string);
     if socket {
         runtime
-            .block_on(serve::run_server_unix(db_dir.to_path_buf(), insecure))
+            .block_on(serve::run_server_unix(db_dir.to_path_buf(), insecure, metrics_bind))
             .map_err(|reason| CliError::Server { reason })
     } else {
         runtime
-            .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string(), insecure))
+            .block_on(serve::run_server(
+                db_dir.to_path_buf(),
+                bind.to_string(),
+                insecure,
+                metrics_bind,
+            ))
             .map_err(|reason| CliError::Server { reason })
     }
 }

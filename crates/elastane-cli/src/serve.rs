@@ -179,11 +179,21 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/search",
 ];
 
-pub(crate) async fn run_server(db_dir: PathBuf, bind: String, insecure: bool) -> Result<(), String> {
+pub(crate) async fn run_server(
+    db_dir: PathBuf,
+    bind: String,
+    insecure: bool,
+    metrics_bind: Option<String>,
+) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
+    let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
     let app = router(db_dir, insecure)?;
+    let app = match metrics_layer {
+        Some(layer) => app.layer(layer),
+        None => app,
+    };
     info!(bind = %bind, "serve listening; graceful shutdown on SIGTERM/SIGINT");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -191,18 +201,54 @@ pub(crate) async fn run_server(db_dir: PathBuf, bind: String, insecure: bool) ->
         .map_err(|e| format!("server error: {e}"))
 }
 
-pub(crate) async fn run_server_unix(db_dir: PathBuf, insecure: bool) -> Result<(), String> {
+pub(crate) async fn run_server_unix(
+    db_dir: PathBuf,
+    insecure: bool,
+    metrics_bind: Option<String>,
+) -> Result<(), String> {
     let sock_path = db_dir.join(".elastane.sock");
     // Remove stale socket file if one exists from a previous run.
     let _ = std::fs::remove_file(&sock_path);
     let listener = tokio::net::UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind `{}`: {e}", sock_path.display()))?;
-    let app = router(db_dir, insecure)?.into_make_service();
+    // The metrics listener is always a TCP bind, even when the data plane runs on a Unix socket.
+    let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
+    let app = router(db_dir, insecure)?;
+    let app = match metrics_layer {
+        Some(layer) => app.layer(layer),
+        None => app,
+    };
+    let app = app.into_make_service();
     info!(socket = %sock_path.display(), "serve listening on unix socket; graceful shutdown on SIGTERM/SIGINT");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("server error: {e}"))
+}
+
+/// Install the Prometheus recorder + `/metrics` TCP listener and produce the
+/// HTTP-recording tower layer to attach to the data-plane router.
+///
+/// Returns `Ok(None)` when no `--metrics-bind` is supplied — no recorder install,
+/// no listener, no layer. When `Some(addr)`, the `metrics-exporter-prometheus`
+/// builder owns the `/metrics` listener on its own TCP bind, separate from the
+/// data-plane router. The returned [`axum_prometheus::BaseMetricLayer`] feeds
+/// HTTP RED data into the global recorder installed here.
+fn install_metrics_listener(
+    metrics_bind: Option<&str>,
+) -> Result<Option<axum_prometheus::BaseMetricLayer<'static>>, String> {
+    let Some(addr) = metrics_bind else {
+        return Ok(None);
+    };
+    let socket_addr: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid --metrics-bind `{addr}`: {e}"))?;
+    metrics_exporter_prometheus::PrometheusBuilder::new()
+        .with_http_listener(socket_addr)
+        .install()
+        .map_err(|e| format!("failed to install metrics exporter on `{addr}`: {e}"))?;
+    info!(bind = %addr, "metrics exporter listening on /metrics");
+    Ok(Some(axum_prometheus::BaseMetricLayer::new()))
 }
 
 /// Future that completes when the server should shut down gracefully.

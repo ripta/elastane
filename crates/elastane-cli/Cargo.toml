@@ -11,7 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+axum-prometheus.workspace = true
 clap = { version = "4", features = ["derive"] }
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 elastane-core = { path = "../elastane-core" }
 grafeo.workspace = true
 elastane-engine = { path = "../elastane-engine" }
