@@ -179,6 +179,7 @@ impl OpenAiFactVerifier {
 
 #[async_trait]
 impl EmbeddingProvider for OpenAiEmbeddingProvider {
+    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "openai", model = %self.model, count = texts.len()))]
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
@@ -188,7 +189,8 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
         let mut completed = 0usize;
         let mut all_embeddings = Vec::with_capacity(total);
 
-        for chunk in texts.chunks(self.batch_size) {
+        for (chunk_index, chunk) in texts.chunks(self.batch_size).enumerate() {
+            tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
             let embeddings = self.embed_chunk(chunk).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);
@@ -292,6 +294,7 @@ async fn chat_completion_json(
 
 #[async_trait]
 impl ExtractionProvider for OpenAiExtractionProvider {
+    #[tracing::instrument(level = "info", skip_all, name = "extract", fields(provider = "openai", model = %self.model, memory_type = context.memory_type.as_prompt_label(), text_len = text.len()))]
     async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult> {
         if text.trim().is_empty() {
             return Err(Error::EmptyExtractionInput);

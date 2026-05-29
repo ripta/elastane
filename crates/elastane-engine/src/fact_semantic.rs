@@ -122,6 +122,7 @@ struct EmbeddedFact {
 /// edges. `memory_type` and `embedding_config_id` are enforced as post-recall
 /// filters (an absent `memory_type` cannot be expressed as an index filter, and
 /// the config id is matched in Rust regardless of index filter support).
+#[tracing::instrument(level = "info", skip_all, name = "fact_semantic_scan_layer", fields(layer_id, embedding_config_id = config.embedding_config_id, min_similarity = config.min_similarity))]
 pub fn fact_semantic_scan_layer(
     stack: &LayerStack,
     layer_id: &str,

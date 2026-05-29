@@ -1,10 +1,10 @@
-.PHONY: build build-rust bench-rust fmt fmt-rust lint lint-rust fix fix-rust test test-rust test-e2e test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
+.PHONY: build build-rust bench-rust fmt fmt-rust lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
 
 build: build-rust ## Build all components
 
 fmt: fmt-rust ## Format all code
 
-lint: lint-rust ## Lint all code
+lint: lint-rust lint-tracing ## Lint all code
 
 fix: fix-rust ## Fix linting issues in all code
 
@@ -39,6 +39,9 @@ test-e2e: ## Run end-to-end CLI tests (requires cargo-nextest; see install-nexte
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings
+
+lint-tracing: ## Verify every #[instrument] attribute uses skip_all or skip(...)
+	@! grep -rn -E '#\[(tracing::)?instrument' crates/ | grep -vE 'skip_all|skip\('
 
 bench-rust: ## Run Rust benchmarks
 	cargo bench --workspace

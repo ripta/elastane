@@ -79,6 +79,7 @@ impl MistralEmbeddingProvider {
 
 #[async_trait]
 impl EmbeddingProvider for MistralEmbeddingProvider {
+    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "mistral", model = %self.model, count = texts.len()))]
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
@@ -88,7 +89,8 @@ impl EmbeddingProvider for MistralEmbeddingProvider {
         let mut completed = 0usize;
         let mut all_embeddings = Vec::with_capacity(total);
 
-        for chunk in texts.chunks(self.batch_size) {
+        for (chunk_index, chunk) in texts.chunks(self.batch_size).enumerate() {
+            tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
             let embeddings = self.embed_chunk(chunk).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);

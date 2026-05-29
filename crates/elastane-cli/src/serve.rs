@@ -487,9 +487,25 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state.clone());
 
+    let http_trace = tower_http::trace::TraceLayer::new_for_http()
+        .make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+            tracing::info_span!(
+                "http_request",
+                method = %req.method(),
+                route = %req.uri().path(),
+                status = tracing::field::Empty,
+            )
+        })
+        .on_response(
+            |res: &axum::http::Response<axum::body::Body>, _latency: std::time::Duration, span: &tracing::Span| {
+                span.record("status", res.status().as_u16());
+            },
+        );
+
     Ok(always_auth_data_plane
         .merge(opt_out_data_plane)
-        .merge(admin_router(state)))
+        .merge(admin_router(state))
+        .layer(http_trace))
 }
 
 /// Body returned for 401s in the no-tokens startup window. Names both
@@ -2721,6 +2737,7 @@ async fn elastane_list_layers(
     Ok(Json(ListLayersResponse { layers }))
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_search", fields(label = %request.label, k = request.k, has_vector = request.vector.is_some(), has_text = request.text.is_some()))]
 async fn memory_search(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3176,6 +3193,7 @@ fn memory_add_document_label(request: &MemoryAddRequest) -> String {
     "<memory_add request>".to_owned()
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_add", fields(layer_id = ?request.layer_id, use_infer = request.infer.unwrap_or(false)))]
 async fn memory_add(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3453,6 +3471,7 @@ async fn memory_add(
     }
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_extract", fields(canonical_id = %request.canonical_id))]
 async fn memory_extract(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3988,6 +4007,7 @@ fn build_ingestion_run_properties(
     Ok(props)
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_add_batch", fields(item_count = request.items.len(), dry_run = request.dry_run))]
 async fn memory_add_batch(
     State(state): State<AppState>,
     headers: HeaderMap,

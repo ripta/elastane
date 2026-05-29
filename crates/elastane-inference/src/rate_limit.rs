@@ -199,6 +199,7 @@ impl<P> EmbeddingProvider for RateLimited<P>
 where
     P: BatchedEmbeddingProvider + Send + Sync,
 {
+    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(model = %self.inner.model_id(), count = texts.len(), rate_limited = true))]
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
@@ -208,7 +209,8 @@ where
         let mut completed = 0usize;
         let mut all_embeddings = Vec::with_capacity(total);
 
-        for chunk in texts.chunks(self.inner.max_batch_size()) {
+        for (chunk_index, chunk) in texts.chunks(self.inner.max_batch_size()).enumerate() {
+            tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
             let embeddings = self.embed_batch_with_retries(chunk).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);

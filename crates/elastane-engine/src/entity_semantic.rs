@@ -192,6 +192,7 @@ pub struct SemanticScanResult {
 /// written back per entity; the index is then rebuilt so the bulk write is
 /// fully searchable. Co-located with the batch sweep so the hot insert path
 /// mints no resolution vector.
+#[tracing::instrument(level = "info", skip_all, name = "generate_resolution_embeddings", fields(model = %provider.model_id(), dimensions = provider.dimensions(), max_mentions = config.max_mentions))]
 pub async fn generate_resolution_embeddings(
     layer: &dyn Layer,
     provider: &dyn EmbeddingProvider,
@@ -274,6 +275,7 @@ pub async fn generate_resolution_embeddings(
 /// the batch dedup command's responsibility. Requires
 /// [`generate_resolution_embeddings`] to have run first — entities without a
 /// resolution embedding are skipped.
+#[tracing::instrument(level = "info", skip_all, name = "semantic_scan_layer", fields(layer_id, top_k = config.top_k))]
 pub fn semantic_scan_layer(
     stack: &LayerStack,
     layer_id: &str,

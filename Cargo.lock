@@ -1033,6 +1033,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tower",
+ "tower-http",
  "tracing",
  "tracing-subscriber",
  "trybuild",
@@ -1110,6 +1111,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
+ "tracing",
  "wiremock",
 ]
 
@@ -3405,6 +3407,7 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
