@@ -12,6 +12,7 @@ mod fakes;
 pub mod mistral;
 pub mod openai;
 mod rate_limit;
+mod usage;
 mod verifier;
 pub mod voyage;
 
@@ -26,4 +27,5 @@ pub use extraction::{
 #[cfg(feature = "test-fakes")]
 pub use fakes::{FakeEmbeddingProvider, FakeExtractionProvider, FakeFactVerifier};
 pub use rate_limit::{RateLimitConfig, RateLimited};
+pub use usage::Usage;
 pub use verifier::{FactJudgment, FactVerdict, FactVerifier};

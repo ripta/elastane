@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
+use crate::usage::Usage;
 use crate::verifier::{FactJudgment, FactVerdict, FactVerifier};
 use crate::{Error, Result};
 
@@ -100,6 +101,7 @@ impl OpenAiEmbeddingProvider {
         }
 
         let payload: EmbeddingResponse = response.json().await?;
+        let _usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
         if payload.data.len() != texts.len() {
             return Err(Error::EmbeddingResponse {
                 provider: PROVIDER,
@@ -273,6 +275,7 @@ async fn chat_completion_json(
     }
 
     let payload: ChatCompletionResponse = response.json().await?;
+    let _usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
     let content = payload
         .choices
         .into_iter()
@@ -550,12 +553,36 @@ struct EmbeddingRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct EmbeddingResponse {
     data: Vec<EmbeddingItem>,
+    #[serde(default)]
+    usage: Option<OpenAiEmbeddingUsageDto>,
 }
 
 #[derive(Debug, Deserialize)]
 struct EmbeddingItem {
     embedding: Vec<f32>,
     index: usize,
+}
+
+/// OpenAI embedding `usage` block. Embeddings produce no completion tokens, so
+/// only `prompt_tokens` and `total_tokens` are reported.
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiEmbeddingUsageDto {
+    #[serde(default)]
+    prompt_tokens: Option<u32>,
+    #[serde(default)]
+    total_tokens: Option<u32>,
+}
+
+impl From<&OpenAiEmbeddingUsageDto> for Usage {
+    fn from(dto: &OpenAiEmbeddingUsageDto) -> Self {
+        Self {
+            prompt_tokens: dto.prompt_tokens,
+            completion_tokens: None,
+            total_tokens: dto.total_tokens,
+            cached_prompt_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -590,6 +617,49 @@ struct JsonResponseFormat<'a> {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiChatUsageDto>,
+}
+
+/// OpenAI chat-completion `usage` block. Carries the tiered subsets needed for
+/// dashboard-side pricing (`cached_tokens` and `reasoning_tokens`); audio and
+/// Predicted-Outputs fields are intentionally not captured.
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiChatUsageDto {
+    #[serde(default)]
+    prompt_tokens: Option<u32>,
+    #[serde(default)]
+    completion_tokens: Option<u32>,
+    #[serde(default)]
+    total_tokens: Option<u32>,
+    #[serde(default)]
+    prompt_tokens_details: Option<OpenAiChatPromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<OpenAiChatCompletionTokensDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiChatPromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiChatCompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u32>,
+}
+
+impl From<&OpenAiChatUsageDto> for Usage {
+    fn from(dto: &OpenAiChatUsageDto) -> Self {
+        Self {
+            prompt_tokens: dto.prompt_tokens,
+            completion_tokens: dto.completion_tokens,
+            total_tokens: dto.total_tokens,
+            cached_prompt_tokens: dto.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+            reasoning_tokens: dto.completion_tokens_details.as_ref().and_then(|d| d.reasoning_tokens),
+        }
+    }
 }
 
 /// The judge's JSON verdict payload. A missing `verdict` parses to the empty
@@ -622,12 +692,16 @@ mod tests {
     use wiremock::matchers::{body_json_string, header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    use super::{OpenAiEmbeddingProvider, OpenAiExtractionProvider, OpenAiFactVerifier};
+    use super::{
+        OpenAiChatCompletionTokensDetails, OpenAiChatPromptTokensDetails, OpenAiChatUsageDto, OpenAiEmbeddingProvider,
+        OpenAiEmbeddingUsageDto, OpenAiExtractionProvider, OpenAiFactVerifier,
+    };
     use crate::Error;
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
     use crate::extraction::{
         Entity, ExtractionContext, ExtractionProvider, ExtractionResult, Fact, MemoryType, Relation,
     };
+    use crate::usage::Usage;
     use crate::verifier::{FactVerdict, FactVerifier};
 
     #[tokio::test]
@@ -1035,5 +1109,122 @@ mod tests {
             .unwrap();
         let error = verifier.verify("a", "b").await.unwrap_err();
         assert!(matches!(error, Error::ExtractionApi { status: 429, .. }));
+    }
+
+    #[test]
+    fn embedding_usage_dto_maps_to_usage() {
+        let dto = OpenAiEmbeddingUsageDto {
+            prompt_tokens: Some(120),
+            total_tokens: Some(120),
+        };
+        let usage = Usage::from(&dto);
+        assert_eq!(
+            usage,
+            Usage {
+                prompt_tokens: Some(120),
+                completion_tokens: None,
+                total_tokens: Some(120),
+                cached_prompt_tokens: None,
+                reasoning_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn embedding_usage_dto_preserves_missing_fields_as_none() {
+        let dto = OpenAiEmbeddingUsageDto::default();
+        assert_eq!(Usage::from(&dto), Usage::EMPTY);
+    }
+
+    #[test]
+    fn chat_usage_dto_flattens_tiered_subsets() {
+        let dto = OpenAiChatUsageDto {
+            prompt_tokens: Some(500),
+            completion_tokens: Some(80),
+            total_tokens: Some(580),
+            prompt_tokens_details: Some(OpenAiChatPromptTokensDetails {
+                cached_tokens: Some(384),
+            }),
+            completion_tokens_details: Some(OpenAiChatCompletionTokensDetails {
+                reasoning_tokens: Some(32),
+            }),
+        };
+        let usage = Usage::from(&dto);
+        assert_eq!(
+            usage,
+            Usage {
+                prompt_tokens: Some(500),
+                completion_tokens: Some(80),
+                total_tokens: Some(580),
+                cached_prompt_tokens: Some(384),
+                reasoning_tokens: Some(32),
+            }
+        );
+    }
+
+    #[test]
+    fn chat_usage_dto_missing_details_keeps_subsets_none() {
+        let dto = OpenAiChatUsageDto {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+        };
+        let usage = Usage::from(&dto);
+        assert_eq!(usage.cached_prompt_tokens, None);
+        assert_eq!(usage.reasoning_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn embedding_response_captures_usage_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2, 0.3] }],
+                "usage": { "prompt_tokens": 4, "total_tokens": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiEmbeddingProvider::builder("test-key", "text-embedding-3-small", 3)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        provider.embed(&["alpha"], None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chat_response_captures_usage_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"facts\":[],\"entities\":[],\"relations\":[]}" } }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "prompt_tokens_details": { "cached_tokens": 64 },
+                    "completion_tokens_details": { "reasoning_tokens": 8 }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        provider
+            .extract(
+                "anything",
+                &crate::extraction::ExtractionContext::new(crate::extraction::MemoryType::Semantic),
+            )
+            .await
+            .unwrap();
     }
 }

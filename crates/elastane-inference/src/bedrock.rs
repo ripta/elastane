@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::usage::Usage;
 use crate::{Error, Result};
 
 const PROVIDER: &str = "Bedrock";
@@ -124,6 +125,7 @@ impl BedrockEmbeddingProvider {
                     provider: PROVIDER,
                     reason: format!("response body was not valid embedding JSON: {err}"),
                 })?;
+            let _usage = Usage::from(&payload);
 
             if payload.embedding.len() != self.dimensions {
                 return Err(Error::EmbeddingResponse {
@@ -255,6 +257,20 @@ struct TitanEmbeddingRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct TitanEmbeddingResponse {
     embedding: Vec<f32>,
+    #[serde(default, rename = "inputTextTokenCount")]
+    input_text_token_count: Option<u32>,
+}
+
+impl From<&TitanEmbeddingResponse> for Usage {
+    fn from(payload: &TitanEmbeddingResponse) -> Self {
+        Self {
+            prompt_tokens: payload.input_text_token_count,
+            completion_tokens: None,
+            total_tokens: None,
+            cached_prompt_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -264,8 +280,9 @@ mod tests {
 
     use async_trait::async_trait;
 
-    use super::{BedrockEmbeddingProvider, BedrockInvoker};
+    use super::{BedrockEmbeddingProvider, BedrockInvoker, TitanEmbeddingResponse};
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::usage::Usage;
     use crate::{Error, Result};
 
     #[derive(Default)]
@@ -427,5 +444,56 @@ mod tests {
         ) -> Result<Self> {
             super::build_provider(model.into(), dimensions, batch_size, invoker)
         }
+    }
+
+    #[test]
+    fn input_text_token_count_maps_to_prompt_tokens() {
+        let payload = TitanEmbeddingResponse {
+            embedding: vec![0.1, 0.2],
+            input_text_token_count: Some(13),
+        };
+        let usage = Usage::from(&payload);
+        assert_eq!(
+            usage,
+            Usage {
+                prompt_tokens: Some(13),
+                completion_tokens: None,
+                total_tokens: None,
+                cached_prompt_tokens: None,
+                reasoning_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn missing_input_text_token_count_yields_none() {
+        let payload = TitanEmbeddingResponse {
+            embedding: vec![0.1, 0.2],
+            input_text_token_count: None,
+        };
+        assert_eq!(Usage::from(&payload), Usage::EMPTY);
+    }
+
+    #[test]
+    fn titan_response_deserializes_input_text_token_count() {
+        let body = serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 17
+        });
+        let payload: TitanEmbeddingResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(payload.input_text_token_count, Some(17));
+    }
+
+    #[tokio::test]
+    async fn embed_succeeds_with_input_text_token_count_present() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 9
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
+
+        let embeddings = provider.embed(&["alpha"], None).await.unwrap();
+        assert_eq!(embeddings, vec![vec![0.1, 0.2, 0.3]]);
     }
 }
