@@ -53,6 +53,38 @@ use crate::{Error, LayerStack, Result};
 /// or operator-driven one.
 pub const DEDUP_ACTOR: &str = "entity-dedup";
 
+/// Prometheus counter names for the entity-dedup batch sweep. Pinned next to
+/// the emit site (every label is local at the sweep's wrapper, so the metrics
+/// are recorded inline rather than via the `tracing`→`metrics` Layer).
+const SWEEPS_METRIC: &str = "elastane_entity_dedup_sweeps_total";
+const ENTITIES_EMBEDDED_METRIC: &str = "elastane_entity_dedup_entities_embedded_total";
+const CANDIDATES_METRIC: &str = "elastane_entity_dedup_candidates_total";
+const MERGES_METRIC: &str = "elastane_entity_dedup_merges_total";
+const REVIEW_EDGES_METRIC: &str = "elastane_entity_dedup_review_edges_written_total";
+
+/// Bounded `mode` label values: distinguishes preview-only runs from runs that
+/// actually mutate the layer.
+const MODE_APPLY: &str = "apply";
+const MODE_PREVIEW: &str = "preview";
+
+/// Bounded `outcome` label values on [`SWEEPS_METRIC`].
+const SWEEP_OUTCOME_OK: &str = "ok";
+const SWEEP_OUTCOME_ERROR: &str = "error";
+
+/// Bounded `tier` label values on [`CANDIDATES_METRIC`].
+const TIER_FUZZY: &str = "fuzzy";
+const TIER_SEMANTIC: &str = "semantic";
+
+/// Bounded `decision` label values on [`CANDIDATES_METRIC`].
+const DECISION_AUTO_MERGE: &str = "auto_merge";
+const DECISION_REVIEW: &str = "review";
+
+/// Bounded `outcome` label values on [`MERGES_METRIC`]: `planned` is the upper
+/// bound the ladder produced before apply collapsed chains; `applied` is what
+/// actually executed.
+const MERGE_OUTCOME_PLANNED: &str = "planned";
+const MERGE_OUTCOME_APPLIED: &str = "applied";
+
 /// Configuration for one [`dedup_layer`] sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct DedupConfig {
@@ -134,6 +166,18 @@ struct Planned {
     fields(layer_id, feature = "entity-resolution")
 )]
 pub async fn dedup_layer(
+    stack: &LayerStack,
+    layer_id: &str,
+    provider: &dyn EmbeddingProvider,
+    config: &DedupConfig,
+    progress: Option<&ProgressCallback>,
+) -> Result<DedupLayerResult> {
+    let result = dedup_layer_inner(stack, layer_id, provider, config, progress).await;
+    emit_sweep_metrics(layer_id, config.dry_run, &result);
+    result
+}
+
+async fn dedup_layer_inner(
     stack: &LayerStack,
     layer_id: &str,
     provider: &dyn EmbeddingProvider,
@@ -279,6 +323,89 @@ pub async fn dedup_layer(
         review_edges_written,
         dry_run: false,
     })
+}
+
+/// Emits the per-sweep Prometheus counters. The wrapper around
+/// [`dedup_layer_inner`] funnels every return path here so the success and
+/// error counters are recorded in one place.
+fn emit_sweep_metrics(layer_id: &str, dry_run: bool, result: &Result<DedupLayerResult>) {
+    let layer_label = layer_id.to_owned();
+    let mode = if dry_run { MODE_PREVIEW } else { MODE_APPLY };
+
+    match result {
+        Ok(r) => {
+            metrics::counter!(
+                SWEEPS_METRIC,
+                "layer" => layer_label.clone(),
+                "mode" => mode,
+                "outcome" => SWEEP_OUTCOME_OK,
+            )
+            .increment(1);
+
+            metrics::counter!(
+                ENTITIES_EMBEDDED_METRIC,
+                "layer" => layer_label.clone(),
+            )
+            .increment(r.entities_embedded);
+
+            metrics::counter!(
+                CANDIDATES_METRIC,
+                "layer" => layer_label.clone(),
+                "tier" => TIER_FUZZY,
+                "decision" => DECISION_AUTO_MERGE,
+            )
+            .increment(r.fuzzy_auto_merges);
+            metrics::counter!(
+                CANDIDATES_METRIC,
+                "layer" => layer_label.clone(),
+                "tier" => TIER_FUZZY,
+                "decision" => DECISION_REVIEW,
+            )
+            .increment(r.fuzzy_reviews);
+            metrics::counter!(
+                CANDIDATES_METRIC,
+                "layer" => layer_label.clone(),
+                "tier" => TIER_SEMANTIC,
+                "decision" => DECISION_AUTO_MERGE,
+            )
+            .increment(r.semantic_auto_merges);
+            metrics::counter!(
+                CANDIDATES_METRIC,
+                "layer" => layer_label.clone(),
+                "tier" => TIER_SEMANTIC,
+                "decision" => DECISION_REVIEW,
+            )
+            .increment(r.semantic_reviews);
+
+            metrics::counter!(
+                MERGES_METRIC,
+                "layer" => layer_label.clone(),
+                "outcome" => MERGE_OUTCOME_PLANNED,
+            )
+            .increment(r.merges_planned);
+            metrics::counter!(
+                MERGES_METRIC,
+                "layer" => layer_label.clone(),
+                "outcome" => MERGE_OUTCOME_APPLIED,
+            )
+            .increment(r.merges_applied);
+
+            metrics::counter!(
+                REVIEW_EDGES_METRIC,
+                "layer" => layer_label,
+            )
+            .increment(r.review_edges_written);
+        }
+        Err(_) => {
+            metrics::counter!(
+                SWEEPS_METRIC,
+                "layer" => layer_label,
+                "mode" => mode,
+                "outcome" => SWEEP_OUTCOME_ERROR,
+            )
+            .increment(1);
+        }
+    }
 }
 
 /// Walks the merge chain to the current live representative of `cid`. A node that

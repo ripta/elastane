@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_engine::{FactDedupConfig, FactVerifyConfig, LayerStack, fact_dedup_layer};
+use elastane_engine::{Error, FactDedupConfig, FactVerifyConfig, LayerStack, fact_dedup_layer};
 use elastane_inference::FakeFactVerifier;
 use elastane_layer::SeparateDbLayer;
 
@@ -163,4 +163,211 @@ async fn dry_run_writes_nothing() {
     assert_eq!(result.review_edges_written, 0);
     assert_eq!(live_fact_count(&stack), 4, "nothing retired");
     assert_eq!(possible_duplicate_count(&stack), 0, "no edge written");
+}
+
+/// Metrics emission for the fact-dedup batch sweep. Uses a local
+/// `DebuggingRecorder` per test so the global recorder stays untouched.
+mod metrics_tests {
+    use super::*;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use metrics_util::{CompositeKey, MetricKind};
+    use std::collections::HashMap as StdHashMap;
+
+    type SnapshotEntry = (
+        CompositeKey,
+        Option<metrics::Unit>,
+        Option<metrics::SharedString>,
+        DebugValue,
+    );
+
+    fn capture<F: FnOnce()>(body: F) -> Vec<SnapshotEntry> {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, body);
+        snapshotter.snapshot().into_vec()
+    }
+
+    fn counters_named(snapshot: &[SnapshotEntry], name: &str) -> Vec<(StdHashMap<String, String>, u64)> {
+        snapshot
+            .iter()
+            .filter_map(|(ck, _, _, value)| {
+                if ck.kind() != MetricKind::Counter || ck.key().name() != name {
+                    return None;
+                }
+                let labels: StdHashMap<String, String> = ck
+                    .key()
+                    .labels()
+                    .map(|l| (l.key().to_string(), l.value().to_string()))
+                    .collect();
+                match value {
+                    DebugValue::Counter(n) => Some((labels, *n)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn find_counter(snapshot: &[SnapshotEntry], name: &str, labels: &[(&str, &str)]) -> Option<u64> {
+        counters_named(snapshot, name).into_iter().find_map(|(actual, n)| {
+            for (k, v) in labels {
+                if actual.get(*k).map(String::as_str) != Some(*v) {
+                    return None;
+                }
+            }
+            Some(n)
+        })
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn apply_sweep_emits_counters_with_expected_labels() {
+        let snapshot = capture(|| {
+            block_on(async {
+                let stack = build_stack();
+                insert_fact(&stack, "m1", "MVCC", 0.0);
+                insert_fact(&stack, "m2", "Postgres uses MVCC", 0.1);
+                fact_dedup_layer(&stack, LAYER, &FakeFactVerifier, &FactDedupConfig::for_config(CONFIG))
+                    .await
+                    .unwrap();
+            });
+        });
+
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_sweeps_total",
+                &[("layer", LAYER), ("mode", "apply"), ("outcome", "ok")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_facts_scanned_total",
+                &[("layer", LAYER)]
+            ),
+            Some(2),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_candidates_total",
+                &[("layer", LAYER), ("status", "recalled")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_verdicts_total",
+                &[("layer", LAYER), ("verdict", "same")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_merges_total",
+                &[("layer", LAYER), ("outcome", "applied")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_merges_total",
+                &[("layer", LAYER), ("outcome", "planned")],
+            ),
+            Some(1),
+        );
+    }
+
+    #[test]
+    fn dry_run_sweep_labels_mode_as_preview() {
+        let snapshot = capture(|| {
+            block_on(async {
+                let stack = build_stack();
+                insert_fact(&stack, "m1", "MVCC", 0.0);
+                insert_fact(&stack, "m2", "Postgres uses MVCC", 0.1);
+                let config = FactDedupConfig {
+                    verify: FactVerifyConfig {
+                        dry_run: true,
+                        ..Default::default()
+                    },
+                    ..FactDedupConfig::for_config(CONFIG)
+                };
+                fact_dedup_layer(&stack, LAYER, &FakeFactVerifier, &config)
+                    .await
+                    .unwrap();
+            });
+        });
+
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_sweeps_total",
+                &[("layer", LAYER), ("mode", "preview"), ("outcome", "ok")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_merges_total",
+                &[("layer", LAYER), ("outcome", "planned")],
+            ),
+            Some(1),
+        );
+        // Apply step never ran, so no applied merges.
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_merges_total",
+                &[("layer", LAYER), ("outcome", "applied")],
+            ),
+            Some(0),
+        );
+    }
+
+    #[test]
+    fn failed_sweep_emits_error_outcome_and_no_work_counters() {
+        let snapshot = capture(|| {
+            block_on(async {
+                let stack = build_stack();
+                let err = fact_dedup_layer(
+                    &stack,
+                    "missing-layer",
+                    &FakeFactVerifier,
+                    &FactDedupConfig::for_config(CONFIG),
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(err, Error::LayerNotFound { .. }));
+            });
+        });
+
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_fact_dedup_sweeps_total",
+                &[("layer", "missing-layer"), ("mode", "apply"), ("outcome", "error")],
+            ),
+            Some(1),
+        );
+        assert!(
+            counters_named(&snapshot, "elastane_fact_dedup_facts_scanned_total").is_empty(),
+            "no work counters on the error path",
+        );
+        assert!(
+            counters_named(&snapshot, "elastane_fact_dedup_merges_total").is_empty(),
+            "no work counters on the error path",
+        );
+    }
 }

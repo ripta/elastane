@@ -45,6 +45,43 @@ use crate::fact_semantic::{FactRecallConfig, fact_semantic_scan_layer};
 use crate::fact_verify::{FACT_DEDUP_ACTOR, FactVerifyConfig, verify_fact_candidates};
 use crate::{Error, LayerStack, Result};
 
+/// Prometheus counter names for the fact-dedup batch sweep. Pinned next to
+/// the emit site (every label is local at the sweep's wrapper, so the metrics
+/// are recorded inline rather than via the `tracing`→`metrics` Layer).
+const SWEEPS_METRIC: &str = "elastane_fact_dedup_sweeps_total";
+const FACTS_SCANNED_METRIC: &str = "elastane_fact_dedup_facts_scanned_total";
+const CANDIDATES_METRIC: &str = "elastane_fact_dedup_candidates_total";
+const VERDICTS_METRIC: &str = "elastane_fact_dedup_verdicts_total";
+const MERGES_METRIC: &str = "elastane_fact_dedup_merges_total";
+const REVIEW_EDGES_METRIC: &str = "elastane_fact_dedup_review_edges_written_total";
+
+/// Bounded `mode` label values: distinguishes preview-only runs from runs that
+/// actually mutate the layer.
+const MODE_APPLY: &str = "apply";
+const MODE_PREVIEW: &str = "preview";
+
+/// Bounded `outcome` label values on [`SWEEPS_METRIC`].
+const SWEEP_OUTCOME_OK: &str = "ok";
+const SWEEP_OUTCOME_ERROR: &str = "error";
+
+/// Bounded `status` label values on [`CANDIDATES_METRIC`].
+const CANDIDATE_STATUS_RECALLED: &str = "recalled";
+const CANDIDATE_STATUS_VERIFIED: &str = "verified";
+const CANDIDATE_STATUS_SKIPPED_MISSING: &str = "skipped_missing";
+
+/// Bounded `verdict` label values on [`VERDICTS_METRIC`].
+const VERDICT_SAME: &str = "same";
+const VERDICT_CONTRADICTION: &str = "contradiction";
+const VERDICT_UNRELATED: &str = "unrelated";
+const VERDICT_AMBIGUOUS: &str = "ambiguous";
+
+/// Bounded `outcome` label values on [`MERGES_METRIC`]: `planned` is the upper
+/// bound from the verifier before the apply step ran; `applied` is what
+/// actually merged; `skipped` is the chain-collapse remainder.
+const MERGE_OUTCOME_PLANNED: &str = "planned";
+const MERGE_OUTCOME_APPLIED: &str = "applied";
+const MERGE_OUTCOME_SKIPPED: &str = "skipped";
+
 /// Configuration for one [`fact_dedup_layer`] sweep.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FactDedupConfig {
@@ -132,6 +169,17 @@ pub async fn fact_dedup_layer(
     verifier: &dyn FactVerifier,
     config: &FactDedupConfig,
 ) -> Result<FactDedupLayerResult> {
+    let result = fact_dedup_layer_inner(stack, layer_id, verifier, config).await;
+    emit_sweep_metrics(layer_id, config.dry_run(), &result);
+    result
+}
+
+async fn fact_dedup_layer_inner(
+    stack: &LayerStack,
+    layer_id: &str,
+    verifier: &dyn FactVerifier,
+    config: &FactDedupConfig,
+) -> Result<FactDedupLayerResult> {
     let layer = stack.get_layer(layer_id).ok_or_else(|| Error::LayerNotFound {
         id: layer_id.to_owned(),
     })?;
@@ -180,6 +228,110 @@ pub async fn fact_dedup_layer(
         review_edges_written: verify.review_edges_written,
         dry_run: config.dry_run(),
     })
+}
+
+/// Emits the per-sweep Prometheus counters. The wrapper around
+/// [`fact_dedup_layer_inner`] funnels every return path here so the success
+/// and error counters are recorded in one place.
+fn emit_sweep_metrics(layer_id: &str, dry_run: bool, result: &Result<FactDedupLayerResult>) {
+    let layer_label = layer_id.to_owned();
+    let mode = if dry_run { MODE_PREVIEW } else { MODE_APPLY };
+
+    match result {
+        Ok(r) => {
+            metrics::counter!(
+                SWEEPS_METRIC,
+                "layer" => layer_label.clone(),
+                "mode" => mode,
+                "outcome" => SWEEP_OUTCOME_OK,
+            )
+            .increment(1);
+
+            metrics::counter!(
+                FACTS_SCANNED_METRIC,
+                "layer" => layer_label.clone(),
+            )
+            .increment(r.facts_scanned);
+
+            metrics::counter!(
+                CANDIDATES_METRIC,
+                "layer" => layer_label.clone(),
+                "status" => CANDIDATE_STATUS_RECALLED,
+            )
+            .increment(r.candidates);
+            metrics::counter!(
+                CANDIDATES_METRIC,
+                "layer" => layer_label.clone(),
+                "status" => CANDIDATE_STATUS_VERIFIED,
+            )
+            .increment(r.candidates_verified);
+            metrics::counter!(
+                CANDIDATES_METRIC,
+                "layer" => layer_label.clone(),
+                "status" => CANDIDATE_STATUS_SKIPPED_MISSING,
+            )
+            .increment(r.candidates_skipped_missing);
+
+            metrics::counter!(
+                VERDICTS_METRIC,
+                "layer" => layer_label.clone(),
+                "verdict" => VERDICT_SAME,
+            )
+            .increment(r.same);
+            metrics::counter!(
+                VERDICTS_METRIC,
+                "layer" => layer_label.clone(),
+                "verdict" => VERDICT_CONTRADICTION,
+            )
+            .increment(r.contradiction);
+            metrics::counter!(
+                VERDICTS_METRIC,
+                "layer" => layer_label.clone(),
+                "verdict" => VERDICT_UNRELATED,
+            )
+            .increment(r.unrelated);
+            metrics::counter!(
+                VERDICTS_METRIC,
+                "layer" => layer_label.clone(),
+                "verdict" => VERDICT_AMBIGUOUS,
+            )
+            .increment(r.ambiguous);
+
+            metrics::counter!(
+                MERGES_METRIC,
+                "layer" => layer_label.clone(),
+                "outcome" => MERGE_OUTCOME_PLANNED,
+            )
+            .increment(r.merge_eligible);
+            metrics::counter!(
+                MERGES_METRIC,
+                "layer" => layer_label.clone(),
+                "outcome" => MERGE_OUTCOME_APPLIED,
+            )
+            .increment(r.merges_applied);
+            metrics::counter!(
+                MERGES_METRIC,
+                "layer" => layer_label.clone(),
+                "outcome" => MERGE_OUTCOME_SKIPPED,
+            )
+            .increment(r.merges_skipped);
+
+            metrics::counter!(
+                REVIEW_EDGES_METRIC,
+                "layer" => layer_label,
+            )
+            .increment(r.review_edges_written);
+        }
+        Err(_) => {
+            metrics::counter!(
+                SWEEPS_METRIC,
+                "layer" => layer_label,
+                "mode" => mode,
+                "outcome" => SWEEP_OUTCOME_ERROR,
+            )
+            .increment(1);
+        }
+    }
 }
 
 /// Walks the merge chain to the current live representative of `cid`. A fact that

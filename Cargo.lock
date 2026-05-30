@@ -1110,6 +1110,8 @@ dependencies = [
  "grafeo",
  "grafeo-core",
  "libc",
+ "metrics",
+ "metrics-util",
  "rayon",
  "reqwest",
  "serde",

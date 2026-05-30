@@ -345,3 +345,211 @@ async fn second_run_is_idempotent() {
     assert_eq!(second.review_edges_written, 0);
     assert_eq!(live_entity_count(&stack), 1);
 }
+
+/// Metrics emission for the entity-dedup batch sweep. Uses a local
+/// `DebuggingRecorder` per test so the global recorder stays untouched.
+mod metrics_tests {
+    use super::*;
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+    use metrics_util::{CompositeKey, MetricKind};
+    use std::collections::HashMap as StdHashMap;
+
+    type SnapshotEntry = (
+        CompositeKey,
+        Option<metrics::Unit>,
+        Option<metrics::SharedString>,
+        DebugValue,
+    );
+
+    fn capture<F: FnOnce()>(body: F) -> Vec<SnapshotEntry> {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, body);
+        snapshotter.snapshot().into_vec()
+    }
+
+    fn counters_named(snapshot: &[SnapshotEntry], name: &str) -> Vec<(StdHashMap<String, String>, u64)> {
+        snapshot
+            .iter()
+            .filter_map(|(ck, _, _, value)| {
+                if ck.kind() != MetricKind::Counter || ck.key().name() != name {
+                    return None;
+                }
+                let labels: StdHashMap<String, String> = ck
+                    .key()
+                    .labels()
+                    .map(|l| (l.key().to_string(), l.value().to_string()))
+                    .collect();
+                match value {
+                    DebugValue::Counter(n) => Some((labels, *n)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn find_counter(snapshot: &[SnapshotEntry], name: &str, labels: &[(&str, &str)]) -> Option<u64> {
+        counters_named(snapshot, name).into_iter().find_map(|(actual, n)| {
+            for (k, v) in labels {
+                if actual.get(*k).map(String::as_str) != Some(*v) {
+                    return None;
+                }
+            }
+            Some(n)
+        })
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn apply_sweep_emits_counters_with_expected_labels() {
+        let snapshot = capture(|| {
+            block_on(async {
+                let stack = build_stack();
+                insert_entity(&stack, "e:pg", "Postgres", "Technology");
+                insert_entity(&stack, "e:pgsql", "PostgreSQL", "Technology");
+                dedup_layer(&stack, LAYER, &DirectedProvider, &DedupConfig::default(), None)
+                    .await
+                    .unwrap();
+            });
+        });
+
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_sweeps_total",
+                &[("layer", LAYER), ("mode", "apply"), ("outcome", "ok")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_entities_embedded_total",
+                &[("layer", LAYER)]
+            ),
+            Some(2),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_candidates_total",
+                &[("layer", LAYER), ("tier", "fuzzy"), ("decision", "auto_merge")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_merges_total",
+                &[("layer", LAYER), ("outcome", "applied")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_merges_total",
+                &[("layer", LAYER), ("outcome", "planned")],
+            ),
+            Some(1),
+        );
+        // No error path on a happy sweep.
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_sweeps_total",
+                &[("layer", LAYER), ("mode", "apply"), ("outcome", "error")],
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn dry_run_sweep_labels_mode_as_preview() {
+        let snapshot = capture(|| {
+            block_on(async {
+                let stack = build_stack();
+                insert_entity(&stack, "e:pg", "Postgres", "Technology");
+                insert_entity(&stack, "e:pgsql", "PostgreSQL", "Technology");
+                let config = DedupConfig {
+                    dry_run: true,
+                    ..DedupConfig::default()
+                };
+                dedup_layer(&stack, LAYER, &DirectedProvider, &config, None)
+                    .await
+                    .unwrap();
+            });
+        });
+
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_sweeps_total",
+                &[("layer", LAYER), ("mode", "preview"), ("outcome", "ok")],
+            ),
+            Some(1),
+        );
+        // Embeddings still ran in dry-run mode, so the candidate-finding
+        // counters still increment; only the applied-merges counter stays at 0.
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_candidates_total",
+                &[("layer", LAYER), ("tier", "fuzzy"), ("decision", "auto_merge")],
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_merges_total",
+                &[("layer", LAYER), ("outcome", "applied")],
+            ),
+            Some(0),
+        );
+    }
+
+    #[test]
+    fn failed_sweep_emits_error_outcome_and_no_work_counters() {
+        let snapshot = capture(|| {
+            block_on(async {
+                let stack = build_stack();
+                // Layer not added to the stack — sweep errors out before any work.
+                let err = dedup_layer(
+                    &stack,
+                    "missing-layer",
+                    &DirectedProvider,
+                    &DedupConfig::default(),
+                    None,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(err, Error::LayerNotFound { .. }));
+            });
+        });
+
+        assert_eq!(
+            find_counter(
+                &snapshot,
+                "elastane_entity_dedup_sweeps_total",
+                &[("layer", "missing-layer"), ("mode", "apply"), ("outcome", "error")],
+            ),
+            Some(1),
+        );
+        assert!(
+            counters_named(&snapshot, "elastane_entity_dedup_entities_embedded_total").is_empty(),
+            "no work counters on the error path",
+        );
+        assert!(
+            counters_named(&snapshot, "elastane_entity_dedup_merges_total").is_empty(),
+            "no work counters on the error path",
+        );
+    }
+}
