@@ -24,6 +24,14 @@ const ELASTANE_CRATES: &[&str] = &[
     "elastane_timeline",
 ];
 
+/// Custom event targets (not crate names) that should be bumped alongside the
+/// first-party crates so `-v`/`-vv` actually surfaces them. EnvFilter matches
+/// targets as module paths, so a custom target like `elastane::llm::usage`
+/// would never be picked up by any `elastane_*` directive — it needs its own
+/// entry. Operators surface the LLM token-usage event by raising verbosity;
+/// without this list the event stays elided even at `-vv`.
+const ELASTANE_EVENT_TARGETS: &[&str] = &["elastane::llm::usage"];
+
 /// Resolve EnvFilter directives. Precedence: `ELASTANE_LOG` (verbatim directives)
 /// > `-v`/`-vv` (elastane crates at debug/trace) > default `info`.
 fn resolve_filter_directives(env_log: Option<&str>, verbose: u8) -> String {
@@ -37,6 +45,9 @@ fn resolve_filter_directives(env_log: Option<&str>, verbose: u8) -> String {
     };
     let mut directives = String::from("info");
     for target in ELASTANE_CRATES {
+        directives.push_str(&format!(",{target}={level}"));
+    }
+    for target in ELASTANE_EVENT_TARGETS {
         directives.push_str(&format!(",{target}={level}"));
     }
     directives
@@ -95,6 +106,27 @@ mod tests {
         let directives = resolve_filter_directives(None, 2);
         assert!(directives.contains("elastane_engine=trace"));
         assert!(!directives.contains("debug"));
+    }
+
+    #[test]
+    fn single_verbose_bumps_llm_usage_event_target() {
+        // The LLM token-usage event uses a custom target with double-colon
+        // segments; without an explicit directive it would not match any
+        // `elastane_*` crate directive and would stay elided at every level.
+        let directives = resolve_filter_directives(None, 1);
+        assert!(directives.contains("elastane::llm::usage=debug"));
+    }
+
+    #[test]
+    fn double_verbose_bumps_llm_usage_event_target_to_trace() {
+        let directives = resolve_filter_directives(None, 2);
+        assert!(directives.contains("elastane::llm::usage=trace"));
+    }
+
+    #[test]
+    fn default_does_not_bump_llm_usage_event_target() {
+        let directives = resolve_filter_directives(None, 0);
+        assert!(!directives.contains("elastane::llm::usage"));
     }
 
     #[test]
