@@ -48,6 +48,7 @@ pub struct BedrockEmbeddingProvider {
     model: String,
     dimensions: usize,
     batch_size: usize,
+    region: Option<String>,
 }
 
 impl BedrockEmbeddingProvider {
@@ -71,20 +72,25 @@ impl BedrockEmbeddingProvider {
             model: model.into(),
             dimensions,
             batch_size: DEFAULT_EMBEDDING_BATCH_SIZE,
+            region: config.region().map(|r| r.as_ref().to_owned()),
         }
     }
 
-    /// Creates a provider from a preconfigured Bedrock Runtime client.
+    /// Creates a provider from a preconfigured Bedrock Runtime client and an
+    /// optional region label. `region` rides the embed span so dashboards can
+    /// apply the right per-region Bedrock rate; `None` resolves to `"unknown"`.
     pub fn from_client(
         client: aws_sdk_bedrockruntime::Client,
         model: impl Into<String>,
         dimensions: usize,
+        region: Option<String>,
     ) -> Result<BedrockEmbeddingProvider> {
         BedrockEmbeddingProviderBuilder {
             client,
             model: model.into(),
             dimensions,
             batch_size: DEFAULT_EMBEDDING_BATCH_SIZE,
+            region,
         }
         .build()
     }
@@ -96,7 +102,18 @@ impl BedrockEmbeddingProvider {
         batch_size: usize,
         invoker: impl BedrockInvoker + Send + Sync + 'static,
     ) -> Result<Self> {
-        build_provider(model.into(), dimensions, batch_size, Arc::new(invoker))
+        build_provider(model.into(), dimensions, batch_size, Arc::new(invoker), None)
+    }
+
+    #[cfg(test)]
+    fn from_invoker_with_region(
+        model: impl Into<String>,
+        dimensions: usize,
+        batch_size: usize,
+        invoker: impl BedrockInvoker + Send + Sync + 'static,
+        region: Option<String>,
+    ) -> Result<Self> {
+        build_provider(model.into(), dimensions, batch_size, Arc::new(invoker), region)
     }
 
     async fn embed_chunk(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -147,7 +164,7 @@ impl BedrockEmbeddingProvider {
 
 #[async_trait]
 impl EmbeddingProvider for BedrockEmbeddingProvider {
-    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "bedrock", model = %self.model, count = texts.len()))]
+    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "bedrock", model = %self.model, count = texts.len(), region = self.region.as_deref().unwrap_or("unknown")))]
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
@@ -200,6 +217,7 @@ pub struct BedrockEmbeddingProviderBuilder {
     model: String,
     dimensions: usize,
     batch_size: usize,
+    region: Option<String>,
 }
 
 impl BedrockEmbeddingProviderBuilder {
@@ -212,9 +230,21 @@ impl BedrockEmbeddingProviderBuilder {
         self
     }
 
+    /// Overrides the region label rendered on the embed span.
+    pub fn with_region(mut self, region: impl Into<String>) -> Self {
+        self.region = Some(region.into());
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<BedrockEmbeddingProvider> {
-        build_provider(self.model, self.dimensions, self.batch_size, Arc::new(self.client))
+        build_provider(
+            self.model,
+            self.dimensions,
+            self.batch_size,
+            Arc::new(self.client),
+            self.region,
+        )
     }
 }
 
@@ -223,6 +253,7 @@ fn build_provider(
     dimensions: usize,
     batch_size: usize,
     invoker: Arc<DynBedrockInvoker>,
+    region: Option<String>,
 ) -> Result<BedrockEmbeddingProvider> {
     if model.trim().is_empty() {
         return invalid_config("model must not be empty");
@@ -239,6 +270,7 @@ fn build_provider(
         model,
         dimensions,
         batch_size,
+        region,
     })
 }
 
@@ -443,7 +475,7 @@ mod tests {
             dimensions: usize,
             batch_size: usize,
         ) -> Result<Self> {
-            super::build_provider(model.into(), dimensions, batch_size, invoker)
+            super::build_provider(model.into(), dimensions, batch_size, invoker, None)
         }
     }
 
@@ -523,5 +555,49 @@ mod tests {
         assert!(!event.has("total_tokens"));
         assert!(!event.has("cached_prompt_tokens"));
         assert!(!event.has("reasoning_tokens"));
+    }
+
+    #[tokio::test]
+    async fn embed_span_records_region_when_provider_carries_one() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 9
+        }))]);
+        let provider = BedrockEmbeddingProvider::from_invoker_with_region(
+            "amazon.titan-embed-text-v2:0",
+            3,
+            1,
+            invoker,
+            Some("us-west-2".to_owned()),
+        )
+        .expect("provider");
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].span_str("region"), Some("us-west-2"));
+    }
+
+    #[tokio::test]
+    async fn embed_span_records_unknown_region_when_provider_has_none() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 9
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].span_str("region"), Some("unknown"));
     }
 }

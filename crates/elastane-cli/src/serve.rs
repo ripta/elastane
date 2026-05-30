@@ -263,7 +263,13 @@ fn unmatched_endpoint_fallback(_path: &str) -> String {
 fn install_metrics_listener(
     metrics_bind: Option<&str>,
 ) -> Result<
-    Option<axum_prometheus::GenericMetricLayer<'static, metrics_exporter_prometheus::PrometheusHandle, axum_prometheus::Handle>>,
+    Option<
+        axum_prometheus::GenericMetricLayer<
+            'static,
+            metrics_exporter_prometheus::PrometheusHandle,
+            axum_prometheus::Handle,
+        >,
+    >,
     String,
 > {
     let Some(addr) = metrics_bind else {
@@ -1710,6 +1716,7 @@ async fn admin_gc_lineage(
     }))
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "admin_gc_lineage_embedding", fields(layer_id = %req.layer_id.as_str(), feature = "lineage-gc"))]
 async fn admin_gc_lineage_embedding(
     State(state): State<AppState>,
     Json(req): Json<AdminGcLineageEmbeddingRequest>,
@@ -2826,7 +2833,7 @@ async fn elastane_list_layers(
     Ok(Json(ListLayersResponse { layers }))
 }
 
-#[tracing::instrument(level = "info", skip_all, name = "memory_search", fields(label = %request.label, k = request.k, has_vector = request.vector.is_some(), has_text = request.text.is_some()))]
+#[tracing::instrument(level = "info", skip_all, name = "memory_search", fields(label = %request.label, k = request.k, has_vector = request.vector.is_some(), has_text = request.text.is_some(), feature = "search"))]
 async fn memory_search(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3282,7 +3289,7 @@ fn memory_add_document_label(request: &MemoryAddRequest) -> String {
     "<memory_add request>".to_owned()
 }
 
-#[tracing::instrument(level = "info", skip_all, name = "memory_add", fields(layer_id = ?request.layer_id, use_infer = request.infer.unwrap_or(false)))]
+#[tracing::instrument(level = "info", skip_all, name = "memory_add", fields(layer_id = ?request.layer_id, use_infer = request.infer.unwrap_or(false), feature = "ingestion"))]
 async fn memory_add(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3630,6 +3637,7 @@ async fn memory_extract(
     ))
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_update", fields(canonical_id = %request.canonical_id, feature = "ingestion"))]
 async fn memory_update(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4096,7 +4104,7 @@ fn build_ingestion_run_properties(
     Ok(props)
 }
 
-#[tracing::instrument(level = "info", skip_all, name = "memory_add_batch", fields(item_count = request.items.len(), dry_run = request.dry_run))]
+#[tracing::instrument(level = "info", skip_all, name = "memory_add_batch", fields(item_count = request.items.len(), dry_run = request.dry_run, feature = "ingestion"))]
 async fn memory_add_batch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4541,6 +4549,7 @@ async fn memory_stats(
     }))
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_summarize", fields(layer_id = ?request.layer_id, feature = "ingestion"))]
 async fn memory_summarize(
     State(state): State<AppState>,
     headers: HeaderMap,

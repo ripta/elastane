@@ -127,6 +127,12 @@ struct Planned {
 ///
 /// Propagates [`Error::FuzzyBudgetExceeded`] loudly (before any mutation) when a
 /// type's brute-force comparison count exceeds the configured cap.
+#[tracing::instrument(
+    level = "info",
+    skip_all,
+    name = "entity_dedup_layer",
+    fields(layer_id, feature = "entity-resolution")
+)]
 pub async fn dedup_layer(
     stack: &LayerStack,
     layer_id: &str,

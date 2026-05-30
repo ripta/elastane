@@ -120,6 +120,12 @@ pub struct FactDedupLayerResult {
 ///
 /// Propagates a loud error (before completing) if the verifier fails or a merge
 /// hits an unexpected store error.
+#[tracing::instrument(
+    level = "info",
+    skip_all,
+    name = "fact_dedup_layer",
+    fields(layer_id, feature = "fact-resolution-judge")
+)]
 pub async fn fact_dedup_layer(
     stack: &LayerStack,
     layer_id: &str,
