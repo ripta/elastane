@@ -522,6 +522,7 @@ mod tests {
             .build()
             .unwrap();
         let wrapper = RateLimited::with_test_window(
+            crate::usage::PROVIDER_MISTRAL,
             provider,
             RateLimitConfig {
                 requests_per_minute: Some(100),

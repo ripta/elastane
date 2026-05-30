@@ -288,6 +288,11 @@ fn install_metrics_listener(
             axum_prometheus::utils::SECONDS_DURATION_BUCKETS,
         )
         .map_err(|e| format!("failed to configure duration histogram buckets: {e}"))?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(crate::llm_metrics::LLM_CALL_DURATION_SECONDS.to_string()),
+            crate::llm_metrics::LLM_CALL_DURATION_BUCKETS,
+        )
+        .map_err(|e| format!("failed to configure LLM duration histogram buckets: {e}"))?
         .install()
         .map_err(|e| format!("failed to install metrics exporter on `{addr}`: {e}"))?;
     info!(bind = %addr, "metrics exporter listening on /metrics");

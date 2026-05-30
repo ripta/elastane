@@ -1,5 +1,8 @@
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::llm_metrics::LlmMetricsLayer;
 
 /// Output format for diagnostic logging. Distinct from a subcommand's `--json`
 /// result flag, which formats command output on stdout.
@@ -75,12 +78,40 @@ pub fn init(verbose: u8, log_format: Option<LogFormat>) {
     ));
     let format = resolve_format(std::env::var("ELASTANE_LOG_FORMAT").ok().as_deref(), log_format);
 
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr);
+    // Registry composition (rather than `fmt().try_init()`) is required so
+    // the LLM `tracing`→`metrics` Layer can sit in the subscriber chain
+    // alongside the fmt layer. The metrics Layer is installed unconditionally:
+    // with no Prometheus recorder registered, its `metrics::*` macro
+    // expansions resolve to the no-op recorder and the only runtime cost is
+    // the visitor walk on `elastane::llm::usage` events and `embed`/`extract`
+    // span open/close.
+    //
+    // The EnvFilter is attached as a per-layer filter on the fmt layer rather
+    // than as a global Registry-level layer so debug-level `elastane::llm::usage`
+    // events still reach the metrics Layer at default verbosity (operators
+    // get the token counters without needing `-v`). The fmt sink remains
+    // under the user-facing filter.
+    let metrics_layer = LlmMetricsLayer::new();
     let _ = match format {
-        LogFormat::Json => builder.json().finish().try_init(),
-        LogFormat::Human => builder.finish().try_init(),
+        LogFormat::Json => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(std::io::stderr)
+                .with_filter(filter);
+            tracing_subscriber::registry()
+                .with(metrics_layer)
+                .with(fmt_layer)
+                .try_init()
+        }
+        LogFormat::Human => {
+            let fmt_layer = tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(filter);
+            tracing_subscriber::registry()
+                .with(metrics_layer)
+                .with(fmt_layer)
+                .try_init()
+        }
     };
 }
 

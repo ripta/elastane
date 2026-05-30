@@ -47,6 +47,7 @@ uuid.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 elastane-layer = { path = "../elastane-layer" }
+metrics-util = "0.20"
 reqwest.workspace = true
 tempfile = "3"
 trybuild = { workspace = true }

@@ -16,6 +16,7 @@ mod ingest_commits;
 mod ingest_docs;
 mod init;
 mod instance;
+mod llm_metrics;
 mod logging;
 mod memory_cmd;
 mod policy_cmd;

@@ -39,10 +39,15 @@ impl Usage {
 // lowercase strings the existing `#[tracing::instrument]` decorators already
 // record on the embed/extract spans, so span-context and event-context joins
 // (the downstream metrics layer) see the same value.
-pub(crate) const PROVIDER_OPENAI: &str = "openai";
-pub(crate) const PROVIDER_VOYAGE: &str = "voyage";
-pub(crate) const PROVIDER_MISTRAL: &str = "mistral";
-pub(crate) const PROVIDER_BEDROCK: &str = "bedrock";
+pub const PROVIDER_OPENAI: &str = "openai";
+pub const PROVIDER_VOYAGE: &str = "voyage";
+pub const PROVIDER_MISTRAL: &str = "mistral";
+pub const PROVIDER_BEDROCK: &str = "bedrock";
+
+/// Tracing target the usage event is published on. Exposed so the downstream
+/// metrics layer's guard test can pin this contract without re-stringifying
+/// the literal.
+pub const USAGE_EVENT_TARGET: &str = "elastane::llm::usage";
 
 /// Emits one structured usage event at a provider parse site.
 ///
@@ -53,7 +58,7 @@ pub(crate) const PROVIDER_BEDROCK: &str = "bedrock";
 /// The target `elastane::llm::usage` is the per-target filter knob for both
 /// operators and the downstream metrics layer; the level is `debug` so the
 /// default `info` `EnvFilter` elides the event until verbosity is raised.
-pub(crate) fn emit_usage(provider: &'static str, model: &str, operation: &'static str, usage: Usage) {
+pub fn emit_usage(provider: &'static str, model: &str, operation: &'static str, usage: Usage) {
     tracing::debug!(
         target: "elastane::llm::usage",
         provider,

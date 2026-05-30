@@ -11,6 +11,27 @@ use crate::{Error, Result};
 const DEFAULT_WINDOW: Duration = Duration::from_secs(60);
 const RETRYABLE_STATUS_CODES: [u16; 5] = [429, 500, 502, 503, 504];
 
+/// Prometheus counter name for retries. Pinned here next to the emit site
+/// (every label is local at the retry decision, so the metric is recorded
+/// inline rather than via the `tracing`→`metrics` Layer).
+const RETRIES_METRIC: &str = "elastane_llm_retries_total";
+
+/// Bounded `reason` label values for [`RETRIES_METRIC`].
+const RETRY_REASON_RATE_LIMITED: &str = "rate_limited";
+const RETRY_REASON_SERVER_ERROR: &str = "server_error";
+const RETRY_REASON_TRANSPORT: &str = "transport";
+
+fn retry_reason_label(error: &Error) -> &'static str {
+    match error {
+        Error::Transport(_) => RETRY_REASON_TRANSPORT,
+        Error::EmbeddingApi { status, .. } | Error::ExtractionApi { status, .. } => match *status {
+            429 => RETRY_REASON_RATE_LIMITED,
+            _ => RETRY_REASON_SERVER_ERROR,
+        },
+        _ => RETRY_REASON_SERVER_ERROR,
+    }
+}
+
 type TokenEstimator = dyn Fn(&[&str]) -> usize + Send + Sync;
 
 /// Configuration for embedding request pacing and retry behavior.
@@ -90,6 +111,10 @@ impl Default for RateLimitConfig {
 #[derive(Clone)]
 pub struct RateLimited<P> {
     inner: P,
+    /// Bounded provider label minted onto the retry counter. Must match the
+    /// `PROVIDER_*` constants in [`crate::usage`] so retry rates and token
+    /// counts share the same `provider` axis in the metrics backend.
+    provider: &'static str,
     config: RateLimitConfig,
     token_estimator: Option<Arc<TokenEstimator>>,
     state: Arc<Mutex<RateLimitState>>,
@@ -98,35 +123,43 @@ pub struct RateLimited<P> {
 
 impl<P> RateLimited<P> {
     /// Construct a wrapper that enforces request-based limits.
-    pub fn new(inner: P, config: RateLimitConfig) -> Result<Self> {
-        Self::build(inner, config, None, DEFAULT_WINDOW)
+    pub fn new(provider: &'static str, inner: P, config: RateLimitConfig) -> Result<Self> {
+        Self::build(provider, inner, config, None, DEFAULT_WINDOW)
     }
 
     /// Construct a wrapper that also enforces token-based limits.
     pub fn with_token_estimator(
+        provider: &'static str,
         inner: P,
         config: RateLimitConfig,
         estimator: impl Fn(&[&str]) -> usize + Send + Sync + 'static,
     ) -> Result<Self> {
-        Self::build(inner, config, Some(Arc::new(estimator)), DEFAULT_WINDOW)
+        Self::build(provider, inner, config, Some(Arc::new(estimator)), DEFAULT_WINDOW)
     }
 
     #[cfg(test)]
-    pub(crate) fn with_test_window(inner: P, config: RateLimitConfig, window: Duration) -> Result<Self> {
-        Self::build(inner, config, None, window)
+    pub(crate) fn with_test_window(
+        provider: &'static str,
+        inner: P,
+        config: RateLimitConfig,
+        window: Duration,
+    ) -> Result<Self> {
+        Self::build(provider, inner, config, None, window)
     }
 
     #[cfg(test)]
     pub(crate) fn with_token_estimator_and_window(
+        provider: &'static str,
         inner: P,
         config: RateLimitConfig,
         estimator: impl Fn(&[&str]) -> usize + Send + Sync + 'static,
         window: Duration,
     ) -> Result<Self> {
-        Self::build(inner, config, Some(Arc::new(estimator)), window)
+        Self::build(provider, inner, config, Some(Arc::new(estimator)), window)
     }
 
     fn build(
+        provider: &'static str,
         inner: P,
         config: RateLimitConfig,
         token_estimator: Option<Arc<TokenEstimator>>,
@@ -142,6 +175,7 @@ impl<P> RateLimited<P> {
 
         Ok(Self {
             inner,
+            provider,
             config,
             token_estimator,
             state: Arc::new(Mutex::new(RateLimitState::default())),
@@ -184,6 +218,12 @@ impl<P> RateLimited<P> {
             match self.inner.embed_batch(texts).await {
                 Ok(embeddings) => return Ok(embeddings),
                 Err(error) if retries < self.config.max_retries && is_retryable(&error) => {
+                    metrics::counter!(
+                        RETRIES_METRIC,
+                        "provider" => self.provider,
+                        "reason" => retry_reason_label(&error),
+                    )
+                    .increment(1);
                     tokio::time::sleep(next_backoff).await;
                     retries += 1;
                     next_backoff = scale_backoff(next_backoff, self.config.max_backoff, self.config.backoff_multiplier);
@@ -305,6 +345,7 @@ mod tests {
     use crate::Error;
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
     use crate::openai::OpenAiEmbeddingProvider;
+    use crate::usage::PROVIDER_OPENAI;
 
     #[tokio::test]
     async fn rejects_missing_limits() {
@@ -313,6 +354,7 @@ mod tests {
             .unwrap();
 
         let error = RateLimited::new(
+            PROVIDER_OPENAI,
             provider,
             RateLimitConfig {
                 requests_per_minute: None,
@@ -333,6 +375,7 @@ mod tests {
             .unwrap();
 
         let error = RateLimited::new(
+            PROVIDER_OPENAI,
             provider,
             RateLimitConfig {
                 requests_per_minute: None,
@@ -364,6 +407,7 @@ mod tests {
             .build()
             .unwrap();
         let wrapper = RateLimited::with_test_window(
+            PROVIDER_OPENAI,
             provider,
             RateLimitConfig {
                 requests_per_minute: Some(3),
@@ -403,6 +447,7 @@ mod tests {
             .build()
             .unwrap();
         let wrapper = RateLimited::with_token_estimator_and_window(
+            PROVIDER_OPENAI,
             provider,
             RateLimitConfig {
                 requests_per_minute: None,
@@ -454,6 +499,7 @@ mod tests {
             .build()
             .unwrap();
         let wrapper = RateLimited::with_test_window(
+            PROVIDER_OPENAI,
             provider,
             RateLimitConfig {
                 requests_per_minute: Some(100),
@@ -488,6 +534,7 @@ mod tests {
             .build()
             .unwrap();
         let wrapper = RateLimited::with_test_window(
+            PROVIDER_OPENAI,
             provider,
             RateLimitConfig {
                 requests_per_minute: Some(100),
@@ -530,6 +577,7 @@ mod tests {
             .build()
             .unwrap();
         let wrapper = RateLimited::with_test_window(
+            PROVIDER_OPENAI,
             provider,
             RateLimitConfig {
                 requests_per_minute: Some(100),
