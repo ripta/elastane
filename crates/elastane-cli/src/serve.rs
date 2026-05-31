@@ -185,6 +185,7 @@ pub(crate) async fn run_server(
     insecure: bool,
     metrics_bind: Option<String>,
     otlp_endpoint: Option<String>,
+    otlp_sample_rate: Option<f64>,
 ) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
@@ -194,7 +195,7 @@ pub(crate) async fn run_server(
     // `Drop` runs after the server future returns, while the tokio runtime
     // (owned by `cmd_serve`) is still live.
     let _otlp_guard = match otlp_endpoint.as_deref() {
-        Some(endpoint) => Some(crate::otlp::install(endpoint)?),
+        Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
     let app = router(db_dir, insecure)?;
@@ -214,6 +215,7 @@ pub(crate) async fn run_server_unix(
     insecure: bool,
     metrics_bind: Option<String>,
     otlp_endpoint: Option<String>,
+    otlp_sample_rate: Option<f64>,
 ) -> Result<(), String> {
     let sock_path = db_dir.join(".elastane.sock");
     // Remove stale socket file if one exists from a previous run.
@@ -224,7 +226,7 @@ pub(crate) async fn run_server_unix(
     let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
     // See `run_server` for why the OTLP guard binds here.
     let _otlp_guard = match otlp_endpoint.as_deref() {
-        Some(endpoint) => Some(crate::otlp::install(endpoint)?),
+        Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
     let app = router(db_dir, insecure)?;

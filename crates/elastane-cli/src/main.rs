@@ -196,6 +196,12 @@ enum Command {
         /// (format: `key1=val1,key2=val2`).
         #[arg(long)]
         otlp_endpoint: Option<String>,
+
+        /// Head-based trace sample rate in [0.0, 1.0]. Default 1.0 (export
+        /// every trace). Precedence: this flag > `ELASTANE_OTLP_SAMPLE_RATE` >
+        /// `OTEL_TRACES_SAMPLER_ARG` > 1.0. Out-of-range values clamp.
+        #[arg(long)]
+        otlp_sample_rate: Option<f64>,
     },
 
     /// Bridge MCP stdio to an elastane server.
@@ -979,6 +985,7 @@ fn run(cli: Cli) -> CliResult<()> {
             insecure,
             metrics_bind,
             otlp_endpoint,
+            otlp_sample_rate,
         } => cmd_serve(
             &db_dir,
             &bind,
@@ -986,6 +993,7 @@ fn run(cli: Cli) -> CliResult<()> {
             insecure,
             metrics_bind.as_deref(),
             otlp_endpoint.as_deref(),
+            otlp_sample_rate,
         ),
         Command::Connect { project } => cmd_connect(project.as_deref()),
         Command::IngestDocs {
@@ -3047,6 +3055,7 @@ fn cmd_serve(
     insecure: bool,
     metrics_bind: Option<&str>,
     otlp_endpoint: Option<&str>,
+    otlp_sample_rate: Option<f64>,
 ) -> CliResult<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
     let metrics_bind = metrics_bind.map(str::to_string);
@@ -3058,6 +3067,7 @@ fn cmd_serve(
                 insecure,
                 metrics_bind,
                 otlp_endpoint,
+                otlp_sample_rate,
             ))
             .map_err(|reason| CliError::Server { reason })
     } else {
@@ -3068,6 +3078,7 @@ fn cmd_serve(
                 insecure,
                 metrics_bind,
                 otlp_endpoint,
+                otlp_sample_rate,
             ))
             .map_err(|reason| CliError::Server { reason })
     }
