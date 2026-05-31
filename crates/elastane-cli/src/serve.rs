@@ -184,11 +184,19 @@ pub(crate) async fn run_server(
     bind: String,
     insecure: bool,
     metrics_bind: Option<String>,
+    otlp_endpoint: Option<String>,
 ) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
     let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
+    // RAII guard for the OTLP pipeline. Bound *before* `axum::serve` so its
+    // `Drop` runs after the server future returns, while the tokio runtime
+    // (owned by `cmd_serve`) is still live.
+    let _otlp_guard = match otlp_endpoint.as_deref() {
+        Some(endpoint) => Some(crate::otlp::install(endpoint)?),
+        None => None,
+    };
     let app = router(db_dir, insecure)?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
@@ -205,6 +213,7 @@ pub(crate) async fn run_server_unix(
     db_dir: PathBuf,
     insecure: bool,
     metrics_bind: Option<String>,
+    otlp_endpoint: Option<String>,
 ) -> Result<(), String> {
     let sock_path = db_dir.join(".elastane.sock");
     // Remove stale socket file if one exists from a previous run.
@@ -213,6 +222,11 @@ pub(crate) async fn run_server_unix(
         .map_err(|e| format!("failed to bind `{}`: {e}", sock_path.display()))?;
     // The metrics listener is always a TCP bind, even when the data plane runs on a Unix socket.
     let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
+    // See `run_server` for why the OTLP guard binds here.
+    let _otlp_guard = match otlp_endpoint.as_deref() {
+        Some(endpoint) => Some(crate::otlp::install(endpoint)?),
+        None => None,
+    };
     let app = router(db_dir, insecure)?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),

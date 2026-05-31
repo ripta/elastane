@@ -19,6 +19,7 @@ mod instance;
 mod llm_metrics;
 mod logging;
 mod memory_cmd;
+mod otlp;
 mod policy_cmd;
 mod project_config;
 mod secret_allowlist_cmd;
@@ -187,6 +188,14 @@ enum Command {
         /// HTTP recording layer is installed (zero overhead).
         #[arg(long)]
         metrics_bind: Option<String>,
+
+        /// OTLP HTTP/protobuf endpoint to export traces to (for example
+        /// http://127.0.0.1:4318). When omitted, the OpenTelemetry SDK is not
+        /// initialized and no spans are exported. Auth headers travel via
+        /// `ELASTANE_OTLP_HEADERS` or `OTEL_EXPORTER_OTLP_HEADERS`
+        /// (format: `key1=val1,key2=val2`).
+        #[arg(long)]
+        otlp_endpoint: Option<String>,
     },
 
     /// Bridge MCP stdio to an elastane server.
@@ -969,7 +978,15 @@ fn run(cli: Cli) -> CliResult<()> {
             socket,
             insecure,
             metrics_bind,
-        } => cmd_serve(&db_dir, &bind, socket, insecure, metrics_bind.as_deref()),
+            otlp_endpoint,
+        } => cmd_serve(
+            &db_dir,
+            &bind,
+            socket,
+            insecure,
+            metrics_bind.as_deref(),
+            otlp_endpoint.as_deref(),
+        ),
         Command::Connect { project } => cmd_connect(project.as_deref()),
         Command::IngestDocs {
             bulk: _,
@@ -3023,12 +3040,25 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
         .map_err(|e| CliError::Server { reason: e.to_string() })
 }
 
-fn cmd_serve(db_dir: &Path, bind: &str, socket: bool, insecure: bool, metrics_bind: Option<&str>) -> CliResult<()> {
+fn cmd_serve(
+    db_dir: &Path,
+    bind: &str,
+    socket: bool,
+    insecure: bool,
+    metrics_bind: Option<&str>,
+    otlp_endpoint: Option<&str>,
+) -> CliResult<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
     let metrics_bind = metrics_bind.map(str::to_string);
+    let otlp_endpoint = otlp_endpoint.map(str::to_string);
     if socket {
         runtime
-            .block_on(serve::run_server_unix(db_dir.to_path_buf(), insecure, metrics_bind))
+            .block_on(serve::run_server_unix(
+                db_dir.to_path_buf(),
+                insecure,
+                metrics_bind,
+                otlp_endpoint,
+            ))
             .map_err(|reason| CliError::Server { reason })
     } else {
         runtime
@@ -3037,6 +3067,7 @@ fn cmd_serve(db_dir: &Path, bind: &str, socket: bool, insecure: bool, metrics_bi
                 bind.to_string(),
                 insecure,
                 metrics_bind,
+                otlp_endpoint,
             ))
             .map_err(|reason| CliError::Server { reason })
     }

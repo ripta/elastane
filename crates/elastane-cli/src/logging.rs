@@ -1,8 +1,39 @@
+use std::sync::OnceLock;
+
+use opentelemetry_sdk::trace::SdkTracer;
+use tracing_opentelemetry::OpenTelemetryLayer;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::Registry;
+use tracing_subscriber::layer::{Layer, Layered, SubscriberExt};
+use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::llm_metrics::LlmMetricsLayer;
+
+/// The subscriber type sitting underneath the OTel reload slot. The reload
+/// `Handle` is parameterized over this exact subscriber, so naming it once
+/// keeps the handle type spelled the same everywhere.
+type BaseSubscriber = Layered<LlmMetricsLayer, Registry>;
+
+/// Concrete OTel layer that the reload slot may hold. `Option<L>` itself
+/// implements `Layer<S>` when `L: Layer<S>`, so the slot can start as `None`
+/// (zero overhead, no OTel SDK init) and be reloaded to `Some(...)` by
+/// `crate::otlp::install` once an OTLP endpoint is known.
+type OtelTraceLayer = OpenTelemetryLayer<BaseSubscriber, SdkTracer>;
+
+/// Handle type for swapping the OTel layer in/out at runtime.
+pub type OtelReloadHandle = reload::Handle<Option<OtelTraceLayer>, BaseSubscriber>;
+
+/// Process-global slot for the reload handle. Populated by `init`; read by
+/// `crate::otlp::install` when `--otlp-endpoint` is supplied to `serve`.
+/// CLI subcommands populate it too but leave the slot at `None`, so the
+/// handle is always present once `init` has run.
+static OTEL_RELOAD_HANDLE: OnceLock<OtelReloadHandle> = OnceLock::new();
+
+/// Returns the OTel reload handle, if `init` has been called.
+pub fn otel_reload_handle() -> Option<&'static OtelReloadHandle> {
+    OTEL_RELOAD_HANDLE.get()
+}
 
 /// Output format for diagnostic logging. Distinct from a subcommand's `--json`
 /// result flag, which formats command output on stdout.
@@ -91,7 +122,15 @@ pub fn init(verbose: u8, log_format: Option<LogFormat>) {
     // events still reach the metrics Layer at default verbosity (operators
     // get the token counters without needing `-v`). The fmt sink remains
     // under the user-facing filter.
+    //
+    // The OTel reload slot sits between the metrics layer and the fmt layer
+    // so `serve` can populate it after parsing `--otlp-endpoint` without
+    // re-architecting the process-global subscriber. The slot starts as
+    // `None`, which `Option<L>`'s `Layer` impl turns into a no-op; CLI
+    // subcommands leave it at `None` (zero OTel SDK init).
     let metrics_layer = LlmMetricsLayer::new();
+    let (otel_layer, otel_handle) = reload::Layer::new(None::<OtelTraceLayer>);
+    let _ = OTEL_RELOAD_HANDLE.set(otel_handle);
     let _ = match format {
         LogFormat::Json => {
             let fmt_layer = tracing_subscriber::fmt::layer()
@@ -100,6 +139,7 @@ pub fn init(verbose: u8, log_format: Option<LogFormat>) {
                 .with_filter(filter);
             tracing_subscriber::registry()
                 .with(metrics_layer)
+                .with(otel_layer)
                 .with(fmt_layer)
                 .try_init()
         }
@@ -109,6 +149,7 @@ pub fn init(verbose: u8, log_format: Option<LogFormat>) {
                 .with_filter(filter);
             tracing_subscriber::registry()
                 .with(metrics_layer)
+                .with(otel_layer)
                 .with(fmt_layer)
                 .try_init()
         }
