@@ -14,13 +14,16 @@
 //! only via env so bearer tokens never land plaintext on disk.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::resource::EnvResourceDetector;
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanData, SpanExporter as SpanExporterTrait};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -41,6 +44,89 @@ const TRACER_NAME: &str = "elastane";
 /// `service.name` hardcoded on every exported span. Operators who need a
 /// different value override it via `OTEL_RESOURCE_ATTRIBUTES=service.name=...`.
 const SERVICE_NAME: &str = "elastane";
+
+/// Translates elastane-native tracing field names to OTel semantic-convention
+/// attribute names at the OTLP export boundary. The rename happens in
+/// [`SemconvExporter::export`] so the underlying `tracing` span fields,
+/// stderr/JSON log output, and the metrics layer (which reads the
+/// elastane-native names) are unaffected.
+///
+/// Attribute keys not in this table pass through to OTLP unchanged. The
+/// table is pinned to a single OTel semconv revision; revisit on major
+/// semconv version bumps (the GenAI semconv is still stabilizing).
+const SEMCONV_MAPPING: &[(&str, &str)] = &[
+    ("provider", "gen_ai.system"),
+    ("model", "gen_ai.request.model"),
+    ("operation", "gen_ai.operation.name"),
+    ("method", "http.request.method"),
+    ("route", "http.route"),
+    ("status", "http.response.status_code"),
+];
+
+/// Returns the OTel semconv attribute name for an elastane-native field
+/// name, or `None` if the caller should pass the key through verbatim.
+///
+/// Linear scan over six entries beats a `HashMap` lookup at this size and
+/// avoids the static-init machinery. If the table grows past ~20 entries,
+/// swap for `phf` or `OnceLock<HashMap>`.
+fn map_attribute_key(name: &str) -> Option<&'static str> {
+    SEMCONV_MAPPING
+        .iter()
+        .find_map(|&(elastane, otel)| (elastane == name).then_some(otel))
+}
+
+/// `SpanExporter` decorator that rewrites elastane-native attribute keys to
+/// OTel semantic-convention names before forwarding the batch to the inner
+/// OTLP exporter. See [`SEMCONV_MAPPING`].
+///
+/// Lifecycle methods (`shutdown`, `shutdown_with_timeout`, `force_flush`,
+/// `set_resource`) MUST delegate explicitly — the trait provides no-op
+/// defaults, and a wrapper that relied on them would silently break
+/// `Resource` propagation and the drain guard's flush-on-drop.
+pub(crate) struct SemconvExporter<E: SpanExporterTrait> {
+    inner: E,
+}
+
+impl<E: SpanExporterTrait> SemconvExporter<E> {
+    pub(crate) fn new(inner: E) -> Self {
+        Self { inner }
+    }
+}
+
+impl<E: SpanExporterTrait> fmt::Debug for SemconvExporter<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SemconvExporter").finish_non_exhaustive()
+    }
+}
+
+impl<E: SpanExporterTrait> SpanExporterTrait for SemconvExporter<E> {
+    fn export(&self, mut batch: Vec<SpanData>) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+        for span in &mut batch {
+            for kv in &mut span.attributes {
+                if let Some(otel_name) = map_attribute_key(kv.key.as_str()) {
+                    kv.key = otel_name.into();
+                }
+            }
+        }
+        self.inner.export(batch)
+    }
+
+    fn shutdown(&self) -> OTelSdkResult {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
 
 /// RAII handle to the active OTLP pipeline. On drop, flushes any buffered
 /// spans and shuts the tracer provider down. Must be scoped inside
@@ -85,6 +171,10 @@ pub fn install(endpoint: &str, sample_rate: Option<f64>) -> Result<OtlpDrainGuar
     let exporter = builder
         .build()
         .map_err(|e| format!("failed to build OTLP span exporter: {e}"))?;
+    // Annotated binding so a future refactor that accidentally unwraps
+    // the semconv decorator fails at compile time instead of silently
+    // shipping elastane-native attribute keys to the OTel backend.
+    let exporter: SemconvExporter<_> = SemconvExporter::new(exporter);
 
     let resource = build_resource();
     let rate = resolve_sample_rate(sample_rate);
@@ -148,7 +238,9 @@ fn resolve_sample_rate(flag: Option<f64>) -> f64 {
         }
         match trimmed.parse::<f64>() {
             Ok(v) => return clamp_rate(v),
-            Err(e) => warn!(env = name, value = trimmed, error = %e, "OTLP sample-rate env unparseable; falling through"),
+            Err(e) => {
+                warn!(env = name, value = trimmed, error = %e, "OTLP sample-rate env unparseable; falling through")
+            }
         }
     }
     1.0
@@ -384,5 +476,282 @@ mod tests {
     fn parse_headers_empty_input_returns_empty_map() {
         assert!(parse_headers("").is_empty());
         assert!(parse_headers(",,, ").is_empty());
+    }
+
+    // ---- semconv mapping tests ----
+
+    #[test]
+    fn semconv_mapping_table_matches_documented_pairs() {
+        // Verbatim duplicate of the const table so any add/remove/rename
+        // must touch this test, catching silent drift between the
+        // operator-facing mapping and the implementation.
+        let expected: &[(&str, &str)] = &[
+            ("provider", "gen_ai.system"),
+            ("model", "gen_ai.request.model"),
+            ("operation", "gen_ai.operation.name"),
+            ("method", "http.request.method"),
+            ("route", "http.route"),
+            ("status", "http.response.status_code"),
+        ];
+        assert_eq!(SEMCONV_MAPPING, expected);
+    }
+
+    #[test]
+    fn map_attribute_key_translates_each_table_entry() {
+        for &(elastane, otel) in SEMCONV_MAPPING {
+            assert_eq!(
+                map_attribute_key(elastane),
+                Some(otel),
+                "elastane field `{elastane}` did not map to `{otel}`"
+            );
+        }
+    }
+
+    #[test]
+    fn map_attribute_key_returns_none_for_unknown_names() {
+        // `feature` is deliberately not mapped — the metrics layer pins it
+        // and there is no agreed OTel semconv name for the elastane
+        // feature-scope concept.
+        assert_eq!(map_attribute_key("feature"), None);
+        assert_eq!(map_attribute_key("user.id"), None);
+        assert_eq!(map_attribute_key(""), None);
+    }
+
+    #[test]
+    fn map_attribute_key_is_case_sensitive() {
+        // Tracing field names are case-sensitive lowercase by convention; a
+        // mixed-case variant is a different field and must NOT be rewritten.
+        assert_eq!(map_attribute_key("Provider"), None);
+        assert_eq!(map_attribute_key("PROVIDER"), None);
+        assert_eq!(map_attribute_key("Route"), None);
+    }
+
+    // ---- SemconvExporter wrapping tests ----
+    //
+    // Hand-rolled stub instead of `mockall`: the trait surface is small and
+    // the captured-batch shape is easier to read than mock expectations.
+
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default, Debug)]
+    struct StubExporter {
+        batches: Arc<Mutex<Vec<Vec<SpanData>>>>,
+        shutdown_calls: Arc<AtomicUsize>,
+        shutdown_timeout_calls: Arc<AtomicUsize>,
+        flush_calls: Arc<AtomicUsize>,
+        set_resource_calls: Arc<AtomicUsize>,
+    }
+
+    impl StubExporter {
+        fn handles(&self) -> StubHandles {
+            StubHandles {
+                batches: Arc::clone(&self.batches),
+                shutdown_calls: Arc::clone(&self.shutdown_calls),
+                shutdown_timeout_calls: Arc::clone(&self.shutdown_timeout_calls),
+                flush_calls: Arc::clone(&self.flush_calls),
+                set_resource_calls: Arc::clone(&self.set_resource_calls),
+            }
+        }
+    }
+
+    struct StubHandles {
+        batches: Arc<Mutex<Vec<Vec<SpanData>>>>,
+        shutdown_calls: Arc<AtomicUsize>,
+        shutdown_timeout_calls: Arc<AtomicUsize>,
+        flush_calls: Arc<AtomicUsize>,
+        set_resource_calls: Arc<AtomicUsize>,
+    }
+
+    impl SpanExporterTrait for StubExporter {
+        fn export(&self, batch: Vec<SpanData>) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+            let batches = Arc::clone(&self.batches);
+            async move {
+                batches.lock().unwrap().push(batch);
+                Ok(())
+            }
+        }
+
+        fn shutdown(&self) -> OTelSdkResult {
+            self.shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            self.shutdown_timeout_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            self.flush_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn set_resource(&mut self, _resource: &Resource) {
+            self.set_resource_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Build a minimal `SpanData` carrying just the attributes under test.
+    /// All other fields use type defaults / zero placeholders — they pass
+    /// through the wrapper untouched and exist only to satisfy `SpanData`'s
+    /// required field list.
+    fn span_with_attrs(attrs: Vec<KeyValue>) -> SpanData {
+        use std::borrow::Cow;
+        use std::time::SystemTime;
+
+        use opentelemetry::InstrumentationScope;
+        use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status, TraceFlags, TraceId, TraceState};
+        use opentelemetry_sdk::trace::{SpanEvents, SpanLinks};
+
+        SpanData {
+            span_context: SpanContext::new(
+                TraceId::INVALID,
+                SpanId::INVALID,
+                TraceFlags::default(),
+                false,
+                TraceState::default(),
+            ),
+            parent_span_id: SpanId::INVALID,
+            parent_span_is_remote: false,
+            span_kind: SpanKind::Internal,
+            name: Cow::Borrowed("test_span"),
+            start_time: SystemTime::UNIX_EPOCH,
+            end_time: SystemTime::UNIX_EPOCH,
+            attributes: attrs,
+            dropped_attributes_count: 0,
+            events: SpanEvents::default(),
+            links: SpanLinks::default(),
+            status: Status::Unset,
+            instrumentation_scope: InstrumentationScope::builder("test").build(),
+        }
+    }
+
+    fn attr_keys(span: &SpanData) -> Vec<&str> {
+        span.attributes.iter().map(|kv| kv.key.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn export_rewrites_known_keys_in_place() {
+        let stub = StubExporter::default();
+        let handles = stub.handles();
+        let wrapper = SemconvExporter::new(stub);
+
+        let span = span_with_attrs(vec![
+            KeyValue::new("provider", "openai"),
+            KeyValue::new("model", "gpt-4"),
+            KeyValue::new("route", "/memory/list"),
+        ]);
+        wrapper.export(vec![span]).await.expect("export ok");
+
+        let batches = handles.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            attr_keys(&batches[0][0]),
+            vec!["gen_ai.system", "gen_ai.request.model", "http.route"],
+        );
+    }
+
+    #[tokio::test]
+    async fn export_preserves_unknown_keys_verbatim() {
+        let stub = StubExporter::default();
+        let handles = stub.handles();
+        let wrapper = SemconvExporter::new(stub);
+
+        let span = span_with_attrs(vec![
+            KeyValue::new("feature", "search"),
+            KeyValue::new("custom.key", "value"),
+        ]);
+        wrapper.export(vec![span]).await.expect("export ok");
+
+        let batches = handles.batches.lock().unwrap();
+        assert_eq!(attr_keys(&batches[0][0]), vec!["feature", "custom.key"]);
+    }
+
+    #[tokio::test]
+    async fn export_handles_mixed_known_and_unknown_keys_on_one_span() {
+        let stub = StubExporter::default();
+        let handles = stub.handles();
+        let wrapper = SemconvExporter::new(stub);
+
+        let span = span_with_attrs(vec![
+            KeyValue::new("method", "POST"),
+            KeyValue::new("feature", "ingestion"),
+            KeyValue::new("operation", "embed"),
+            KeyValue::new("status", 200_i64),
+            KeyValue::new("retries", 0_i64),
+        ]);
+        wrapper.export(vec![span]).await.expect("export ok");
+
+        let batches = handles.batches.lock().unwrap();
+        assert_eq!(
+            attr_keys(&batches[0][0]),
+            vec![
+                "http.request.method",
+                "feature",
+                "gen_ai.operation.name",
+                "http.response.status_code",
+                "retries",
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn export_rewrites_attributes_on_every_span_in_batch() {
+        let stub = StubExporter::default();
+        let handles = stub.handles();
+        let wrapper = SemconvExporter::new(stub);
+
+        let batch = vec![
+            span_with_attrs(vec![KeyValue::new("provider", "openai")]),
+            span_with_attrs(vec![KeyValue::new("route", "/search")]),
+            span_with_attrs(vec![KeyValue::new("feature", "extract")]),
+        ];
+        wrapper.export(batch).await.expect("export ok");
+
+        let batches = handles.batches.lock().unwrap();
+        let received = &batches[0];
+        assert_eq!(attr_keys(&received[0]), vec!["gen_ai.system"]);
+        assert_eq!(attr_keys(&received[1]), vec!["http.route"]);
+        assert_eq!(attr_keys(&received[2]), vec!["feature"]);
+    }
+
+    #[tokio::test]
+    async fn export_handles_empty_attributes_without_panic() {
+        let stub = StubExporter::default();
+        let wrapper = SemconvExporter::new(stub);
+        let span = span_with_attrs(Vec::new());
+        wrapper.export(vec![span]).await.expect("export ok");
+    }
+
+    #[tokio::test]
+    async fn export_handles_empty_batch_without_panic() {
+        let stub = StubExporter::default();
+        let wrapper = SemconvExporter::new(stub);
+        wrapper.export(Vec::new()).await.expect("export ok");
+    }
+
+    #[test]
+    fn lifecycle_methods_delegate_to_inner_exporter() {
+        // Regression guard for the trait-default-vs-explicit-delegate
+        // footgun. If any of these defaults to a no-op on the wrapper, the
+        // drain guard's flush+shutdown and `Resource` propagation silently
+        // stop working at runtime.
+        let stub = StubExporter::default();
+        let handles = stub.handles();
+        let mut wrapper = SemconvExporter::new(stub);
+
+        wrapper.shutdown().expect("shutdown ok");
+        wrapper
+            .shutdown_with_timeout(Duration::from_secs(1))
+            .expect("shutdown_with_timeout ok");
+        wrapper.force_flush().expect("force_flush ok");
+        wrapper.set_resource(&Resource::builder_empty().build());
+
+        assert_eq!(handles.shutdown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handles.shutdown_timeout_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handles.flush_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handles.set_resource_calls.load(Ordering::SeqCst), 1);
     }
 }

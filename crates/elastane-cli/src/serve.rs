@@ -257,6 +257,18 @@ fn unmatched_endpoint_fallback(_path: &str) -> String {
     UNMATCHED_ENDPOINT_LABEL.to_string()
 }
 
+/// Read the bounded `route` label for a request: the axum `MatchedPath`
+/// template for any registered route, or [`UNMATCHED_ENDPOINT_LABEL`] when
+/// the request falls through to the default 404 fallback. Shared by the
+/// `http_request` span field; pairs with the same sentinel used by the
+/// Prometheus endpoint label so both surfaces report the same value set.
+fn matched_route_label<B>(req: &axum::http::Request<B>) -> String {
+    req.extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| UNMATCHED_ENDPOINT_LABEL.to_owned())
+}
+
 /// Install the Prometheus recorder + `/metrics` TCP listener and produce the
 /// HTTP-recording tower layer to attach to the data-plane router.
 ///
@@ -605,10 +617,21 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
 
     let http_trace = tower_http::trace::TraceLayer::new_for_http()
         .make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+            // `Router::layer` wraps each route's service after axum has
+            // routed the request and inserted `MatchedPath` into
+            // extensions, so the matched-path template (e.g.
+            // `/memory/add`) is readable here for any registered route.
+            // Requests that fall through to the default 404 fallback have
+            // no `MatchedPath`, so they collapse to the same
+            // `<unmatched>` sentinel the metrics endpoint uses — bounding
+            // the value set of `route` to "registered routes + one
+            // sentinel", which is the cardinality guarantee required for
+            // the OTel `http.route` attribute against a path-scanner.
+            let route = matched_route_label(req);
             tracing::info_span!(
                 "http_request",
                 method = %req.method(),
-                route = %req.uri().path(),
+                route = %route,
                 status = tracing::field::Empty,
             )
         })
@@ -12391,6 +12414,145 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 403);
         let body: String = resp.text().unwrap();
         assert!(body.contains("service-only"), "expected service-only in error: {body}");
+    }
+
+    #[test]
+    fn matched_route_label_returns_sentinel_without_matched_path() {
+        // Bare request, no router involvement — exercises the fallback
+        // branch that collapses unmatched paths to the same `<unmatched>`
+        // sentinel the Prometheus endpoint label uses.
+        let req = axum::http::Request::builder()
+            .uri("/admin/../etc/passwd")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(matched_route_label(&req), UNMATCHED_ENDPOINT_LABEL);
+    }
+
+    #[tokio::test]
+    async fn http_request_span_captures_matched_path_through_router() {
+        // Drive a request through a real axum router with the same
+        // make_span_with closure as `router()`, capture the resulting
+        // span's `route` field, and assert it carries the matched-path
+        // template — not the raw URI with its query string.
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        use tower::ServiceExt;
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::Context;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct CapturedField {
+            span_name: String,
+            field: String,
+            value: String,
+        }
+
+        #[derive(Default)]
+        struct CaptureVisitor {
+            entries: Vec<(String, String)>,
+        }
+
+        impl Visit for CaptureVisitor {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.entries.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.entries.push((field.name().to_string(), format!("{value:?}")));
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.entries.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_i64(&mut self, field: &Field, value: i64) {
+                self.entries.push((field.name().to_string(), value.to_string()));
+            }
+        }
+
+        struct CaptureLayer {
+            sink: Arc<Mutex<Vec<CapturedField>>>,
+        }
+
+        impl<S> Layer<S> for CaptureLayer
+        where
+            S: tracing::Subscriber,
+        {
+            fn on_new_span(
+                &self,
+                attrs: &tracing::span::Attributes<'_>,
+                _id: &tracing::span::Id,
+                _ctx: Context<'_, S>,
+            ) {
+                let mut visitor = CaptureVisitor::default();
+                attrs.record(&mut visitor);
+                let span_name = attrs.metadata().name().to_string();
+                let mut sink = self.sink.lock().unwrap();
+                for (field, value) in visitor.entries {
+                    sink.push(CapturedField {
+                        span_name: span_name.clone(),
+                        field,
+                        value,
+                    });
+                }
+            }
+        }
+
+        let sink: Arc<Mutex<Vec<CapturedField>>> = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(CaptureLayer {
+            sink: Arc::clone(&sink),
+        });
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        // The same TraceLayer make_span_with closure used in production:
+        // exercises matched_route_label end-to-end through the layer.
+        let trace_layer = tower_http::trace::TraceLayer::new_for_http().make_span_with(
+            |req: &axum::http::Request<axum::body::Body>| {
+                let route = matched_route_label(req);
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    route = %route,
+                    status = tracing::field::Empty,
+                )
+            },
+        );
+
+        let app: Router = Router::new()
+            .route("/items/{id}", post(|| async { "ok" }))
+            .layer(trace_layer);
+
+        // Install the dispatcher as the thread-local default for the
+        // duration of both calls. `set_default` is the async-friendly
+        // counterpart to `with_default`: the guard keeps the dispatcher
+        // active across `.await` points so `make_span_with` (which runs
+        // inside `Service::call` during poll) sees it.
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+
+        // Hit the registered route with a query string: the captured
+        // value must be the template, not the raw URI.
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/items/42?session=abc")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let _ = app.clone().oneshot(req).await.unwrap();
+
+        // Now hit an unregistered path: must collapse to the sentinel.
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/no/such/route/at/all")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let _ = app.clone().oneshot(req).await.unwrap();
+
+        let captured = sink.lock().unwrap();
+        let routes: Vec<&str> = captured
+            .iter()
+            .filter(|c| c.span_name == "http_request" && c.field == "route")
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(routes, vec!["/items/{id}", UNMATCHED_ENDPOINT_LABEL]);
     }
 
     #[test]
