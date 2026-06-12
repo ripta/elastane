@@ -35,6 +35,7 @@ install-nextest: ## Install cargo-nextest (required for the e2e suite)
 	cargo install --locked cargo-nextest
 
 test-e2e: ## Run end-to-end CLI tests (requires cargo-nextest; see install-nextest)
+	cargo build -p elastane-cli --features test-fakes
 	cargo nextest run -p elastane-e2e
 
 lint-rust: ## Lint Rust code using clippy
