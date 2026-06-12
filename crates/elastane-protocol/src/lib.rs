@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
-    ActivationContext, DiversityPolicy, ImportMetadata, LayerId, PathLanguageContext, PerLayerFusion,
+    ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, PathLanguageContext, PerLayerFusion,
     ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
     VectorQuery,
 };
@@ -580,6 +580,20 @@ pub struct DiversityPolicyDto {
     pub fetch_k: Option<usize>,
 }
 
+/// Per-request override of the instance graph-expansion config. When present it
+/// is authoritative: `enabled=false` forces expansion off for this request,
+/// `enabled=true` forces it on. Omitted `decay` / `max_per_anchor` fall back to
+/// the instance config's values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpansionRequestDto {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_anchor: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemorySearchRequest {
@@ -597,6 +611,8 @@ pub struct MemorySearchRequest {
     pub include_derivations: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diversity: Option<DiversityPolicyDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<ExpansionRequestDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_names: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -619,6 +635,168 @@ pub struct RankedHitDto {
 #[serde(deny_unknown_fields)]
 pub struct MemorySearchResponse {
     pub hits: Vec<RankedHitDto>,
+}
+
+/// Whether a `memory_related` anchor is a fact's `canonical_id` (the value an
+/// agent already holds on a returned hit) or an entity name to resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorKindDto {
+    #[default]
+    CanonicalId,
+    EntityName,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRelatedRequest {
+    pub anchor: String,
+    #[serde(default)]
+    pub anchor_kind: AnchorKindDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_type: Option<String>,
+    pub k: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRelatedResponse {
+    pub hits: Vec<RankedHitDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Structural graph queries — `graph neighbors` / `graph path`
+// ---------------------------------------------------------------------------
+
+/// A node surfaced by a structural graph query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphNodeDto {
+    pub canonical_id: String,
+    pub label: String,
+    pub properties: HashMap<String, serde_json::Value>,
+}
+
+/// One edge in a path or a neighbor's discovery edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathEdgeDto {
+    pub edge_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_type: Option<String>,
+}
+
+/// A node reached by a `graph neighbors` walk, with the BFS depth it was
+/// discovered at, the node it was reached from, and the edge that reached it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeighborNodeDto {
+    pub node: GraphNodeDto,
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub via: PathEdgeDto,
+}
+
+/// A connecting path: `nodes[0]` is the source, `nodes[len-1]` the target;
+/// `edges[i]` connects `nodes[i]` to `nodes[i+1]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPathDto {
+    pub nodes: Vec<GraphNodeDto>,
+    pub edges: Vec<PathEdgeDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphNeighborsRequest {
+    pub anchor: String,
+    #[serde(default)]
+    pub anchor_kind: AnchorKindDto,
+    pub depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_type: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphNeighborsResponse {
+    pub neighbors: Vec<NeighborNodeDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPathRequest {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub anchor_kind: AnchorKindDto,
+    pub max_depth: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPathResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<GraphPathDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphOrphansRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    pub missing: String,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphOrphansResponse {
+    pub orphans: Vec<GraphNodeDto>,
+}
+
+/// Which edge direction(s) count toward a node's `graph aggregate` rank. For
+/// asymmetric edges `In` and `Out` rank different things; `Both` sums them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregateDirectionDto {
+    #[default]
+    In,
+    Out,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphAggregateRequest {
+    /// Relation type to count. `None` counts every edge type (the `--all` case).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(default)]
+    pub direction: AggregateDirectionDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<String>,
+    pub limit: usize,
+}
+
+/// One ranked row: a node and the number of matching edges counted toward it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggregateEntryDto {
+    pub node: GraphNodeDto,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphAggregateResponse {
+    pub entries: Vec<AggregateEntryDto>,
 }
 
 // ---------------------------------------------------------------------------
@@ -771,6 +949,11 @@ impl MemorySearchRequest {
             diversity: self.diversity.map(|d| DiversityPolicy {
                 lambda: d.lambda,
                 fetch_k: d.fetch_k,
+            }),
+            expansion: self.expansion.map(|e| ExpansionRequest {
+                enabled: e.enabled,
+                decay: e.decay,
+                max_per_anchor: e.max_per_anchor,
             }),
         }
     }
@@ -1129,6 +1312,42 @@ pub struct AdminSecretPolicySetResponse {
     pub context_chars: usize,
 }
 
+/// Snapshot of the per-instance graph-expansion configuration. Because the
+/// config is state-preserving, a running server hot-reloads these values on
+/// mutation, so the snapshot reflects the live behavior, not a pending restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGraphExpansionGetResponse {
+    pub enabled: bool,
+    pub decay: f64,
+    pub max_per_anchor: usize,
+}
+
+/// Partial update to the per-instance graph-expansion configuration. Each field
+/// is optional; absent fields are preserved. Sending an empty object is
+/// rejected by the server (use `get` to inspect without changing).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGraphExpansionSetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_anchor: Option<usize>,
+}
+
+/// Effective configuration after the partial update lands. Mirrors
+/// [`AdminGraphExpansionGetResponse`] so callers can confirm the persisted
+/// state without a follow-up `get`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGraphExpansionSetResponse {
+    pub enabled: bool,
+    pub decay: f64,
+    pub max_per_anchor: usize,
+}
+
 /// One orphan-scan candidate carried over the wire. Mirrors
 /// `elastane_engine::gc::OrphanCandidate` so the admin endpoint can echo
 /// the firing-heuristic inputs without binding clients to the engine crate.
@@ -1394,6 +1613,20 @@ mod tests {
         let dto: LayerInfoDto = serde_json::from_str(json).unwrap();
         assert_eq!(dto.parent_layer_id, None);
         assert_eq!(dto.name, "Alice");
+    }
+
+    #[test]
+    fn graph_aggregate_request_defaults_direction_and_omits_relation() {
+        // A bare request (no relation, no direction) deserializes to the `--all`,
+        // inbound default; serializing back omits the None relation.
+        let json = r#"{ "limit": 50 }"#;
+        let req: GraphAggregateRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(req.relation, None);
+        assert_eq!(req.direction, AggregateDirectionDto::In);
+
+        let round_trip = serde_json::to_string(&req).unwrap();
+        assert!(!round_trip.contains("relation"), "None relation omitted: {round_trip}");
+        assert!(round_trip.contains("\"direction\":\"in\""), "got {round_trip}");
     }
 
     #[test]

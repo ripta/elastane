@@ -8,8 +8,8 @@ use elastane_secret_scanner::{
 use grafeo::{Config, GrafeoDB, Value};
 
 use crate::{
-    ActivateScope, Error, LayerId, LayerRegistration, ReadScope, Result, SyncCursor, TierConfig, TierConfigMap,
-    TierHierarchy, TierName, TierPolicy, TokenRecord, WriteScope,
+    ActivateScope, Error, GraphExpansionConfig, LayerId, LayerRegistration, ReadScope, Result, SyncCursor, TierConfig,
+    TierConfigMap, TierHierarchy, TierName, TierPolicy, TokenRecord, WriteScope,
 };
 
 /// An explicit identity-to-selector override stored in the registry.
@@ -880,6 +880,61 @@ impl LayerRegistry {
             params,
         )?;
         Ok(())
+    }
+
+    // ── Graph-expansion config operations ─────────────────────────
+
+    /// Persists the per-instance graph-expansion config.
+    ///
+    /// Stored as a singleton `_GraphExpansionConfig` node carrying the enabled
+    /// gate as an i64 boolean, the decay multiplier as an f64, and the
+    /// per-anchor cap as an i64. Replaces any existing config; one config node
+    /// per database instance.
+    pub fn store_graph_expansion_config(&self, config: GraphExpansionConfig) -> Result<()> {
+        let session = self.db.session();
+        session.execute("MATCH (n:_GraphExpansionConfig) DELETE n")?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(if config.enabled { 1 } else { 0 }));
+        params.insert("p1".to_owned(), Value::Float64(config.decay));
+        params.insert("p2".to_owned(), Value::Int64(config.max_per_anchor as i64));
+        session.execute_with_params(
+            "INSERT (:_GraphExpansionConfig {enabled: $p0, decay: $p1, max_per_anchor: $p2})",
+            params,
+        )?;
+        Ok(())
+    }
+
+    /// Loads the persisted graph-expansion config, defaulting to
+    /// [`GraphExpansionConfig::default`] (expansion ON) when no config node
+    /// exists. A missing or wrongly-typed property falls back to the field
+    /// default rather than failing loudly: a registry-corruption scenario
+    /// should not block search behind a parser error.
+    pub fn load_graph_expansion_config(&self) -> Result<GraphExpansionConfig> {
+        let session = self.db.session();
+        let result = session.execute("MATCH (n:_GraphExpansionConfig) RETURN n.enabled, n.decay, n.max_per_anchor")?;
+        if result.is_empty() {
+            return Ok(GraphExpansionConfig::default());
+        }
+        let defaults = GraphExpansionConfig::default();
+        let row = &result.rows()[0];
+        let enabled = match &row[0] {
+            Value::Int64(n) => *n != 0,
+            _ => defaults.enabled,
+        };
+        let decay = match &row[1] {
+            Value::Float64(f) => *f,
+            _ => defaults.decay,
+        };
+        let max_per_anchor = match &row[2] {
+            Value::Int64(n) if *n > 0 => *n as usize,
+            _ => defaults.max_per_anchor,
+        };
+        Ok(GraphExpansionConfig {
+            enabled,
+            decay,
+            max_per_anchor,
+        })
     }
 
     // ── Secret-scan allowlist operations ──────────────────────────
@@ -2498,6 +2553,50 @@ mod tests {
 
         let loaded = reg.load_extraction_config().unwrap().unwrap();
         assert_eq!(loaded, second);
+    }
+
+    // ── Graph-expansion config tests ──────────────────────────────
+
+    #[test]
+    fn load_graph_expansion_config_when_empty_returns_on_default() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let cfg = reg.load_graph_expansion_config().unwrap();
+        assert_eq!(cfg, GraphExpansionConfig::default());
+        assert!(cfg.enabled);
+    }
+
+    #[test]
+    fn store_and_load_graph_expansion_config_roundtrip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let cfg = GraphExpansionConfig {
+            enabled: true,
+            decay: 0.42,
+            max_per_anchor: 7,
+        };
+        reg.store_graph_expansion_config(cfg.clone()).unwrap();
+        assert_eq!(reg.load_graph_expansion_config().unwrap(), cfg);
+    }
+
+    #[test]
+    fn store_graph_expansion_config_replaces_existing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_graph_expansion_config(GraphExpansionConfig {
+            enabled: true,
+            decay: 0.9,
+            max_per_anchor: 2,
+        })
+        .unwrap();
+        reg.store_graph_expansion_config(GraphExpansionConfig {
+            enabled: false,
+            decay: 0.3,
+            max_per_anchor: 5,
+        })
+        .unwrap();
+
+        let cfg = reg.load_graph_expansion_config().unwrap();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.decay, 0.3);
+        assert_eq!(cfg.max_per_anchor, 5);
     }
 
     // ── Secret-scan policy tests ──────────────────────────────────

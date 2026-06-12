@@ -443,7 +443,7 @@ impl Layer for SeparateDbLayer {
         metric: Option<&str>,
     ) -> elastane_core::Result<()> {
         self.db
-            .create_vector_index(label, property, dimensions, metric, None, None)?;
+            .create_vector_index(label, property, dimensions, metric, None, None, None)?;
         Ok(())
     }
 

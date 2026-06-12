@@ -6,14 +6,20 @@
 
 mod connect;
 mod credential;
+mod crossref_cmd;
 mod gc_cmd;
+mod graph_cmd;
+mod graph_expansion_cmd;
 mod hooks;
 mod identity_cmd;
 mod ingest_commits;
 mod ingest_docs;
 mod init;
 mod instance;
+mod llm_metrics;
+mod logging;
 mod memory_cmd;
+mod otlp;
 mod policy_cmd;
 mod project_config;
 mod secret_allowlist_cmd;
@@ -37,6 +43,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tracing::{error, warn};
 
 use elastane_core::{
     ContextTree, EmbeddingConfig, LayerId, LayerRegistration, StarterTemplate, TierConfigMap, TierHierarchy, TierName,
@@ -50,6 +57,14 @@ use sync_config::{SyncRule, default_sync_config_path, load_sync_rules};
 #[derive(Parser)]
 #[command(name = "elastane", about = "Layered knowledge management")]
 struct Cli {
+    /// Increase diagnostic verbosity (-v = debug, -vv = trace) for elastane crates.
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    /// Diagnostic log output format. Distinct from a subcommand's --json result flag.
+    #[arg(long, global = true, value_enum)]
+    log_format: Option<logging::LogFormat>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -167,6 +182,26 @@ enum Command {
         /// Allow unauthenticated data-plane requests (single-user-tool mode).
         #[arg(long, default_value_t = false)]
         insecure: bool,
+
+        /// Address to bind the Prometheus /metrics scrape endpoint, such as
+        /// 127.0.0.1:9100. When omitted, no metrics listener is started and no
+        /// HTTP recording layer is installed (zero overhead).
+        #[arg(long)]
+        metrics_bind: Option<String>,
+
+        /// OTLP HTTP/protobuf endpoint to export traces to (for example
+        /// http://127.0.0.1:4318). When omitted, the OpenTelemetry SDK is not
+        /// initialized and no spans are exported. Auth headers travel via
+        /// `ELASTANE_OTLP_HEADERS` or `OTEL_EXPORTER_OTLP_HEADERS`
+        /// (format: `key1=val1,key2=val2`).
+        #[arg(long)]
+        otlp_endpoint: Option<String>,
+
+        /// Head-based trace sample rate in [0.0, 1.0]. Default 1.0 (export
+        /// every trace). Precedence: this flag > `ELASTANE_OTLP_SAMPLE_RATE` >
+        /// `OTEL_TRACES_SAMPLER_ARG` > 1.0. Out-of-range values clamp.
+        #[arg(long)]
+        otlp_sample_rate: Option<f64>,
     },
 
     /// Bridge MCP stdio to an elastane server.
@@ -309,6 +344,12 @@ enum Command {
         action: memory_cmd::MemoryAction,
     },
 
+    /// Structural graph queries (neighbors, path, orphans).
+    Graph {
+        #[command(subcommand)]
+        action: graph_cmd::GraphAction,
+    },
+
     /// Manage the per-instance secret-scan allowlist.
     SecretAllowlist {
         #[command(subcommand)]
@@ -319,6 +360,12 @@ enum Command {
     SecretPolicy {
         #[command(subcommand)]
         action: secret_policy_cmd::SecretPolicyAction,
+    },
+
+    /// Inspect or update the per-instance graph-expansion config.
+    GraphExpansion {
+        #[command(subcommand)]
+        action: graph_expansion_cmd::GraphExpansionAction,
     },
 
     /// Inspect the embedded secret-scan ruleset.
@@ -465,6 +512,96 @@ enum DbAction {
         json: bool,
     },
 
+    /// Deduplicate entities by running the full resolution ladder over a layer.
+    Dedup {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Deduplicate a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Deduplicate every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Preview merges and review flags without writing them. Resolution
+        /// embeddings are still generated so semantic candidates are visible.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Resolve duplicate facts by recalling semantic candidates and gating
+    /// every merge behind the LLM-as-judge verifier. Ambiguous and
+    /// low-confidence pairs are flagged for review, not merged.
+    FactDedup {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Resolve a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Resolve every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Classify candidates without writing review-band edges.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List the fact pairs flagged for review by `fact-dedup` — the ambiguous and
+    /// low-confidence candidates the verifier declined to merge.
+    FactDuplicates {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// The layer to list review-band fact pairs from.
+        #[arg(long)]
+        layer: String,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show a fact's reinforcement count and provenance, derived on demand by
+    /// walking its `MERGED_FROM` merge chain — "this claim, asserted N times
+    /// across these sources". Nothing is stored; the count is recomputed each read.
+    FactReinforcement {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// The layer holding the fact.
+        #[arg(long)]
+        layer: String,
+
+        /// The canonical_id of the live fact to report on.
+        #[arg(long)]
+        canonical_id: String,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Inspect or trigger consensus materialization.
     Materialize {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
@@ -483,6 +620,26 @@ enum DbAction {
 
         #[command(subcommand)]
         action: gc_cmd::GcAction,
+    },
+
+    /// Seed deterministic cross-reference edges from ingested docs to the
+    /// proposals and decision records they cite.
+    Crossref {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Process a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Process every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Preview what would change without writing nodes or edges.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
 }
 
@@ -765,9 +922,10 @@ fn main() {
     }
 
     let cli = Cli::parse();
+    logging::init(cli.verbose, cli.log_format);
 
     if let Err(e) = run(cli) {
-        eprintln!("error: {e}");
+        error!(error = %e, "command failed");
         process::exit(1);
     }
 }
@@ -825,7 +983,18 @@ fn run(cli: Cli) -> CliResult<()> {
             bind,
             socket,
             insecure,
-        } => cmd_serve(&db_dir, &bind, socket, insecure),
+            metrics_bind,
+            otlp_endpoint,
+            otlp_sample_rate,
+        } => cmd_serve(
+            &db_dir,
+            &bind,
+            socket,
+            insecure,
+            metrics_bind.as_deref(),
+            otlp_endpoint.as_deref(),
+            otlp_sample_rate,
+        ),
         Command::Connect { project } => cmd_connect(project.as_deref()),
         Command::IngestDocs {
             bulk: _,
@@ -920,6 +1089,27 @@ fn run(cli: Cli) -> CliResult<()> {
                 force,
                 json,
             } => cmd_db_reembed(&name, layer.as_deref(), all_layers, rebuild_index, dry_run, force, json),
+            DbAction::Dedup {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+                json,
+            } => cmd_db_dedup(&name, layer.as_deref(), all_layers, dry_run, json),
+            DbAction::FactDedup {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+                json,
+            } => cmd_db_fact_dedup(&name, layer.as_deref(), all_layers, dry_run, json),
+            DbAction::FactDuplicates { name, layer, json } => cmd_db_fact_duplicates(&name, &layer, json),
+            DbAction::FactReinforcement {
+                name,
+                layer,
+                canonical_id,
+                json,
+            } => cmd_db_fact_reinforcement(&name, &layer, &canonical_id, json),
             DbAction::Materialize { name, action } => match action {
                 MaterializeAction::Status {
                     canonical_id,
@@ -936,6 +1126,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 } => cmd_materialize_trigger(&name, &canonical_id, &trigger_layer, &actor),
             },
             DbAction::Gc { name, action } => gc_cmd::run_gc(&name, action),
+            DbAction::Crossref {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+            } => crossref_cmd::cmd_db_crossref(&name, layer.as_deref(), all_layers, dry_run),
         },
         Command::InstallHook { repo } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
@@ -1023,8 +1219,10 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Identity { action } => identity_cmd::run_identity(action),
         Command::Policy { action } => policy_cmd::run_policy(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
+        Command::Graph { action } => graph_cmd::run_graph(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),
         Command::SecretPolicy { action } => secret_policy_cmd::run_secret_policy(action),
+        Command::GraphExpansion { action } => graph_expansion_cmd::run_graph_expansion(action),
         Command::SecretRules { action } => secret_rules_cmd::run_secret_rules(action),
     }
 }
@@ -1452,7 +1650,7 @@ fn cmd_db_embedding(
     // Check embedding model lock before overwriting.
     let existing = registry.load_embedding_config()?;
     if let Some(warning) = check_embedding_lock(existing.as_ref(), &config, force)? {
-        eprintln!("{warning}");
+        warn!("{warning}");
     }
 
     let config_id = registry.store_embedding_config(&config)?;
@@ -1520,13 +1718,15 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
         let (provider, model) = current_entry
             .map(|e| (e.provider.as_str(), e.model.as_str()))
             .unwrap_or(("unknown", "unknown"));
-        eprintln!(
-            "WARNING: This database has had {} embedding config change(s).\n\
-             The backfill assumes all existing vectors match the current config\n\
-             (ID {config_id}, provider={provider}, model={model}).\n\
-             If an earlier config was used to embed some nodes, those nodes will\n\
-             be mislabeled. Use `db reembed` after backfill to correct them.",
-            entries.len() - 1,
+        warn!(
+            prior_config_changes = entries.len() - 1,
+            config_id,
+            provider,
+            model,
+            "this database has had prior embedding config change(s); the backfill assumes all \
+             existing vectors match the current config. If an earlier config was used to embed \
+             some nodes, those nodes will be mislabeled. Use `db reembed` after backfill to \
+             correct them.",
         );
     }
 
@@ -1668,13 +1868,14 @@ fn cmd_db_reembed(
     }
 
     if !all_warnings.is_empty() {
+        let overridden = !dry_run && force;
         for w in &all_warnings {
-            let suffix = if !dry_run && force {
-                " [overridden by --force]"
-            } else {
-                ""
-            };
-            eprintln!("Layer {}: {}{}", w.target_layer, w.render(), suffix);
+            warn!(
+                layer_id = %w.target_layer,
+                overridden_by_force = overridden,
+                "{}",
+                w.render(),
+            );
         }
         if !dry_run && !force {
             return Err(sync_check::warnings_to_validation_error(&all_warnings));
@@ -1708,7 +1909,7 @@ fn cmd_db_reembed(
         let layer = match stack.get_layer(layer_reg.layer_id.as_str()) {
             Some(l) => l,
             None => {
-                eprintln!("Layer {}: skipped (not accessible)", layer_reg.layer_id);
+                warn!(layer_id = %layer_reg.layer_id, "skipped: layer not accessible");
                 continue;
             }
         };
@@ -1789,6 +1990,440 @@ fn cmd_db_reembed(
     Ok(())
 }
 
+/// Runs the entity-deduplication ladder over one or more layers, auto-merging
+/// high-confidence duplicate entities and recording review-band pairs as
+/// `POSSIBLE_DUPLICATE` edges. Local-only: it holds the exclusive advisory lock
+/// for the full sweep, so it is never exposed over the network.
+fn cmd_db_dedup(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_run: bool, json: bool) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
+
+    // The semantic tier embeds entities with the configured fact provider.
+    let provider = serve::build_embedding_provider(registry)
+        .map_err(|reason| CliError::Validation { reason })?
+        .ok_or_else(|| CliError::Validation {
+            reason: "embedding provider unavailable; run `db embedding` first".to_string(),
+        })?;
+
+    let stack = manager.build_layer_stack()?;
+
+    let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
+        let reg = state
+            .layers
+            .iter()
+            .find(|l| l.layer_id.as_str() == id)
+            .ok_or_else(|| CliError::Validation {
+                reason: format!("layer `{id}` not found in database `{name}`"),
+            })?;
+        vec![reg]
+    } else {
+        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
+        state.layers.iter().collect()
+    };
+
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    let cfg = elastane_engine::DedupConfig {
+        dry_run,
+        ..Default::default()
+    };
+
+    let mut total_merges: u64 = 0;
+    let mut total_reviews: u64 = 0;
+    let mut layers_processed: u64 = 0;
+
+    #[derive(Serialize)]
+    struct DedupLayerOutput {
+        layer_id: String,
+        entities_embedded: u64,
+        fuzzy_auto_merges: u64,
+        fuzzy_reviews: u64,
+        semantic_auto_merges: u64,
+        semantic_reviews: u64,
+        merges_planned: u64,
+        merges_applied: u64,
+        review_edges_planned: u64,
+        review_edges_written: u64,
+    }
+    let mut layers_json: Vec<DedupLayerOutput> = Vec::new();
+
+    for layer_reg in targets {
+        if stack.get_layer(layer_reg.layer_id.as_str()).is_none() {
+            warn!(layer_id = %layer_reg.layer_id, "skipped: layer not accessible");
+            continue;
+        }
+
+        let result = runtime.block_on(elastane_engine::dedup_layer(
+            &stack,
+            layer_reg.layer_id.as_str(),
+            provider.as_ref(),
+            &cfg,
+            None,
+        ))?;
+
+        layers_processed += 1;
+        let merges = if dry_run {
+            result.merges_planned
+        } else {
+            result.merges_applied
+        };
+        let reviews = if dry_run {
+            result.review_edges_planned
+        } else {
+            result.review_edges_written
+        };
+        total_merges += merges;
+        total_reviews += reviews;
+
+        if json {
+            layers_json.push(DedupLayerOutput {
+                layer_id: layer_reg.layer_id.as_str().to_owned(),
+                entities_embedded: result.entities_embedded,
+                fuzzy_auto_merges: result.fuzzy_auto_merges,
+                fuzzy_reviews: result.fuzzy_reviews,
+                semantic_auto_merges: result.semantic_auto_merges,
+                semantic_reviews: result.semantic_reviews,
+                merges_planned: result.merges_planned,
+                merges_applied: result.merges_applied,
+                review_edges_planned: result.review_edges_planned,
+                review_edges_written: result.review_edges_written,
+            });
+        } else if dry_run {
+            println!(
+                "Layer {}: would merge {} pair(s), flag {} for review ({} entities embedded)",
+                layer_reg.layer_id, result.merges_planned, result.review_edges_planned, result.entities_embedded,
+            );
+        } else {
+            println!(
+                "Layer {}: merged {} pair(s), flagged {} for review ({} entities embedded)",
+                layer_reg.layer_id, result.merges_applied, result.review_edges_written, result.entities_embedded,
+            );
+        }
+    }
+
+    if json {
+        #[derive(Serialize)]
+        struct DedupOutput {
+            dry_run: bool,
+            layers_processed: u64,
+            total_merges: u64,
+            total_reviews: u64,
+            layers: Vec<DedupLayerOutput>,
+        }
+        let output = DedupOutput {
+            dry_run,
+            layers_processed,
+            total_merges,
+            total_reviews,
+            layers: layers_json,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize dedup report as JSON: {e}"),
+            })?,
+        );
+    } else if dry_run {
+        println!(
+            "\nDry run complete. Would merge {total_merges} pair(s) and flag {total_reviews} for review across {layers_processed} layer(s)."
+        );
+    } else {
+        println!(
+            "\nDeduplication complete: merged {total_merges} pair(s), flagged {total_reviews} for review across {layers_processed} layer(s)."
+        );
+    }
+
+    Ok(())
+}
+
+/// Runs the fact-resolution verifier over one or more layers: recalls semantic
+/// duplicate-candidate pairs over the fact-retrieval embedding, then classifies
+/// each with the LLM-as-judge verifier. Merge-eligible pairs are reported; the
+/// `MERGED_FROM` merge is a separate step. Ambiguous and low-confidence pairs are
+/// recorded as `POSSIBLE_DUPLICATE` review edges. Local-only: it holds the
+/// exclusive advisory lock for the full sweep, so it is never network-exposed.
+fn cmd_db_fact_dedup(
+    name: &str,
+    layer_filter: Option<&str>,
+    all_layers: bool,
+    dry_run: bool,
+    json: bool,
+) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
+
+    // Recall is bound to the active embedding config: cosine is only comparable
+    // within one embedding space.
+    let config_id = registry
+        .current_embedding_config_id()?
+        .ok_or_else(|| CliError::Validation {
+            reason: "no embedding config set for this database; run `db embedding` first".to_string(),
+        })?;
+
+    // The verifier reuses the configured extraction provider.
+    let verifier = serve::build_fact_verifier(registry)
+        .map_err(|reason| CliError::Validation { reason })?
+        .ok_or_else(|| CliError::Validation {
+            reason: "no extraction provider configured; the fact verifier requires one".to_string(),
+        })?;
+
+    let stack = manager.build_layer_stack()?;
+
+    let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
+        let reg = state
+            .layers
+            .iter()
+            .find(|l| l.layer_id.as_str() == id)
+            .ok_or_else(|| CliError::Validation {
+                reason: format!("layer `{id}` not found in database `{name}`"),
+            })?;
+        vec![reg]
+    } else {
+        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
+        state.layers.iter().collect()
+    };
+
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    let dedup_cfg = elastane_engine::FactDedupConfig {
+        recall: elastane_engine::FactRecallConfig::for_config(config_id),
+        verify: elastane_engine::FactVerifyConfig {
+            dry_run,
+            ..Default::default()
+        },
+    };
+
+    let mut total_merge_eligible: u64 = 0;
+    let mut total_merges_performed: u64 = 0;
+    let mut total_merges_skipped: u64 = 0;
+    let mut total_reviews: u64 = 0;
+    let mut layers_processed: u64 = 0;
+
+    #[derive(Serialize)]
+    struct FactDedupLayerOutput {
+        layer_id: String,
+        facts_scanned: u64,
+        candidates: u64,
+        candidates_verified: u64,
+        same: u64,
+        contradiction: u64,
+        unrelated: u64,
+        ambiguous: u64,
+        merge_eligible: u64,
+        merges_performed: u64,
+        merges_skipped: u64,
+        mentions_reanchored: u64,
+        review_edges_planned: u64,
+        review_edges_written: u64,
+    }
+    let mut layers_json: Vec<FactDedupLayerOutput> = Vec::new();
+
+    for layer_reg in targets {
+        let layer_id = layer_reg.layer_id.as_str();
+        if stack.get_layer(layer_id).is_none() {
+            warn!(layer_id = %layer_id, "skipped: layer not accessible");
+            continue;
+        }
+
+        let result = runtime.block_on(elastane_engine::fact_dedup_layer(
+            &stack,
+            layer_id,
+            verifier.as_ref(),
+            &dedup_cfg,
+        ))?;
+
+        layers_processed += 1;
+        total_merge_eligible += result.merge_eligible;
+        let reviews = if dry_run {
+            result.review_edges_planned
+        } else {
+            result.review_edges_written
+        };
+        total_reviews += reviews;
+        total_merges_performed += result.merges_applied;
+        total_merges_skipped += result.merges_skipped;
+
+        if json {
+            layers_json.push(FactDedupLayerOutput {
+                layer_id: layer_id.to_owned(),
+                facts_scanned: result.facts_scanned,
+                candidates: result.candidates,
+                candidates_verified: result.candidates_verified,
+                same: result.same,
+                contradiction: result.contradiction,
+                unrelated: result.unrelated,
+                ambiguous: result.ambiguous,
+                merge_eligible: result.merge_eligible,
+                merges_performed: result.merges_applied,
+                merges_skipped: result.merges_skipped,
+                mentions_reanchored: result.mentions_reanchored,
+                review_edges_planned: result.review_edges_planned,
+                review_edges_written: result.review_edges_written,
+            });
+        } else if dry_run {
+            println!(
+                "Layer {layer_id}: {} merge-eligible (would merge), would flag {reviews} for review ({} candidate(s) over {} fact(s))",
+                result.merge_eligible, result.candidates, result.facts_scanned,
+            );
+        } else {
+            let skipped_note = if result.merges_skipped > 0 {
+                format!(", {} skipped (endpoint already merged)", result.merges_skipped)
+            } else {
+                String::new()
+            };
+            println!(
+                "Layer {layer_id}: merged {}{skipped_note}, flagged {reviews} for review ({} candidate(s) over {} fact(s))",
+                result.merges_applied, result.candidates, result.facts_scanned,
+            );
+        }
+    }
+
+    if json {
+        #[derive(Serialize)]
+        struct FactDedupOutput {
+            dry_run: bool,
+            layers_processed: u64,
+            total_merge_eligible: u64,
+            total_merges_performed: u64,
+            total_merges_skipped: u64,
+            total_reviews: u64,
+            layers: Vec<FactDedupLayerOutput>,
+        }
+        let output = FactDedupOutput {
+            dry_run,
+            layers_processed,
+            total_merge_eligible,
+            total_merges_performed,
+            total_merges_skipped,
+            total_reviews,
+            layers: layers_json,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize fact-dedup report as JSON: {e}"),
+            })?,
+        );
+    } else if dry_run {
+        println!(
+            "\nDry run complete. {total_merge_eligible} merge-eligible pair(s) (none merged); would flag {total_reviews} for review across {layers_processed} layer(s)."
+        );
+    } else {
+        let skipped_note = if total_merges_skipped > 0 {
+            format!(" ({total_merges_skipped} skipped)")
+        } else {
+            String::new()
+        };
+        println!(
+            "\nFact resolution complete: merged {total_merges_performed} pair(s){skipped_note}, flagged {total_reviews} for review across {layers_processed} layer(s)."
+        );
+    }
+
+    Ok(())
+}
+
+fn cmd_db_fact_duplicates(name: &str, layer: &str, json: bool) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+    if !state.layers.iter().any(|l| l.layer_id.as_str() == layer) {
+        return Err(CliError::Validation {
+            reason: format!("layer `{layer}` not found in database `{name}`"),
+        });
+    }
+
+    let stack = manager.build_layer_stack()?;
+    let pairs = elastane_engine::list_fact_duplicates(&stack, layer)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&pairs).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize fact duplicates as JSON: {e}"),
+            })?,
+        );
+    } else {
+        println!("possible duplicate facts in `{layer}`:");
+        if pairs.is_empty() {
+            println!("  (none)");
+        }
+        for pair in &pairs {
+            println!(
+                "  {high}  score={score:.3} method={method}",
+                high = pair.high_canonical_id,
+                score = pair.score,
+                method = pair.method,
+            );
+            println!("    high: {}", truncate_body(&pair.high_body));
+            println!("    low:  {}", truncate_body(&pair.low_body));
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_db_fact_reinforcement(name: &str, layer: &str, canonical_id: &str, json: bool) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+    if !state.layers.iter().any(|l| l.layer_id.as_str() == layer) {
+        return Err(CliError::Validation {
+            reason: format!("layer `{layer}` not found in database `{name}`"),
+        });
+    }
+
+    let stack = manager.build_layer_stack()?;
+    let reinforcement = elastane_engine::fact_reinforcement(&stack, layer, canonical_id)?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reinforcement).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize fact reinforcement as JSON: {e}"),
+            })?,
+        );
+    } else {
+        println!(
+            "fact `{cid}` in `{layer}`: count={count}",
+            cid = reinforcement.canonical_id,
+            count = reinforcement.count,
+        );
+        for member in &reinforcement.members {
+            println!("  {}", member.canonical_id);
+            println!("    body: {}", truncate_body(&member.body));
+            if let Some(run) = &member.produced_by_run {
+                println!("    run:  {run}");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Trims a fact body to a single readable line for the duplicates report.
+fn truncate_body(body: &str) -> String {
+    const MAX: usize = 80;
+    let one_line = body.replace('\n', " ");
+    if one_line.chars().count() > MAX {
+        let truncated: String = one_line.chars().take(MAX).collect();
+        format!("{truncated}…")
+    } else {
+        one_line
+    }
+}
+
 /// Loads sync rules from the default config path. Missing or malformed
 /// configs are treated as "no rules" so the reembed tool stays usable on
 /// systems without sync configured.
@@ -1800,9 +2435,10 @@ fn load_sync_rules_best_effort() -> Vec<SyncRule> {
     match load_sync_rules(&path) {
         Ok(rules) => rules,
         Err(e) => {
-            eprintln!(
-                "warning: could not load sync rules from `{}`: {e}; skipping sync source verification",
-                path.display()
+            warn!(
+                path = %path.display(),
+                error = %e,
+                "could not load sync rules; skipping sync source verification",
             );
             Vec::new()
         }
@@ -2412,15 +3048,38 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
         .map_err(|e| CliError::Server { reason: e.to_string() })
 }
 
-fn cmd_serve(db_dir: &Path, bind: &str, socket: bool, insecure: bool) -> CliResult<()> {
+fn cmd_serve(
+    db_dir: &Path,
+    bind: &str,
+    socket: bool,
+    insecure: bool,
+    metrics_bind: Option<&str>,
+    otlp_endpoint: Option<&str>,
+    otlp_sample_rate: Option<f64>,
+) -> CliResult<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+    let metrics_bind = metrics_bind.map(str::to_string);
+    let otlp_endpoint = otlp_endpoint.map(str::to_string);
     if socket {
         runtime
-            .block_on(serve::run_server_unix(db_dir.to_path_buf(), insecure))
+            .block_on(serve::run_server_unix(
+                db_dir.to_path_buf(),
+                insecure,
+                metrics_bind,
+                otlp_endpoint,
+                otlp_sample_rate,
+            ))
             .map_err(|reason| CliError::Server { reason })
     } else {
         runtime
-            .block_on(serve::run_server(db_dir.to_path_buf(), bind.to_string(), insecure))
+            .block_on(serve::run_server(
+                db_dir.to_path_buf(),
+                bind.to_string(),
+                insecure,
+                metrics_bind,
+                otlp_endpoint,
+                otlp_sample_rate,
+            ))
             .map_err(|reason| CliError::Server { reason })
     }
 }
@@ -3568,6 +4227,18 @@ new_parent_layer_id = "shared"
     }
 
     #[test]
+    fn clap_parses_global_verbose_flag() {
+        let cli = Cli::parse_from(["elastane", "-vv", "db", "info"]);
+        assert_eq!(cli.verbose, 2);
+    }
+
+    #[test]
+    fn clap_parses_global_log_format_after_subcommand() {
+        let cli = Cli::parse_from(["elastane", "db", "info", "--log-format", "json"]);
+        assert_eq!(cli.log_format, Some(logging::LogFormat::Json));
+    }
+
+    #[test]
     fn clap_parses_db_info_with_name() {
         let cli = Cli::parse_from(["elastane", "db", "info", "my-db"]);
 
@@ -4607,6 +5278,35 @@ new_parent_layer_id = "shared"
             }
             other => panic!("expected db reembed command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_db_crossref_with_layer() {
+        let cli = Cli::parse_from(["elastane", "db", "crossref", "mydb", "--layer", "L1", "--dry-run"]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::Crossref {
+                        name,
+                        layer,
+                        all_layers,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(name, "mydb");
+                assert_eq!(layer.as_deref(), Some("L1"));
+                assert!(!all_layers);
+                assert!(dry_run);
+            }
+            other => panic!("expected db crossref command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_db_crossref_without_target() {
+        let result = Cli::try_parse_from(["elastane", "db", "crossref", "mydb"]);
+        assert!(result.is_err(), "one of --layer / --all-layers must be required");
     }
 
     #[test]

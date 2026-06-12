@@ -754,6 +754,93 @@ impl Default for DiversityPolicy {
     }
 }
 
+/// Policy for post-fusion one-hop graph expansion.
+///
+/// After cross-layer fusion, each surviving hit's layer-local `MENTIONS` /
+/// `RELATES_TO` neighbors are injected as discounted candidates
+/// (`decay` × the anchor's fused score), capped at `max_per_anchor` per anchor
+/// and deduped by `canonical_id`. Expansion runs pre-MMR, so diversity reranks
+/// the union of direct hits and injected neighbors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpansionPolicy {
+    /// Multiplier applied to an anchor's fused score to score its neighbors
+    /// (0.0–1.0). Lower values rank neighbors further below direct hits.
+    pub decay: f64,
+    /// Maximum number of neighbors injected per anchoring hit.
+    pub max_per_anchor: usize,
+}
+
+/// Per-instance graph-expansion configuration, cached on the running server
+/// and persisted as a singleton registry node.
+///
+/// `enabled` is the gate; `decay` / `max_per_anchor` are the [`ExpansionPolicy`]
+/// parameters applied when the gate is on. The default is ON with `decay` and
+/// `max_per_anchor` chosen by the validation harness
+/// (`benches/expansion_validation.rs`), which measured expansion as net-positive
+/// on recall (and precision) within the latency bound before the gate was
+/// flipped — so the on-by-default values are validated, not hand-picked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphExpansionConfig {
+    /// Whether search-time graph expansion runs by default on this instance.
+    pub enabled: bool,
+    /// Decay multiplier for injected neighbors (0.0–1.0).
+    pub decay: f64,
+    /// Maximum neighbors injected per anchoring hit.
+    pub max_per_anchor: usize,
+}
+
+impl Default for GraphExpansionConfig {
+    fn default() -> Self {
+        // ON by default. The decay/cap come from the validation harness's
+        // recommended grid point, and the gate was flipped on only because that
+        // run was net-positive on recall within the precision/latency bounds.
+        Self {
+            enabled: true,
+            decay: 0.3,
+            max_per_anchor: 3,
+        }
+    }
+}
+
+impl GraphExpansionConfig {
+    /// Resolves the instance config into an [`ExpansionPolicy`], or `None` when
+    /// expansion is disabled.
+    pub fn to_policy(&self) -> Option<ExpansionPolicy> {
+        self.enabled.then_some(ExpansionPolicy {
+            decay: self.decay,
+            max_per_anchor: self.max_per_anchor,
+        })
+    }
+}
+
+/// A per-request override of the instance graph-expansion config.
+///
+/// When present on a [`SearchRequest`] it is authoritative (precedence:
+/// per-request override > instance config > convention default).
+/// `enabled=false` forces expansion off for this request; `enabled=true` forces
+/// it on, using the supplied `decay` / `max_per_anchor` or falling back to the
+/// instance config's values for any omitted field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpansionRequest {
+    /// Whether expansion runs for this request.
+    pub enabled: bool,
+    /// Decay override; falls back to the instance config when `None`.
+    pub decay: Option<f64>,
+    /// Per-anchor cap override; falls back to the instance config when `None`.
+    pub max_per_anchor: Option<usize>,
+}
+
+impl ExpansionRequest {
+    /// Resolves this override into an effective [`ExpansionPolicy`] against the
+    /// instance config, or `None` when the request disables expansion.
+    pub fn resolve(&self, config: &GraphExpansionConfig) -> Option<ExpansionPolicy> {
+        self.enabled.then(|| ExpansionPolicy {
+            decay: self.decay.unwrap_or(config.decay),
+            max_per_anchor: self.max_per_anchor.unwrap_or(config.max_per_anchor),
+        })
+    }
+}
+
 /// A composable search request specifying what to search and how to rank.
 ///
 /// At least one of `vector` or `text` must be set. When both are set, the
@@ -782,6 +869,10 @@ pub struct SearchRequest {
     /// is reranked using MMR to balance relevance with diversity. Runs after
     /// stage-2 cross-layer fusion and provenance dedup.
     pub diversity: Option<DiversityPolicy>,
+    /// Optional per-request override of the instance graph-expansion config.
+    /// When `None`, the instance config decides. When set, it is authoritative
+    /// and can force expansion on (with its own decay/cap) or off.
+    pub expansion: Option<ExpansionRequest>,
 }
 
 /// A single search result with cross-layer fused score and source layer info.
@@ -1034,6 +1125,85 @@ mod tests {
     }
 
     #[test]
+    fn graph_expansion_config_default_is_on() {
+        let cfg = GraphExpansionConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.to_policy(),
+            Some(ExpansionPolicy {
+                decay: 0.3,
+                max_per_anchor: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn graph_expansion_config_enabled_yields_policy() {
+        let cfg = GraphExpansionConfig {
+            enabled: true,
+            decay: 0.4,
+            max_per_anchor: 6,
+        };
+        assert_eq!(
+            cfg.to_policy(),
+            Some(ExpansionPolicy {
+                decay: 0.4,
+                max_per_anchor: 6,
+            })
+        );
+    }
+
+    #[test]
+    fn expansion_request_disabled_overrides_enabled_config() {
+        let cfg = GraphExpansionConfig {
+            enabled: true,
+            decay: 0.5,
+            max_per_anchor: 3,
+        };
+        let req = ExpansionRequest {
+            enabled: false,
+            decay: None,
+            max_per_anchor: None,
+        };
+        assert_eq!(req.resolve(&cfg), None);
+    }
+
+    #[test]
+    fn expansion_request_enabled_overrides_disabled_config_and_falls_back() {
+        let cfg = GraphExpansionConfig {
+            enabled: false,
+            decay: 0.5,
+            max_per_anchor: 3,
+        };
+        // enabled with no params: falls back to the config's decay/cap.
+        let req = ExpansionRequest {
+            enabled: true,
+            decay: None,
+            max_per_anchor: None,
+        };
+        assert_eq!(
+            req.resolve(&cfg),
+            Some(ExpansionPolicy {
+                decay: 0.5,
+                max_per_anchor: 3,
+            })
+        );
+        // explicit params win over the config fallback.
+        let req = ExpansionRequest {
+            enabled: true,
+            decay: Some(0.9),
+            max_per_anchor: Some(1),
+        };
+        assert_eq!(
+            req.resolve(&cfg),
+            Some(ExpansionPolicy {
+                decay: 0.9,
+                max_per_anchor: 1,
+            })
+        );
+    }
+
+    #[test]
     fn search_request_hybrid() {
         let req = SearchRequest {
             label: "Memory".to_string(),
@@ -1052,6 +1222,7 @@ mod tests {
             per_layer_fusion: None,
             include_derivations: false,
             diversity: None,
+            expansion: None,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_some());
@@ -1074,6 +1245,7 @@ mod tests {
             per_layer_fusion: None,
             include_derivations: false,
             diversity: None,
+            expansion: None,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_none());
@@ -1093,6 +1265,7 @@ mod tests {
             per_layer_fusion: None,
             include_derivations: false,
             diversity: None,
+            expansion: None,
         };
         assert!(req.text.is_some());
         assert!(req.vector.is_none());
@@ -1172,6 +1345,7 @@ mod tests {
             }),
             include_derivations: false,
             diversity: None,
+            expansion: None,
         };
         assert!(req.per_layer_fusion.is_some());
         assert_eq!(
@@ -1218,6 +1392,7 @@ mod tests {
             per_layer_fusion: None,
             include_derivations: false,
             diversity: Some(DiversityPolicy::default()),
+            expansion: None,
         };
         let cloned = req.clone();
         assert_eq!(req, cloned);

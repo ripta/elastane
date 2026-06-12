@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
+use crate::usage::Usage;
+use crate::verifier::{FactJudgment, FactVerdict, FactVerifier};
 use crate::{Error, Result};
 
 const PROVIDER: &str = "OpenAI";
@@ -32,6 +34,22 @@ pub struct OpenAiExtractionProvider {
     api_key: String,
     model: String,
 }
+
+/// OpenAI LLM-as-judge fact verifier using JSON-only chat completions. Reuses
+/// the same chat-completions endpoint, model, and credential as extraction; it
+/// adds no new infrastructure or model lock.
+#[derive(Clone, Debug)]
+pub struct OpenAiFactVerifier {
+    client: Client,
+    endpoint: Url,
+    api_key: String,
+    model: String,
+}
+
+/// System prompt instructing the judge to classify two fact statements and
+/// return a strict-JSON verdict with a calibrated confidence. The four labels
+/// match [`FactVerdict`]; `ambiguous` is the explicit escape for uncertainty.
+const VERIFIER_PROMPT: &str = "You compare two factual statements and decide whether they assert the same proposition. Reply with JSON only, exactly these keys: verdict, confidence. verdict is one of: \"same\" (both assert the same proposition, including paraphrases), \"contradiction\" (one negates or conflicts with the other), \"unrelated\" (different propositions), \"ambiguous\" (you cannot tell). confidence is a number from 0 to 1 expressing how certain you are of the verdict. Do not include prose, markdown, or extra keys. Treat a statement and its negation as a contradiction, never as the same.";
 
 impl OpenAiEmbeddingProvider {
     /// Creates a provider using the default OpenAI API base URL.
@@ -83,6 +101,8 @@ impl OpenAiEmbeddingProvider {
         }
 
         let payload: EmbeddingResponse = response.json().await?;
+        let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        crate::usage::emit_usage(crate::usage::PROVIDER_OPENAI, &self.model, "embed", usage);
         if payload.data.len() != texts.len() {
             return Err(Error::EmbeddingResponse {
                 provider: PROVIDER,
@@ -143,8 +163,26 @@ impl OpenAiExtractionProvider {
     }
 }
 
+impl OpenAiFactVerifier {
+    /// Creates a verifier using the default OpenAI API base URL.
+    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Result<Self> {
+        Self::builder(api_key, model).build()
+    }
+
+    /// Creates a configurable builder for the verifier.
+    pub fn builder(api_key: impl Into<String>, model: impl Into<String>) -> OpenAiFactVerifierBuilder {
+        OpenAiFactVerifierBuilder {
+            api_key: api_key.into(),
+            model: model.into(),
+            base_url: "https://api.openai.com".to_owned(),
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        }
+    }
+}
+
 #[async_trait]
 impl EmbeddingProvider for OpenAiEmbeddingProvider {
+    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "openai", model = %self.model, count = texts.len()))]
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
@@ -154,7 +192,8 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
         let mut completed = 0usize;
         let mut all_embeddings = Vec::with_capacity(total);
 
-        for chunk in texts.chunks(self.batch_size) {
+        for (chunk_index, chunk) in texts.chunks(self.batch_size).enumerate() {
+            tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
             let embeddings = self.embed_chunk(chunk).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);
@@ -189,73 +228,131 @@ impl BatchedEmbeddingProvider for OpenAiEmbeddingProvider {
     }
 }
 
+/// Issues a JSON-only chat completion against `endpoint` and returns the first
+/// choice's message content. Shared by extraction and verification so the
+/// HTTP/JSON plumbing — auth, `json_object` response format, error-envelope
+/// decoding, empty-content guard — lives in one place.
+async fn chat_completion_json(
+    client: &Client,
+    endpoint: &Url,
+    api_key: &str,
+    model: &str,
+    operation: &'static str,
+    system: &str,
+    user: String,
+) -> Result<String> {
+    let response = client
+        .post(endpoint.clone())
+        .bearer_auth(api_key)
+        .json(&ChatCompletionRequest {
+            model,
+            response_format: JsonResponseFormat {
+                format_type: "json_object",
+            },
+            messages: vec![
+                ChatMessage {
+                    role: "system",
+                    content: system.to_owned(),
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user,
+                },
+            ],
+        })
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let message = response
+            .json::<OpenAiErrorEnvelope>()
+            .await
+            .map(|payload| payload.error.message)
+            .unwrap_or_else(|_| status.canonical_reason().unwrap_or("unknown API error").to_owned());
+        return Err(Error::ExtractionApi {
+            status: status.as_u16(),
+            message,
+        });
+    }
+
+    let payload: ChatCompletionResponse = response.json().await?;
+    let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+    crate::usage::emit_usage(crate::usage::PROVIDER_OPENAI, model, operation, usage);
+    let content = payload
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::ExtractionResponse {
+            reason: "response did not contain any choices".to_owned(),
+        })?
+        .message
+        .content;
+
+    if content.trim().is_empty() {
+        return Err(Error::ExtractionResponse {
+            reason: "response content was empty".to_owned(),
+        });
+    }
+
+    Ok(content)
+}
+
 #[async_trait]
 impl ExtractionProvider for OpenAiExtractionProvider {
+    #[tracing::instrument(level = "info", skip_all, name = "extract", fields(provider = "openai", model = %self.model, memory_type = context.memory_type.as_prompt_label(), text_len = text.len()))]
     async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult> {
         if text.trim().is_empty() {
             return Err(Error::EmptyExtractionInput);
         }
 
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .bearer_auth(&self.api_key)
-            .json(&ChatCompletionRequest {
-                model: &self.model,
-                response_format: JsonResponseFormat {
-                    format_type: "json_object",
-                },
-                messages: vec![
-                    ChatMessage {
-                        role: "system",
-                        content: context.prompt(),
-                    },
-                    ChatMessage {
-                        role: "user",
-                        content: format!(
-                            "memory_type: {}\ntext:\n{}",
-                            context.memory_type.as_prompt_label(),
-                            text
-                        ),
-                    },
-                ],
-            })
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let message = response
-                .json::<OpenAiErrorEnvelope>()
-                .await
-                .map(|payload| payload.error.message)
-                .unwrap_or_else(|_| status.canonical_reason().unwrap_or("unknown API error").to_owned());
-            return Err(Error::ExtractionApi {
-                status: status.as_u16(),
-                message,
-            });
-        }
-
-        let payload: ChatCompletionResponse = response.json().await?;
-        let content = payload
-            .choices
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::ExtractionResponse {
-                reason: "response did not contain any choices".to_owned(),
-            })?
-            .message
-            .content;
-
-        if content.trim().is_empty() {
-            return Err(Error::ExtractionResponse {
-                reason: "response content was empty".to_owned(),
-            });
-        }
+        let content = chat_completion_json(
+            &self.client,
+            &self.endpoint,
+            &self.api_key,
+            &self.model,
+            "extract",
+            &context.prompt(),
+            format!(
+                "memory_type: {}\ntext:\n{}",
+                context.memory_type.as_prompt_label(),
+                text
+            ),
+        )
+        .await?;
 
         serde_json::from_str(&content).map_err(|err| Error::ExtractionResponse {
             reason: format!("response content was not valid extraction JSON: {err}"),
         })
+    }
+}
+
+#[async_trait]
+impl FactVerifier for OpenAiFactVerifier {
+    async fn verify(&self, a: &str, b: &str) -> Result<FactJudgment> {
+        if a.trim().is_empty() || b.trim().is_empty() {
+            return Err(Error::EmptyExtractionInput);
+        }
+
+        let content = chat_completion_json(
+            &self.client,
+            &self.endpoint,
+            &self.api_key,
+            &self.model,
+            "verify",
+            VERIFIER_PROMPT,
+            format!("statement A:\n{a}\n\nstatement B:\n{b}"),
+        )
+        .await?;
+
+        let parsed: VerdictResponse = serde_json::from_str(&content).map_err(|err| Error::ExtractionResponse {
+            reason: format!("response content was not valid verdict JSON: {err}"),
+        })?;
+
+        Ok(FactJudgment::new(
+            FactVerdict::from_label(&parsed.verdict),
+            parsed.confidence,
+        ))
     }
 }
 
@@ -273,6 +370,15 @@ pub struct OpenAiEmbeddingProviderBuilder {
 /// Builder for [`OpenAiExtractionProvider`].
 #[derive(Clone, Debug)]
 pub struct OpenAiExtractionProviderBuilder {
+    api_key: String,
+    model: String,
+    base_url: String,
+    timeout: Duration,
+}
+
+/// Builder for [`OpenAiFactVerifier`].
+#[derive(Clone, Debug)]
+pub struct OpenAiFactVerifierBuilder {
     api_key: String,
     model: String,
     base_url: String,
@@ -395,6 +501,52 @@ impl OpenAiExtractionProviderBuilder {
     }
 }
 
+impl OpenAiFactVerifierBuilder {
+    /// Overrides the API base URL. Useful for testing or OpenAI-compatible endpoints.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
+    /// Overrides the HTTP timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Builds the verifier.
+    pub fn build(self) -> Result<OpenAiFactVerifier> {
+        if self.api_key.trim().is_empty() {
+            return Err(Error::InvalidExtractionConfig {
+                reason: "api key must not be empty".to_owned(),
+            });
+        }
+        if self.model.trim().is_empty() {
+            return Err(Error::InvalidExtractionConfig {
+                reason: "model must not be empty".to_owned(),
+            });
+        }
+
+        let mut endpoint = Url::parse(&self.base_url).map_err(|err| Error::InvalidExtractionConfig {
+            reason: format!("invalid base URL: {err}"),
+        })?;
+        endpoint = endpoint
+            .join("v1/chat/completions")
+            .map_err(|err| Error::InvalidExtractionConfig {
+                reason: format!("failed to derive verifier endpoint: {err}"),
+            })?;
+
+        let client = Client::builder().timeout(self.timeout).build()?;
+
+        Ok(OpenAiFactVerifier {
+            client,
+            endpoint,
+            api_key: self.api_key,
+            model: self.model,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct EmbeddingRequest<'a> {
     model: &'a str,
@@ -406,12 +558,36 @@ struct EmbeddingRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct EmbeddingResponse {
     data: Vec<EmbeddingItem>,
+    #[serde(default)]
+    usage: Option<OpenAiEmbeddingUsageDto>,
 }
 
 #[derive(Debug, Deserialize)]
 struct EmbeddingItem {
     embedding: Vec<f32>,
     index: usize,
+}
+
+/// OpenAI embedding `usage` block. Embeddings produce no completion tokens, so
+/// only `prompt_tokens` and `total_tokens` are reported.
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiEmbeddingUsageDto {
+    #[serde(default)]
+    prompt_tokens: Option<u32>,
+    #[serde(default)]
+    total_tokens: Option<u32>,
+}
+
+impl From<&OpenAiEmbeddingUsageDto> for Usage {
+    fn from(dto: &OpenAiEmbeddingUsageDto) -> Self {
+        Self {
+            prompt_tokens: dto.prompt_tokens,
+            completion_tokens: None,
+            total_tokens: dto.total_tokens,
+            cached_prompt_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -446,6 +622,60 @@ struct JsonResponseFormat<'a> {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiChatUsageDto>,
+}
+
+/// OpenAI chat-completion `usage` block. Carries the tiered subsets needed for
+/// dashboard-side pricing (`cached_tokens` and `reasoning_tokens`); audio and
+/// Predicted-Outputs fields are intentionally not captured.
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiChatUsageDto {
+    #[serde(default)]
+    prompt_tokens: Option<u32>,
+    #[serde(default)]
+    completion_tokens: Option<u32>,
+    #[serde(default)]
+    total_tokens: Option<u32>,
+    #[serde(default)]
+    prompt_tokens_details: Option<OpenAiChatPromptTokensDetails>,
+    #[serde(default)]
+    completion_tokens_details: Option<OpenAiChatCompletionTokensDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiChatPromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OpenAiChatCompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u32>,
+}
+
+impl From<&OpenAiChatUsageDto> for Usage {
+    fn from(dto: &OpenAiChatUsageDto) -> Self {
+        Self {
+            prompt_tokens: dto.prompt_tokens,
+            completion_tokens: dto.completion_tokens,
+            total_tokens: dto.total_tokens,
+            cached_prompt_tokens: dto.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+            reasoning_tokens: dto.completion_tokens_details.as_ref().and_then(|d| d.reasoning_tokens),
+        }
+    }
+}
+
+/// The judge's JSON verdict payload. A missing `verdict` parses to the empty
+/// string (mapped to `Ambiguous`); a missing `confidence` defaults to `0.0`, the
+/// most conservative value under the under-merge bias.
+#[derive(Debug, Deserialize)]
+struct VerdictResponse {
+    #[serde(default)]
+    verdict: String,
+    #[serde(default)]
+    confidence: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,12 +697,17 @@ mod tests {
     use wiremock::matchers::{body_json_string, header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    use super::{OpenAiEmbeddingProvider, OpenAiExtractionProvider};
+    use super::{
+        OpenAiChatCompletionTokensDetails, OpenAiChatPromptTokensDetails, OpenAiChatUsageDto, OpenAiEmbeddingProvider,
+        OpenAiEmbeddingUsageDto, OpenAiExtractionProvider, OpenAiFactVerifier,
+    };
     use crate::Error;
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
     use crate::extraction::{
         Entity, ExtractionContext, ExtractionProvider, ExtractionResult, Fact, MemoryType, Relation,
     };
+    use crate::usage::Usage;
+    use crate::verifier::{FactVerdict, FactVerifier};
 
     #[tokio::test]
     async fn embeds_single_batch() {
@@ -783,5 +1018,321 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(matches!(error, Error::InvalidExtractionConfig { .. }));
+    }
+
+    async fn verifier_returning(verdict: &str, confidence: f64) -> (MockServer, OpenAiFactVerifier) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::json!({ "verdict": verdict, "confidence": confidence }).to_string()
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let verifier = OpenAiFactVerifier::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+        (server, verifier)
+    }
+
+    #[tokio::test]
+    async fn verifies_same_verdict_with_confidence() {
+        let (_server, verifier) = verifier_returning("same", 0.92).await;
+        let judgment = verifier
+            .verify("Postgres uses MVCC", "Postgres handles concurrency with MVCC")
+            .await
+            .unwrap();
+        assert_eq!(judgment.verdict, FactVerdict::Same);
+        assert_eq!(judgment.confidence, 0.92);
+    }
+
+    #[tokio::test]
+    async fn verifies_contradiction_verdict() {
+        let (_server, verifier) = verifier_returning("contradiction", 0.8).await;
+        let judgment = verifier.verify("X is deprecated", "X is not deprecated").await.unwrap();
+        assert_eq!(judgment.verdict, FactVerdict::Contradiction);
+    }
+
+    #[tokio::test]
+    async fn unknown_verdict_label_maps_to_ambiguous() {
+        let (_server, verifier) = verifier_returning("maybe-same", 0.5).await;
+        let judgment = verifier.verify("a", "b").await.unwrap();
+        assert_eq!(judgment.verdict, FactVerdict::Ambiguous);
+    }
+
+    #[tokio::test]
+    async fn out_of_range_confidence_is_clamped() {
+        let (_server, verifier) = verifier_returning("same", 1.7).await;
+        let judgment = verifier.verify("a", "b").await.unwrap();
+        assert_eq!(judgment.confidence, 1.0);
+    }
+
+    #[tokio::test]
+    async fn verifier_rejects_empty_input() {
+        let verifier = OpenAiFactVerifier::builder("test-key", "gpt-4o-mini").build().unwrap();
+        let error = verifier.verify("   ", "something").await.unwrap_err();
+        assert!(matches!(error, Error::EmptyExtractionInput));
+    }
+
+    #[tokio::test]
+    async fn verifier_rejects_malformed_json_payload() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "not json" } }]
+            })))
+            .mount(&server)
+            .await;
+        let verifier = OpenAiFactVerifier::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+        let error = verifier.verify("a", "b").await.unwrap_err();
+        assert!(matches!(error, Error::ExtractionResponse { .. }));
+    }
+
+    #[tokio::test]
+    async fn verifier_reports_api_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "error": { "message": "rate limited" }
+            })))
+            .mount(&server)
+            .await;
+        let verifier = OpenAiFactVerifier::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+        let error = verifier.verify("a", "b").await.unwrap_err();
+        assert!(matches!(error, Error::ExtractionApi { status: 429, .. }));
+    }
+
+    #[test]
+    fn embedding_usage_dto_maps_to_usage() {
+        let dto = OpenAiEmbeddingUsageDto {
+            prompt_tokens: Some(120),
+            total_tokens: Some(120),
+        };
+        let usage = Usage::from(&dto);
+        assert_eq!(
+            usage,
+            Usage {
+                prompt_tokens: Some(120),
+                completion_tokens: None,
+                total_tokens: Some(120),
+                cached_prompt_tokens: None,
+                reasoning_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn embedding_usage_dto_preserves_missing_fields_as_none() {
+        let dto = OpenAiEmbeddingUsageDto::default();
+        assert_eq!(Usage::from(&dto), Usage::EMPTY);
+    }
+
+    #[test]
+    fn chat_usage_dto_flattens_tiered_subsets() {
+        let dto = OpenAiChatUsageDto {
+            prompt_tokens: Some(500),
+            completion_tokens: Some(80),
+            total_tokens: Some(580),
+            prompt_tokens_details: Some(OpenAiChatPromptTokensDetails {
+                cached_tokens: Some(384),
+            }),
+            completion_tokens_details: Some(OpenAiChatCompletionTokensDetails {
+                reasoning_tokens: Some(32),
+            }),
+        };
+        let usage = Usage::from(&dto);
+        assert_eq!(
+            usage,
+            Usage {
+                prompt_tokens: Some(500),
+                completion_tokens: Some(80),
+                total_tokens: Some(580),
+                cached_prompt_tokens: Some(384),
+                reasoning_tokens: Some(32),
+            }
+        );
+    }
+
+    #[test]
+    fn chat_usage_dto_missing_details_keeps_subsets_none() {
+        let dto = OpenAiChatUsageDto {
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            total_tokens: Some(15),
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+        };
+        let usage = Usage::from(&dto);
+        assert_eq!(usage.cached_prompt_tokens, None);
+        assert_eq!(usage.reasoning_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn embedding_response_captures_usage_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2, 0.3] }],
+                "usage": { "prompt_tokens": 4, "total_tokens": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiEmbeddingProvider::builder("test-key", "text-embedding-3-small", 3)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        provider.embed(&["alpha"], None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_emits_usage_event_with_prompt_and_total() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2, 0.3] }],
+                "usage": { "prompt_tokens": 4, "total_tokens": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiEmbeddingProvider::builder("test-key", "text-embedding-3-small", 3)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("openai"));
+        assert_eq!(event.str("model"), Some("text-embedding-3-small"));
+        assert_eq!(event.str("operation"), Some("embed"));
+        assert_eq!(event.u64("prompt_tokens"), Some(4));
+        assert_eq!(event.u64("total_tokens"), Some(4));
+        assert!(!event.has("completion_tokens"));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
+    }
+
+    #[tokio::test]
+    async fn extract_emits_usage_event_with_tiered_subsets() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"facts\":[],\"entities\":[],\"relations\":[]}" } }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "prompt_tokens_details": { "cached_tokens": 64 },
+                    "completion_tokens_details": { "reasoning_tokens": 8 }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider
+                .extract("anything", &ExtractionContext::new(MemoryType::Semantic))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("openai"));
+        assert_eq!(event.str("model"), Some("gpt-4o-mini"));
+        assert_eq!(event.str("operation"), Some("extract"));
+        assert_eq!(event.u64("prompt_tokens"), Some(100));
+        assert_eq!(event.u64("completion_tokens"), Some(20));
+        assert_eq!(event.u64("total_tokens"), Some(120));
+        assert_eq!(event.u64("cached_prompt_tokens"), Some(64));
+        assert_eq!(event.u64("reasoning_tokens"), Some(8));
+    }
+
+    #[tokio::test]
+    async fn verify_emits_usage_event_with_verify_operation() {
+        let (_server, verifier) = verifier_returning("same", 0.9).await;
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            verifier.verify("a", "b").await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("openai"));
+        assert_eq!(event.str("model"), Some("gpt-4o-mini"));
+        assert_eq!(event.str("operation"), Some("verify"));
+        // The shared verifier mock omits the `usage` block entirely, so every
+        // token field stays absent.
+        assert!(!event.has("prompt_tokens"));
+        assert!(!event.has("completion_tokens"));
+        assert!(!event.has("total_tokens"));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
+    }
+
+    #[tokio::test]
+    async fn chat_response_captures_usage_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"facts\":[],\"entities\":[],\"relations\":[]}" } }],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "prompt_tokens_details": { "cached_tokens": 64 },
+                    "completion_tokens_details": { "reasoning_tokens": 8 }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiExtractionProvider::builder("test-key", "gpt-4o-mini")
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        provider
+            .extract(
+                "anything",
+                &crate::extraction::ExtractionContext::new(crate::extraction::MemoryType::Semantic),
+            )
+            .await
+            .unwrap();
     }
 }

@@ -392,6 +392,7 @@ impl SyncPeer for RemoteSyncPeer {
 }
 
 /// Performs a one-shot sync between local or remote layers.
+#[tracing::instrument(level = "info", skip_all, name = "sync_layers", fields(source_layer = %request.source_layer, target_layer = %request.target_layer, mode = ?request.mode))]
 pub fn sync_layers(request: &SyncRequest) -> Result<SyncReport> {
     let mut source = open_sync_peer(&request.source)?;
     let mut target = open_sync_peer(&request.target)?;

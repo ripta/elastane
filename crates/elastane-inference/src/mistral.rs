@@ -6,6 +6,7 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::usage::Usage;
 use crate::{Error, Result};
 
 const PROVIDER: &str = "Mistral";
@@ -73,12 +74,15 @@ impl MistralEmbeddingProvider {
         }
 
         let payload: EmbeddingResponse = response.json().await?;
+        let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        crate::usage::emit_usage(crate::usage::PROVIDER_MISTRAL, &self.model, "embed", usage);
         normalize_indexed_embeddings(PROVIDER, texts.len(), self.dimensions, payload.data)
     }
 }
 
 #[async_trait]
 impl EmbeddingProvider for MistralEmbeddingProvider {
+    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "mistral", model = %self.model, count = texts.len()))]
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
@@ -88,7 +92,8 @@ impl EmbeddingProvider for MistralEmbeddingProvider {
         let mut completed = 0usize;
         let mut all_embeddings = Vec::with_capacity(total);
 
-        for chunk in texts.chunks(self.batch_size) {
+        for (chunk_index, chunk) in texts.chunks(self.batch_size).enumerate() {
+            tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
             let embeddings = self.embed_chunk(chunk).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);
@@ -251,12 +256,40 @@ struct EmbeddingRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct EmbeddingResponse {
     data: Vec<EmbeddingItem>,
+    #[serde(default)]
+    usage: Option<MistralUsageDto>,
 }
 
 #[derive(Debug, Deserialize)]
 struct EmbeddingItem {
     embedding: Vec<f32>,
     index: usize,
+}
+
+/// Mistral `usage` block. The embeddings endpoint reports all three counts;
+/// `completion_tokens` is reported as literal `0` on this path and is captured
+/// as-is (`Some(0)`) — a literal zero from the provider is not collapsed to
+/// `None`, which is reserved for "field not reported".
+#[derive(Debug, Default, Deserialize)]
+struct MistralUsageDto {
+    #[serde(default)]
+    prompt_tokens: Option<u32>,
+    #[serde(default)]
+    completion_tokens: Option<u32>,
+    #[serde(default)]
+    total_tokens: Option<u32>,
+}
+
+impl From<&MistralUsageDto> for Usage {
+    fn from(dto: &MistralUsageDto) -> Self {
+        Self {
+            prompt_tokens: dto.prompt_tokens,
+            completion_tokens: dto.completion_tokens,
+            total_tokens: dto.total_tokens,
+            cached_prompt_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -284,8 +317,9 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    use super::MistralEmbeddingProvider;
+    use super::{MistralEmbeddingProvider, MistralUsageDto};
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::usage::Usage;
     use crate::{Error, RateLimitConfig, RateLimited};
 
     #[tokio::test]
@@ -488,6 +522,7 @@ mod tests {
             .build()
             .unwrap();
         let wrapper = RateLimited::with_test_window(
+            crate::usage::PROVIDER_MISTRAL,
             provider,
             RateLimitConfig {
                 requests_per_minute: Some(100),
@@ -503,5 +538,97 @@ mod tests {
 
         let embeddings = wrapper.embed(&["alpha"], None).await.unwrap();
         assert_eq!(embeddings, vec![vec![0.1, 0.2]]);
+    }
+
+    #[test]
+    fn usage_dto_maps_all_three_fields() {
+        let dto = MistralUsageDto {
+            prompt_tokens: Some(11),
+            completion_tokens: Some(0),
+            total_tokens: Some(11),
+        };
+        let usage = Usage::from(&dto);
+        assert_eq!(
+            usage,
+            Usage {
+                prompt_tokens: Some(11),
+                completion_tokens: Some(0),
+                total_tokens: Some(11),
+                cached_prompt_tokens: None,
+                reasoning_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn usage_dto_preserves_provider_reported_zero() {
+        let dto = MistralUsageDto {
+            prompt_tokens: Some(7),
+            completion_tokens: Some(0),
+            total_tokens: Some(7),
+        };
+        let usage = Usage::from(&dto);
+        assert_eq!(usage.completion_tokens, Some(0));
+    }
+
+    #[test]
+    fn usage_dto_missing_fields_stay_none() {
+        let dto = MistralUsageDto::default();
+        assert_eq!(Usage::from(&dto), Usage::EMPTY);
+    }
+
+    #[tokio::test]
+    async fn response_captures_usage_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2] }],
+                "usage": { "prompt_tokens": 4, "completion_tokens": 0, "total_tokens": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = MistralEmbeddingProvider::builder("test-key", "mistral-embed", 2)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        provider.embed(&["alpha"], None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_emits_usage_event_with_reported_zero_completion() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2] }],
+                "usage": { "prompt_tokens": 4, "completion_tokens": 0, "total_tokens": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = MistralEmbeddingProvider::builder("test-key", "mistral-embed", 2)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("mistral"));
+        assert_eq!(event.str("model"), Some("mistral-embed"));
+        assert_eq!(event.str("operation"), Some("embed"));
+        assert_eq!(event.u64("prompt_tokens"), Some(4));
+        assert_eq!(event.u64("completion_tokens"), Some(0));
+        assert_eq!(event.u64("total_tokens"), Some(4));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
     }
 }

@@ -36,8 +36,9 @@ pub use registry::{
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
-    ConsensusConfig, ConsensusDecision, DiversityPolicy, ImportMetadata, ImportResult, LayerId, LayerRegistration,
-    LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance, RankedHit,
-    RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor,
-    SyncMetadata, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
+    ConsensusConfig, ConsensusDecision, DiversityPolicy, ExpansionPolicy, ExpansionRequest, GraphExpansionConfig,
+    ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
+    MaterializationStrategy, PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome,
+    SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery, TierConfig, TierConfigMap,
+    TierHierarchy, TierName, VectorQuery,
 };

@@ -25,7 +25,7 @@ consensus-driven materialization.
 
 ```sh
 # 1. Install
-cargo install --path crates/elastane-cli
+cargo install --locked --path crates/elastane-cli
 
 # 2. Set your embedding provider API key
 export OPENAI_API_KEY="sk-..."
@@ -68,6 +68,11 @@ Operations:
 - [Setting up remote ingestion](docs/operations/remote-ingestion-setup.md)
 - [Migrating to a new embedding model](docs/operations/embedding-migration.md)
 - [Migrating to deterministic ingest IDs](docs/operations/migrate-to-deterministic-ids.md)
+
+Observability:
+
+- [OTLP traces quickstart](docs/observability/otlp-quickstart.md) — run a
+  local Jaeger in Docker, point `elastane serve` at it, view traces
 
 ## Architecture
 

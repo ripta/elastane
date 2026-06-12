@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
 
 use elastane_core::LayerId;
 use elastane_engine::DatabaseManager;
@@ -155,9 +156,11 @@ fn read_commits(repo_path: &Path, revision_range: Option<&str>) -> CliResult<Vec
 
         let fields: Vec<&str> = record.splitn(6, FIELD_SEP).collect();
         if fields.len() < 6 {
-            eprintln!(
-                "warning: skipping malformed commit record: {:?}",
-                &record[..record.len().min(80)]
+            warn!(
+                fields_found = fields.len(),
+                fields_expected = 6,
+                record_len = record.len(),
+                "skipping malformed commit record",
             );
             continue;
         }
@@ -677,9 +680,9 @@ pub(crate) fn run(
         IngestMode::CatchUp => match load_commit_state(&state_path) {
             Some(sha) if sha_exists(&repo_path, &sha) => Some(format!("{sha}..HEAD")),
             Some(sha) => {
-                eprintln!(
-                    "warning: stored SHA {} not found (rebase?); falling back to bulk",
-                    &sha[..sha.len().min(7)]
+                warn!(
+                    sha_short = &sha[..sha.len().min(7)],
+                    "stored SHA not found (rebase?); falling back to bulk",
                 );
                 None
             }
@@ -983,9 +986,11 @@ async fn run_remote(
     let mut sub_batches_sent = 0usize;
 
     if !json {
-        eprintln!(
-            "elastane: posting {total} commits to {base_url}/memory/add-batch (run_uuid={})",
-            ingestion_run.run_uuid
+        info!(
+            commits = total,
+            base_url = %base_url,
+            run_uuid = %ingestion_run.run_uuid,
+            "posting commits to /memory/add-batch",
         );
     }
 

@@ -17,7 +17,7 @@ use std::process::Command;
 use elastane_core::StarterTemplate;
 use elastane_engine::DatabaseManager;
 
-const CLI_BIN: &str = env!("CARGO_BIN_EXE_elastane-cli");
+const CLI_BIN: &str = env!("CARGO_BIN_EXE_elastane");
 const SLUG: &str = "lockbusy";
 
 fn bootstrap_project(tmp: &Path) -> (PathBuf, PathBuf) {

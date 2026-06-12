@@ -26,8 +26,11 @@ use insta::Settings;
 /// can hard-code it; uniqueness is provided by the per-test tempdir's `HOME`.
 pub const PROJECT_SLUG: &str = "e2e";
 
-/// Cargo package + binary name of the elastane CLI.
+/// Cargo package name of the elastane CLI.
 pub const CLI_BIN_PKG: &str = "elastane-cli";
+
+/// Name of the binary the CLI package produces.
+pub const CLI_BIN_NAME: &str = "elastane";
 
 /// Builds (once per test process) the `elastane-cli` binary with the
 /// `test-fakes` feature enabled and returns its on-disk path.
@@ -43,7 +46,7 @@ fn cli_binary_path() -> &'static Path {
     PATH.get_or_init(|| {
         escargot::CargoBuild::new()
             .package(CLI_BIN_PKG)
-            .bin(CLI_BIN_PKG)
+            .bin(CLI_BIN_NAME)
             .features("test-fakes")
             .run()
             .expect("build elastane-cli with test-fakes")

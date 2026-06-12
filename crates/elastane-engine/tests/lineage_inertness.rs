@@ -224,6 +224,7 @@ fn rrf_ranking_shape_unchanged_by_supersedes_edges() {
         per_layer_fusion: None,
         include_derivations: false,
         diversity: None,
+        expansion: None,
     };
 
     fn seed_ranking_corpus(stack: &LayerStack) {

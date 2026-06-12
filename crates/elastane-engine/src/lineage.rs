@@ -229,22 +229,13 @@ pub struct LineageScanResult {
 /// pin `detected_at`; production callers pass the system clock. When
 /// `dry_run` is `true` the apply function walks candidates and populates the
 /// result as if it applied, but skips every edge-insertion call.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LineageApplyConfig {
     pub now_ms: i64,
     /// When `true`, no edges are inserted but the result is populated as
     /// though they were (so dry-run output still surfaces what a real apply
     /// would emit and what it would skip as already-linked).
     pub dry_run: bool,
-}
-
-impl Default for LineageApplyConfig {
-    fn default() -> Self {
-        Self {
-            now_ms: 0,
-            dry_run: false,
-        }
-    }
 }
 
 /// One orphan skipped by the apply pass because its successor already

@@ -15,20 +15,29 @@ elastane-timeline = { path = "../elastane-timeline" }
 fs2 = "0.4"
 grafeo.workspace = true
 grafeo-core.workspace = true
+metrics.workspace = true
 rayon = "1"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+strsim.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+elastane-inference = { path = "../elastane-inference", features = ["test-fakes"] }
 grafeo.workspace = true
 libc = "0.2"
+metrics-util = "0.20"
 tempfile = "3"
 tokio.workspace = true
 axum.workspace = true
 
 [[bench]]
 name = "engine_benchmarks"
+harness = false
+
+[[bench]]
+name = "expansion_validation"
 harness = false

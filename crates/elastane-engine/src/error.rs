@@ -30,6 +30,12 @@ pub enum Error {
     #[error("node not found in source layer: canonical_id={canonical_id}, layer={layer_id}")]
     NodeNotFound { canonical_id: String, layer_id: String },
 
+    /// An entity-merge operation was requested with invalid arguments (e.g.
+    /// merging a node with itself). Distinct from [`NodeNotFound`](Self::NodeNotFound),
+    /// which covers a merge endpoint that is missing or already retired.
+    #[error("invalid merge: {reason}")]
+    InvalidMerge { reason: String },
+
     /// Failed to create the project database directory.
     #[error("failed to create database directory `{path}`: {reason}")]
     DirectoryCreationFailed { path: String, reason: String },
@@ -114,6 +120,29 @@ pub enum Error {
     /// A garbage-collection scan or operation failed.
     #[error("gc failed: {0}")]
     Gc(String),
+
+    /// A semantic entity-resolution operation failed (resolution-embedding
+    /// generation or the semantic candidate scan).
+    #[error("semantic resolution failed: {0}")]
+    Semantic(String),
+
+    /// The fact-resolution verifier (LLM-as-judge) failed to classify a pair.
+    #[error("fact verification failed: {0}")]
+    FactVerification(String),
+
+    /// The batch fuzzy-resolution sweep would compare more pairs within a
+    /// single `entity_type` than the configured budget allows. A loud error
+    /// so the trigger to build a candidate-generation index is a measured
+    /// signal, not silent quadratic blow-up.
+    #[error(
+        "fuzzy budget exceeded for entity_type `{entity_type}`: {entities} entities require {comparisons} comparisons (cap {cap})"
+    )]
+    FuzzyBudgetExceeded {
+        entity_type: String,
+        entities: u64,
+        comparisons: u64,
+        cap: u64,
+    },
 }
 
 #[cfg(test)]

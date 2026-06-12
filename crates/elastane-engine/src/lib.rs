@@ -1,6 +1,18 @@
 mod database_manager;
+pub mod entity_dedup;
+pub mod entity_fuzzy;
+pub mod entity_merge;
+pub mod entity_review;
+pub mod entity_semantic;
 mod error;
+pub mod fact_dedup;
+pub mod fact_merge;
+pub mod fact_reinforcement;
+pub mod fact_review;
+pub mod fact_semantic;
+pub mod fact_verify;
 pub mod gc;
+pub mod graph_traversal;
 mod layer_stack;
 pub mod lineage;
 pub mod lineage_embedding;
@@ -9,7 +21,36 @@ mod sync;
 
 pub use database_manager::DatabaseManager;
 pub use elastane_protocol::UpsertOutcome;
+pub use entity_dedup::{DEDUP_ACTOR, DedupConfig, DedupLayerResult, dedup_layer};
+pub use entity_fuzzy::{
+    FuzzyCandidate, FuzzyDecision, FuzzyScanConfig, FuzzyScanResult, FuzzyThresholds, TypeBudget, WriteTimeOutcome,
+    classify_pair, fuzzy_scan_layer, fuzzy_score, resolve_fuzzy_write_time,
+};
+pub use entity_merge::{MergeOutcome, merge_entities, merge_entities_with_survivor};
+pub use entity_review::{
+    NOT_DUPLICATE_EDGE_TYPE, PossibleDuplicatePair, accept_duplicate, list_possible_duplicates, not_duplicate_exists,
+    reject_duplicate,
+};
+pub use entity_semantic::{
+    ResolutionEmbeddingConfig, ResolutionEmbeddingResult, SemanticCandidate, SemanticDecision, SemanticScanConfig,
+    SemanticScanResult, SemanticThresholds, classify as classify_semantic, generate_resolution_embeddings,
+    semantic_scan_layer,
+};
 pub use error::{Error, Result};
+pub use fact_dedup::{FactDedupConfig, FactDedupLayerResult, fact_dedup_layer};
+pub use fact_merge::{FactMergeOutcome, merge_facts, merge_facts_with_survivor};
+pub use fact_reinforcement::{FactProvenanceMember, FactReinforcement, fact_reinforcement};
+pub use fact_review::{FactDuplicatePair, list_fact_duplicates};
+pub use fact_semantic::{
+    DEFAULT_FACT_RECALL, FactCandidate, FactRecallConfig, FactSemanticScanResult,
+    METHOD_SEMANTIC as FACT_METHOD_SEMANTIC, fact_semantic_scan_layer,
+};
+pub use fact_verify::{
+    DEFAULT_MIN_SAME_CONFIDENCE, FACT_DEDUP_ACTOR, FactVerifyConfig, FactVerifyResult, verify_fact_candidates,
+};
+pub use graph_traversal::{
+    AggregateDirection, AggregateEntry, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor,
+};
 pub use layer_stack::LayerStack;
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};

@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::usage::Usage;
 use crate::{Error, Result};
 
 const PROVIDER: &str = "Bedrock";
@@ -47,6 +48,7 @@ pub struct BedrockEmbeddingProvider {
     model: String,
     dimensions: usize,
     batch_size: usize,
+    region: Option<String>,
 }
 
 impl BedrockEmbeddingProvider {
@@ -70,20 +72,25 @@ impl BedrockEmbeddingProvider {
             model: model.into(),
             dimensions,
             batch_size: DEFAULT_EMBEDDING_BATCH_SIZE,
+            region: config.region().map(|r| r.as_ref().to_owned()),
         }
     }
 
-    /// Creates a provider from a preconfigured Bedrock Runtime client.
+    /// Creates a provider from a preconfigured Bedrock Runtime client and an
+    /// optional region label. `region` rides the embed span so dashboards can
+    /// apply the right per-region Bedrock rate; `None` resolves to `"unknown"`.
     pub fn from_client(
         client: aws_sdk_bedrockruntime::Client,
         model: impl Into<String>,
         dimensions: usize,
+        region: Option<String>,
     ) -> Result<BedrockEmbeddingProvider> {
         BedrockEmbeddingProviderBuilder {
             client,
             model: model.into(),
             dimensions,
             batch_size: DEFAULT_EMBEDDING_BATCH_SIZE,
+            region,
         }
         .build()
     }
@@ -95,7 +102,18 @@ impl BedrockEmbeddingProvider {
         batch_size: usize,
         invoker: impl BedrockInvoker + Send + Sync + 'static,
     ) -> Result<Self> {
-        build_provider(model.into(), dimensions, batch_size, Arc::new(invoker))
+        build_provider(model.into(), dimensions, batch_size, Arc::new(invoker), None)
+    }
+
+    #[cfg(test)]
+    fn from_invoker_with_region(
+        model: impl Into<String>,
+        dimensions: usize,
+        batch_size: usize,
+        invoker: impl BedrockInvoker + Send + Sync + 'static,
+        region: Option<String>,
+    ) -> Result<Self> {
+        build_provider(model.into(), dimensions, batch_size, Arc::new(invoker), region)
     }
 
     async fn embed_chunk(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -124,6 +142,8 @@ impl BedrockEmbeddingProvider {
                     provider: PROVIDER,
                     reason: format!("response body was not valid embedding JSON: {err}"),
                 })?;
+            let usage = Usage::from(&payload);
+            crate::usage::emit_usage(crate::usage::PROVIDER_BEDROCK, &self.model, "embed", usage);
 
             if payload.embedding.len() != self.dimensions {
                 return Err(Error::EmbeddingResponse {
@@ -144,6 +164,7 @@ impl BedrockEmbeddingProvider {
 
 #[async_trait]
 impl EmbeddingProvider for BedrockEmbeddingProvider {
+    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "bedrock", model = %self.model, count = texts.len(), region = self.region.as_deref().unwrap_or("unknown")))]
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
@@ -153,7 +174,8 @@ impl EmbeddingProvider for BedrockEmbeddingProvider {
         let mut completed = 0usize;
         let mut all_embeddings = Vec::with_capacity(total);
 
-        for chunk in texts.chunks(self.batch_size) {
+        for (chunk_index, chunk) in texts.chunks(self.batch_size).enumerate() {
+            tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
             let embeddings = self.embed_chunk(chunk).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);
@@ -195,6 +217,7 @@ pub struct BedrockEmbeddingProviderBuilder {
     model: String,
     dimensions: usize,
     batch_size: usize,
+    region: Option<String>,
 }
 
 impl BedrockEmbeddingProviderBuilder {
@@ -207,9 +230,21 @@ impl BedrockEmbeddingProviderBuilder {
         self
     }
 
+    /// Overrides the region label rendered on the embed span.
+    pub fn with_region(mut self, region: impl Into<String>) -> Self {
+        self.region = Some(region.into());
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<BedrockEmbeddingProvider> {
-        build_provider(self.model, self.dimensions, self.batch_size, Arc::new(self.client))
+        build_provider(
+            self.model,
+            self.dimensions,
+            self.batch_size,
+            Arc::new(self.client),
+            self.region,
+        )
     }
 }
 
@@ -218,6 +253,7 @@ fn build_provider(
     dimensions: usize,
     batch_size: usize,
     invoker: Arc<DynBedrockInvoker>,
+    region: Option<String>,
 ) -> Result<BedrockEmbeddingProvider> {
     if model.trim().is_empty() {
         return invalid_config("model must not be empty");
@@ -234,6 +270,7 @@ fn build_provider(
         model,
         dimensions,
         batch_size,
+        region,
     })
 }
 
@@ -253,6 +290,20 @@ struct TitanEmbeddingRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct TitanEmbeddingResponse {
     embedding: Vec<f32>,
+    #[serde(default, rename = "inputTextTokenCount")]
+    input_text_token_count: Option<u32>,
+}
+
+impl From<&TitanEmbeddingResponse> for Usage {
+    fn from(payload: &TitanEmbeddingResponse) -> Self {
+        Self {
+            prompt_tokens: payload.input_text_token_count,
+            completion_tokens: None,
+            total_tokens: None,
+            cached_prompt_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -262,8 +313,9 @@ mod tests {
 
     use async_trait::async_trait;
 
-    use super::{BedrockEmbeddingProvider, BedrockInvoker};
+    use super::{BedrockEmbeddingProvider, BedrockInvoker, TitanEmbeddingResponse};
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::usage::Usage;
     use crate::{Error, Result};
 
     #[derive(Default)]
@@ -423,7 +475,129 @@ mod tests {
             dimensions: usize,
             batch_size: usize,
         ) -> Result<Self> {
-            super::build_provider(model.into(), dimensions, batch_size, invoker)
+            super::build_provider(model.into(), dimensions, batch_size, invoker, None)
         }
+    }
+
+    #[test]
+    fn input_text_token_count_maps_to_prompt_tokens() {
+        let payload = TitanEmbeddingResponse {
+            embedding: vec![0.1, 0.2],
+            input_text_token_count: Some(13),
+        };
+        let usage = Usage::from(&payload);
+        assert_eq!(
+            usage,
+            Usage {
+                prompt_tokens: Some(13),
+                completion_tokens: None,
+                total_tokens: None,
+                cached_prompt_tokens: None,
+                reasoning_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn missing_input_text_token_count_yields_none() {
+        let payload = TitanEmbeddingResponse {
+            embedding: vec![0.1, 0.2],
+            input_text_token_count: None,
+        };
+        assert_eq!(Usage::from(&payload), Usage::EMPTY);
+    }
+
+    #[test]
+    fn titan_response_deserializes_input_text_token_count() {
+        let body = serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 17
+        });
+        let payload: TitanEmbeddingResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(payload.input_text_token_count, Some(17));
+    }
+
+    #[tokio::test]
+    async fn embed_succeeds_with_input_text_token_count_present() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 9
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
+
+        let embeddings = provider.embed(&["alpha"], None).await.unwrap();
+        assert_eq!(embeddings, vec![vec![0.1, 0.2, 0.3]]);
+    }
+
+    #[tokio::test]
+    async fn embed_emits_usage_event_with_only_prompt_tokens() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 9
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("bedrock"));
+        assert_eq!(event.str("model"), Some("amazon.titan-embed-text-v2:0"));
+        assert_eq!(event.str("operation"), Some("embed"));
+        assert_eq!(event.u64("prompt_tokens"), Some(9));
+        assert!(!event.has("completion_tokens"));
+        assert!(!event.has("total_tokens"));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
+    }
+
+    #[tokio::test]
+    async fn embed_span_records_region_when_provider_carries_one() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 9
+        }))]);
+        let provider = BedrockEmbeddingProvider::from_invoker_with_region(
+            "amazon.titan-embed-text-v2:0",
+            3,
+            1,
+            invoker,
+            Some("us-west-2".to_owned()),
+        )
+        .expect("provider");
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].span_str("region"), Some("us-west-2"));
+    }
+
+    #[tokio::test]
+    async fn embed_span_records_unknown_region_when_provider_has_none() {
+        let invoker = StubInvoker::with_responses(vec![Ok(serde_json::json!({
+            "embedding": [0.1, 0.2, 0.3],
+            "inputTextTokenCount": 9
+        }))]);
+        let provider =
+            BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].span_str("region"), Some("unknown"));
     }
 }

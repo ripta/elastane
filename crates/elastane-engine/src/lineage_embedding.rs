@@ -124,19 +124,10 @@ pub struct LineageEmbeddingApplyResult {
 /// pin `detected_at`. When `dry_run` is `true` the apply function walks
 /// candidates and populates the result as if it applied, but skips every
 /// edge-insertion call (mirrors [`crate::lineage::LineageApplyConfig`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LineageEmbeddingApplyConfig {
     pub now_ms: i64,
     pub dry_run: bool,
-}
-
-impl Default for LineageEmbeddingApplyConfig {
-    fn default() -> Self {
-        Self {
-            now_ms: 0,
-            dry_run: false,
-        }
-    }
 }
 
 /// Scans `layer` for cross-namespace `SUPERSEDES` candidates using the

@@ -9,14 +9,17 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
-    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, DiversityPolicy, ImportMetadata, ImportResult,
-    Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance,
-    RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
+    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, DiversityPolicy, ExpansionPolicy,
+    ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy,
+    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
+    TierConfigMap, TierName,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
+use tracing::warn;
 
 use crate::error::{Error, Result};
+use crate::graph_traversal::{self, RelatedQuery, TraversalAnchor};
 
 /// Orchestrates cross-layer operations over a set of [`Layer`] instances.
 ///
@@ -461,7 +464,7 @@ impl LayerStack {
     {
         if let Some(ref timeline) = self.timeline {
             if let Err(e) = timeline.record(actor, layer_id, action, EntityKind::Node, entity_id, before, after()) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
     }
@@ -664,7 +667,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -973,7 +976,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -1216,7 +1219,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -1481,6 +1484,22 @@ impl LayerStack {
     /// The returned [`RankedHit`] values carry fused scores that are
     /// comparable across all hits in the result set.
     pub fn search(&self, request: &SearchRequest) -> Result<Vec<RankedHit>> {
+        self.search_with_expansion(request, None)
+    }
+
+    /// As [`LayerStack::search`], but with optional one-hop graph expansion.
+    ///
+    /// When `expansion` is set, the fused top-K survivors are used as anchors:
+    /// each survivor's layer-local `MENTIONS` / `RELATES_TO` neighbors are
+    /// injected as discounted candidates (`decay` × the anchor's fused score),
+    /// capped per anchor and deduped by `canonical_id` against the result set.
+    /// Injection happens post-fusion / pre-MMR, so diversity reranking (when
+    /// active) reranks the union of direct hits and injected neighbors.
+    pub fn search_with_expansion(
+        &self,
+        request: &SearchRequest,
+        expansion: Option<&ExpansionPolicy>,
+    ) -> Result<Vec<RankedHit>> {
         if request.diversity.is_some() && request.vector.is_none() {
             return Err(Error::DiversityRequiresVector);
         }
@@ -1488,11 +1507,251 @@ impl LayerStack {
         let layer_results = self.search_fan_out_for_request(request)?;
         let mut fused = fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations);
 
+        if let Some(policy) = expansion {
+            let neighbors = self.expand_neighbors(&fused, policy)?;
+            fused.extend(neighbors);
+            fused.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
         if let (Some(div), Some(vq)) = (&request.diversity, &request.vector) {
             fused = rerank_mmr(fused, div, &vq.property, &vq.query_vector, request.k);
         }
 
         Ok(fused)
+    }
+
+    /// Walks each fused survivor's layer-local edges and returns the connected
+    /// facts as discounted candidates, ready to inject into the result set.
+    ///
+    /// Reuses [`LayerStack::related_one_hop`] per anchor (which fans across
+    /// active layers, keeps the `retired_at` filter on at every hop, and
+    /// collapses shared `canonical_id`s), capping at `max_per_anchor` and
+    /// scoring each neighbor at `decay` × the anchor's fused score. Neighbors
+    /// already present as direct hits are dropped — the direct hit represents
+    /// them at full score — and a neighbor reached from several anchors keeps
+    /// its highest decayed score.
+    fn expand_neighbors(&self, fused: &[RankedHit], policy: &ExpansionPolicy) -> Result<Vec<RankedHit>> {
+        let direct: HashSet<&str> = fused.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
+        let mut injected: HashMap<String, RankedHit> = HashMap::new();
+
+        for anchor in fused {
+            let Some(cid) = anchor.canonical_id.as_deref() else {
+                continue;
+            };
+            let query = RelatedQuery {
+                anchor: TraversalAnchor::Fact(cid.to_string()),
+                entity_type: None,
+                relation_type: None,
+                k: policy.max_per_anchor,
+            };
+            let discounted = policy.decay * anchor.score;
+            for mut neighbor in self.related_one_hop(&query)? {
+                let Some(ncid) = neighbor.canonical_id.clone() else {
+                    continue;
+                };
+                if direct.contains(ncid.as_str()) {
+                    continue;
+                }
+                neighbor.score = discounted;
+                injected
+                    .entry(ncid)
+                    .and_modify(|existing| {
+                        if discounted > existing.score {
+                            existing.score = discounted;
+                        }
+                    })
+                    .or_insert(neighbor);
+            }
+        }
+
+        Ok(injected.into_values().collect())
+    }
+
+    /// One-hop graph traversal: from an anchor fact (or entity), returns the
+    /// facts connected through shared entities, plus one `RELATES_TO` hop.
+    ///
+    /// The walk is fanned across all layers in the stack (which the caller has
+    /// already scoped to the session's active layers) and collapsed by
+    /// `canonical_id`, so cross-layer breadth comes from federated fan-out and
+    /// shared-identity fusion rather than from following an edge across a layer
+    /// boundary. The `retired_at IS NULL` filter stays on at every hop, so
+    /// traversal can never surface a node a direct read of the same layers
+    /// would not.
+    pub fn related_one_hop(&self, query: &RelatedQuery) -> Result<Vec<RankedHit>> {
+        let layers = self.layers_by_priority();
+        let entity_type = query.entity_type.as_deref();
+        let relation_type = query.relation_type.as_deref();
+
+        let results: Vec<Result<LayerSearchResult>> = layers
+            .par_iter()
+            .map(|layer| {
+                let hits = graph_traversal::neighbor_hits(*layer, &query.anchor, entity_type, relation_type)?;
+                Ok(LayerSearchResult {
+                    layer_id: layer.id().clone(),
+                    priority: layer.priority(),
+                    hits,
+                })
+            })
+            .collect();
+
+        let mut collected = Vec::with_capacity(results.len());
+        for r in results {
+            collected.push(r?);
+        }
+        collected.sort_by_key(|r| r.priority);
+
+        Ok(fuse_cross_layer(
+            collected,
+            &RankingPolicy::Rrf { k: 60 },
+            query.k,
+            false,
+        ))
+    }
+
+    /// Node-centric multihop neighbors of `anchor`, out to `depth` hops, for the
+    /// human/CI `graph neighbors` query. Fans the per-layer walk across the
+    /// stack and collapses shared `canonical_id`s, keeping the **minimum depth**
+    /// at which each node was reached. Edges are layer-local, so cross-layer
+    /// breadth comes from this fan-out and shared-identity merge, never from
+    /// following an edge across a layer boundary. The `retired_at IS NULL`
+    /// filter stays on at every hop inside the per-layer walk.
+    ///
+    /// Results are ordered by `(depth, canonical_id)` and truncated to `limit`.
+    /// Because shallower nodes sort first, truncation drops the deepest nodes
+    /// and never orphans a kept node's parent.
+    pub fn graph_neighbors(
+        &self,
+        anchor: &str,
+        depth: usize,
+        entity_type: Option<&str>,
+        relation_type: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::graph_traversal::NeighborNode>> {
+        let layers = self.layers_by_priority();
+        let per_layer: Vec<Result<Vec<crate::graph_traversal::NeighborNode>>> = layers
+            .par_iter()
+            .map(|layer| graph_traversal::graph_neighbors(*layer, anchor, depth, entity_type, relation_type, limit))
+            .collect();
+
+        let mut best: HashMap<String, crate::graph_traversal::NeighborNode> = HashMap::new();
+        for result in per_layer {
+            for neighbor in result? {
+                match best.get(&neighbor.node.canonical_id) {
+                    Some(existing) if existing.depth <= neighbor.depth => {}
+                    _ => {
+                        best.insert(neighbor.node.canonical_id.clone(), neighbor);
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<crate::graph_traversal::NeighborNode> = best.into_values().collect();
+        out.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| a.node.canonical_id.cmp(&b.node.canonical_id))
+        });
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Shortest connecting path from `source` to `target`, bounded by
+    /// `max_depth` hops, for the human/CI `graph path` query. A path lives
+    /// within a single layer (edges cannot span database files), so each layer
+    /// is searched independently and the overall shortest is returned; ties
+    /// keep the higher-priority layer's path. Returns `None` when the two live
+    /// nodes are not connected within the bound — a legitimate answer.
+    pub fn graph_shortest_path(
+        &self,
+        source: &str,
+        target: &str,
+        max_depth: usize,
+    ) -> Result<Option<crate::graph_traversal::GraphPath>> {
+        let mut best: Option<crate::graph_traversal::GraphPath> = None;
+        for layer in self.layers_by_priority() {
+            if let Some(path) = graph_traversal::shortest_path(layer, source, target, max_depth)? {
+                let shorter = best.as_ref().is_none_or(|b| path.edges.len() < b.edges.len());
+                if shorter {
+                    best = Some(path);
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// Live `Entity` nodes (optionally narrowed to `entity_type`) that have no
+    /// edge matching `missing`, for the human/CI `graph orphans` absence query.
+    /// Edges are layer-local, so a node is a *global* orphan only when it is a
+    /// candidate in some layer and has the edge in **no** layer: the per-layer
+    /// candidate sets and has-edge sets are unioned across the stack before the
+    /// subtraction. For a `canonical_id` present in several layers the
+    /// highest-priority layer's node wins. The `retired_at IS NULL` filter is on
+    /// at every per-layer query. Results are ordered by `canonical_id` and
+    /// truncated to `limit`.
+    pub fn graph_orphans(
+        &self,
+        entity_type: Option<&str>,
+        missing: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::graph_traversal::GraphNode>> {
+        let mut candidates: HashMap<String, crate::graph_traversal::GraphNode> = HashMap::new();
+        let mut has_edge: HashSet<String> = HashSet::new();
+        for layer in self.layers_by_priority() {
+            let (layer_candidates, layer_has_edge) = graph_traversal::orphan_scan(layer, entity_type, missing)?;
+            for node in layer_candidates {
+                candidates.entry(node.canonical_id.clone()).or_insert(node);
+            }
+            has_edge.extend(layer_has_edge);
+        }
+
+        let mut out: Vec<crate::graph_traversal::GraphNode> = candidates
+            .into_values()
+            .filter(|node| !has_edge.contains(&node.canonical_id))
+            .collect();
+        out.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Ranks nodes by how many edges matching `relation` touch them in the
+    /// requested `direction`, for the human/CI `graph aggregate` query. Edges are
+    /// layer-local, so a node's global count is the **sum** of its per-layer
+    /// counts: the per-layer maps are merged by `canonical_id` and the counts
+    /// added. For a `canonical_id` present in several layers the highest-priority
+    /// layer's node wins for the materialized properties. `relation = None`
+    /// counts every edge type. The `retired_at IS NULL` filter is on at every
+    /// per-layer query. Results are ordered by count descending, then
+    /// `canonical_id` ascending for a deterministic tiebreak, and truncated to
+    /// `limit`.
+    pub fn graph_aggregate(
+        &self,
+        relation: Option<&str>,
+        direction: crate::graph_traversal::AggregateDirection,
+        entity_type: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::graph_traversal::AggregateEntry>> {
+        let mut totals: HashMap<String, (crate::graph_traversal::GraphNode, u64)> = HashMap::new();
+        for layer in self.layers_by_priority() {
+            let per_layer = graph_traversal::aggregate_scan(layer, relation, direction, entity_type)?;
+            for (cid, (node, count)) in per_layer {
+                totals
+                    .entry(cid)
+                    .and_modify(|(_, c)| *c += count)
+                    .or_insert((node, count));
+            }
+        }
+
+        let mut out: Vec<crate::graph_traversal::AggregateEntry> = totals
+            .into_values()
+            .map(|(node, count)| crate::graph_traversal::AggregateEntry { node, count })
+            .collect();
+        out.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.node.canonical_id.cmp(&b.node.canonical_id))
+        });
+        out.truncate(limit);
+        Ok(out)
     }
 
     /// Fans out a search to all layers in parallel, then deduplicates hits by
@@ -1908,7 +2167,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -1996,7 +2255,7 @@ impl LayerStack {
                 before,
                 after,
             ) {
-                eprintln!("warning: failed to record changelog entry: {e}");
+                warn!(error = %e, "failed to record changelog entry");
             }
         }
 
@@ -3716,6 +3975,7 @@ mod tests {
             per_layer_fusion: None,
             include_derivations: false,
             diversity,
+            expansion: None,
         }
     }
 
@@ -3765,6 +4025,7 @@ mod tests {
             per_layer_fusion: None,
             include_derivations: false,
             diversity: Some(DiversityPolicy::default()),
+            expansion: None,
         };
 
         let mut stack = super::LayerStack::new();

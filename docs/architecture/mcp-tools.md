@@ -12,12 +12,12 @@ binary's `tools/list` response; this document is a higher-level reference.
 
 ## Access-control categories
 
-The fourteen tools fall into four categories that map onto the operation
+The fifteen tools fall into four categories that map onto the operation
 classes in [access-control.md](access-control.md):
 
 | Category | Behavior | Tools |
 |----------|----------|-------|
-| **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_extract`, `memory_list`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
+| **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
 | **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize` |
 | **Cross-layer copy** | Reads from one layer, writes a derived copy to the writable layer. The write half goes through the same authorization as a `memory_add`. | `elastane_internalize` |
 | **Engine-driven cascade** | Issued by the user as a write, but may trigger system-autonomous follow-on writes (consensus materialization). The user-visible write is checked normally; the engine-actor follow-ons are exempt. | `memory_add`, `memory_update`, `memory_delete` (when consensus crosses a threshold) |
@@ -39,8 +39,36 @@ results with provenance.
 | `diversity` | no | MMR options: `{ "lambda": 0.5, "fetch_k": 20 }`. Requires hybrid search (an embedding provider must be configured). |
 | `per_layer_fusion` | no | Stage-1 fusion override: `{ "type": "Rrf", "k": 60 }` or `{ "type": "Weighted", "text_weight": 0.5, "vector_weight": 0.5 }` |
 | `min_score` | no | Drop results below this score |
+| `expansion` | no | Per-request override of the instance graph-expansion gate: `{ "enabled": true }` (optionally with `decay` / `max_per_anchor`) or `{ "enabled": false }` |
 
 The federated search algorithm is described in [search.md](search.md).
+Search-time **graph expansion** runs server-side as part of this tool: after
+fusion, connected facts reached one hop across the resolved entity graph are
+blended into the result at a discounted score. It is on by default and tuned
+by an operator-controlled per-instance policy; the `expansion` parameter
+overrides that policy for a single request. See
+[graph expansion](search.md#graph-expansion).
+
+#### `memory_related`
+
+Pivot from an anchor across the resolved entity graph and return facts
+connected to that anchor's entities — the explicit counterpart to the
+automatic expansion folded into `memory_search`. One hop; output is the same
+ranked-hit shape as `memory_search`, so each result carries its own
+`canonical_id` and pivots can be chained.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `anchor` | yes | The pivot: a fact's `canonical_id` (the value on a returned hit) or an entity name, per `anchor_kind` |
+| `anchor_kind` | no | How to interpret `anchor`: `canonical_id` (default) or `entity_name` |
+| `entity_type` | no | Disambiguates an `entity_name` anchor and narrows the bridge entities walked through |
+| `relation_type` | no | Filters the one relation hop to edges of this relation type |
+| `k` | no | Maximum number of results (default 10) |
+
+An `entity_name` anchor resolves through the exact-match tier only; a name
+that matches nothing, or matches more than one entity, returns a loud error
+listing the candidates rather than silently guessing or unioning their
+neighborhoods.
 
 #### `memory_extract`
 

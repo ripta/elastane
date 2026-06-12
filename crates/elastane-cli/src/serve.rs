@@ -16,42 +16,51 @@ use axum::{Json, Router};
 #[cfg(test)]
 use elastane_core::TierHierarchy;
 use elastane_core::{
-    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, ImportMetadata, LayerId,
-    LayerRegistry, OperatorIdentity, OperatorIdentitySource, PrincipalType, ProjectActivationConfig, ReadScope,
-    TierName, TierPolicy, WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token,
-    resolve_effective_policy, resolve_identity_selectors, resolve_operator_identity,
+    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, GraphExpansionConfig,
+    ImportMetadata, LayerId, LayerRegistry, OperatorIdentity, OperatorIdentitySource, PrincipalType,
+    ProjectActivationConfig, ReadScope, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
+    filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
+    resolve_operator_identity,
 };
-use elastane_engine::{DatabaseManager, UpsertOutcome};
-use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, MemoryType};
+use elastane_engine::{
+    AggregateDirection, AggregateEntry, DatabaseManager, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery,
+    TraversalAnchor, UpsertOutcome,
+};
+use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, FactVerifier, MemoryType};
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
     AdminAllowlistRemoveResponse, AdminGcLineageEmbeddingRequest, AdminGcLineageEmbeddingResponse,
     AdminGcLineageRequest, AdminGcLineageResponse, AdminGcLineageRevertRequest, AdminGcLineageRevertResponse,
-    AdminGcScanRequest, AdminGcScanResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
+    AdminGcScanRequest, AdminGcScanResponse, AdminGraphExpansionGetResponse, AdminGraphExpansionSetRequest,
+    AdminGraphExpansionSetResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
     AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
     AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
     AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest,
     AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
     AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
     AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
-    AdminTokenRevokeResponse, AllowlistEntryDto, AttributeMappingDto, CanonicalIdsResponse, DroppedLineageEdgeDto,
-    FilteredLayer, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
-    LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
-    LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
-    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
-    MemoryAddRejection, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
-    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
-    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
+    AdminTokenRevokeResponse, AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto, AnchorKindDto,
+    AttributeMappingDto, CanonicalIdsResponse, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest,
+    GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest,
+    GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IngestionRunMeta,
+    InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse,
+    LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
+    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
+    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest,
+    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
+    MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
+    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse,
+    MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, OptionalSubgraphResponse, OrphanCandidateDto,
-    RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
-    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse,
+    OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
     TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
+use tracing::{info, warn};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
@@ -105,6 +114,12 @@ struct AppState {
     /// less-trusted edges) can flip this on as defense-in-depth. Read-only
     /// across the server's lifetime; updates require a server restart.
     sync_scan_enabled: bool,
+    /// Per-instance search-time graph-expansion config, resolved at startup
+    /// from `_registry.db` (default ON). State-preserving: it only changes how
+    /// future searches behave and makes no claim about persisted state, so the
+    /// admin mutator hot-reloads it in place via [`refresh_graph_expansion`]
+    /// rather than requiring a restart.
+    graph_expansion: Arc<RwLock<GraphExpansionConfig>>,
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -164,33 +179,158 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/search",
 ];
 
-pub(crate) async fn run_server(db_dir: PathBuf, bind: String, insecure: bool) -> Result<(), String> {
+pub(crate) async fn run_server(
+    db_dir: PathBuf,
+    bind: String,
+    insecure: bool,
+    metrics_bind: Option<String>,
+    otlp_endpoint: Option<String>,
+    otlp_sample_rate: Option<f64>,
+) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
+    let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
+    // RAII guard for the OTLP pipeline. Bound *before* `axum::serve` so its
+    // `Drop` runs after the server future returns, while the tokio runtime
+    // (owned by `cmd_serve`) is still live.
+    let _otlp_guard = match otlp_endpoint.as_deref() {
+        Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
+        None => None,
+    };
     let app = router(db_dir, insecure)?;
-    eprintln!("info: serve listening on `{bind}`; SIGTERM/SIGINT triggers graceful shutdown");
+    let app = match metrics_layer {
+        Some(layer) => app.layer(layer),
+        None => app,
+    };
+    info!(bind = %bind, "serve listening; graceful shutdown on SIGTERM/SIGINT");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("server error: {e}"))
 }
 
-pub(crate) async fn run_server_unix(db_dir: PathBuf, insecure: bool) -> Result<(), String> {
+pub(crate) async fn run_server_unix(
+    db_dir: PathBuf,
+    insecure: bool,
+    metrics_bind: Option<String>,
+    otlp_endpoint: Option<String>,
+    otlp_sample_rate: Option<f64>,
+) -> Result<(), String> {
     let sock_path = db_dir.join(".elastane.sock");
     // Remove stale socket file if one exists from a previous run.
     let _ = std::fs::remove_file(&sock_path);
     let listener = tokio::net::UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind `{}`: {e}", sock_path.display()))?;
-    let app = router(db_dir, insecure)?.into_make_service();
-    eprintln!(
-        "info: serve listening on unix socket `{}`; SIGTERM/SIGINT triggers graceful shutdown",
-        sock_path.display()
-    );
+    // The metrics listener is always a TCP bind, even when the data plane runs on a Unix socket.
+    let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
+    // See `run_server` for why the OTLP guard binds here.
+    let _otlp_guard = match otlp_endpoint.as_deref() {
+        Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
+        None => None,
+    };
+    let app = router(db_dir, insecure)?;
+    let app = match metrics_layer {
+        Some(layer) => app.layer(layer),
+        None => app,
+    };
+    let app = app.into_make_service();
+    info!(socket = %sock_path.display(), "serve listening on unix socket; graceful shutdown on SIGTERM/SIGINT");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| format!("server error: {e}"))
+}
+
+/// Sentinel `endpoint` label value reported for requests whose URI did not
+/// match any registered route. Collapsing 404s to a fixed string is the
+/// cardinality guard for the one externally-mintable label vector — every
+/// registered route is a static path with no parameters, so unmatched URIs
+/// from a path-scanner are the only way to grow the label cache without
+/// bound.
+const UNMATCHED_ENDPOINT_LABEL: &str = "<unmatched>";
+
+/// Free function (not a closure) so it coerces to the
+/// `for<'f> fn(&'f str) -> String` pointer type
+/// `EndpointLabel::MatchedPathWithFallbackFn` requires.
+fn unmatched_endpoint_fallback(_path: &str) -> String {
+    UNMATCHED_ENDPOINT_LABEL.to_string()
+}
+
+/// Read the bounded `route` label for a request: the axum `MatchedPath`
+/// template for any registered route, or [`UNMATCHED_ENDPOINT_LABEL`] when
+/// the request falls through to the default 404 fallback. Shared by the
+/// `http_request` span field; pairs with the same sentinel used by the
+/// Prometheus endpoint label so both surfaces report the same value set.
+fn matched_route_label<B>(req: &axum::http::Request<B>) -> String {
+    req.extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|m| m.as_str().to_owned())
+        .unwrap_or_else(|| UNMATCHED_ENDPOINT_LABEL.to_owned())
+}
+
+/// Install the Prometheus recorder + `/metrics` TCP listener and produce the
+/// HTTP-recording tower layer to attach to the data-plane router.
+///
+/// Returns `Ok(None)` when no `--metrics-bind` is supplied — no recorder
+/// install, no listener, no layer, zero recording overhead. When `Some(addr)`:
+///
+/// - The `metrics-exporter-prometheus` builder owns the `/metrics` listener on
+///   its own TCP bind, separate from the data-plane router. The duration
+///   histogram is pinned to `axum-prometheus`'s library-default bucket set
+///   so HTTP latencies report consistently regardless of build configuration.
+/// - The returned [`axum_prometheus::GenericMetricLayer`] is built in
+///   layer-only mode (no second recorder install) and configured to collapse
+///   unmatched-path requests to a fixed sentinel `endpoint` label.
+///
+/// The metric names emitted by the layer
+/// (`elastane_http_requests_total`, `elastane_http_request_duration_seconds`,
+/// `elastane_http_requests_in_flight`) are determined at compile time by the
+/// workspace `.cargo/config.toml` `[env]` block that overrides the
+/// `AXUM_HTTP_REQUESTS_*` constants inside `axum-prometheus`.
+fn install_metrics_listener(
+    metrics_bind: Option<&str>,
+) -> Result<
+    Option<
+        axum_prometheus::GenericMetricLayer<
+            'static,
+            metrics_exporter_prometheus::PrometheusHandle,
+            axum_prometheus::Handle,
+        >,
+    >,
+    String,
+> {
+    let Some(addr) = metrics_bind else {
+        return Ok(None);
+    };
+    let socket_addr: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid --metrics-bind `{addr}`: {e}"))?;
+
+    metrics_exporter_prometheus::PrometheusBuilder::new()
+        .with_http_listener(socket_addr)
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(
+                axum_prometheus::AXUM_HTTP_REQUESTS_DURATION_SECONDS.to_string(),
+            ),
+            axum_prometheus::utils::SECONDS_DURATION_BUCKETS,
+        )
+        .map_err(|e| format!("failed to configure duration histogram buckets: {e}"))?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(crate::llm_metrics::LLM_CALL_DURATION_SECONDS.to_string()),
+            crate::llm_metrics::LLM_CALL_DURATION_BUCKETS,
+        )
+        .map_err(|e| format!("failed to configure LLM duration histogram buckets: {e}"))?
+        .install()
+        .map_err(|e| format!("failed to install metrics exporter on `{addr}`: {e}"))?;
+    info!(bind = %addr, "metrics exporter listening on /metrics");
+
+    let layer = axum_prometheus::PrometheusMetricLayerBuilder::new()
+        .with_endpoint_label_type(axum_prometheus::EndpointLabel::MatchedPathWithFallbackFn(
+            unmatched_endpoint_fallback,
+        ))
+        .build();
+    Ok(Some(layer))
 }
 
 /// Future that completes when the server should shut down gracefully.
@@ -213,15 +353,15 @@ async fn shutdown_signal() {
                 s.recv().await;
             }
             Err(e) => {
-                eprintln!("warning: failed to install SIGTERM handler: {e}");
+                warn!(error = %e, "failed to install SIGTERM handler");
                 std::future::pending::<()>().await;
             }
         }
     };
 
     tokio::select! {
-        _ = ctrl_c => eprintln!("info: received SIGINT; shutting down gracefully"),
-        _ = terminate => eprintln!("info: received SIGTERM; shutting down gracefully"),
+        _ = ctrl_c => info!("received SIGINT; shutting down gracefully"),
+        _ = terminate => info!("received SIGTERM; shutting down gracefully"),
     }
 }
 
@@ -289,6 +429,36 @@ fn build_extraction_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn 
     Ok(Some(provider))
 }
 
+/// Builds the fact-resolution verifier from the same extraction config the
+/// `infer` path uses, so it adds no new model lock, infrastructure, or
+/// credential. Returns `Ok(None)` when no extraction config is set.
+pub(crate) fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc<dyn FactVerifier>>, String> {
+    let config = registry
+        .load_extraction_config()
+        .map_err(|e| format!("failed to load extraction config: {e}"))?;
+    let Some(config) = config else {
+        return Ok(None);
+    };
+
+    #[cfg(feature = "test-fakes")]
+    if config.provider == "fake" {
+        return Ok(Some(Arc::new(elastane_inference::FakeFactVerifier)));
+    }
+
+    let api_key = std::env::var(&config.api_key_env)
+        .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))?;
+
+    let verifier: Arc<dyn FactVerifier> = match config.provider.as_str() {
+        "openai" => Arc::new(
+            elastane_inference::openai::OpenAiFactVerifier::new(api_key, &config.model)
+                .map_err(|e| format!("failed to create OpenAI fact verifier: {e}"))?,
+        ),
+        other => return Err(format!("unknown extraction provider: {other}")),
+    };
+
+    Ok(Some(verifier))
+}
+
 pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> {
     let manager = open_manager(&db_dir)?;
 
@@ -298,7 +468,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         Some(registry) => match build_embedding_provider(registry) {
             Ok(provider) => provider,
             Err(msg) => {
-                eprintln!("warning: embedding provider not available: {msg}");
+                warn!(error = %msg, "embedding provider not available");
                 None
             }
         },
@@ -311,7 +481,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         Some(registry) => match build_extraction_provider(registry) {
             Ok(provider) => provider,
             Err(msg) => {
-                eprintln!("warning: extraction provider not available: {msg}");
+                warn!(error = %msg, "extraction provider not available");
                 None
             }
         },
@@ -321,7 +491,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
     // Ensure text and vector indexes exist on all layers.
     let embedding_dims = embedding_provider.as_ref().map(|p| p.dimensions());
     if let Err(msg) = ensure_indexes(&manager, embedding_dims) {
-        eprintln!("warning: failed to create indexes: {msg}");
+        warn!(error = %msg, "failed to create indexes");
     }
 
     // Resolve the data-plane auth posture from the registry state and the
@@ -335,14 +505,14 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
     let auth_required = compute_auth_required(insecure, has_active_tokens);
     match (auth_required, has_active_tokens, insecure) {
         (true, true, _) => {
-            eprintln!("info: authentication enabled (active tokens found in registry)");
+            info!("authentication enabled (active tokens found in registry)");
         }
         (true, false, _) => {
-            eprintln!("info: authentication required by default; data plane returns 401 until a token is created");
-            eprintln!("info: pass `--insecure` to allow unauthenticated data-plane requests (single-user-tool mode)");
+            info!("authentication required by default; data plane returns 401 until a token is created");
+            info!("pass `--insecure` to allow unauthenticated data-plane requests (single-user-tool mode)");
         }
         (false, _, _) => {
-            eprintln!("info: --insecure: data plane allows unauthenticated requests (single-user-tool mode)");
+            warn!("--insecure: data plane allows unauthenticated requests (single-user-tool mode)");
         }
     }
 
@@ -371,6 +541,14 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         ),
     };
 
+    // Resolve the per-instance graph-expansion config. Defaults to OFF when no
+    // config node exists. Unlike the secret-scan trio this is hot-reloadable,
+    // so it lives behind an RwLock the admin mutator refreshes in place.
+    let graph_expansion = match manager.registry() {
+        Some(registry) => registry.load_graph_expansion_config().unwrap_or_default(),
+        None => GraphExpansionConfig::default(),
+    };
+
     let state = AppState {
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -383,6 +561,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         secret_scan_policy,
         secret_scan_context_chars,
         sync_scan_enabled,
+        graph_expansion: Arc::new(RwLock::new(graph_expansion)),
     };
 
     // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
@@ -427,13 +606,45 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         .route("/memory/summarize", post(memory_summarize))
         .route("/memory/export", post(memory_export))
         .route("/memory/import", post(memory_import))
+        .route("/memory/related", post(memory_related))
+        .route("/graph/neighbors", post(graph_neighbors))
+        .route("/graph/path", post(graph_path))
+        .route("/graph/orphans", post(graph_orphans))
+        .route("/graph/aggregate", post(graph_aggregate))
         .route("/search", post(memory_search))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state.clone());
 
+    let http_trace = tower_http::trace::TraceLayer::new_for_http()
+        .make_span_with(|req: &axum::http::Request<axum::body::Body>| {
+            // `Router::layer` wraps each route's service after axum has
+            // routed the request and inserted `MatchedPath` into
+            // extensions, so the matched-path template (e.g.
+            // `/memory/add`) is readable here for any registered route.
+            // Requests that fall through to the default 404 fallback have
+            // no `MatchedPath`, so they collapse to the same
+            // `<unmatched>` sentinel the metrics endpoint uses — bounding
+            // the value set of `route` to "registered routes + one
+            // sentinel", which is the cardinality guarantee required for
+            // the OTel `http.route` attribute against a path-scanner.
+            let route = matched_route_label(req);
+            tracing::info_span!(
+                "http_request",
+                method = %req.method(),
+                route = %route,
+                status = tracing::field::Empty,
+            )
+        })
+        .on_response(
+            |res: &axum::http::Response<axum::body::Body>, _latency: std::time::Duration, span: &tracing::Span| {
+                span.record("status", res.status().as_u16());
+            },
+        );
+
     Ok(always_auth_data_plane
         .merge(opt_out_data_plane)
-        .merge(admin_router(state)))
+        .merge(admin_router(state))
+        .layer(http_trace))
 }
 
 /// Body returned for 401s in the no-tokens startup window. Names both
@@ -662,6 +873,8 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/allowlist/import", post(admin_allowlist_import))
         .route("/admin/secret-policy/get", post(admin_secret_policy_get))
         .route("/admin/secret-policy/set", post(admin_secret_policy_set))
+        .route("/admin/graph-expansion/get", post(admin_graph_expansion_get))
+        .route("/admin/graph-expansion/set", post(admin_graph_expansion_set))
         .route("/admin/gc/scan", post(admin_gc_scan))
         .route("/admin/gc/lineage", post(admin_gc_lineage))
         .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
@@ -1328,6 +1541,77 @@ async fn admin_secret_policy_set(
     }))
 }
 
+async fn admin_graph_expansion_get(State(state): State<AppState>) -> ApiResult<AdminGraphExpansionGetResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let config = registry.load_graph_expansion_config().map_err(map_core_error)?;
+    Ok(Json(AdminGraphExpansionGetResponse {
+        enabled: config.enabled,
+        decay: config.decay,
+        max_per_anchor: config.max_per_anchor,
+    }))
+}
+
+async fn admin_graph_expansion_set(
+    State(state): State<AppState>,
+    Json(req): Json<AdminGraphExpansionSetRequest>,
+) -> ApiResult<AdminGraphExpansionSetResponse> {
+    if req.enabled.is_none() && req.decay.is_none() && req.max_per_anchor.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "at least one of enabled, decay, max_per_anchor must be set".to_string(),
+        ));
+    }
+    if let Some(decay) = req.decay
+        && !(0.0..=1.0).contains(&decay)
+    {
+        return Err((StatusCode::BAD_REQUEST, "decay must be within 0.0..=1.0".to_string()));
+    }
+    if let Some(cap) = req.max_per_anchor
+        && cap == 0
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "max_per_anchor must be greater than 0".to_string(),
+        ));
+    }
+
+    let config = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+
+        // Merge the partial update over the existing config so unset fields are
+        // preserved across the registry's full-replace store.
+        let mut config = registry.load_graph_expansion_config().map_err(map_core_error)?;
+        if let Some(enabled) = req.enabled {
+            config.enabled = enabled;
+        }
+        if let Some(decay) = req.decay {
+            config.decay = decay;
+        }
+        if let Some(cap) = req.max_per_anchor {
+            config.max_per_anchor = cap;
+        }
+        registry
+            .store_graph_expansion_config(config.clone())
+            .map_err(map_core_error)?;
+        config
+    };
+
+    // Hot-reload the cached value so the change is live without a restart.
+    refresh_graph_expansion(&state)?;
+
+    Ok(Json(AdminGraphExpansionSetResponse {
+        enabled: config.enabled,
+        decay: config.decay,
+        max_per_anchor: config.max_per_anchor,
+    }))
+}
+
 /// Scans `layer_id` for orphan candidates and, unless `dry_run` is set,
 /// applies the soft-mark via `apply_orphan_marks`. The mass-mark threshold
 /// gate suppresses marking when more than the layer's threshold fraction
@@ -1476,6 +1760,7 @@ async fn admin_gc_lineage(
     }))
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "admin_gc_lineage_embedding", fields(layer_id = %req.layer_id.as_str(), feature = "lineage-gc"))]
 async fn admin_gc_lineage_embedding(
     State(state): State<AppState>,
     Json(req): Json<AdminGcLineageEmbeddingRequest>,
@@ -1662,6 +1947,29 @@ fn refresh_auth_required(state: &AppState) -> HandlerResult<()> {
     state
         .auth_required
         .store(compute_auth_required(state.insecure, active), Ordering::Release);
+    Ok(())
+}
+
+/// Re-reads the graph-expansion config from the registry into the cached
+/// `AppState` value. Called after the admin mutator writes so the change takes
+/// effect on the next search without a restart. Safe to hot-reload because the
+/// config is state-preserving: it governs future query behavior only and makes
+/// no claim about persisted state.
+fn refresh_graph_expansion(state: &AppState) -> HandlerResult<()> {
+    let config = {
+        let manager = lock_manager(state)?;
+        match manager.registry() {
+            Some(registry) => registry.load_graph_expansion_config().map_err(map_core_error)?,
+            None => GraphExpansionConfig::default(),
+        }
+    };
+    let mut cached = state.graph_expansion.write().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("expansion lock poisoned: {e}"),
+        )
+    })?;
+    *cached = config;
     Ok(())
 }
 
@@ -2569,6 +2877,7 @@ async fn elastane_list_layers(
     Ok(Json(ListLayersResponse { layers }))
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_search", fields(label = %request.label, k = request.k, has_vector = request.vector.is_some(), has_text = request.text.is_some(), feature = "search"))]
 async fn memory_search(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2617,7 +2926,24 @@ async fn memory_search(
         stack.retain_tiers(&tiers);
     }
 
-    let hits = stack.search(&engine_request).map_err(map_error)?;
+    // Resolve the effective expansion policy: a per-request override wins; else
+    // the hot-reloadable instance config decides; else off.
+    let expansion = {
+        let config = state.graph_expansion.read().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("expansion lock poisoned: {e}"),
+            )
+        })?;
+        match &engine_request.expansion {
+            Some(request) => request.resolve(&config),
+            None => config.to_policy(),
+        }
+    };
+
+    let hits = stack
+        .search_with_expansion(&engine_request, expansion.as_ref())
+        .map_err(map_error)?;
     let dto_hits: Vec<RankedHitDto> = if let Some(threshold) = min_score {
         hits.into_iter()
             .filter(|h| h.score >= threshold)
@@ -2627,6 +2953,359 @@ async fn memory_search(
         hits.into_iter().map(RankedHitDto::from).collect()
     };
     Ok(Json(MemorySearchResponse { hits: dto_hits }))
+}
+
+/// One-hop graph pivot: from an anchor (a fact's `canonical_id` the agent
+/// already holds, or a named entity resolved through the exact tier) return the
+/// facts connected through shared entities. Rides the same traversal primitive
+/// as search-time expansion, inheriting its filter-by-construction safety and
+/// the `retired_at` filter at every hop.
+async fn memory_related(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<MemoryRelatedRequest>,
+) -> ApiResult<MemoryRelatedResponse> {
+    let manager = lock_manager(&state)?;
+
+    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    let anchor = match request.anchor_kind {
+        AnchorKindDto::CanonicalId => TraversalAnchor::Fact(request.anchor.clone()),
+        AnchorKindDto::EntityName => resolve_entity_anchor(
+            &stack,
+            &search_layer_ids,
+            &request.anchor,
+            request.entity_type.as_deref(),
+        )?,
+    };
+
+    let query = RelatedQuery {
+        anchor,
+        entity_type: request.entity_type,
+        relation_type: request.relation_type,
+        k: request.k,
+    };
+    let hits = stack.related_one_hop(&query).map_err(map_error)?;
+    Ok(Json(MemoryRelatedResponse {
+        hits: hits.into_iter().map(RankedHitDto::from).collect(),
+    }))
+}
+
+/// Resolves an entity name to a single live entity anchor via the exact tier
+/// only (slug match against stored entity keys within the active layers). An
+/// unmatched name is a loud error; an ambiguous name is a loud error
+/// enumerating candidates rather than silently unioning their neighborhoods —
+/// conflating distinct entities is exactly the fragmentation entity resolution
+/// exists to prevent.
+fn resolve_entity_anchor(
+    stack: &elastane_engine::LayerStack,
+    search_layer_ids: &[String],
+    name: &str,
+    entity_type: Option<&str>,
+) -> HandlerResult<TraversalAnchor> {
+    let name_slug = crate::slug::slug_heading(name);
+    if name_slug.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("entity name {name:?} has no stable identity (slugs to empty)"),
+        ));
+    }
+    let prefix = format!("entity:{name_slug}:");
+
+    // Candidates as (canonical_id, entity_type, layer_id), deduped by cid.
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    for layer_id in search_layer_ids {
+        let layer = stack.get_layer(layer_id).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {layer_id}"),
+            )
+        })?;
+        match entity_type {
+            Some(et) => {
+                // The deterministic key is exact; node_by_canonical_id applies
+                // the retired filter, so a merged-loser entity is skipped.
+                let cid = entity_canonical_id(name, et, layer_id);
+                if layer.node_by_canonical_id(&cid).map_err(map_core_error)?.is_some() {
+                    candidates.push((cid, et.to_owned(), layer_id.clone()));
+                }
+            }
+            None => {
+                // Type unknown — the type slug is part of the key, so enumerate
+                // live entities and keep those whose cid carries this name slug.
+                let result = layer
+                    .execute_query_with_params(
+                        "MATCH (e:Entity) WHERE e.retired_at IS NULL RETURN e.canonical_id, e.entity_type",
+                        HashMap::new(),
+                    )
+                    .map_err(map_core_error)?;
+                for row in result.rows() {
+                    let cid = match row.first() {
+                        Some(grafeo::Value::String(s)) => s.to_string(),
+                        _ => continue,
+                    };
+                    if !cid.starts_with(&prefix) {
+                        continue;
+                    }
+                    let et = match row.get(1) {
+                        Some(grafeo::Value::String(s)) => s.to_string(),
+                        _ => String::new(),
+                    };
+                    candidates.push((cid, et, layer_id.clone()));
+                }
+            }
+        }
+    }
+
+    candidates.sort();
+    candidates.dedup_by(|a, b| a.0 == b.0);
+
+    match candidates.len() {
+        0 => Err((StatusCode::NOT_FOUND, format!("no such entity: {name:?}"))),
+        1 => Ok(TraversalAnchor::Entity(candidates.pop().unwrap().0)),
+        _ => {
+            let listing = candidates
+                .iter()
+                .map(|(cid, et, layer)| format!("{cid} (entity_type={et:?}, layer={layer})"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "ambiguous entity {name:?} matches {} candidates: {listing}. \
+                     Re-issue with anchor_kind=canonical_id and a specific canonical_id, \
+                     or pass entity_type to disambiguate.",
+                    candidates.len()
+                ),
+            ))
+        }
+    }
+}
+
+/// Node-centric multihop neighbors of an anchor (the human/CI `graph neighbors`
+/// query). Executes server-side through the same `LayerStack` read path search
+/// uses, so the `retired_at` filter stays on at every hop — a traversal can
+/// never surface a node a direct read of the same session would not.
+async fn graph_neighbors(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GraphNeighborsRequest>,
+) -> ApiResult<GraphNeighborsResponse> {
+    let manager = lock_manager(&state)?;
+    let (stack, search_layer_ids) = build_session_stack(&manager, &state, &headers)?;
+    let anchor = resolve_graph_anchor(
+        &stack,
+        &search_layer_ids,
+        &request.anchor,
+        request.anchor_kind,
+        request.entity_type.as_deref(),
+    )?;
+    let neighbors = stack
+        .graph_neighbors(
+            &anchor,
+            request.depth,
+            request.entity_type.as_deref(),
+            request.relation_type.as_deref(),
+            request.limit,
+        )
+        .map_err(map_error)?;
+    Ok(Json(GraphNeighborsResponse {
+        neighbors: neighbors.into_iter().map(neighbor_node_dto).collect(),
+    }))
+}
+
+/// Shortest connecting path between two anchors (the human/CI `graph path`
+/// query). Both endpoints must resolve to a live node — a missing endpoint is a
+/// loud error, not an empty result. Two existing-but-unconnected nodes yield a
+/// `None` path, which is a legitimate answer rather than an error.
+async fn graph_path(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GraphPathRequest>,
+) -> ApiResult<GraphPathResponse> {
+    let manager = lock_manager(&state)?;
+    let (stack, search_layer_ids) = build_session_stack(&manager, &state, &headers)?;
+    let source = resolve_graph_anchor(&stack, &search_layer_ids, &request.source, request.anchor_kind, None)?;
+    let target = resolve_graph_anchor(&stack, &search_layer_ids, &request.target, request.anchor_kind, None)?;
+    let path = stack
+        .graph_shortest_path(&source, &target, request.max_depth)
+        .map_err(map_error)?;
+    Ok(Json(GraphPathResponse {
+        path: path.map(graph_path_dto),
+    }))
+}
+
+/// Live entities missing a given edge/relation (the human/CI `graph orphans`
+/// absence query). Takes no anchor, so there is no missing-anchor failure mode;
+/// an empty result is a legitimate answer ("every scanned entity has the
+/// relation"). Executes server-side through the same `LayerStack` read path, so
+/// the `retired_at` filter stays on and an edge into a retired node does not
+/// count as having the relation.
+async fn graph_orphans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GraphOrphansRequest>,
+) -> ApiResult<GraphOrphansResponse> {
+    let manager = lock_manager(&state)?;
+    let (stack, _search_layer_ids) = build_session_stack(&manager, &state, &headers)?;
+    let orphans = stack
+        .graph_orphans(request.entity_type.as_deref(), &request.missing, request.limit)
+        .map_err(map_error)?;
+    Ok(Json(GraphOrphansResponse {
+        orphans: orphans.into_iter().map(graph_node_dto).collect(),
+    }))
+}
+
+async fn graph_aggregate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GraphAggregateRequest>,
+) -> ApiResult<GraphAggregateResponse> {
+    let manager = lock_manager(&state)?;
+    let (stack, _search_layer_ids) = build_session_stack(&manager, &state, &headers)?;
+    let entries = stack
+        .graph_aggregate(
+            request.relation.as_deref(),
+            aggregate_direction(request.direction),
+            request.entity_type.as_deref(),
+            request.limit,
+        )
+        .map_err(map_error)?;
+    Ok(Json(GraphAggregateResponse {
+        entries: entries.into_iter().map(aggregate_entry_dto).collect(),
+    }))
+}
+
+/// Builds the read stack for a structural query: the session's active layers
+/// when a session header is present, otherwise every registered layer — the
+/// same scoping `memory_related` applies. Returns the stack and the layer IDs
+/// it spans (for anchor resolution).
+fn build_session_stack(
+    manager: &DatabaseManager,
+    state: &AppState,
+    headers: &HeaderMap,
+) -> HandlerResult<(elastane_engine::LayerStack, Vec<String>)> {
+    if let Some(sid) = extract_session_id(headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let stack = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        Ok((stack, ids))
+    } else {
+        let stack = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        Ok((stack, ids))
+    }
+}
+
+/// Resolves a structural-query anchor to a `canonical_id`. An `entity_name`
+/// anchor goes through the exact-tier resolver (loud no-such / ambiguous
+/// errors); a `canonical_id` anchor is verified to resolve to a live node in
+/// some active layer — a missing anchor is a loud error, never an empty walk.
+fn resolve_graph_anchor(
+    stack: &elastane_engine::LayerStack,
+    search_layer_ids: &[String],
+    anchor: &str,
+    anchor_kind: AnchorKindDto,
+    entity_type: Option<&str>,
+) -> HandlerResult<String> {
+    match anchor_kind {
+        AnchorKindDto::EntityName => match resolve_entity_anchor(stack, search_layer_ids, anchor, entity_type)? {
+            TraversalAnchor::Entity(cid) | TraversalAnchor::Fact(cid) => Ok(cid),
+        },
+        AnchorKindDto::CanonicalId => {
+            for layer_id in search_layer_ids {
+                let layer = stack.get_layer(layer_id).ok_or_else(|| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("layer not found: {layer_id}"),
+                    )
+                })?;
+                if layer.node_by_canonical_id(anchor).map_err(map_core_error)?.is_some() {
+                    return Ok(anchor.to_owned());
+                }
+            }
+            Err((StatusCode::NOT_FOUND, format!("no such node: {anchor:?}")))
+        }
+    }
+}
+
+fn graph_node_dto(node: GraphNode) -> GraphNodeDto {
+    GraphNodeDto {
+        canonical_id: node.canonical_id,
+        label: node.label,
+        properties: node
+            .properties
+            .into_iter()
+            .filter_map(|(k, v)| serde_json::to_value(&v).ok().map(|jv| (k, jv)))
+            .collect(),
+    }
+}
+
+fn path_edge_dto(edge: PathEdge) -> PathEdgeDto {
+    PathEdgeDto {
+        edge_type: edge.edge_type,
+        relation_type: edge.relation_type,
+    }
+}
+
+fn neighbor_node_dto(neighbor: NeighborNode) -> NeighborNodeDto {
+    NeighborNodeDto {
+        node: graph_node_dto(neighbor.node),
+        depth: neighbor.depth,
+        parent: neighbor.parent,
+        via: path_edge_dto(neighbor.via),
+    }
+}
+
+fn graph_path_dto(path: GraphPath) -> GraphPathDto {
+    GraphPathDto {
+        nodes: path.nodes.into_iter().map(graph_node_dto).collect(),
+        edges: path.edges.into_iter().map(path_edge_dto).collect(),
+    }
+}
+
+fn aggregate_direction(direction: AggregateDirectionDto) -> AggregateDirection {
+    match direction {
+        AggregateDirectionDto::In => AggregateDirection::In,
+        AggregateDirectionDto::Out => AggregateDirection::Out,
+        AggregateDirectionDto::Both => AggregateDirection::Both,
+    }
+}
+
+fn aggregate_entry_dto(entry: AggregateEntry) -> AggregateEntryDto {
+    AggregateEntryDto {
+        node: graph_node_dto(entry.node),
+        count: entry.count,
+    }
 }
 
 /// Maps a string memory type to the inference enum, defaulting to Semantic.
@@ -2654,6 +3333,7 @@ fn memory_add_document_label(request: &MemoryAddRequest) -> String {
     "<memory_add request>".to_owned()
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_add", fields(layer_id = ?request.layer_id, use_infer = request.infer.unwrap_or(false), feature = "ingestion"))]
 async fn memory_add(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2789,12 +3469,41 @@ async fn memory_add(
         // Store each extracted fact as a separate Memory node.
         let group_id = uuid::Uuid::new_v4().to_string();
         let fact_texts: Vec<String> = result.facts.iter().map(|f| f.text.clone()).collect();
+        let mut fact_canonical_ids: Vec<String> = Vec::with_capacity(result.facts.len());
 
         for (i, fact) in result.facts.iter().enumerate() {
-            let canonical_id = uuid::Uuid::new_v4().to_string();
+            let canonical_id = fact_canonical_id(layer_id.as_str(), request.memory_type.as_deref(), &fact.text);
+            fact_canonical_ids.push(canonical_id.clone());
+
+            // Existence-skip: a verbatim (or trivially-varied) re-add resolves to
+            // an id already present, so leave the first-asserted node — its
+            // provenance, embedding, and timeline — exactly as written rather than
+            // routing through upsert (which would clobber it via the per-request
+            // extraction_group). The id was already pushed to fact_canonical_ids,
+            // so MENTIONS edges still link to it. The insert_node collision check
+            // is the loud backstop.
+            let already_present = stack
+                .get_layer(layer_id.as_str())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("layer missing from stack: {layer_id}"),
+                    )
+                })?
+                .node_by_canonical_id(&canonical_id)
+                .map_err(map_core_error)?
+                .is_some();
+            if already_present {
+                continue;
+            }
+
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
             properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
             properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
+            // Stamp the assertion time once at first insert. Existence-skip leaves a
+            // re-add untouched, so this records when the claim was first asserted —
+            // the signal fact-merge survivor selection and provenance derivation read.
+            properties.insert("created_at".to_owned(), grafeo::Value::Int64(now_epoch_ms()));
             properties.insert(
                 "extraction_group".to_owned(),
                 grafeo::Value::String(group_id.clone().into()),
@@ -2832,6 +3541,15 @@ async fn memory_add(
                 .insert_node(layer_id.as_str(), "Memory", properties, &request.actor)
                 .map_err(map_error)?;
         }
+
+        persist_entities_relations_and_mentions(
+            &stack,
+            layer_id.as_str(),
+            &result.entities,
+            &result.relations,
+            &fact_canonical_ids,
+            &request.actor,
+        )?;
 
         Ok(Json(MemoryAddResponse {
             canonical_id: group_id,
@@ -2893,6 +3611,7 @@ async fn memory_add(
     }
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_extract", fields(canonical_id = %request.canonical_id))]
 async fn memory_extract(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2962,6 +3681,7 @@ async fn memory_extract(
     ))
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_update", fields(canonical_id = %request.canonical_id, feature = "ingestion"))]
 async fn memory_update(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3322,6 +4042,56 @@ fn ingestion_run_canonical_id(run_uuid: &str, layer_id: &LayerId) -> String {
     format!("ingest:run:{}:{}", run_uuid, layer_id.as_str())
 }
 
+/// Provisional deterministic identity for an extracted entity node.
+///
+/// Both `name` and `entity_type` are slugged so the LLM-supplied strings cannot
+/// inject the `:` delimiter or whitespace into the key; the raw values are
+/// persisted as node properties. The layer is part of the key, matching the
+/// `(layer, slug(name), entity_type)` tuple and the `ingest:run:` precedent.
+fn entity_canonical_id(name: &str, entity_type: &str, layer_id: &str) -> String {
+    format!(
+        "entity:{}:{}:{}",
+        crate::slug::slug_heading(name),
+        crate::slug::slug_heading(entity_type),
+        layer_id
+    )
+}
+
+/// Sentinel `memory_type` segment for facts asserted without an explicit type,
+/// so two untyped re-adds still resolve to the same key. The leading underscore
+/// keeps it out of the space of real type values (`semantic`, `episodic`, ...).
+const FACT_UNTYPED_SENTINEL: &str = "_untyped";
+
+/// Conservative normalization for the fact content-identity key: trim, collapse
+/// internal whitespace runs to a single space, lowercase, and strip trailing
+/// sentence punctuation (`. ! ?`). Deliberately *not* slug-aggressive —
+/// collapsing all non-alphanumerics would strip meaning-bearing negation and
+/// structure, which at this write-time tier (no verification judge) would be a
+/// silent, unrecoverable false-merge. The bias is toward under-merge.
+fn normalize_fact_text(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lowered = collapsed.to_lowercase();
+    lowered.trim_end_matches(['.', '!', '?']).to_owned()
+}
+
+/// Deterministic, content-derived canonical_id for an extracted fact, scoped to
+/// one layer. The greppable prefix `fact:{layer}:` answers "is this a fact node,
+/// and in which layer?" at the shell; the free-form prose is hashed (a slug over
+/// sentence-length text is unbounded and unreadable). `memory_type` is part of
+/// the key — identical text under different types resolves to different nodes —
+/// with a sentinel for the absent case. The type and normalized text are hashed
+/// as separate newline-delimited segments so they cannot be ambiguously
+/// concatenated.
+fn fact_canonical_id(layer_id: &str, memory_type: Option<&str>, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let type_segment = memory_type.unwrap_or(FACT_UNTYPED_SENTINEL);
+    let mut hasher = Sha256::new();
+    hasher.update(type_segment.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(normalize_fact_text(text).as_bytes());
+    format!("fact:{}:{:x}", layer_id, hasher.finalize())
+}
+
 /// Builds the property map for an `IngestionRun` node.
 ///
 /// `argv` is JSON-encoded into a single string property because the codebase's
@@ -3378,6 +4148,7 @@ fn build_ingestion_run_properties(
     Ok(props)
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_add_batch", fields(item_count = request.items.len(), dry_run = request.dry_run, feature = "ingestion"))]
 async fn memory_add_batch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3822,6 +4593,7 @@ async fn memory_stats(
     }))
 }
 
+#[tracing::instrument(level = "info", skip_all, name = "memory_summarize", fields(layer_id = ?request.layer_id, feature = "ingestion"))]
 async fn memory_summarize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3948,8 +4720,10 @@ async fn memory_summarize(
 
     // Insert summarized facts.
     let summarized_count = result.facts.len();
+    let mut fact_canonical_ids: Vec<String> = Vec::with_capacity(result.facts.len());
     for (i, fact) in result.facts.iter().enumerate() {
         let canonical_id = uuid::Uuid::new_v4().to_string();
+        fact_canonical_ids.push(canonical_id.clone());
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
         properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
         properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
@@ -3978,6 +4752,15 @@ async fn memory_summarize(
             .insert_node(layer_id.as_str(), "Memory", properties, "summarize")
             .map_err(map_error)?;
     }
+
+    persist_entities_relations_and_mentions(
+        &stack,
+        layer_id.as_str(),
+        &result.entities,
+        &result.relations,
+        &fact_canonical_ids,
+        "summarize",
+    )?;
 
     Ok(Json(MemorySummarizeResponse {
         original_count,
@@ -4051,6 +4834,170 @@ async fn memory_import(
         .map_err(map_core_error)?;
 
     Ok(Json(MemoryImportResponse { canonical_id, layer_id }))
+}
+
+/// Persists extracted entities/relations and links facts to entities.
+///
+/// Entities become `Entity` nodes; each fact links to every entity in the same
+/// extraction result via a `(fact) -[MENTIONS]-> (Entity)` peer edge; each
+/// relation becomes a `(source Entity) -[RELATES_TO]-> (target Entity)` edge.
+/// All edges follow the content → referent direction of the `PRODUCED_BY`
+/// precedent.
+///
+/// Entity identity is the provisional deterministic [`entity_canonical_id`]
+/// key, with check-then-skip idempotency: re-extracting an entity already
+/// present in the layer is a deliberate no-op, not a strict-insert collision.
+/// Entity nodes carry no embedding, so they fall outside the `Memory`-scoped
+/// fact indexes.
+///
+/// Relation endpoints are matched to entities by name-slug; an endpoint absent
+/// from the `entities` array is mint-then-linked (minted with an empty
+/// `entity_type`, since relations carry no type) so no relation is dropped. The
+/// raw `relation_type` is stored as a parameterized edge property rather than as
+/// the edge label, because the edge label is interpolated into the query
+/// unparameterized and an LLM-supplied label would be unsafe.
+///
+/// The caller must already hold the manager lock.
+fn persist_entities_relations_and_mentions(
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    entities: &[elastane_inference::Entity],
+    relations: &[elastane_inference::Relation],
+    fact_canonical_ids: &[String],
+    actor: &str,
+) -> HandlerResult<()> {
+    // Mint an `Entity` node under the deterministic key if absent (check-then-
+    // skip; re-extraction is a deliberate no-op, not a strict-insert collision).
+    let mint_entity = |cid: &str, name: &str, entity_type: &str| -> HandlerResult<()> {
+        let exists = {
+            let layer = stack.get_layer(layer_id).ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("layer missing from stack: {layer_id}"),
+                )
+            })?;
+            layer.node_by_canonical_id(cid).map_err(map_core_error)?.is_some()
+        };
+        if !exists {
+            let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+            properties.insert("canonical_id".to_owned(), grafeo::Value::String(cid.to_owned().into()));
+            properties.insert("name".to_owned(), grafeo::Value::String(name.to_owned().into()));
+            properties.insert(
+                "entity_type".to_owned(),
+                grafeo::Value::String(entity_type.to_owned().into()),
+            );
+            stack
+                .insert_node(layer_id, "Entity", properties, actor)
+                .map_err(map_error)?;
+        }
+        Ok(())
+    };
+
+    // Dedup entities that slug to the same key (preserving first-seen order) and
+    // drop any whose name slugs to empty — no stable identity is possible. The
+    // name-slug → cid map lets relation endpoints (which carry only names) reuse
+    // an already-minted entity rather than minting a typeless duplicate.
+    let mut entity_cids: Vec<String> = Vec::new();
+    let mut slug_to_cid: HashMap<String, String> = HashMap::new();
+    // Typed entities to run the write-time fuzzy tier over once their edges are
+    // attached: `(canonical_id, name, entity_type)`.
+    let mut resolvable: Vec<(String, String, String)> = Vec::new();
+    for entity in entities {
+        let cid = entity_canonical_id(&entity.name, &entity.entity_type, layer_id);
+        if cid.starts_with("entity::") {
+            continue;
+        }
+        if entity_cids.contains(&cid) {
+            continue;
+        }
+        mint_entity(&cid, &entity.name, &entity.entity_type)?;
+        slug_to_cid
+            .entry(crate::slug::slug_heading(&entity.name))
+            .or_insert_with(|| cid.clone());
+        resolvable.push((cid.clone(), entity.name.clone(), entity.entity_type.clone()));
+        entity_cids.push(cid);
+    }
+
+    // Bypass `stack.insert_edge` deliberately (matching the PRODUCED_BY
+    // precedent): it records a node-Update timeline entry on the source for
+    // every edge, which would churn fresh nodes' history with one entry per
+    // attached edge.
+    let edge_layer = stack.get_layer(layer_id).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("layer missing from stack: {layer_id}"),
+        )
+    })?;
+
+    // Attach MENTIONS edges: every fact mentions every entity in the result.
+    for fact_cid in fact_canonical_ids {
+        for entity_cid in &entity_cids {
+            edge_layer
+                .insert_edge(fact_cid, entity_cid, "MENTIONS", HashMap::new())
+                .map_err(map_core_error)?;
+        }
+    }
+
+    // Persist relation edges between entity nodes. Resolve each endpoint by
+    // name-slug; mint-then-link any name absent from the entities array.
+    for relation in relations {
+        let mut resolve = |name: &str| -> HandlerResult<Option<String>> {
+            let slug = crate::slug::slug_heading(name);
+            if slug.is_empty() {
+                return Ok(None);
+            }
+            if let Some(cid) = slug_to_cid.get(&slug) {
+                return Ok(Some(cid.clone()));
+            }
+            let cid = entity_canonical_id(name, "", layer_id);
+            mint_entity(&cid, name, "")?;
+            slug_to_cid.insert(slug, cid.clone());
+            Ok(Some(cid))
+        };
+
+        let (Some(source_cid), Some(target_cid)) = (resolve(&relation.source)?, resolve(&relation.target)?) else {
+            // An endpoint that slugs to empty has no stable identity; skip the
+            // whole relation rather than anchor it to a degenerate node.
+            continue;
+        };
+
+        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+        properties.insert(
+            "relation_type".to_owned(),
+            grafeo::Value::String(relation.relation_type.clone().into()),
+        );
+        edge_layer
+            .insert_edge(&source_cid, &target_cid, "RELATES_TO", properties)
+            .map_err(map_core_error)?;
+    }
+
+    // Write-time fuzzy resolution runs last, after every MENTIONS/RELATES_TO
+    // edge is attached: an auto-merge re-anchors those edges through
+    // `merge_entities`, so no manual remap of the cids above is needed. An
+    // auto-merge-grade hit collapses the pair; a review-band hit records a
+    // `POSSIBLE_DUPLICATE` edge; below the cutoff the minted node stands.
+    let thresholds = elastane_engine::FuzzyThresholds::default();
+    for (cid, name, entity_type) in &resolvable {
+        // Skip an entity an earlier merge in this same batch already retired —
+        // resolving a retired node would otherwise drive a merge of a dead
+        // endpoint.
+        let still_live = {
+            let layer = stack.get_layer(layer_id).ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("layer missing from stack: {layer_id}"),
+                )
+            })?;
+            layer.node_by_canonical_id(cid).map_err(map_core_error)?.is_some()
+        };
+        if !still_live {
+            continue;
+        }
+        elastane_engine::resolve_fuzzy_write_time(stack, layer_id, cid, name, entity_type, actor, &thresholds)
+            .map_err(map_error)?;
+    }
+
+    Ok(())
 }
 
 /// Find which layer owns a node by scanning active layers.
@@ -4130,6 +5077,69 @@ mod tests {
     use elastane_engine::{DatabaseManager, SyncConflictStrategy, SyncEndpoint, SyncMode, SyncRequest, sync_layers};
 
     use super::*;
+
+    #[test]
+    fn fact_canonical_id_is_deterministic() {
+        let a = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        let b = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn fact_canonical_id_collapses_trivial_edits() {
+        let base = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        // Trailing period, extra/leading whitespace, and case are absorbed.
+        assert_eq!(
+            base,
+            fact_canonical_id("shared", Some("semantic"), "  Postgres   is a database.  ")
+        );
+        assert_eq!(
+            base,
+            fact_canonical_id("shared", Some("semantic"), "POSTGRES is a DATABASE!")
+        );
+    }
+
+    #[test]
+    fn fact_canonical_id_preserves_meaning_bearing_chars() {
+        // Negation and internal punctuation carry meaning and must not collapse.
+        assert_ne!(
+            fact_canonical_id("shared", Some("semantic"), "Postgres is a database"),
+            fact_canonical_id("shared", Some("semantic"), "Postgres is not a database")
+        );
+        assert_ne!(
+            fact_canonical_id("shared", Some("semantic"), "a-b"),
+            fact_canonical_id("shared", Some("semantic"), "a b")
+        );
+    }
+
+    #[test]
+    fn fact_canonical_id_scopes_by_memory_type() {
+        let semantic = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        let episodic = fact_canonical_id("shared", Some("episodic"), "Postgres is a database");
+        assert_ne!(semantic, episodic);
+        // Two untyped re-adds share a key via the sentinel.
+        assert_eq!(
+            fact_canonical_id("shared", None, "Postgres is a database"),
+            fact_canonical_id("shared", None, "Postgres is a database")
+        );
+        assert_ne!(semantic, fact_canonical_id("shared", None, "Postgres is a database"));
+    }
+
+    #[test]
+    fn fact_canonical_id_scopes_by_layer() {
+        assert_ne!(
+            fact_canonical_id("shared", Some("semantic"), "Postgres is a database"),
+            fact_canonical_id("user", Some("semantic"), "Postgres is a database")
+        );
+    }
+
+    #[test]
+    fn fact_canonical_id_has_greppable_prefix_and_is_bounded() {
+        let id = fact_canonical_id("shared", Some("semantic"), "Postgres is a database");
+        assert!(id.starts_with("fact:shared:"));
+        // Prefix plus a fixed 64-hex sha256 digest stays far under the 2048-byte cap.
+        assert!(id.len() < 2048);
+    }
 
     fn hierarchy() -> TierHierarchy {
         TierHierarchy::new(
@@ -4253,6 +5263,8 @@ mod tests {
             .route("/admin/allowlist/import", post(admin_allowlist_import))
             .route("/admin/secret-policy/get", post(admin_secret_policy_get))
             .route("/admin/secret-policy/set", post(admin_secret_policy_set))
+            .route("/admin/graph-expansion/get", post(admin_graph_expansion_get))
+            .route("/admin/graph-expansion/set", post(admin_graph_expansion_set))
             .route("/admin/gc/scan", post(admin_gc_scan))
             .route("/admin/gc/lineage", post(admin_gc_lineage))
             .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
@@ -4354,6 +5366,10 @@ mod tests {
                         false,
                     ),
                 };
+                let graph_expansion = match manager.registry() {
+                    Some(registry) => registry.load_graph_expansion_config().unwrap_or_default(),
+                    None => GraphExpansionConfig::default(),
+                };
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -4366,6 +5382,7 @@ mod tests {
                     secret_scan_policy,
                     secret_scan_context_chars,
                     sync_scan_enabled,
+                    graph_expansion: Arc::new(RwLock::new(graph_expansion)),
                 };
                 // Mirrors the production posture split in `router()`. Keep these
                 // two sub-routers in sync with the production builders so 47.3
@@ -4406,6 +5423,11 @@ mod tests {
                     .route("/memory/summarize", post(memory_summarize))
                     .route("/memory/export", post(memory_export))
                     .route("/memory/import", post(memory_import))
+                    .route("/memory/related", post(memory_related))
+                    .route("/graph/neighbors", post(graph_neighbors))
+                    .route("/graph/path", post(graph_path))
+                    .route("/graph/orphans", post(graph_orphans))
+                    .route("/graph/aggregate", post(graph_aggregate))
                     .route("/search", post(memory_search))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state.clone());
@@ -4888,6 +5910,604 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), 400);
+    }
+
+    // ── memory_related tests ─────────────────────────────────────────
+
+    fn insert_entity_node(layer: &dyn Layer, cid: &str, name: &str, entity_type: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("name".to_owned(), Value::String(name.into()));
+        props.insert("entity_type".to_owned(), Value::String(entity_type.into()));
+        layer.insert_node("Entity", props).unwrap();
+    }
+
+    fn mention(layer: &dyn Layer, fact: &str, entity: &str) {
+        layer.insert_edge(fact, entity, "MENTIONS", HashMap::new()).unwrap();
+    }
+
+    #[test]
+    fn memory_related_entity_name_anchor_returns_connected_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let entity = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-b", "postgres supports logical replication");
+            insert_entity_node(layer, &entity, "Postgres", "Technology");
+            mention(layer, "fact-a", &entity);
+            mention(layer, "fact-b", &entity);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/related", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "Postgres",
+                "anchor_kind": "entity_name",
+                "entity_type": "Technology",
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "related failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["canonical_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"fact-a"), "expected fact-a; got {text}");
+        assert!(ids.contains(&"fact-b"), "expected fact-b; got {text}");
+    }
+
+    #[test]
+    fn memory_related_canonical_id_anchor_returns_neighbors() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let entity = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-b", "postgres supports logical replication");
+            insert_entity_node(layer, &entity, "Postgres", "Technology");
+            mention(layer, "fact-a", &entity);
+            mention(layer, "fact-b", &entity);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/related", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "fact-a",
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "related failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["canonical_id"].as_str())
+            .collect();
+        // The anchor fact is never returned in its own neighborhood.
+        assert_eq!(ids, vec!["fact-b"], "expected only fact-b; got {text}");
+    }
+
+    #[test]
+    fn memory_related_unmatched_name_is_loud_error() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/related", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "NoSuchEntity",
+                "anchor_kind": "entity_name",
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404, "unmatched name should be a loud 404");
+    }
+
+    #[test]
+    fn memory_related_ambiguous_name_lists_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Same name slug, two distinct entity_types — the conflation entity
+        // resolution exists to prevent. Without a disambiguating entity_type,
+        // this must be a loud error rather than a silent union.
+        let tech = entity_canonical_id("Postgres", "Technology", "shared");
+        let company = entity_canonical_id("Postgres", "Company", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-tech", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-company", "postgres inc raised a round");
+            insert_entity_node(layer, &tech, "Postgres", "Technology");
+            insert_entity_node(layer, &company, "Postgres", "Company");
+            mention(layer, "fact-tech", &tech);
+            mention(layer, "fact-company", &company);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/related", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "Postgres",
+                "anchor_kind": "entity_name",
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 409, "ambiguous name should be a loud 409; got {text}");
+        assert!(
+            text.contains(&tech),
+            "candidate listing should name the Technology entity: {text}"
+        );
+        assert!(
+            text.contains(&company),
+            "candidate listing should name the Company entity: {text}"
+        );
+    }
+
+    // ── graph neighbors / path tests ─────────────────────────────────
+
+    fn relate_entities(layer: &dyn Layer, from: &str, to: &str, relation_type: &str) {
+        let mut props = HashMap::new();
+        props.insert("relation_type".to_owned(), Value::String(relation_type.into()));
+        layer.insert_edge(from, to, "RELATES_TO", props).unwrap();
+    }
+
+    #[test]
+    fn graph_neighbors_canonical_id_anchor_walks_outward() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let pg = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_entity_node(layer, &pg, "Postgres", "Technology");
+            mention(layer, "fact-a", &pg);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/neighbors", server.base_url))
+            .json(&serde_json::json!({ "anchor": "fact-a", "depth": 1, "limit": 50 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "neighbors failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let neighbors = body["neighbors"].as_array().unwrap();
+        assert_eq!(neighbors.len(), 1, "one direct neighbor expected: {text}");
+        assert_eq!(neighbors[0]["node"]["canonical_id"].as_str(), Some(pg.as_str()));
+        assert_eq!(neighbors[0]["depth"].as_u64(), Some(1));
+        assert_eq!(neighbors[0]["via"]["edge_type"].as_str(), Some("MENTIONS"));
+    }
+
+    #[test]
+    fn graph_neighbors_entity_name_anchor_resolves_then_walks() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let pg = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_entity_node(layer, &pg, "Postgres", "Technology");
+            mention(layer, "fact-a", &pg);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/neighbors", server.base_url))
+            .json(&serde_json::json!({
+                "anchor": "Postgres",
+                "anchor_kind": "entity_name",
+                "entity_type": "Technology",
+                "depth": 1,
+                "limit": 50
+            }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "neighbors failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["neighbors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["node"]["canonical_id"].as_str())
+            .collect();
+        assert!(ids.contains(&"fact-a"), "expected the mentioning fact; got {text}");
+    }
+
+    #[test]
+    fn graph_neighbors_missing_anchor_is_loud_error() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/neighbors", server.base_url))
+            .json(&serde_json::json!({ "anchor": "no-such-id", "depth": 1, "limit": 50 }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404, "missing anchor should be a loud 404");
+    }
+
+    #[test]
+    fn graph_path_returns_connecting_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let pg = entity_canonical_id("Postgres", "Technology", "shared");
+        let linux = entity_canonical_id("Linux", "Technology", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-b", "linux ships many distributions");
+            insert_entity_node(layer, &pg, "Postgres", "Technology");
+            insert_entity_node(layer, &linux, "Linux", "Technology");
+            mention(layer, "fact-a", &pg);
+            relate_entities(layer, &pg, &linux, "runs-on");
+            mention(layer, "fact-b", &linux);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/path", server.base_url))
+            .json(&serde_json::json!({ "source": "fact-a", "target": "fact-b", "max_depth": 5 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "path failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["path"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["canonical_id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["fact-a", pg.as_str(), linux.as_str(), "fact-b"], "got {text}");
+    }
+
+    #[test]
+    fn graph_path_missing_endpoint_is_loud_error() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/path", server.base_url))
+            .json(&serde_json::json!({ "source": "fact-a", "target": "no-such-id", "max_depth": 5 }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status(), 404, "missing endpoint should be a loud 404");
+    }
+
+    #[test]
+    fn graph_path_unconnected_nodes_yield_null_path() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "fact-a", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-island", "unrelated note");
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/path", server.base_url))
+            .json(&serde_json::json!({ "source": "fact-a", "target": "fact-island", "max_depth": 5 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "unconnected path should be a legitimate answer: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(body["path"].is_null(), "expected null path; got {text}");
+    }
+
+    #[test]
+    fn graph_orphans_reports_entities_missing_the_relation() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let owner = entity_canonical_id("Alice", "Person", "shared");
+        let owned = entity_canonical_id("Service", "Service", "shared");
+        let lonely = entity_canonical_id("Orphan", "Service", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_entity_node(layer, &owner, "Alice", "Person");
+            insert_entity_node(layer, &owned, "Service", "Service");
+            insert_entity_node(layer, &lonely, "Orphan", "Service");
+            relate_entities(layer, &owner, &owned, "owns");
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/orphans", server.base_url))
+            .json(&serde_json::json!({ "missing": "owns", "limit": 50 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "orphans failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ids: Vec<&str> = body["orphans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["canonical_id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![lonely.as_str()],
+            "only the unrelated entity is an orphan: {text}"
+        );
+    }
+
+    #[test]
+    fn graph_aggregate_ranks_nodes_by_inbound_edge_count() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let owner = entity_canonical_id("Alice", "Person", "shared");
+        let popular = entity_canonical_id("Popular", "Service", "shared");
+        let other = entity_canonical_id("Other", "Service", "shared");
+        with_layer(dir.path(), "shared", |layer| {
+            insert_entity_node(layer, &owner, "Alice", "Person");
+            insert_entity_node(layer, &popular, "Popular", "Service");
+            insert_entity_node(layer, &other, "Other", "Service");
+            // `popular` is owned twice, `other` once.
+            relate_entities(layer, &owner, &popular, "owns");
+            relate_entities(layer, &other, &popular, "owns");
+            relate_entities(layer, &owner, &other, "owns");
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/graph/aggregate", server.base_url))
+            .json(&serde_json::json!({ "relation": "owns", "direction": "in", "limit": 50 }))
+            .send()
+            .unwrap();
+
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "aggregate failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ranked: Vec<(&str, u64)> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["node"]["canonical_id"].as_str().unwrap(),
+                    e["count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranked,
+            vec![(popular.as_str(), 2), (other.as_str(), 1)],
+            "ranked by inbound owns, most first: {text}"
+        );
+    }
+
+    // ── search-time graph-expansion gate tests ───────────────────────
+
+    /// Seeds two facts sharing one entity: `fact-json` matches a "json" text
+    /// query directly, `fact-replication` does not. With expansion on, the
+    /// shared entity pulls `fact-replication` in as a discounted neighbor.
+    /// Returns a server with the `Memory.body` text index created in its
+    /// manager (in-memory indexes don't survive re-open).
+    fn spawn_expansion_server(dir: &Path, setup_registry: impl FnOnce(&LayerRegistry) + Send + 'static) -> TestServer {
+        init_search_db(dir);
+        let entity = entity_canonical_id("Postgres", "Technology", "shared");
+        with_layer(dir, "shared", |layer| {
+            insert_searchable_node(layer, "fact-json", "postgres handles json natively");
+            insert_searchable_node(layer, "fact-replication", "postgres supports logical streaming");
+            insert_entity_node(layer, &entity, "Postgres", "Technology");
+            mention(layer, "fact-json", &entity);
+            mention(layer, "fact-replication", &entity);
+        });
+        spawn_server_with_setup(dir.to_path_buf(), move |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            // The query fans across every active layer, so each needs the index
+            // even when empty, or its per-layer text search errors.
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+            if let Some(registry) = manager.registry() {
+                setup_registry(registry);
+            }
+        })
+    }
+
+    fn search_json_ids(base_url: &str, expansion: Option<serde_json::Value>, bearer: Option<&str>) -> Vec<String> {
+        let mut body = serde_json::json!({
+            "label": "Memory",
+            "text": { "property": "body", "query_text": "json" },
+            "k": 10
+        });
+        if let Some(exp) = expansion {
+            body["expansion"] = exp;
+        }
+        let mut builder = reqwest::blocking::Client::new()
+            .post(format!("{base_url}/search"))
+            .json(&body);
+        if let Some(token) = bearer {
+            builder = builder.bearer_auth(token);
+        }
+        let resp = builder.send().unwrap();
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "search failed: {text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        parsed["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["canonical_id"].as_str().map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn search_expansion_on_by_default_injects_neighbor() {
+        let dir = tempfile::tempdir().unwrap();
+        // No stored config: the instance falls back to the ON-by-default policy.
+        let server = spawn_expansion_server(dir.path(), |_| {});
+        let ids = search_json_ids(&server.base_url, None, None);
+        assert!(ids.contains(&"fact-json".to_string()), "direct hit present: {ids:?}");
+        assert!(
+            ids.contains(&"fact-replication".to_string()),
+            "default ON should inject the shared-entity neighbor: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn search_expansion_on_at_startup_injects_neighbor() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = spawn_expansion_server(dir.path(), |registry| {
+            registry
+                .store_graph_expansion_config(GraphExpansionConfig {
+                    enabled: true,
+                    decay: 0.5,
+                    max_per_anchor: 3,
+                })
+                .unwrap();
+        });
+        let ids = search_json_ids(&server.base_url, None, None);
+        assert!(ids.contains(&"fact-json".to_string()), "direct hit present: {ids:?}");
+        assert!(
+            ids.contains(&"fact-replication".to_string()),
+            "instance config ON should inject the shared-entity neighbor: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn search_expansion_per_request_forces_on_over_off_config() {
+        let dir = tempfile::tempdir().unwrap();
+        // Store an explicit OFF instance config (the default is now ON) so this
+        // exercises a per-request enable overriding an OFF instance default.
+        let server = spawn_expansion_server(dir.path(), |registry| {
+            registry
+                .store_graph_expansion_config(GraphExpansionConfig {
+                    enabled: false,
+                    decay: 0.5,
+                    max_per_anchor: 3,
+                })
+                .unwrap();
+        });
+        let ids = search_json_ids(&server.base_url, Some(serde_json::json!({ "enabled": true })), None);
+        assert!(
+            ids.contains(&"fact-replication".to_string()),
+            "per-request enable should override the OFF instance default: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn search_expansion_per_request_forces_off_over_on_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = spawn_expansion_server(dir.path(), |registry| {
+            registry
+                .store_graph_expansion_config(GraphExpansionConfig {
+                    enabled: true,
+                    decay: 0.5,
+                    max_per_anchor: 3,
+                })
+                .unwrap();
+        });
+        let ids = search_json_ids(&server.base_url, Some(serde_json::json!({ "enabled": false })), None);
+        assert_eq!(
+            ids,
+            vec!["fact-json"],
+            "per-request disable should override the ON instance default"
+        );
+    }
+
+    #[test]
+    fn search_expansion_admin_set_hot_reloads_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        // Seed an admin token before the server opens the registry so the admin
+        // mutator is reachable; the data plane stays open under insecure mode.
+        let token = store_admin_token(dir.path(), "admin@test");
+        // Start from an explicit OFF config (the default is now ON) so the admin
+        // set drives a real OFF→ON transition.
+        let server = spawn_expansion_server(dir.path(), |registry| {
+            registry
+                .store_graph_expansion_config(GraphExpansionConfig {
+                    enabled: false,
+                    decay: 0.5,
+                    max_per_anchor: 3,
+                })
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::new();
+
+        // Explicit OFF: only the direct hit.
+        assert_eq!(search_json_ids(&server.base_url, None, Some(&token)), vec!["fact-json"]);
+
+        // Flip the gate on via the admin endpoint on the running server.
+        let resp = client
+            .post(format!("{}/admin/graph-expansion/set", server.base_url))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "enabled": true }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "admin set failed: {}", resp.text().unwrap());
+
+        // Same server, no restart: expansion now injects the neighbor.
+        let ids = search_json_ids(&server.base_url, None, Some(&token));
+        assert!(
+            ids.contains(&"fact-replication".to_string()),
+            "hot-reload should make the gate live without a restart: {ids:?}"
+        );
     }
 
     // ── memory_add / memory_extract tests ────────────────────────────
@@ -5531,6 +7151,29 @@ mod tests {
         }
     }
 
+    /// Returns a different canned `ExtractionResult` per call, so a test can
+    /// drive several `infer: true` adds whose extractions differ (e.g. distinct
+    /// surface forms of the same entity across separate requests).
+    struct SequencedExtractionProvider {
+        responses: std::sync::Mutex<std::collections::VecDeque<elastane_inference::ExtractionResult>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ExtractionProvider for SequencedExtractionProvider {
+        async fn extract(
+            &self,
+            _text: &str,
+            _context: &ExtractionContext,
+        ) -> elastane_inference::Result<elastane_inference::ExtractionResult> {
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("no more canned extraction responses"))
+        }
+    }
+
     #[test]
     fn memory_add_rejects_synthetic_aws_key_in_extracted_fact() {
         let dir = tempfile::tempdir().unwrap();
@@ -5640,6 +7283,522 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+    }
+
+    /// Helper: posts to `/sync/export-subgraph` and returns the node's
+    /// subgraph (label, properties, outgoing edges), panicking if absent.
+    fn export_node_subgraph(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        layer_id: &str,
+        canonical_id: &str,
+    ) -> serde_json::Value {
+        let resp = client
+            .post(format!("{}/sync/export-subgraph", server.base_url))
+            .json(&serde_json::json!({ "layer_id": layer_id, "canonical_id": canonical_id }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        body["subgraph"].clone()
+    }
+
+    #[test]
+    fn persist_entities_and_mentions_links_facts_to_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![
+                    elastane_inference::Fact {
+                        text: "rust enforces ownership".to_owned(),
+                    },
+                    elastane_inference::Fact {
+                        text: "ownership prevents data races".to_owned(),
+                    },
+                ],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Rust".to_owned(),
+                        entity_type: "Language".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "Ownership".to_owned(),
+                        entity_type: "Concept".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust ownership prevents data races",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+
+        // The Memory-scoped listing returns only the two facts — entity nodes
+        // carry a distinct label and never leak into fact retrieval.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2, "listing: {listing}");
+        let fact_cids: Vec<String> = memories
+            .iter()
+            .map(|m| m["canonical_id"].as_str().unwrap().to_owned())
+            .collect();
+
+        // Every fact MENTIONS every entity in the same extraction result, keyed
+        // by the deterministic `entity:{slug(name)}:{slug(type)}:{layer}` id.
+        let rust_eid = format!("entity:rust:language:{layer_id}");
+        let ownership_eid = format!("entity:ownership:concept:{layer_id}");
+        for fact_cid in &fact_cids {
+            let sg = export_node_subgraph(&server, &client, &layer_id, fact_cid);
+            let mut mentions: Vec<&str> = sg["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["edge_type"] == "MENTIONS")
+                .map(|e| e["target_canonical_id"].as_str().unwrap())
+                .collect();
+            mentions.sort_unstable();
+            assert_eq!(mentions, vec![ownership_eid.as_str(), rust_eid.as_str()]);
+
+            // An extracted fact carries its assertion time, the signal fact-merge
+            // survivor selection and reinforcement provenance read.
+            assert!(
+                sg["properties"]["created_at"]["Int64"].as_i64().is_some(),
+                "extracted fact must carry created_at: {sg}"
+            );
+        }
+
+        // The entity node carries the raw name/type and no fact-retrieval
+        // embedding.
+        let entity_sg = export_node_subgraph(&server, &client, &layer_id, &rust_eid);
+        assert_eq!(entity_sg["label"], "Entity");
+        assert_eq!(property_string(&entity_sg["properties"], "name"), Some("Rust"));
+        assert_eq!(
+            property_string(&entity_sg["properties"], "entity_type"),
+            Some("Language")
+        );
+        assert!(entity_sg["properties"].get("embedding").is_none());
+
+        // Re-extracting the same entities is a check-then-skip no-op, not an
+        // `insert_node` "node already exists" failure.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust ownership prevents data races",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "re-extraction body: {}",
+            resp.text().unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn write_time_fuzzy_collapses_near_duplicate_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Two surface-overlapping names with distinct slugs: the exact tier
+        // keeps them apart, the fuzzy tier collapses them on the write path.
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "postgres is a database".to_owned(),
+                }],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Postgres".to_owned(),
+                        entity_type: "Technology".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "Postgresql".to_owned(),
+                        entity_type: "Technology".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "postgres is a database",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let layer_id = resp.json::<serde_json::Value>().unwrap()["layer_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Equal mentions (one fact mentions both) → lexical-min survives. The
+        // retired loser is hidden by the default `retired_at` filter, so the
+        // proof the merge happened is reachable through the survivor: the fact
+        // now mentions only it, the loser's MENTIONS having been re-anchored.
+        let survivor = format!("entity:postgres:technology:{layer_id}");
+        let survivor_sg = export_node_subgraph(&server, &client, &layer_id, &survivor);
+        assert_eq!(survivor_sg["label"], "Entity", "survivor stays live");
+
+        let listing = list_memories(&server, &client);
+        let fact_cid = listing["memories"].as_array().unwrap()[0]["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let fact_sg = export_node_subgraph(&server, &client, &layer_id, &fact_cid);
+        let mentions: Vec<&str> = fact_sg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["edge_type"] == "MENTIONS")
+            .map(|e| e["target_canonical_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            mentions,
+            vec![survivor.as_str()],
+            "the duplicate collapsed: the fact mentions only the survivor"
+        );
+    }
+
+    #[test]
+    fn persist_relation_edges_between_entities() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // `Rust` and `Ownership` are in the entities array; `Borrow Checker`
+        // appears only as a relation endpoint, exercising mint-then-link.
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "rust enforces ownership".to_owned(),
+                }],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Rust".to_owned(),
+                        entity_type: "Language".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "Ownership".to_owned(),
+                        entity_type: "Concept".to_owned(),
+                    },
+                ],
+                relations: vec![
+                    elastane_inference::Relation {
+                        source: "Rust".to_owned(),
+                        target: "Ownership".to_owned(),
+                        relation_type: "enforces".to_owned(),
+                    },
+                    elastane_inference::Relation {
+                        source: "Rust".to_owned(),
+                        target: "Borrow Checker".to_owned(),
+                        relation_type: "has".to_owned(),
+                    },
+                ],
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust enforces ownership via the borrow checker",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+
+        // Relation/entity nodes and edges are inert to fact retrieval: the
+        // Memory-scoped listing still returns only the single fact.
+        let listing = list_memories(&server, &client);
+        assert_eq!(listing["memories"].as_array().unwrap().len(), 1, "listing: {listing}");
+
+        let rust_eid = format!("entity:rust:language:{layer_id}");
+        let ownership_eid = format!("entity:ownership:concept:{layer_id}");
+        // The mint-then-linked endpoint carries an empty entity_type slug.
+        let borrow_eid = format!("entity:borrow-checker::{layer_id}");
+
+        // Rust RELATES_TO both Ownership and the mint-then-linked Borrow Checker,
+        // with the raw relation_type preserved as an edge property.
+        let rust_sg = export_node_subgraph(&server, &client, &layer_id, &rust_eid);
+        let mut relates: Vec<(&str, &str)> = rust_sg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["edge_type"] == "RELATES_TO")
+            .map(|e| {
+                (
+                    e["target_canonical_id"].as_str().unwrap(),
+                    property_string(&e["properties"], "relation_type").unwrap(),
+                )
+            })
+            .collect();
+        relates.sort_unstable();
+        assert_eq!(
+            relates,
+            vec![(borrow_eid.as_str(), "has"), (ownership_eid.as_str(), "enforces"),]
+        );
+
+        // The mint-then-linked endpoint is a real Entity node with the raw name
+        // and an empty entity_type (relations carry no type).
+        let borrow_sg = export_node_subgraph(&server, &client, &layer_id, &borrow_eid);
+        assert_eq!(borrow_sg["label"], "Entity");
+        assert_eq!(
+            property_string(&borrow_sg["properties"], "name"),
+            Some("Borrow Checker")
+        );
+        assert_eq!(property_string(&borrow_sg["properties"], "entity_type"), Some(""));
+
+        // Re-extraction is a check-then-skip no-op for the entity nodes, not an
+        // `insert_node` "node already exists" failure.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "rust enforces ownership via the borrow checker",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "re-extraction body: {}",
+            resp.text().unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn exact_tier_collapses_surface_variants_within_result() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Two entities differing only by casing/punctuation/whitespace slug to
+        // the same key, so the second is check-then-skipped onto the first.
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "postgres stores the data".to_owned(),
+                }],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Postgres DB".to_owned(),
+                        entity_type: "Database".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "postgres-db".to_owned(),
+                        entity_type: "Database".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "postgres-db stores the data",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 1, "listing: {listing}");
+        let fact_cid = memories[0]["canonical_id"].as_str().unwrap();
+
+        // The fact mentions exactly one entity: both surface variants collapsed
+        // onto the single deterministic `entity:postgres-db:database:{layer}` node.
+        let pg_eid = format!("entity:postgres-db:database:{layer_id}");
+        let sg = export_node_subgraph(&server, &client, &layer_id, fact_cid);
+        let mut mentions: Vec<&str> = sg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["edge_type"] == "MENTIONS")
+            .map(|e| e["target_canonical_id"].as_str().unwrap())
+            .collect();
+        mentions.sort_unstable();
+        mentions.dedup();
+        assert_eq!(mentions, vec![pg_eid.as_str()]);
+
+        // The first-seen surface form wins; the collapsed duplicate did not
+        // overwrite the stored name.
+        let entity_sg = export_node_subgraph(&server, &client, &layer_id, &pg_eid);
+        assert_eq!(entity_sg["label"], "Entity");
+        assert_eq!(property_string(&entity_sg["properties"], "name"), Some("Postgres DB"));
+    }
+
+    #[test]
+    fn exact_tier_collapses_across_reextraction() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Two separate adds, each extracting a different surface form of the same
+        // entity; the second resolves onto the node minted by the first.
+        let provider = Arc::new(SequencedExtractionProvider {
+            responses: std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+                elastane_inference::ExtractionResult {
+                    facts: vec![elastane_inference::Fact {
+                        text: "postgres stores the data".to_owned(),
+                    }],
+                    entities: vec![elastane_inference::Entity {
+                        name: "Postgres DB".to_owned(),
+                        entity_type: "Database".to_owned(),
+                    }],
+                    ..elastane_inference::ExtractionResult::default()
+                },
+                elastane_inference::ExtractionResult {
+                    facts: vec![elastane_inference::Fact {
+                        text: "the database accepts connections".to_owned(),
+                    }],
+                    entities: vec![elastane_inference::Entity {
+                        name: "postgres-db".to_owned(),
+                        entity_type: "Database".to_owned(),
+                    }],
+                    ..elastane_inference::ExtractionResult::default()
+                },
+            ])),
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let mut layer_id = String::new();
+        for content in ["postgres-db stores the data", "the database accepts connections"] {
+            let resp = client
+                .post(format!("{}/memory/add", server.base_url))
+                .json(&serde_json::json!({
+                    "content": content,
+                    "actor": "alice",
+                    "infer": true,
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+            let add_body: serde_json::Value = resp.json().unwrap();
+            layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+        }
+
+        // Two facts persisted; both MENTION the single collapsed entity node.
+        let listing = list_memories(&server, &client);
+        let memories = listing["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 2, "listing: {listing}");
+
+        let pg_eid = format!("entity:postgres-db:database:{layer_id}");
+        for mem in memories {
+            let fact_cid = mem["canonical_id"].as_str().unwrap();
+            let sg = export_node_subgraph(&server, &client, &layer_id, fact_cid);
+            let mut mentions: Vec<&str> = sg["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["edge_type"] == "MENTIONS")
+                .map(|e| e["target_canonical_id"].as_str().unwrap())
+                .collect();
+            mentions.sort_unstable();
+            mentions.dedup();
+            assert_eq!(mentions, vec![pg_eid.as_str()], "fact {fact_cid} mentions");
+        }
+
+        // The re-extracted variant resolved onto the original node without
+        // overwriting its first-seen name.
+        let entity_sg = export_node_subgraph(&server, &client, &layer_id, &pg_eid);
+        assert_eq!(property_string(&entity_sg["properties"], "name"), Some("Postgres DB"));
+    }
+
+    #[test]
+    fn exact_tier_respects_entity_type_scoping() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Same name, different types: the type component of the key keeps them as
+        // separate nodes, so the exact tier does not over-collapse distinct
+        // referents that merely share a surface form.
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "postgres the company maintains postgres the database".to_owned(),
+                }],
+                entities: vec![
+                    elastane_inference::Entity {
+                        name: "Postgres".to_owned(),
+                        entity_type: "Technology".to_owned(),
+                    },
+                    elastane_inference::Entity {
+                        name: "Postgres".to_owned(),
+                        entity_type: "Company".to_owned(),
+                    },
+                ],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "postgres the company maintains postgres the database",
+                "actor": "alice",
+                "infer": true,
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        let add_body: serde_json::Value = resp.json().unwrap();
+        let layer_id = add_body["layer_id"].as_str().unwrap().to_owned();
+
+        let listing = list_memories(&server, &client);
+        let fact_cid = listing["memories"].as_array().unwrap()[0]["canonical_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let tech_eid = format!("entity:postgres:technology:{layer_id}");
+        let company_eid = format!("entity:postgres:company:{layer_id}");
+        let sg = export_node_subgraph(&server, &client, &layer_id, &fact_cid);
+        let mut mentions: Vec<&str> = sg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["edge_type"] == "MENTIONS")
+            .map(|e| e["target_canonical_id"].as_str().unwrap())
+            .collect();
+        mentions.sort_unstable();
+        assert_eq!(mentions, vec![company_eid.as_str(), tech_eid.as_str()]);
     }
 
     /// Helper: posts to `/memory/list` and returns the parsed memories array
@@ -10255,6 +12414,145 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 403);
         let body: String = resp.text().unwrap();
         assert!(body.contains("service-only"), "expected service-only in error: {body}");
+    }
+
+    #[test]
+    fn matched_route_label_returns_sentinel_without_matched_path() {
+        // Bare request, no router involvement — exercises the fallback
+        // branch that collapses unmatched paths to the same `<unmatched>`
+        // sentinel the Prometheus endpoint label uses.
+        let req = axum::http::Request::builder()
+            .uri("/admin/../etc/passwd")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(matched_route_label(&req), UNMATCHED_ENDPOINT_LABEL);
+    }
+
+    #[tokio::test]
+    async fn http_request_span_captures_matched_path_through_router() {
+        // Drive a request through a real axum router with the same
+        // make_span_with closure as `router()`, capture the resulting
+        // span's `route` field, and assert it carries the matched-path
+        // template — not the raw URI with its query string.
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        use tower::ServiceExt;
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::Layer;
+        use tracing_subscriber::layer::Context;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct CapturedField {
+            span_name: String,
+            field: String,
+            value: String,
+        }
+
+        #[derive(Default)]
+        struct CaptureVisitor {
+            entries: Vec<(String, String)>,
+        }
+
+        impl Visit for CaptureVisitor {
+            fn record_str(&mut self, field: &Field, value: &str) {
+                self.entries.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                self.entries.push((field.name().to_string(), format!("{value:?}")));
+            }
+            fn record_u64(&mut self, field: &Field, value: u64) {
+                self.entries.push((field.name().to_string(), value.to_string()));
+            }
+            fn record_i64(&mut self, field: &Field, value: i64) {
+                self.entries.push((field.name().to_string(), value.to_string()));
+            }
+        }
+
+        struct CaptureLayer {
+            sink: Arc<Mutex<Vec<CapturedField>>>,
+        }
+
+        impl<S> Layer<S> for CaptureLayer
+        where
+            S: tracing::Subscriber,
+        {
+            fn on_new_span(
+                &self,
+                attrs: &tracing::span::Attributes<'_>,
+                _id: &tracing::span::Id,
+                _ctx: Context<'_, S>,
+            ) {
+                let mut visitor = CaptureVisitor::default();
+                attrs.record(&mut visitor);
+                let span_name = attrs.metadata().name().to_string();
+                let mut sink = self.sink.lock().unwrap();
+                for (field, value) in visitor.entries {
+                    sink.push(CapturedField {
+                        span_name: span_name.clone(),
+                        field,
+                        value,
+                    });
+                }
+            }
+        }
+
+        let sink: Arc<Mutex<Vec<CapturedField>>> = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(CaptureLayer {
+            sink: Arc::clone(&sink),
+        });
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        // The same TraceLayer make_span_with closure used in production:
+        // exercises matched_route_label end-to-end through the layer.
+        let trace_layer = tower_http::trace::TraceLayer::new_for_http().make_span_with(
+            |req: &axum::http::Request<axum::body::Body>| {
+                let route = matched_route_label(req);
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    route = %route,
+                    status = tracing::field::Empty,
+                )
+            },
+        );
+
+        let app: Router = Router::new()
+            .route("/items/{id}", post(|| async { "ok" }))
+            .layer(trace_layer);
+
+        // Install the dispatcher as the thread-local default for the
+        // duration of both calls. `set_default` is the async-friendly
+        // counterpart to `with_default`: the guard keeps the dispatcher
+        // active across `.await` points so `make_span_with` (which runs
+        // inside `Service::call` during poll) sees it.
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+
+        // Hit the registered route with a query string: the captured
+        // value must be the template, not the raw URI.
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/items/42?session=abc")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let _ = app.clone().oneshot(req).await.unwrap();
+
+        // Now hit an unregistered path: must collapse to the sentinel.
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/no/such/route/at/all")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let _ = app.clone().oneshot(req).await.unwrap();
+
+        let captured = sink.lock().unwrap();
+        let routes: Vec<&str> = captured
+            .iter()
+            .filter(|c| c.span_name == "http_request" && c.field == "route")
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(routes, vec!["/items/{id}", UNMATCHED_ENDPOINT_LABEL]);
     }
 
     #[test]

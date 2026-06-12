@@ -6,6 +6,7 @@ use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::usage::Usage;
 use crate::{Error, Result};
 
 const PROVIDER: &str = "Voyage";
@@ -73,12 +74,15 @@ impl VoyageEmbeddingProvider {
         }
 
         let payload: EmbeddingResponse = response.json().await?;
+        let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
+        crate::usage::emit_usage(crate::usage::PROVIDER_VOYAGE, &self.model, "embed", usage);
         normalize_embeddings(texts.len(), self.dimensions, payload.data)
     }
 }
 
 #[async_trait]
 impl EmbeddingProvider for VoyageEmbeddingProvider {
+    #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "voyage", model = %self.model, count = texts.len()))]
     async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
@@ -88,7 +92,8 @@ impl EmbeddingProvider for VoyageEmbeddingProvider {
         let mut completed = 0usize;
         let mut all_embeddings = Vec::with_capacity(total);
 
-        for chunk in texts.chunks(self.batch_size) {
+        for (chunk_index, chunk) in texts.chunks(self.batch_size).enumerate() {
+            tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
             let embeddings = self.embed_chunk(chunk).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);
@@ -247,12 +252,34 @@ struct EmbeddingRequest<'a> {
 #[derive(Debug, Deserialize)]
 struct EmbeddingResponse {
     data: Vec<EmbeddingItem>,
+    #[serde(default)]
+    usage: Option<VoyageUsageDto>,
 }
 
 #[derive(Debug, Deserialize)]
 struct EmbeddingItem {
     embedding: Vec<f32>,
     index: Option<usize>,
+}
+
+/// Voyage `usage` block. The Voyage embeddings API reports only
+/// `total_tokens`; prompt and completion subtotals are unavailable.
+#[derive(Debug, Default, Deserialize)]
+struct VoyageUsageDto {
+    #[serde(default)]
+    total_tokens: Option<u32>,
+}
+
+impl From<&VoyageUsageDto> for Usage {
+    fn from(dto: &VoyageUsageDto) -> Self {
+        Self {
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: dto.total_tokens,
+            cached_prompt_tokens: None,
+            reasoning_tokens: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -283,9 +310,10 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    use super::VoyageEmbeddingProvider;
+    use super::{VoyageEmbeddingProvider, VoyageUsageDto};
     use crate::Error;
     use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::usage::Usage;
 
     #[tokio::test]
     async fn embeds_single_batch() {
@@ -450,5 +478,82 @@ mod tests {
 
         let error = provider.embed(&["alpha"], None).await.unwrap_err();
         assert!(matches!(error, Error::EmbeddingResponse { provider: "Voyage", .. }));
+    }
+
+    #[test]
+    fn usage_dto_maps_only_total_tokens() {
+        let dto = VoyageUsageDto { total_tokens: Some(42) };
+        let usage = Usage::from(&dto);
+        assert_eq!(
+            usage,
+            Usage {
+                prompt_tokens: None,
+                completion_tokens: None,
+                total_tokens: Some(42),
+                cached_prompt_tokens: None,
+                reasoning_tokens: None,
+            }
+        );
+    }
+
+    #[test]
+    fn usage_dto_preserves_missing_total_as_none() {
+        let dto = VoyageUsageDto::default();
+        assert_eq!(Usage::from(&dto), Usage::EMPTY);
+    }
+
+    #[tokio::test]
+    async fn response_captures_usage_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2] }],
+                "usage": { "total_tokens": 5 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = VoyageEmbeddingProvider::builder("test-key", "voyage-3", 2)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        provider.embed(&["alpha"], None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embed_emits_usage_event_with_only_total_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "index": 0, "embedding": [0.1, 0.2] }],
+                "usage": { "total_tokens": 5 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = VoyageEmbeddingProvider::builder("test-key", "voyage-3", 2)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider.embed(&["alpha"], None).await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("voyage"));
+        assert_eq!(event.str("model"), Some("voyage-3"));
+        assert_eq!(event.str("operation"), Some("embed"));
+        assert_eq!(event.u64("total_tokens"), Some(5));
+        assert!(!event.has("prompt_tokens"));
+        assert!(!event.has("completion_tokens"));
+        assert!(!event.has("cached_prompt_tokens"));
+        assert!(!event.has("reasoning_tokens"));
     }
 }

@@ -11,6 +11,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde::Serialize;
 use tower::Service;
+use tracing::{debug, info};
 
 use elastane_core::{StarterTemplate, TierHierarchy};
 use elastane_engine::DatabaseManager;
@@ -179,7 +180,7 @@ pub(crate) fn ensure_database_exists(db_dir: &Path) -> CliResult<()> {
         }
     }
 
-    eprintln!("elastane: created database at {}", db_dir.display());
+    info!(db_dir = %db_dir.display(), "created database");
     Ok(())
 }
 
@@ -211,7 +212,7 @@ pub(crate) fn launch_server(db_dir: &Path) -> CliResult<()> {
         reason: format!("failed to launch server: {e}"),
     })?;
 
-    eprintln!("elastane: launched server for {}", db_dir.display());
+    info!(db_dir = %db_dir.display(), "launched server");
     Ok(())
 }
 
@@ -375,10 +376,10 @@ pub(crate) async fn create_session(
         reason: format!("failed to parse session response: {e}"),
     })?;
 
-    eprintln!(
-        "elastane: session {} ({} active layers)",
-        response.session_id,
-        response.active_layer_ids.len()
+    info!(
+        session_id = %response.session_id,
+        active_layers = response.active_layer_ids.len(),
+        "session created",
     );
 
     Ok(Some(response.session_id))
@@ -421,13 +422,13 @@ pub(crate) async fn connect_transport_with_instance(
             }
         }
         ResolvedInstance::Remote { base_url } => {
-            eprintln!("elastane: connecting to remote instance {base_url}");
+            info!(base_url = %base_url, "connecting to remote instance");
             let credential = crate::credential::resolve_remote_credential(&base_url);
             let bearer_token = credential.map(|c| match c {
                 elastane_core::Credential::BearerToken(t) => t,
             });
             if bearer_token.is_some() {
-                eprintln!("elastane: using credential for {base_url}");
+                debug!(base_url = %base_url, "using stored credential");
             }
             Transport::Remote {
                 client: reqwest::Client::new(),
@@ -486,18 +487,19 @@ pub(crate) async fn connect_admin_transport(
             Ok(AdminTarget::Local { db_dir })
         }
         ResolvedInstance::Remote { base_url } => {
-            eprintln!("elastane: connecting to remote instance {base_url}");
+            info!(base_url = %base_url, "connecting to remote instance");
             let credential = crate::credential::resolve_remote_credential(&base_url);
             let bearer_token = match credential {
                 Some(elastane_core::Credential::BearerToken(t)) => {
-                    eprintln!("elastane: using credential for {base_url}");
+                    debug!(base_url = %base_url, "using stored credential");
                     Some(t)
                 }
                 None => match std::env::var(BOOTSTRAP_TOKEN_ENV) {
                     Ok(boot) if !boot.is_empty() => {
-                        eprintln!(
-                            "elastane: using {BOOTSTRAP_TOKEN_ENV} (server accepts only at \
-                             /admin/token/create when no active tokens exist)"
+                        info!(
+                            env = BOOTSTRAP_TOKEN_ENV,
+                            "using bootstrap token (server accepts only at /admin/token/create \
+                             when no active tokens exist)",
                         );
                         Some(boot)
                     }
