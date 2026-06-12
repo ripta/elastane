@@ -69,6 +69,11 @@ Operations:
 - [Migrating to a new embedding model](docs/operations/embedding-migration.md)
 - [Migrating to deterministic ingest IDs](docs/operations/migrate-to-deterministic-ids.md)
 
+Observability:
+
+- [OTLP traces quickstart](docs/observability/otlp-quickstart.md) — run a
+  local Jaeger in Docker, point `elastane serve` at it, view traces
+
 ## Architecture
 
 Elastane is a Rust workspace with the following crates:
