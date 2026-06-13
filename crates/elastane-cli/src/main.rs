@@ -1175,7 +1175,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Credential { action } => match action {
             CredentialAction::Store { server } => {
                 let token =
-                    rpassword::read_password_from_tty(Some("API token: ")).map_err(|e| CliError::Validation {
+                    rpassword::prompt_password("API token: ").map_err(|e| CliError::Validation {
                         reason: format!("failed to read token: {e}"),
                     })?;
                 let token = token.trim();
