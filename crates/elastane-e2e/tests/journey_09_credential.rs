@@ -9,7 +9,7 @@
 //! Two limitations narrow the assertion surface for this journey:
 //!
 //!   - `credential store` reads tokens via
-//!     `rpassword::read_password_from_tty`, which opens `/dev/tty`
+//!     `rpassword::prompt_password`, which opens `/dev/tty`
 //!     directly. There is no controlling TTY under `cargo test`, so
 //!     the subcommand cannot be exercised without a production-side
 //!     change (out of scope here).
