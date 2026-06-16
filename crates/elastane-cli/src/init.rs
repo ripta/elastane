@@ -820,4 +820,122 @@ mod tests {
         let err = plan_mcp_merge(Some("{not valid json"), &entry).unwrap_err();
         assert!(err.to_string().contains("malformed JSON"));
     }
+
+    #[test]
+    fn write_mcp_config_skips_when_declined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+
+        let mut reader = Cursor::new(b"n\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+        assert_eq!(outcome, McpWriteOutcome::Skipped);
+        assert!(!mcp_config_path(Agent::ClaudeCode, tmp.path()).exists());
+    }
+
+    #[test]
+    fn write_mcp_config_writes_to_missing_parent_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+
+        // Cursor writes to `.cursor/mcp.json`; the `.cursor` dir does not exist.
+        let mut reader = Cursor::new(b"\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::Cursor, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+
+        let path = mcp_config_path(Agent::Cursor, tmp.path());
+        assert_eq!(outcome, McpWriteOutcome::Wrote(path.clone()));
+        assert!(path.exists());
+
+        let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["mcpServers"]["elastane"], render_mcp_entry(&toml_path));
+    }
+
+    #[test]
+    fn write_mcp_config_skips_matching_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+        let path = mcp_config_path(Agent::ClaudeCode, tmp.path());
+
+        let seed = render_mcp_json(&toml_path);
+        fs::write(&path, &seed).unwrap();
+
+        let mut reader = Cursor::new(b"\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+        assert_eq!(outcome, McpWriteOutcome::AlreadyMatches);
+        // Matching entry: file is left untouched.
+        assert_eq!(fs::read_to_string(&path).unwrap(), seed);
+    }
+
+    #[test]
+    fn write_mcp_config_overwrites_differing_entry_on_confirm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+        let path = mcp_config_path(Agent::ClaudeCode, tmp.path());
+
+        let seed = r#"{
+            "mcpServers": {
+                "other": {"command": "other-tool", "args": []},
+                "elastane": {"command": "elastane", "args": ["connect", "--project", "/old/.elastane.toml"]}
+            }
+        }"#;
+        fs::write(&path, seed).unwrap();
+
+        // Proceed with the write, then confirm the overwrite.
+        let mut reader = Cursor::new(b"y\ny\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+        assert_eq!(outcome, McpWriteOutcome::Wrote(path.clone()));
+
+        let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["mcpServers"]["elastane"], render_mcp_entry(&toml_path));
+        // The unrelated entry is preserved.
+        assert_eq!(written["mcpServers"]["other"]["command"], "other-tool");
+    }
+
+    #[test]
+    fn write_mcp_config_keeps_differing_entry_when_declined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+        let path = mcp_config_path(Agent::ClaudeCode, tmp.path());
+
+        let seed = r#"{
+            "mcpServers": {
+                "elastane": {"command": "elastane", "args": ["connect", "--project", "/old/.elastane.toml"]}
+            }
+        }"#;
+        fs::write(&path, seed).unwrap();
+
+        // Proceed with the write, then decline the overwrite.
+        let mut reader = Cursor::new(b"y\nn\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+        assert_eq!(outcome, McpWriteOutcome::Skipped);
+        // Declined: the original entry stays on disk.
+        assert_eq!(fs::read_to_string(&path).unwrap(), seed);
+    }
+
+    #[test]
+    fn write_mcp_config_refuses_malformed_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+        let path = mcp_config_path(Agent::ClaudeCode, tmp.path());
+
+        let seed = "{not valid json";
+        fs::write(&path, seed).unwrap();
+
+        let mut reader = Cursor::new(b"\n".to_vec());
+        let mut writer = Vec::new();
+
+        let err = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap_err();
+        assert!(err.to_string().contains("malformed JSON"));
+        // Refused without repair: the file is left exactly as it was.
+        assert_eq!(fs::read_to_string(&path).unwrap(), seed);
+    }
 }
