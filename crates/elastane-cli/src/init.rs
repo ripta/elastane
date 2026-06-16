@@ -37,6 +37,7 @@ pub(crate) struct InitResult {
     pub mcp_json: String,
     pub agent: Agent,
     pub db_slug: Option<String>,
+    pub db_template: Option<String>,
 }
 
 pub(crate) fn detect_agents(home: &Path, project_dir: &Path) -> Vec<Agent> {
@@ -220,6 +221,24 @@ pub(crate) fn run_init(
     let instance = prompt_value("Instance", Some(&default_instance), reader, writer)
         .map_err(|e| CliError::Init { reason: e.to_string() })?;
 
+    let db_slug = instance.strip_prefix("local://").map(|s| s.to_string());
+
+    let db_template = if db_slug.is_some() {
+        let templates = elastane_core::StarterTemplate::all();
+        let names: Vec<&str> = templates.iter().map(|t| t.name()).collect();
+        writeln!(writer, "\nStarter template (tier topology for the new database):")
+            .map_err(|e| CliError::Init { reason: e.to_string() })?;
+        for template in templates {
+            writeln!(writer, "  - {}: {}", template.name(), template.description())
+                .map_err(|e| CliError::Init { reason: e.to_string() })?;
+        }
+        let chosen = prompt_choice("Template", &names, Some("personal"), reader, writer)
+            .map_err(|e| CliError::Init { reason: e.to_string() })?;
+        Some(chosen)
+    } else {
+        None
+    };
+
     let home = home_dir();
     let detected = detect_agents(&home, project_dir);
     let agent = if let Some(override_name) = agent_override {
@@ -258,14 +277,13 @@ pub(crate) fn run_init(
     let project_toml = render_project_toml(&slug, &instance);
     let mcp_json = render_mcp_json(&project_toml_path);
 
-    let db_slug = instance.strip_prefix("local://").map(|s| s.to_string());
-
     Ok(InitResult {
         project_toml,
         project_toml_path,
         mcp_json,
         agent,
         db_slug,
+        db_template,
     })
 }
 
@@ -276,14 +294,16 @@ pub(crate) fn write_init_result(result: &InitResult) -> CliResult<()> {
     Ok(())
 }
 
-pub(crate) fn ensure_local_database(slug: &str) -> CliResult<bool> {
+pub(crate) fn ensure_local_database(slug: &str, template_name: &str) -> CliResult<bool> {
     let db_dir = instance::resolve_local_db_dir(slug);
 
     if db_dir.join("_registry.db").exists() {
         return Ok(false);
     }
 
-    let template = elastane_core::StarterTemplate::from_name("personal").expect("personal template must exist");
+    let template = elastane_core::StarterTemplate::from_name(template_name).ok_or_else(|| CliError::Init {
+        reason: format!("unknown starter template `{template_name}`"),
+    })?;
     let hierarchy = template.tier_hierarchy();
     let tier_configs = template.tier_config_map();
 
@@ -409,8 +429,8 @@ mod tests {
         let project_dir = tmp.path().join("my-cool-project");
         fs::create_dir_all(&project_dir).unwrap();
 
-        // Simulate user pressing Enter for each prompt (accept all defaults)
-        let input = "\n\n";
+        // Simulate user pressing Enter for each prompt (slug, instance, template)
+        let input = "\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
 
@@ -419,7 +439,23 @@ mod tests {
         assert!(result.project_toml.contains("local://my-cool-project"));
         assert!(result.project_toml.contains("project = \"my-cool-project\""));
         assert_eq!(result.db_slug, Some("my-cool-project".to_string()));
+        assert_eq!(result.db_template, Some("personal".to_string()));
         assert_eq!(result.agent, Agent::ClaudeCode);
+    }
+
+    #[test]
+    fn run_init_selects_non_default_template() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+
+        // slug (default), instance (default local), template = simple
+        let input = "\n\nsimple\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut writer = Vec::new();
+
+        let result = run_init(&project_dir, None, &mut reader, &mut writer).unwrap();
+        assert_eq!(result.db_template, Some("simple".to_string()));
     }
 
     #[test]
@@ -437,6 +473,8 @@ mod tests {
         assert!(result.project_toml.contains("https://elastane.example.com"));
         assert!(result.project_toml.contains("project = \"custom-slug\""));
         assert_eq!(result.db_slug, None);
+        // Non-local instance creates no database, so no template prompt.
+        assert_eq!(result.db_template, None);
     }
 
     #[test]
@@ -458,7 +496,7 @@ mod tests {
         let project_dir = tmp.path().join("proj");
         fs::create_dir_all(&project_dir).unwrap();
 
-        let input = "\n\n";
+        let input = "\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
 
@@ -472,7 +510,7 @@ mod tests {
         let project_dir = tmp.path().join("proj");
         fs::create_dir_all(&project_dir).unwrap();
 
-        let input = "\n\n";
+        let input = "\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
 
@@ -491,6 +529,7 @@ mod tests {
             mcp_json: render_mcp_json(&path),
             agent: Agent::ClaudeCode,
             db_slug: Some("test".to_string()),
+            db_template: Some("personal".to_string()),
         };
 
         write_init_result(&result).unwrap();
