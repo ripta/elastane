@@ -90,17 +90,18 @@ The wizard prompts for:
    single-machine setups. For shared team servers, provide an
    `https://host:port` URL instead (and see
    [getting-started-remote.md](getting-started-remote.md)).
+3. **Starter template** — shown only for a `local://` instance. Lists
+   `personal` (the default), `organizational`, and `simple` with a one-line
+   description of each, and chooses the [tier topology](#a-few-terms-used-throughout-this-guide)
+   for the new database. Press Enter to accept `personal`.
 
 After prompts, the wizard:
 
 1. Writes `.elastane.toml` in the project directory (safe to commit — contains
    no secrets)
-2. Initializes the database with the **personal** starter template, which
-   sets up the tier hierarchy `shared > language > project > user`. Two
-   other templates exist (`organizational`, `simple`) but `init` always
-   uses `personal`; if you need a different topology, create the database
-   manually with `elastane db create --template <name>` (see
-   [reference.md](reference.md)) before the first `elastane connect`.
+2. Initializes the database with the starter template you selected (default
+   `personal`, which sets up the tier hierarchy
+   `shared > language > project > user`)
 3. Prints an MCP JSON fragment to stdout
 
 ### A few terms used throughout this guide
