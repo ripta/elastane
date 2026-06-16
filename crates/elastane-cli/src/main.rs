@@ -4,6 +4,7 @@
 // so the overhead is irrelevant here.
 #![allow(clippy::result_large_err)]
 
+mod backup_cmd;
 mod connect;
 mod credential;
 mod crossref_cmd;
@@ -280,6 +281,19 @@ enum Command {
     Db {
         #[command(subcommand)]
         action: DbAction,
+    },
+
+    /// Produce a verified `.tar.zst` backup of a local database.
+    Backup {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        name: String,
+
+        /// Output archive path (`.tar.zst`).
+        output: PathBuf,
+
+        /// Overwrite an existing output archive.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Install a post-commit git hook for automatic commit ingestion.
@@ -793,6 +807,9 @@ enum CliError {
     #[error("hook operation failed: {reason}")]
     Hook { reason: String },
 
+    #[error("backup failed: {reason}")]
+    Backup { reason: String },
+
     #[error(transparent)]
     Core(#[from] elastane_core::Error),
 
@@ -1223,6 +1240,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::SecretPolicy { action } => secret_policy_cmd::run_secret_policy(action),
         Command::GraphExpansion { action } => graph_expansion_cmd::run_graph_expansion(action),
         Command::SecretRules { action } => secret_rules_cmd::run_secret_rules(action),
+        Command::Backup { name, output, force } => backup_cmd::create_backup(&name, &output, force),
     }
 }
 
