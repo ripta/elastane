@@ -459,24 +459,35 @@ The default `local://` instance stores everything on your machine. This means:
 - The database lives at `~/.local/share/elastane/dbs/<slug>/`
 - You're responsible for backups
 
-There are no first-class `elastane backup` / `elastane restore` commands
-yet. The supported manual procedure is:
+Use `elastane backup` and `elastane restore` to produce and consume a
+verified `.tar.zst` archive with per-member SHA-256 integrity checks at
+both ends.
 
-1. Stop any running coding agents (Claude Code, Cursor) that have an
-   active `elastane connect`. The background server shuts down once the
-   last MCP client disconnects.
-2. Confirm no `elastane` server process remains: `pgrep -f 'elastane serve'`.
-3. Copy the slug directory:
+Backup is cold-only: it acquires the database's advisory lock and refuses
+to run while a server holds it. Stop any running coding agents (Claude
+Code, Cursor) with an active `elastane connect` first — the background
+server shuts down once the last MCP client disconnects. To back up and
+later restore a slug:
 
-   ```sh
-   cp -a ~/.local/share/elastane/dbs/<slug>/ <backup-destination>/
-   # or:
-   rsync -a ~/.local/share/elastane/dbs/<slug>/ <backup-destination>/
-   ```
+```sh
+# Back up the `default` slug to an archive.
+elastane backup create default ./elastane-default.tar.zst
 
-Hot-copy correctness (snapshotting while the server is running) has not
-been verified — do the copy with the server stopped to be safe. First-class
-backup/restore commands are tracked as a feature gap.
+# Restore it in place (refuses a non-empty target without --force).
+elastane restore ./elastane-default.tar.zst --force
+
+# Or restore under a different slug name.
+elastane restore ./elastane-default.tar.zst --target-slug default-copy
+```
+
+Restore verifies every member's checksum before writing anything, so a
+corrupt or truncated archive never produces a partial restore.
+
+To examine an archive without restoring it, use `elastane backup inspect
+<archive>` to print the manifest, or `--verify` to recompute every
+member's SHA-256 against the manifest. `elastane backup diff <a> <b>`
+reports manifest-level differences between two archives, or between an
+archive and a live slug.
 
 Cross-machine sync is available via `elastane sync` and remote instances, but
 requires additional configuration (see [reference.md](reference.md)).
