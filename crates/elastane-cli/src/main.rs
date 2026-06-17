@@ -1256,6 +1256,17 @@ fn run(cli: Cli) -> CliResult<()> {
                 backup_cmd::create_backup(&name, &output, force)
             }
             backup_cmd::BackupAction::Inspect { archive, verify } => backup_cmd::inspect(&archive, verify),
+            // Unix `diff` exit semantics: 0 identical, 1 differences, 2 error.
+            // Handled here rather than via the global error→exit-1 path so the
+            // three outcomes stay distinct without disturbing other commands.
+            backup_cmd::BackupAction::Diff { a, b } => match backup_cmd::diff(&a, &b) {
+                Ok(false) => Ok(()),
+                Ok(true) => process::exit(1),
+                Err(e) => {
+                    error!(error = %e, "command failed");
+                    process::exit(2);
+                }
+            },
         },
         Command::Restore {
             archive,

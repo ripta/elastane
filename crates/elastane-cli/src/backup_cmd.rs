@@ -22,7 +22,7 @@
 //! later `restore`, `backup inspect`, and `backup diff` commands can reuse
 //! them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
@@ -61,6 +61,21 @@ pub(crate) enum BackupAction {
         /// Recompute every member's SHA-256 against the manifest (no writes).
         #[arg(long)]
         verify: bool,
+    },
+
+    /// Compare two backups (or a backup and a live slug) at the manifest level.
+    ///
+    /// Each operand is auto-detected: an existing file is read as a `.tar.zst`
+    /// archive; otherwise the string is treated as a slug name and its members
+    /// are checksummed live under the same cold/advisory-lock discipline as
+    /// `backup create`. No database is opened. Exit status follows Unix `diff`:
+    /// 0 identical, 1 differences found, 2 error.
+    Diff {
+        /// First operand: a `.tar.zst` archive path or a slug name.
+        a: String,
+
+        /// Second operand: a `.tar.zst` archive path or a slug name.
+        b: String,
     },
 }
 
@@ -136,21 +151,7 @@ pub(crate) fn create_backup(slug: &str, output: &Path, force: bool) -> CliResult
     // touch the per-layer or timeline databases, so their on-disk bytes stay
     // exactly as they were when the lock was taken.
     let manager = DatabaseManager::open_locked(&db_dir).map_err(transport::map_local_open_error)?;
-    let registry = manager.registry().ok_or_else(|| CliError::Backup {
-        reason: format!("database `{}` has no registry to back up", db_dir.display()),
-    })?;
-    let layers: Vec<ManifestLayer> = registry
-        .list_layers()?
-        .into_iter()
-        .map(|reg| ManifestLayer {
-            layer_id: reg.layer_id.as_str().to_owned(),
-            name: reg.name,
-            tier: reg.tier.as_str().to_owned(),
-            created_at: reg.created_at,
-            filename: reg.filename,
-            selectors: reg.selectors,
-        })
-        .collect();
+    let layers = list_manifest_layers(&manager, &db_dir)?;
 
     // Enumerate every file in the slug directory except the runtime lock.
     let mut relpaths = Vec::new();
@@ -228,6 +229,27 @@ pub(crate) fn create_backup(slug: &str, output: &Path, force: bool) -> CliResult
             Err(e)
         }
     }
+}
+
+/// Read the registry's layer list and project it into manifest form. Shared by
+/// `create_backup` and the live-slug manifest builder used by `diff`. Errors if
+/// the database has no registry to describe.
+fn list_manifest_layers(manager: &DatabaseManager, db_dir: &Path) -> CliResult<Vec<ManifestLayer>> {
+    let registry = manager.registry().ok_or_else(|| CliError::Backup {
+        reason: format!("database `{}` has no registry to back up", db_dir.display()),
+    })?;
+    Ok(registry
+        .list_layers()?
+        .into_iter()
+        .map(|reg| ManifestLayer {
+            layer_id: reg.layer_id.as_str().to_owned(),
+            name: reg.name,
+            tier: reg.tier.as_str().to_owned(),
+            created_at: reg.created_at,
+            filename: reg.filename,
+            selectors: reg.selectors,
+        })
+        .collect())
 }
 
 /// Recursively collect file paths under `root`, relative to `base`, skipping
@@ -568,6 +590,242 @@ pub(crate) fn inspect(archive: &Path, verify: bool) -> CliResult<()> {
     }
 
     Ok(())
+}
+
+/// Compare two operands at the manifest level and print the result. Returns
+/// `Ok(true)` if they differ, `Ok(false)` if identical; the caller maps these to
+/// Unix `diff` exit codes (1 / 0). Opens no database: it compares only the
+/// per-member SHA-256 lists already recorded in (or recomputed for) each operand.
+pub(crate) fn diff(a_operand: &str, b_operand: &str) -> CliResult<bool> {
+    let a = resolve_operand(a_operand)?;
+    let b = resolve_operand(b_operand)?;
+    let report = compute_diff(&a.manifest, &b.manifest);
+
+    println!("diff {} -> {}", a.label, b.label);
+    if report.is_empty() {
+        println!("no differences");
+        return Ok(false);
+    }
+    println!();
+
+    if !report.databases.is_empty() {
+        println!("databases:");
+        for line in &report.databases {
+            println!("{line}");
+        }
+        println!();
+    }
+    if !report.files.is_empty() {
+        println!("files:");
+        for line in &report.files {
+            println!("{line}");
+        }
+        println!();
+    }
+    if !report.layers.is_empty() {
+        println!("layers:");
+        for line in &report.layers {
+            println!("{line}");
+        }
+        println!();
+    }
+
+    println!(
+        "{} database(s), {} file(s), {} layer(s) changed",
+        report.databases.len(),
+        report.files.len(),
+        report.layers.len()
+    );
+    Ok(true)
+}
+
+/// One diff operand resolved to its manifest plus a human-facing label.
+struct ResolvedOperand {
+    label: String,
+    manifest: BackupManifest,
+}
+
+/// Resolve a diff operand. An existing file is read as a `.tar.zst` archive
+/// (refusing a newer envelope version); otherwise the string is treated as a
+/// slug name whose live members are checksummed under the advisory lock. Errors
+/// if it is neither.
+fn resolve_operand(operand: &str) -> CliResult<ResolvedOperand> {
+    let path = Path::new(operand);
+    if path.is_file() {
+        let manifest = read_manifest(path)?;
+        check_format_version(&manifest, |reason| CliError::Backup { reason })?;
+        return Ok(ResolvedOperand {
+            label: operand.to_owned(),
+            manifest,
+        });
+    }
+
+    let db_dir = instance::resolve_local_db_dir(operand);
+    if db_dir.is_dir() {
+        let manifest = live_manifest(operand, &db_dir)?;
+        return Ok(ResolvedOperand {
+            label: format!("live:{operand}"),
+            manifest,
+        });
+    }
+
+    Err(CliError::Backup {
+        reason: format!("operand `{operand}` is neither an existing archive file nor a known slug directory"),
+    })
+}
+
+/// Build a manifest from a live slug directory without writing an archive. Same
+/// cold/lock discipline as [`create_backup`]: `open_locked` takes the advisory
+/// lock (refusing loudly if a server holds it) and opens only the registry,
+/// leaving the per-layer/timeline WAL directories untouched while their bytes
+/// are hashed.
+///
+/// Note that opening the registry replays and appends to its own WAL, so a live
+/// snapshot of an otherwise-idle slug will not byte-match a backup taken at an
+/// earlier open — the `_registry.db` WAL legitimately differs. That churn is the
+/// honest cost of the open-to-read discipline, not spurious drift.
+fn live_manifest(slug: &str, db_dir: &Path) -> CliResult<BackupManifest> {
+    let manager = DatabaseManager::open_locked(db_dir).map_err(transport::map_local_open_error)?;
+    let layers = list_manifest_layers(&manager, db_dir)?;
+
+    let mut relpaths = Vec::new();
+    collect_files(db_dir, db_dir, &mut relpaths)?;
+    relpaths.sort();
+
+    let mut members = Vec::with_capacity(relpaths.len());
+    for rel in &relpaths {
+        let abs = db_dir.join(rel);
+        let mut file = File::open(&abs).map_err(|e| CliError::Backup {
+            reason: format!("failed to open `{}`: {e}", abs.display()),
+        })?;
+        let (sha256, size) = hash_entry(&mut file)?;
+        members.push(ManifestMember {
+            path: path_to_archive_str(rel),
+            sha256,
+            size,
+        });
+    }
+
+    let created_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let databases = rollups(&members);
+    Ok(BackupManifest {
+        format_version: BACKUP_FORMAT_VERSION,
+        source_slug: slug.to_owned(),
+        elastane_version: env!("CARGO_PKG_VERSION").to_owned(),
+        created_at_unix,
+        layers,
+        members,
+        databases,
+    })
+}
+
+/// The manifest-level delta between two operands, rendered into one line per
+/// added/removed/changed entry within each section. Empty in every section means
+/// the operands are identical.
+#[derive(Default)]
+struct DiffReport {
+    databases: Vec<String>,
+    files: Vec<String>,
+    layers: Vec<String>,
+}
+
+impl DiffReport {
+    fn is_empty(&self) -> bool {
+        self.databases.is_empty() && self.files.is_empty() && self.layers.is_empty()
+    }
+}
+
+/// Compare two manifests at the member / database / layer level. Pure; opens
+/// nothing. Each section is emitted in sorted key order for deterministic output.
+fn compute_diff(a: &BackupManifest, b: &BackupManifest) -> DiffReport {
+    let mut report = DiffReport::default();
+
+    // Per-database rollups, keyed by top-level directory name.
+    for key in union_keys(
+        a.databases.keys().map(String::as_str),
+        b.databases.keys().map(String::as_str),
+    ) {
+        match (a.databases.get(key), b.databases.get(key)) {
+            (None, Some(r)) => report.databases.push(format!("  + {key}  ({} bytes)", r.size)),
+            (Some(r), None) => report.databases.push(format!("  - {key}  ({} bytes)", r.size)),
+            (Some(ra), Some(rb)) if ra.rollup_sha256 != rb.rollup_sha256 || ra.size != rb.size => {
+                report.databases.push(format!(
+                    "  ~ {key}  size {} -> {} ({})",
+                    ra.size,
+                    rb.size,
+                    signed_delta(ra.size, rb.size)
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // Per-file members, keyed by slug-relative path.
+    let a_files: BTreeMap<&str, &ManifestMember> = a.members.iter().map(|m| (m.path.as_str(), m)).collect();
+    let b_files: BTreeMap<&str, &ManifestMember> = b.members.iter().map(|m| (m.path.as_str(), m)).collect();
+    for key in union_keys(a_files.keys().copied(), b_files.keys().copied()) {
+        match (a_files.get(key), b_files.get(key)) {
+            (None, Some(m)) => report.files.push(format!("  + {key}  ({} bytes)", m.size)),
+            (Some(m), None) => report.files.push(format!("  - {key}  ({} bytes)", m.size)),
+            (Some(ma), Some(mb)) if ma.sha256 != mb.sha256 || ma.size != mb.size => {
+                report.files.push(format!(
+                    "  ~ {key}  size {} -> {} ({})",
+                    ma.size,
+                    mb.size,
+                    signed_delta(ma.size, mb.size)
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    // Registered layers, keyed by layer id.
+    let a_layers: BTreeMap<&str, &ManifestLayer> = a.layers.iter().map(|l| (l.layer_id.as_str(), l)).collect();
+    let b_layers: BTreeMap<&str, &ManifestLayer> = b.layers.iter().map(|l| (l.layer_id.as_str(), l)).collect();
+    for key in union_keys(a_layers.keys().copied(), b_layers.keys().copied()) {
+        match (a_layers.get(key), b_layers.get(key)) {
+            (None, Some(l)) => report.layers.push(format!("  + {key}  (tier {})", l.tier)),
+            (Some(l), None) => report.layers.push(format!("  - {key}  (tier {})", l.tier)),
+            (Some(la), Some(lb)) => {
+                let mut parts = Vec::new();
+                if la.tier != lb.tier {
+                    parts.push(format!("tier {} -> {}", la.tier, lb.tier));
+                }
+                if la.name != lb.name {
+                    parts.push(format!("name {} -> {}", la.name, lb.name));
+                }
+                if la.selectors != lb.selectors {
+                    parts.push("selectors changed".to_owned());
+                }
+                if !parts.is_empty() {
+                    report.layers.push(format!("  ~ {key}  {}", parts.join(", ")));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    report
+}
+
+/// The sorted union of two key iterators.
+fn union_keys<'a>(a: impl Iterator<Item = &'a str>, b: impl Iterator<Item = &'a str>) -> BTreeSet<&'a str> {
+    let mut set = BTreeSet::new();
+    set.extend(a);
+    set.extend(b);
+    set
+}
+
+/// Render a byte-count change as a signed delta (`+N` / `-N`).
+fn signed_delta(from: u64, to: u64) -> String {
+    if to >= from {
+        format!("+{}", to - from)
+    } else {
+        format!("-{}", from - to)
+    }
 }
 
 /// Stream a tar entry through SHA-256, returning the hex digest and byte count.
