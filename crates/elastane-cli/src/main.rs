@@ -23,6 +23,7 @@ mod memory_cmd;
 mod otlp;
 mod policy_cmd;
 mod project_config;
+mod restore_cmd;
 mod secret_allowlist_cmd;
 mod secret_policy_cmd;
 mod secret_rules_cmd;
@@ -292,6 +293,20 @@ enum Command {
         output: PathBuf,
 
         /// Overwrite an existing output archive.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Restore a verified `.tar.zst` backup into a local database.
+    Restore {
+        /// Backup archive path (`.tar.zst`).
+        archive: PathBuf,
+
+        /// Restore under a different slug instead of the backup's source slug.
+        #[arg(long)]
+        target_slug: Option<String>,
+
+        /// Overwrite a non-empty target database directory.
         #[arg(long)]
         force: bool,
     },
@@ -810,6 +825,9 @@ enum CliError {
     #[error("backup failed: {reason}")]
     Backup { reason: String },
 
+    #[error("restore failed: {reason}")]
+    Restore { reason: String },
+
     #[error(transparent)]
     Core(#[from] elastane_core::Error),
 
@@ -1241,6 +1259,11 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::GraphExpansion { action } => graph_expansion_cmd::run_graph_expansion(action),
         Command::SecretRules { action } => secret_rules_cmd::run_secret_rules(action),
         Command::Backup { name, output, force } => backup_cmd::create_backup(&name, &output, force),
+        Command::Restore {
+            archive,
+            target_slug,
+            force,
+        } => restore_cmd::restore(&archive, target_slug, force),
     }
 }
 

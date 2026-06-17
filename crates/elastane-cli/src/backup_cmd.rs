@@ -423,6 +423,62 @@ pub(crate) fn verify_archive(archive: &Path) -> CliResult<()> {
     Ok(())
 }
 
+/// Read and parse the manifest carried by `archive`, validating its
+/// self-checksum sidecar against the manifest bytes. Does not extract or verify
+/// the data members — use [`verify_archive`] for that. Shared by `restore`,
+/// `backup inspect`, and `backup diff`.
+pub(crate) fn read_manifest(archive: &Path) -> CliResult<BackupManifest> {
+    let file = File::open(archive).map_err(|e| CliError::Backup {
+        reason: format!("failed to open archive `{}`: {e}", archive.display()),
+    })?;
+    let decoder = zstd::Decoder::new(file).map_err(io_err("initialize zstd decoder"))?;
+    let mut tar = tar::Archive::new(decoder);
+
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut sidecar_sha: Option<String> = None;
+
+    let entries = tar.entries().map_err(io_err("read archive entries"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(io_err("read archive entry"))?;
+        let path = entry
+            .path()
+            .map_err(io_err("read entry path"))?
+            .to_string_lossy()
+            .into_owned();
+        if path == MANIFEST_NAME {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(io_err("read manifest member"))?;
+            manifest_bytes = Some(buf);
+        } else if path == MANIFEST_SHA_NAME {
+            let mut s = String::new();
+            entry.read_to_string(&mut s).map_err(io_err("read manifest checksum"))?;
+            sidecar_sha = Some(s.trim().to_owned());
+        }
+        // Data members are skipped without reading their bodies; stop as soon
+        // as both manifest members are in hand.
+        if manifest_bytes.is_some() && sidecar_sha.is_some() {
+            break;
+        }
+    }
+
+    let manifest_bytes = manifest_bytes.ok_or_else(|| CliError::Backup {
+        reason: format!("archive `{}` is missing its manifest", archive.display()),
+    })?;
+    let sidecar_sha = sidecar_sha.ok_or_else(|| CliError::Backup {
+        reason: format!("archive `{}` is missing its manifest checksum", archive.display()),
+    })?;
+    let actual_manifest_sha = to_hex(&Sha256::digest(&manifest_bytes));
+    if actual_manifest_sha != sidecar_sha {
+        return Err(CliError::Backup {
+            reason: "manifest checksum does not match the manifest contents".to_owned(),
+        });
+    }
+
+    toml::from_str(&String::from_utf8_lossy(&manifest_bytes)).map_err(|e| CliError::Backup {
+        reason: format!("failed to parse archive manifest: {e}"),
+    })
+}
+
 /// Stream a tar entry through SHA-256, returning the hex digest and byte count.
 fn hash_entry<R: Read>(entry: &mut R) -> CliResult<(String, u64)> {
     let mut hasher = Sha256::new();
@@ -454,7 +510,7 @@ impl<R: Read> Read for HashingReader<'_, R> {
 }
 
 /// `<output>` → `<output>.partial`.
-fn partial_path(output: &Path) -> PathBuf {
+pub(crate) fn partial_path(output: &Path) -> PathBuf {
     let mut s = output.as_os_str().to_owned();
     s.push(".partial");
     PathBuf::from(s)
@@ -469,7 +525,7 @@ fn path_to_archive_str(rel: &Path) -> String {
 }
 
 /// Lowercase hex encoding of a byte slice.
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(s, "{b:02x}");
