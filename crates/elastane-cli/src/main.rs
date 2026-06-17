@@ -284,17 +284,10 @@ enum Command {
         action: DbAction,
     },
 
-    /// Produce a verified `.tar.zst` backup of a local database.
+    /// Produce, inspect, or diff verified `.tar.zst` backups.
     Backup {
-        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
-        name: String,
-
-        /// Output archive path (`.tar.zst`).
-        output: PathBuf,
-
-        /// Overwrite an existing output archive.
-        #[arg(long)]
-        force: bool,
+        #[command(subcommand)]
+        action: backup_cmd::BackupAction,
     },
 
     /// Restore a verified `.tar.zst` backup into a local database.
@@ -1258,7 +1251,12 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::SecretPolicy { action } => secret_policy_cmd::run_secret_policy(action),
         Command::GraphExpansion { action } => graph_expansion_cmd::run_graph_expansion(action),
         Command::SecretRules { action } => secret_rules_cmd::run_secret_rules(action),
-        Command::Backup { name, output, force } => backup_cmd::create_backup(&name, &output, force),
+        Command::Backup { action } => match action {
+            backup_cmd::BackupAction::Create { name, output, force } => {
+                backup_cmd::create_backup(&name, &output, force)
+            }
+            backup_cmd::BackupAction::Inspect { archive, verify } => backup_cmd::inspect(&archive, verify),
+        },
         Command::Restore {
             archive,
             target_slug,

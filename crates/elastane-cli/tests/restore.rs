@@ -108,7 +108,7 @@ fn restore_roundtrips_into_new_slug() {
     let (home, _src_dir) = bootstrap_project(tmp.path(), SLUG);
     let archive = tmp.path().join("snap.tar.zst");
 
-    let backup = run_child(&home, &["backup", SLUG, archive.to_str().unwrap()]);
+    let backup = run_child(&home, &["backup", "create", SLUG, archive.to_str().unwrap()]);
     assert!(
         backup.status.success(),
         "backup should succeed; stderr={}",
@@ -145,7 +145,7 @@ fn restore_refuses_nonempty_target_without_force() {
     let archive = tmp.path().join("snap.tar.zst");
 
     assert!(
-        run_child(&home, &["backup", SLUG, archive.to_str().unwrap()])
+        run_child(&home, &["backup", "create", SLUG, archive.to_str().unwrap()])
             .status
             .success()
     );
@@ -182,7 +182,7 @@ fn restore_refuses_when_target_lock_held() {
     let (home, _src_dir) = bootstrap_project(tmp.path(), SLUG);
     let archive = tmp.path().join("snap.tar.zst");
     assert!(
-        run_child(&home, &["backup", SLUG, archive.to_str().unwrap()])
+        run_child(&home, &["backup", "create", SLUG, archive.to_str().unwrap()])
             .status
             .success()
     );
@@ -214,7 +214,7 @@ fn restore_aborts_on_corrupt_archive_without_writing() {
     let (home, _src_dir) = bootstrap_project(tmp.path(), SLUG);
     let archive = tmp.path().join("snap.tar.zst");
     assert!(
-        run_child(&home, &["backup", SLUG, archive.to_str().unwrap()])
+        run_child(&home, &["backup", "create", SLUG, archive.to_str().unwrap()])
             .status
             .success()
     );

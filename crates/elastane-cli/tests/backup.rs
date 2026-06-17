@@ -118,7 +118,7 @@ fn backup_produces_verified_archive() {
     let (home, _db_dir) = bootstrap_project(tmp.path());
     let out = tmp.path().join("snap.tar.zst");
 
-    let output = run_child(&home, &["backup", SLUG, out.to_str().unwrap()]);
+    let output = run_child(&home, &["backup", "create", SLUG, out.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "backup should succeed; stderr={stderr}");
     assert!(out.exists(), "archive should exist");
@@ -185,7 +185,7 @@ fn backup_refuses_when_lock_held() {
     // Hold the advisory lock for the duration of the child invocation.
     let held = DatabaseManager::open_locked(&db_dir).expect("hold lock");
 
-    let output = run_child(&home, &["backup", SLUG, out.to_str().unwrap()]);
+    let output = run_child(&home, &["backup", "create", SLUG, out.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success(),
@@ -208,7 +208,7 @@ fn backup_refuses_uninitialized_slug() {
     std::fs::create_dir_all(&home).unwrap();
     let out = tmp.path().join("snap.tar.zst");
 
-    let output = run_child(&home, &["backup", "doesnotexist", out.to_str().unwrap()]);
+    let output = run_child(&home, &["backup", "create", "doesnotexist", out.to_str().unwrap()]);
     assert!(!output.status.success(), "backup of a missing slug should fail");
     assert!(!out.exists(), "no archive should be produced");
 }
@@ -220,7 +220,7 @@ fn backup_refuses_existing_output_without_force() {
     let out = tmp.path().join("snap.tar.zst");
     std::fs::write(&out, b"existing").unwrap();
 
-    let output = run_child(&home, &["backup", SLUG, out.to_str().unwrap()]);
+    let output = run_child(&home, &["backup", "create", SLUG, out.to_str().unwrap()]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "should refuse to overwrite without --force");
     assert!(
@@ -230,7 +230,7 @@ fn backup_refuses_existing_output_without_force() {
     assert_eq!(std::fs::read(&out).unwrap(), b"existing", "output left untouched");
 
     // With --force the archive is overwritten with a real backup.
-    let output = run_child(&home, &["backup", SLUG, out.to_str().unwrap(), "--force"]);
+    let output = run_child(&home, &["backup", "create", SLUG, out.to_str().unwrap(), "--force"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "--force should overwrite; stderr={stderr}");
     assert_ne!(std::fs::read(&out).unwrap(), b"existing", "output replaced by archive");

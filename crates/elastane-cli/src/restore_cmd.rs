@@ -39,7 +39,7 @@ pub(crate) fn restore(archive: &Path, target_slug: Option<String>, force: bool) 
     // Read the manifest first so we can enforce the version policy and resolve
     // the target before doing the heavier full verification.
     let manifest = backup_cmd::read_manifest(archive)?;
-    check_format_version(&manifest)?;
+    backup_cmd::check_format_version(&manifest, |reason| CliError::Restore { reason })?;
 
     // Verify the entire archive — manifest self-checksum plus every per-member
     // SHA-256 — before a single byte is written to disk. A failure here aborts
@@ -89,27 +89,6 @@ pub(crate) fn restore(archive: &Path, target_slug: Option<String>, force: bool) 
             Err(e)
         }
     }
-}
-
-/// Enforce the envelope version policy: refuse a manifest newer than this
-/// binary understands; warn on an older (but still readable) envelope version.
-fn check_format_version(manifest: &BackupManifest) -> CliResult<()> {
-    let supported = backup_cmd::BACKUP_FORMAT_VERSION;
-    if manifest.format_version > supported {
-        return Err(CliError::Restore {
-            reason: format!(
-                "archive format version {} is newer than this binary supports ({supported}); upgrade elastane to restore it",
-                manifest.format_version
-            ),
-        });
-    }
-    if manifest.format_version < supported {
-        eprintln!(
-            "warning: archive format version {} is older than the current version ({supported}); restoring anyway",
-            manifest.format_version
-        );
-    }
-    Ok(())
 }
 
 /// Whether `dir` holds any entry other than the runtime `.lock`.

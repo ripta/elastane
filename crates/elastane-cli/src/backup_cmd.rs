@@ -29,12 +29,40 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use elastane_engine::DatabaseManager;
 
 use crate::{CliError, CliResult, instance, transport};
+
+/// `elastane backup` subcommands.
+#[derive(Debug, Subcommand)]
+pub(crate) enum BackupAction {
+    /// Produce a verified `.tar.zst` backup of a local database.
+    Create {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        name: String,
+
+        /// Output archive path (`.tar.zst`).
+        output: PathBuf,
+
+        /// Overwrite an existing output archive.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Print an archive's manifest without extracting it.
+    Inspect {
+        /// Backup archive path (`.tar.zst`).
+        archive: PathBuf,
+
+        /// Recompute every member's SHA-256 against the manifest (no writes).
+        #[arg(long)]
+        verify: bool,
+    },
+}
 
 /// Current backup envelope/manifest schema version. Bumped only on
 /// incompatible changes; additive changes ride this version.
@@ -477,6 +505,69 @@ pub(crate) fn read_manifest(archive: &Path) -> CliResult<BackupManifest> {
     toml::from_str(&String::from_utf8_lossy(&manifest_bytes)).map_err(|e| CliError::Backup {
         reason: format!("failed to parse archive manifest: {e}"),
     })
+}
+
+/// Enforce the envelope version policy: refuse a manifest newer than this
+/// binary understands; warn (on stderr) on an older but still readable version.
+/// `mk_err` wraps the refusal message so each caller keeps its own error variant
+/// (`restore` and `inspect`/`diff` differ). Shared by `restore` and `inspect`.
+pub(crate) fn check_format_version<F>(manifest: &BackupManifest, mk_err: F) -> CliResult<()>
+where
+    F: FnOnce(String) -> CliError,
+{
+    let supported = BACKUP_FORMAT_VERSION;
+    if manifest.format_version > supported {
+        return Err(mk_err(format!(
+            "archive format version {} is newer than this binary supports ({supported}); upgrade elastane to read it",
+            manifest.format_version
+        )));
+    }
+    if manifest.format_version < supported {
+        eprintln!(
+            "warning: archive format version {} is older than the current version ({supported}); reading anyway",
+            manifest.format_version
+        );
+    }
+    Ok(())
+}
+
+/// Print the manifest carried by `archive` without extracting it. With `verify`,
+/// recompute every member's SHA-256 against the manifest first (no writes); a
+/// mismatch aborts loudly via [`verify_archive`].
+pub(crate) fn inspect(archive: &Path, verify: bool) -> CliResult<()> {
+    let manifest = read_manifest(archive)?;
+    check_format_version(&manifest, |reason| CliError::Backup { reason })?;
+
+    println!("archive:          {}", archive.display());
+    println!("format version:   {}", manifest.format_version);
+    println!("source slug:      {}", manifest.source_slug);
+    println!("elastane version: {}", manifest.elastane_version);
+    println!("created at (unix): {}", manifest.created_at_unix);
+    println!("members:          {}", manifest.members.len());
+
+    println!();
+    if manifest.layers.is_empty() {
+        println!("No layers registered.");
+    } else {
+        println!("{:<20} {:<16} {:<12}", "Layer ID", "Name", "Tier");
+        for layer in &manifest.layers {
+            println!("{:<20} {:<16} {:<12}", layer.layer_id, layer.name, layer.tier);
+        }
+    }
+
+    println!();
+    println!("{:<24} {:>14}", "Database", "Size (bytes)");
+    for (name, rollup) in &manifest.databases {
+        println!("{name:<24} {:>14}", rollup.size);
+    }
+
+    if verify {
+        verify_archive(archive)?;
+        println!();
+        println!("verified: {} members intact", manifest.members.len());
+    }
+
+    Ok(())
 }
 
 /// Stream a tar entry through SHA-256, returning the hex digest and byte count.
