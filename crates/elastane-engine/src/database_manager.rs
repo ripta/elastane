@@ -14,6 +14,7 @@ use elastane_layer::SeparateDbLayer;
 
 use crate::LayerStack;
 use crate::error::{Error, Result};
+use crate::storage_migration::{SlugStorage, probe_slug_storage};
 
 /// The filename used for the advisory lock within the project database directory.
 const LOCK_FILENAME: &str = ".lock";
@@ -188,6 +189,11 @@ impl DatabaseManager {
     }
 
     fn open_registry(base_dir: &Path) -> Result<LayerRegistry> {
+        // Refuse loudly before touching any database: a single-file binary never
+        // operates on a legacy WAL-directory slug implicitly, and never guesses
+        // which registry is live when an interrupted migration left both behind.
+        ensure_openable_storage_format(base_dir)?;
+
         let registry_path = resolve_db_path(base_dir, REGISTRY_FILENAME, LEGACY_REGISTRY_FILENAME);
         let db = Arc::new(GrafeoDB::open(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
             path: registry_path.display().to_string(),
@@ -549,8 +555,10 @@ pub fn registry_present(base_dir: &Path) -> bool {
 /// single-file path so a brand-new database is born in single-file format.
 ///
 /// When both are present (an interrupted migration) this prefers the
-/// single-file container; surfacing that ambiguity as a loud error is the job
-/// of the structural format probe added later in the migration work.
+/// single-file container. On the registry-aware open paths the structural format
+/// probe in [`ensure_openable_storage_format`] refuses both the legacy and the
+/// both-present states before this is reached, so the legacy fallback here only
+/// ever serves a single-file slug's `.grafeo` container.
 fn resolve_db_path(base_dir: &Path, filename: &str, legacy_filename: &str) -> PathBuf {
     let primary = base_dir.join(filename);
     if primary.exists() {
@@ -561,4 +569,23 @@ fn resolve_db_path(base_dir: &Path, filename: &str, legacy_filename: &str) -> Pa
         return legacy;
     }
     primary
+}
+
+/// Refuses to open a slug whose on-disk storage format a single-file binary must
+/// not touch implicitly.
+///
+/// Anchored on the registry container shape via [`probe_slug_storage`]: a
+/// single-file or as-yet-uninitialised slug is openable; a legacy WAL-directory
+/// slug demands an explicit operator-run conversion first; and the both-present
+/// "interrupted migration" state is refused rather than guessed.
+fn ensure_openable_storage_format(base_dir: &Path) -> Result<()> {
+    match probe_slug_storage(base_dir) {
+        SlugStorage::SingleFile | SlugStorage::Uninitialized => Ok(()),
+        SlugStorage::WalDirectory => Err(Error::LegacyStorageFormat {
+            path: base_dir.display().to_string(),
+        }),
+        SlugStorage::Interrupted => Err(Error::InterruptedMigration {
+            path: base_dir.display().to_string(),
+        }),
+    }
 }

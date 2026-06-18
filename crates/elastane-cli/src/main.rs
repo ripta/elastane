@@ -810,6 +810,20 @@ enum CliError {
     )]
     LocalDbLocked { path: String },
 
+    #[error(
+        "local database `{path}` uses the legacy WAL-directory storage format\n\
+         hint: run `elastane db migrate-storage <slug>` to convert it to the \
+         single-file format before using it."
+    )]
+    LegacyStorageFormat { path: String },
+
+    #[error(
+        "local database `{path}` has an interrupted storage migration \
+         (both a single-file and a legacy registry are present)\n\
+         hint: run `elastane db migrate-storage <slug>` to finish the migration."
+    )]
+    InterruptedMigration { path: String },
+
     #[error("git command failed: {reason}")]
     GitCommand { reason: String },
 

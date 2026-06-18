@@ -178,6 +178,23 @@ pub enum Error {
     /// probe) failed.
     #[error("storage migration filesystem step failed at `{path}`: {reason}")]
     MigrationIoFailed { path: String, reason: String },
+
+    /// The slug uses the legacy WAL-directory storage format and a single-file
+    /// binary refuses to operate on it implicitly. The operator must convert it
+    /// first (the actionable command hint is added by the CLI layer).
+    #[error(
+        "database at `{path}` uses the legacy WAL-directory storage format and must be migrated to single-file format"
+    )]
+    LegacyStorageFormat { path: String },
+
+    /// Both a single-file (`_registry.grafeo`) and a legacy WAL-directory
+    /// (`_registry.db`) registry are present, indicating an interrupted storage
+    /// migration. The binary refuses to operate rather than guess which
+    /// registry is live.
+    #[error(
+        "database at `{path}` has both a single-file and a legacy registry present, indicating an interrupted storage migration"
+    )]
+    InterruptedMigration { path: String },
 }
 
 #[cfg(test)]
@@ -224,6 +241,58 @@ mod tests {
         assert!(
             display.contains("permission denied"),
             "display missing reason; got: {display}"
+        );
+    }
+
+    #[test]
+    fn legacy_storage_format_display_is_operator_readable_without_cli_vocab() {
+        let err = Error::LegacyStorageFormat {
+            path: "/tmp/elastane/dbs/team".to_string(),
+        };
+        let display = err.to_string();
+        assert!(
+            display.contains("legacy WAL-directory storage format"),
+            "display should name the legacy format; got: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane/dbs/team"),
+            "display missing path; got: {display}"
+        );
+        // The actionable CLI command hint lives in the CLI layer; the engine
+        // error must not name a subcommand or CLI flag.
+        assert!(
+            !display.contains("migrate-storage") && !display.contains("--"),
+            "engine error must not contain CLI hints; got: {display}"
+        );
+    }
+
+    #[test]
+    fn interrupted_migration_display_is_operator_readable_without_cli_vocab() {
+        let err = Error::InterruptedMigration {
+            path: "/tmp/elastane/dbs/team".to_string(),
+        };
+        let display = err.to_string();
+        assert!(
+            display.contains("interrupted storage migration"),
+            "display should name the interrupted state; got: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane/dbs/team"),
+            "display missing path; got: {display}"
+        );
+        assert!(
+            !display.contains("migrate-storage") && !display.contains("--"),
+            "engine error must not contain CLI hints; got: {display}"
+        );
+    }
+
+    #[test]
+    fn legacy_and_interrupted_have_distinct_displays() {
+        let legacy = Error::LegacyStorageFormat { path: "/x".to_string() }.to_string();
+        let interrupted = Error::InterruptedMigration { path: "/x".to_string() }.to_string();
+        assert_ne!(
+            legacy, interrupted,
+            "legacy-format and interrupted-migration must produce distinct messages"
         );
     }
 

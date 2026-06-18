@@ -215,3 +215,37 @@ fn migrate_refuses_while_lock_held() {
     let msg = err.to_string();
     assert!(msg.contains("lock"), "expected a lock-held refusal, got: {msg}");
 }
+
+#[test]
+fn open_existing_refuses_legacy_wal_directory_slug() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    make_legacy_slug(dir);
+
+    assert_eq!(probe_slug_storage(dir), SlugStorage::WalDirectory);
+
+    match DatabaseManager::open_existing(dir) {
+        Err(elastane_engine::Error::LegacyStorageFormat { .. }) => {}
+        Err(other) => panic!("expected LegacyStorageFormat, got: {other:?}"),
+        Ok(_) => panic!("expected open to refuse the legacy slug"),
+    }
+}
+
+#[test]
+fn open_existing_refuses_interrupted_migration_slug() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    make_legacy_slug(dir);
+    migrate_to_single_file(dir).unwrap();
+
+    // Leave both registries present, as a crash between the registry rename and
+    // the `.db` sweep would.
+    std::fs::create_dir(dir.join("_registry.db")).unwrap();
+    assert_eq!(probe_slug_storage(dir), SlugStorage::Interrupted);
+
+    match DatabaseManager::open_existing(dir) {
+        Err(elastane_engine::Error::InterruptedMigration { .. }) => {}
+        Err(other) => panic!("expected InterruptedMigration, got: {other:?}"),
+        Ok(_) => panic!("expected open to refuse the interrupted slug"),
+    }
+}

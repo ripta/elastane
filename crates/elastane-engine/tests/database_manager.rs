@@ -1,12 +1,9 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use elastane_core::{
-    ActivationContext, LayerId, LayerRegistry, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierHierarchy,
-    TierName,
+    ActivationContext, LayerId, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierHierarchy, TierName,
 };
 use elastane_engine::DatabaseManager;
-use grafeo::GrafeoDB;
 
 #[test]
 fn open_creates_directory() {
@@ -296,27 +293,11 @@ fn create_layer_creates_sentinel_node() {
 #[test]
 fn path_containment_rejects_escape() {
     let tmp = tempfile::tempdir().unwrap();
-
-    // Pre-populate the registry with a layer entry that has a traversal filename.
-    let reg_path = tmp.path().join("_registry.db");
-    let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&reg_path).unwrap()));
     let h = hierarchy(&["shared", "user"]);
-    registry
-        .store_hierarchy(&h, &elastane_core::TierConfigMap::new())
-        .unwrap();
 
-    // We can't use create_layer (it computes the MD5), so we test path
-    // containment by opening a manager and checking that a crafted path
-    // outside the base_dir would be rejected. The simplest way is to try
-    // opening with a registry that somehow has a bad filename. Since we
-    // can't inject that easily, we test the behavior indirectly: create a
-    // symlink pointing outside and confirm path containment catches it.
-    //
-    // Instead, test that a legitimate layer works and the base_dir constraint
-    // is enforced by the implementation. The actual validate_path_containment
-    // is private, so we verify the contract through the public API.
-
-    // A normal layer inside base_dir should succeed.
+    // `validate_path_containment` is private, so we verify the contract through
+    // the public API: a normal layer whose MD5 filename resolves inside
+    // base_dir should succeed.
     let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
     let id = LayerId::new("test").unwrap();
     let tier = TierName::new("user").unwrap();
