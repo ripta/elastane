@@ -9800,7 +9800,7 @@ mod tests {
     }
 
     fn store_test_token(dir: &Path) -> String {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
@@ -9892,7 +9892,7 @@ mod tests {
 
         // Revoke the first token.
         {
-            let registry_path = dir.path().join("_registry.db");
+            let registry_path = dir.path().join("_registry.grafeo");
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             registry.revoke_token(&token_hash).unwrap();
         }
@@ -9944,7 +9944,7 @@ mod tests {
     }
 
     fn store_admin_token(dir: &Path, identity: &str) -> String {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
@@ -10151,7 +10151,7 @@ mod tests {
         // Drop the server to release the registry lock and verify persistence
         // via direct DB access.
         drop(server);
-        let registry_path = dir.path().join("_registry.db");
+        let registry_path = dir.path().join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         let lookup = registry.lookup_token_by_hash(&expected_hash).unwrap().unwrap();
         assert_eq!(lookup.label, "alice-key");
@@ -10248,7 +10248,7 @@ mod tests {
         let admin_token = store_admin_token(dir.path(), "ops@test.com");
 
         // Pre-seed an additional active token and a revoked one.
-        let registry_path = dir.path().join("_registry.db");
+        let registry_path = dir.path().join("_registry.grafeo");
         {
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             let raw = elastane_core::generate_token();
@@ -10301,7 +10301,7 @@ mod tests {
 
         // Seed an extra token to revoke (so the admin token survives).
         let target_hash = {
-            let registry_path = dir.path().join("_registry.db");
+            let registry_path = dir.path().join("_registry.grafeo");
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             let raw = elastane_core::generate_token();
             let hash = elastane_core::hash_token(&raw);
@@ -10346,7 +10346,7 @@ mod tests {
         let admin_token = store_admin_token(dir.path(), "ops@test.com");
 
         let target_hash = {
-            let registry_path = dir.path().join("_registry.db");
+            let registry_path = dir.path().join("_registry.grafeo");
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             let raw = elastane_core::generate_token();
             let hash = elastane_core::hash_token(&raw);
@@ -10382,7 +10382,7 @@ mod tests {
         // store_token treats the hash field as opaque — insert two records
         // sharing a known prefix to force the ambiguity branch deterministically.
         {
-            let registry_path = dir.path().join("_registry.db");
+            let registry_path = dir.path().join("_registry.grafeo");
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             registry
                 .store_token(
@@ -10788,13 +10788,13 @@ mod tests {
     // ── Admin identity endpoint tests ────────────────────────────────
 
     fn seed_identity_mapping(dir: &Path, identity: &str, key: &str, value: &str) {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         registry.store_identity_mapping(identity, key, value).unwrap();
     }
 
     fn seed_attribute_mapping(dir: &Path, attribute: &str, selector_key: &str) {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         registry.store_attribute_mapping(attribute, selector_key).unwrap();
     }
@@ -11730,7 +11730,7 @@ mod tests {
     // ── Access control tests ─────────────────────────────────────────
 
     fn store_token_for_identity(dir: &Path, identity: &str) -> String {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
@@ -12221,7 +12221,7 @@ mod tests {
     // ── Tier-level authorization policy tests ───────────────────────────
 
     fn store_tier_policy(dir: &Path, tier: &str, activate: &str, read: &str, write: &str) {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         registry
             .store_tier_policy(&elastane_core::TierPolicy {

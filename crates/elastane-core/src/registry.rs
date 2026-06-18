@@ -1480,7 +1480,7 @@ const NO_EXPIRY_SENTINEL: i64 = -1;
 
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
-    format!("{:x}.db", md5::compute(layer_id))
+    format!("{:x}.grafeo", md5::compute(layer_id))
 }
 
 /// Adds a parameterized property to a query builder.
@@ -1736,15 +1736,15 @@ mod tests {
         let b = md5_filename("shared");
         assert_eq!(a, b);
         // md5("shared") = 9e81e7b963c71363e2fb3eefcfecfc0e
-        assert_eq!(a, "9e81e7b963c71363e2fb3eefcfecfc0e.db");
+        assert_eq!(a, "9e81e7b963c71363e2fb3eefcfecfc0e.grafeo");
     }
 
     #[test]
     fn md5_filename_length() {
         let f = md5_filename("alice");
-        // 32 hex chars + ".db" = 35
-        assert_eq!(f.len(), 35);
-        assert!(f.ends_with(".db"));
+        // 32 hex chars + ".grafeo" = 39
+        assert_eq!(f.len(), 39);
+        assert!(f.ends_with(".grafeo"));
     }
 
     // ── Tier hierarchy tests ───────────────────────────────────────
@@ -1796,7 +1796,7 @@ mod tests {
         assert_eq!(entry.name, "Shared Knowledge");
         assert_eq!(entry.tier, t);
         assert!(entry.parent_layer_id.is_none());
-        assert_eq!(entry.filename, "9e81e7b963c71363e2fb3eefcfecfc0e.db");
+        assert_eq!(entry.filename, "9e81e7b963c71363e2fb3eefcfecfc0e.grafeo");
         assert!(entry.selectors.is_empty());
         assert!(entry.created_at > 0);
     }
@@ -1930,7 +1930,7 @@ mod tests {
             .unwrap();
 
         let filename = reg.filename_for(&id).unwrap().unwrap();
-        assert_eq!(filename, "9e81e7b963c71363e2fb3eefcfecfc0e.db");
+        assert_eq!(filename, "9e81e7b963c71363e2fb3eefcfecfc0e.grafeo");
     }
 
     #[test]

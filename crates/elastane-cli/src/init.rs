@@ -508,7 +508,7 @@ pub(crate) fn write_init_result(result: &InitResult) -> CliResult<()> {
 pub(crate) fn ensure_local_database(slug: &str, template_name: &str) -> CliResult<bool> {
     let db_dir = instance::resolve_local_db_dir(slug);
 
-    if db_dir.join("_registry.db").exists() {
+    if elastane_engine::registry_present(&db_dir) {
         return Ok(false);
     }
 

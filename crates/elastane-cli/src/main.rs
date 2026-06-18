@@ -1378,7 +1378,7 @@ fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>, json: bool
 fn cmd_db_create(name: &str, custom_tiers: Option<&str>, template_name: &str) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
 
-    if db_dir.join("_registry.db").exists() {
+    if elastane_engine::registry_present(&db_dir) {
         return Err(CliError::DatabaseAlreadyExists {
             path: db_dir.display().to_string(),
         });
@@ -3834,7 +3834,7 @@ mod tests {
         drop(manager);
 
         // Verify registry was created with correct tiers
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         assert_eq!(
             tier_names(&loaded_hierarchy),
@@ -3864,7 +3864,7 @@ mod tests {
         }
         drop(manager);
 
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         assert_eq!(tier_names(&loaded_hierarchy), vec!["org", "team", "user"]);
     }
@@ -3880,7 +3880,7 @@ mod tests {
         drop(manager);
 
         // The registry file now exists
-        assert!(db_dir.join("_registry.db").exists());
+        assert!(db_dir.join("_registry.grafeo").exists());
 
         // Trying to create over it should fail (simulate by checking existence)
         let err = CliError::DatabaseAlreadyExists {
@@ -4012,7 +4012,7 @@ new_parent_layer_id = "shared"
             .unwrap();
         assert_eq!(alice.parent_layer_id.as_ref().map(|id| id.as_str()), Some("shared"));
 
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
         assert!(registry.get_layer(&LayerId::new("rust").unwrap()).unwrap().is_none());
         assert!(!db_dir.join(rust_filename).exists());
     }
@@ -4809,6 +4809,10 @@ new_parent_layer_id = "shared"
             elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
         bob_layer.import_subgraph(&subgraph, &meta).unwrap();
 
+        // Single-file databases hold an exclusive file lock, so release every
+        // layer handle before reopening the slug below.
+        drop(alice_layer);
+        drop(bob_layer);
         drop(manager);
 
         // Build a layer stack with context tree and evaluate consensus.
@@ -4904,6 +4908,10 @@ new_parent_layer_id = "shared"
             elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
         bob_layer.import_subgraph(&subgraph, &meta).unwrap();
 
+        // Single-file databases hold an exclusive file lock, so release every
+        // layer handle before reopening the slug below.
+        drop(alice_layer);
+        drop(bob_layer);
         drop(manager);
 
         // Build stack and trigger materialization.
@@ -5144,6 +5152,9 @@ new_parent_layer_id = "shared"
             layer.insert_node("Memory", props).unwrap();
         }
 
+        // Single-file databases hold an exclusive file lock, so release the
+        // layer handle before reopening the slug below.
+        drop(layer);
         drop(manager);
 
         // Run migrate-metadata (non-dry-run).
@@ -5207,6 +5218,9 @@ new_parent_layer_id = "shared"
         props.insert("body".to_owned(), grafeo::Value::String("test".into()));
         layer.insert_node("Memory", props).unwrap();
 
+        // Single-file databases hold an exclusive file lock, so release the
+        // layer handle before reopening the slug below.
+        drop(layer);
         drop(manager);
 
         // Run dry-run.
@@ -5271,6 +5285,9 @@ new_parent_layer_id = "shared"
         props.insert("canonical_id".to_owned(), grafeo::Value::String("unstamped".into()));
         layer.insert_node("Memory", props).unwrap();
 
+        // Single-file databases hold an exclusive file lock, so release the
+        // layer handle before reopening the slug below.
+        drop(layer);
         drop(manager);
 
         db_migrate_metadata_at(db_dir, false).unwrap();

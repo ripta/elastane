@@ -19,7 +19,7 @@ pub mod lineage_embedding;
 pub mod reembed;
 mod sync;
 
-pub use database_manager::DatabaseManager;
+pub use database_manager::{DatabaseManager, registry_present};
 pub use elastane_protocol::UpsertOutcome;
 pub use entity_dedup::{DEDUP_ACTOR, DedupConfig, DedupLayerResult, dedup_layer};
 pub use entity_fuzzy::{

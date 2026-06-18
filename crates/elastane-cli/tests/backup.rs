@@ -142,12 +142,12 @@ fn backup_produces_verified_archive() {
     // yet — they are created lazily when data is first written).
     assert!(!members.is_empty(), "archive should contain files");
     assert!(
-        members.keys().any(|k| k.starts_with("_registry.db/")),
+        members.keys().any(|k| k.starts_with("_registry.grafeo")),
         "registry members present; got {:?}",
         members.keys().collect::<Vec<_>>()
     );
     assert!(
-        manifest.databases.contains_key("_registry.db"),
+        manifest.databases.contains_key("_registry.grafeo"),
         "registry rollup present"
     );
     // Every registered layer's database directory is represented.

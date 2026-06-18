@@ -531,15 +531,15 @@ mod tests {
         }
     }
 
-    fn first_tier(dir: &Path) -> String {
-        // Lock-free read for test helpers that may run while a test server
-        // holds the project lock.
-        use elastane_core::LayerRegistry;
-        use grafeo::GrafeoDB;
-        use std::sync::Arc;
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&dir.join("_registry.db")).unwrap()));
-        let (hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
-        hierarchy
+    fn first_tier(_dir: &Path) -> String {
+        // `seed_db` provisions the slug from the "personal" starter template,
+        // so the first tier is derived from that template rather than by
+        // opening the registry: a single-file database is held under an
+        // exclusive lock by any running test server, so an out-of-band open
+        // would conflict with it.
+        elastane_core::StarterTemplate::from_name("personal")
+            .expect("personal template exists")
+            .tier_hierarchy()
             .iter()
             .next()
             .expect("hierarchy has at least one tier")

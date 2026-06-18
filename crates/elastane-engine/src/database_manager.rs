@@ -18,11 +18,26 @@ use crate::error::{Error, Result};
 /// The filename used for the advisory lock within the project database directory.
 const LOCK_FILENAME: &str = ".lock";
 
-/// The filename used for the timeline database.
-const TIMELINE_FILENAME: &str = "_timeline.db";
+/// The filename used for the timeline database in newly-created slugs.
+///
+/// The `.grafeo` extension makes Grafeo's `StorageFormat::Auto` select the
+/// single-file format. Pre-existing slugs may still hold the legacy
+/// WAL-directory [`LEGACY_TIMELINE_FILENAME`]; the open path prefers whichever
+/// container is actually present.
+const TIMELINE_FILENAME: &str = "_timeline.grafeo";
 
-/// The filename used for the layer registry database.
-const REGISTRY_FILENAME: &str = "_registry.db";
+/// The legacy WAL-directory timeline filename, opened when a slug predates the
+/// single-file format and has not yet been migrated.
+const LEGACY_TIMELINE_FILENAME: &str = "_timeline.db";
+
+/// The filename used for the layer registry database in newly-created slugs.
+///
+/// See [`TIMELINE_FILENAME`] for the format-selection rationale.
+const REGISTRY_FILENAME: &str = "_registry.grafeo";
+
+/// The legacy WAL-directory registry filename, opened when a slug predates the
+/// single-file format and has not yet been migrated.
+const LEGACY_REGISTRY_FILENAME: &str = "_registry.db";
 
 /// The label used for sentinel metadata nodes inside each layer database.
 const SENTINEL_LABEL: &str = "_ElastaneMeta";
@@ -35,8 +50,7 @@ const SENTINEL_LABEL: &str = "_ElastaneMeta";
 ///
 /// When opened with [`open_with_registry`](Self::open_with_registry), layer
 /// databases use MD5-hashed filenames looked up from the registry. The plain
-/// [`open`](Self::open) constructor preserves the legacy `{layer_id}.db` naming
-/// for backward compatibility.
+/// [`open`](Self::open) constructor uses the `{layer_id}.grafeo` naming.
 pub struct DatabaseManager {
     base_dir: PathBuf,
     _lock_file: File,
@@ -52,7 +66,7 @@ impl DatabaseManager {
     /// advisory file lock.
     ///
     /// This constructor does **not** load a registry. Layer databases use the
-    /// legacy `{layer_id}.db` naming scheme. Use
+    /// `{layer_id}.grafeo` naming scheme. Use
     /// [`open_with_registry`](Self::open_with_registry) for registry-aware
     /// operation.
     pub fn open(base_dir: &Path) -> Result<Self> {
@@ -71,7 +85,8 @@ impl DatabaseManager {
 
     /// Opens (or creates) the project database directory with registry support.
     ///
-    /// Loads the layer registry from `_registry.db`, validates the provided
+    /// Loads the layer registry (`_registry.grafeo`, or a legacy
+    /// `_registry.db` for an unmigrated slug), validates the provided
     /// tier hierarchy against any persisted (locked) hierarchy, and opens all
     /// registered layer databases using their MD5-hashed filenames.
     ///
@@ -173,7 +188,7 @@ impl DatabaseManager {
     }
 
     fn open_registry(base_dir: &Path) -> Result<LayerRegistry> {
-        let registry_path = base_dir.join(REGISTRY_FILENAME);
+        let registry_path = resolve_db_path(base_dir, REGISTRY_FILENAME, LEGACY_REGISTRY_FILENAME);
         let db = Arc::new(GrafeoDB::open(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
             path: registry_path.display().to_string(),
             reason: e.to_string(),
@@ -204,7 +219,7 @@ impl DatabaseManager {
     /// [`open_with_registry`](Self::open_with_registry)). On the first call,
     /// the tier hierarchy is persisted to the registry (lock-on-first-use).
     ///
-    /// The layer database is named `{md5(layer_id)}.db` and a sentinel
+    /// The layer database is named `{md5(layer_id)}.grafeo` and a sentinel
     /// `_ElastaneMeta` node is written for disaster recovery.
     pub fn create_layer(
         &mut self,
@@ -322,7 +337,7 @@ impl DatabaseManager {
         Ok(stack)
     }
 
-    /// Opens a layer database at `{base_dir}/{id}.db` and registers it.
+    /// Opens a layer database at `{base_dir}/{id}.grafeo` and registers it.
     ///
     /// Returns an error if the layer is already managed or the database cannot
     /// be opened.
@@ -332,7 +347,7 @@ impl DatabaseManager {
             return Err(Error::LayerAlreadyExists { id: key });
         }
 
-        let db = self.open_db(&format!("{}.db", id.as_str()))?;
+        let db = self.open_db(&format!("{}.grafeo", id.as_str()))?;
         self.databases.insert(key, Arc::clone(&db));
         Ok(db)
     }
@@ -350,16 +365,19 @@ impl DatabaseManager {
         self.open_layer(id)
     }
 
-    /// Opens the timeline database at `{base_dir}/_timeline.db`.
+    /// Opens the timeline database under `{base_dir}`.
     ///
-    /// Returns an error if the database cannot be opened. If the timeline
-    /// database is already open, returns the existing instance.
+    /// New slugs use the single-file `_timeline.grafeo`; a slug predating the
+    /// single-file format opens its legacy `_timeline.db` directory. Returns an
+    /// error if the database cannot be opened. If the timeline database is
+    /// already open, returns the existing instance.
     pub fn open_timeline(&mut self) -> Result<Arc<GrafeoDB>> {
         if let Some(ref db) = self.timeline_db {
             return Ok(Arc::clone(db));
         }
 
-        let db = self.open_db(TIMELINE_FILENAME)?;
+        let filename = resolve_db_path(&self.base_dir, TIMELINE_FILENAME, LEGACY_TIMELINE_FILENAME);
+        let db = self.open_db_at(&filename)?;
         self.timeline_db = Some(Arc::clone(&db));
         Ok(db)
     }
@@ -446,8 +464,11 @@ impl DatabaseManager {
     }
 
     fn open_db(&self, filename: &str) -> Result<Arc<GrafeoDB>> {
-        let db_path = self.base_dir.join(filename);
-        let db = GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+        self.open_db_at(&self.base_dir.join(filename))
+    }
+
+    fn open_db_at(&self, db_path: &Path) -> Result<Arc<GrafeoDB>> {
+        let db = GrafeoDB::open(db_path).map_err(|e| Error::DatabaseOpenFailed {
             path: db_path.display().to_string(),
             reason: e.to_string(),
         })?;
@@ -502,4 +523,38 @@ impl DatabaseManager {
 
         Ok(())
     }
+}
+
+/// Returns `true` when `base_dir` already holds an initialised layer registry,
+/// in either the single-file (`_registry.grafeo`) or the legacy WAL-directory
+/// (`_registry.db`) format.
+///
+/// Callers use this as a pre-lock "is this slug initialised?" probe — for
+/// example to decide between creating a fresh database and refusing a
+/// duplicate. It recognises both formats so a freshly-created single-file slug
+/// and an unmigrated legacy slug are both reported as present.
+pub fn registry_present(base_dir: &Path) -> bool {
+    base_dir.join(REGISTRY_FILENAME).exists() || base_dir.join(LEGACY_REGISTRY_FILENAME).exists()
+}
+
+/// Resolves which on-disk container to open for a database that has both a
+/// single-file and a legacy WAL-directory name.
+///
+/// Prefers an existing single-file `{base_dir}/{filename}`, falls back to an
+/// existing legacy `{base_dir}/{legacy_filename}`, and otherwise returns the
+/// single-file path so a brand-new database is born in single-file format.
+///
+/// When both are present (an interrupted migration) this prefers the
+/// single-file container; surfacing that ambiguity as a loud error is the job
+/// of the structural format probe added later in the migration work.
+fn resolve_db_path(base_dir: &Path, filename: &str, legacy_filename: &str) -> PathBuf {
+    let primary = base_dir.join(filename);
+    if primary.exists() {
+        return primary;
+    }
+    let legacy = base_dir.join(legacy_filename);
+    if legacy.exists() {
+        return legacy;
+    }
+    primary
 }

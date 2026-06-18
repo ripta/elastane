@@ -161,7 +161,7 @@ pub(crate) fn open_with_registry(db_dir: &Path, hierarchy: TierHierarchy) -> Cli
 }
 
 pub(crate) fn ensure_database_exists(db_dir: &Path) -> CliResult<()> {
-    if db_dir.join("_registry.db").exists() {
+    if elastane_engine::registry_present(db_dir) {
         return Ok(());
     }
 

@@ -27,7 +27,7 @@ fn open_layer_creates_db_file() {
     let id = LayerId::new("alice").unwrap();
     let _db = mgr.open_layer(&id).unwrap();
 
-    assert!(tmp.path().join("alice.db").exists());
+    assert!(tmp.path().join("alice.grafeo").exists());
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn open_timeline_creates_db_file() {
 
     let _db = mgr.open_timeline().unwrap();
 
-    assert!(tmp.path().join("_timeline.db").exists());
+    assert!(tmp.path().join("_timeline.grafeo").exists());
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn open_with_registry_creates_registry_db() {
 
     let _mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
 
-    assert!(tmp.path().join("_registry.db").exists());
+    assert!(tmp.path().join("_registry.grafeo").exists());
 }
 
 #[test]
@@ -228,12 +228,12 @@ fn create_layer_uses_md5_filename() {
     mgr.create_layer(&id, "Shared", &tier, None, &BTreeMap::new()).unwrap();
 
     // MD5 of "shared" = 9e81e7b963c71363e2fb3eefcfecfc0e
-    let expected = tmp.path().join("9e81e7b963c71363e2fb3eefcfecfc0e.db");
+    let expected = tmp.path().join("9e81e7b963c71363e2fb3eefcfecfc0e.grafeo");
     assert!(expected.exists(), "layer file should use MD5 filename");
 
     // Raw name should NOT exist.
     assert!(
-        !tmp.path().join("shared.db").exists(),
+        !tmp.path().join("shared.grafeo").exists(),
         "raw layer_id filename should not exist"
     );
 }

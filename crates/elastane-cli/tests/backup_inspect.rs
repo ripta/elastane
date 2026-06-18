@@ -85,7 +85,7 @@ fn inspect_prints_manifest() {
         "elastane version printed; got:\n{stdout}"
     );
     assert!(
-        stdout.contains("_registry.db"),
+        stdout.contains("_registry.grafeo"),
         "registry database listed; got:\n{stdout}"
     );
 }
