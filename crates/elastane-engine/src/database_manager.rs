@@ -24,20 +24,20 @@ const LOCK_FILENAME: &str = ".lock";
 /// single-file format. Pre-existing slugs may still hold the legacy
 /// WAL-directory [`LEGACY_TIMELINE_FILENAME`]; the open path prefers whichever
 /// container is actually present.
-const TIMELINE_FILENAME: &str = "_timeline.grafeo";
+pub(crate) const TIMELINE_FILENAME: &str = "_timeline.grafeo";
 
 /// The legacy WAL-directory timeline filename, opened when a slug predates the
 /// single-file format and has not yet been migrated.
-const LEGACY_TIMELINE_FILENAME: &str = "_timeline.db";
+pub(crate) const LEGACY_TIMELINE_FILENAME: &str = "_timeline.db";
 
 /// The filename used for the layer registry database in newly-created slugs.
 ///
 /// See [`TIMELINE_FILENAME`] for the format-selection rationale.
-const REGISTRY_FILENAME: &str = "_registry.grafeo";
+pub(crate) const REGISTRY_FILENAME: &str = "_registry.grafeo";
 
 /// The legacy WAL-directory registry filename, opened when a slug predates the
 /// single-file format and has not yet been migrated.
-const LEGACY_REGISTRY_FILENAME: &str = "_registry.db";
+pub(crate) const LEGACY_REGISTRY_FILENAME: &str = "_registry.db";
 
 /// The label used for sentinel metadata nodes inside each layer database.
 const SENTINEL_LABEL: &str = "_ElastaneMeta";
@@ -435,7 +435,11 @@ impl DatabaseManager {
     // ── Private helpers ───────────────────────────────────────────────
 
     /// Creates the project directory and acquires the advisory file lock.
-    fn acquire_lock(base_dir: &Path) -> Result<(PathBuf, File)> {
+    ///
+    /// Exposed to the crate so the storage-format migration can hold the same
+    /// advisory lock that every other write path uses, keeping it the sole
+    /// mechanism preventing multi-process corruption.
+    pub(crate) fn acquire_lock(base_dir: &Path) -> Result<(PathBuf, File)> {
         fs::create_dir_all(base_dir).map_err(|e| Error::DirectoryCreationFailed {
             path: base_dir.display().to_string(),
             reason: e.to_string(),

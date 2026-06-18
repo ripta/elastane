@@ -17,6 +17,7 @@ mod layer_stack;
 pub mod lineage;
 pub mod lineage_embedding;
 pub mod reembed;
+pub mod storage_migration;
 mod sync;
 
 pub use database_manager::{DatabaseManager, registry_present};
@@ -54,6 +55,9 @@ pub use graph_traversal::{
 pub use layer_stack::LayerStack;
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};
+pub use storage_migration::{
+    MigrationOutcome, MigrationReport, SlugStorage, migrate_to_single_file, probe_slug_storage,
+};
 pub use sync::{
     SyncConflictStrategy, SyncEndpoint, SyncMode, SyncOptions, SyncReport, SyncRequest, lookup_sync_cursor,
     sync_layers, sync_local_layers,

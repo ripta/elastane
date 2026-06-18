@@ -143,6 +143,41 @@ pub enum Error {
         comparisons: u64,
         cap: u64,
     },
+
+    /// A storage-format migration was requested for a directory that holds no
+    /// initialised database (neither a `.db` nor a `.grafeo` registry).
+    #[error("no database to migrate at `{path}`")]
+    NothingToMigrate { path: String },
+
+    /// The storage-format migration cannot proceed because the target
+    /// filesystem lacks roughly twice the slug's size — the headroom
+    /// copy-then-swap needs to keep both the `.db` originals and the `.grafeo`
+    /// copies on disk at once.
+    #[error(
+        "insufficient free space to migrate `{path}`: need ~{needed} bytes (2x the {slug_size}-byte slug), have {available}"
+    )]
+    InsufficientFreeSpace {
+        path: String,
+        slug_size: u64,
+        available: u64,
+        needed: u64,
+    },
+
+    /// Converting one database to single-file format failed.
+    #[error("failed to convert `{path}` to single-file format: {reason}")]
+    StorageConversionFailed { path: String, reason: String },
+
+    /// The staged single-file registry failed verification before commit (it
+    /// did not open, or referenced a `.grafeo` database that is not on disk).
+    /// The migration aborts without renaming, leaving the slug in its original
+    /// WAL-directory format.
+    #[error("staged registry failed verification, migration aborted: {reason}")]
+    StagedRegistryInvalid { reason: String },
+
+    /// A filesystem step of the migration (stat, rename, remove, free-space
+    /// probe) failed.
+    #[error("storage migration filesystem step failed at `{path}`: {reason}")]
+    MigrationIoFailed { path: String, reason: String },
 }
 
 #[cfg(test)]

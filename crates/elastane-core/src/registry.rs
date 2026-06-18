@@ -571,6 +571,38 @@ impl LayerRegistry {
         Ok(existing)
     }
 
+    /// Rewrites every `_LayerEntry.filename` from the legacy WAL-directory
+    /// extension (`<stem>.db`) to the single-file extension (`<stem>.grafeo`),
+    /// returning the number of entries changed.
+    ///
+    /// Used by the storage-format migration to stage a registry whose recorded
+    /// per-layer filenames match the converted single-file databases. It is the
+    /// caller's responsibility to run this only on a staged copy of the
+    /// registry — never the live one — so the live registry's container shape
+    /// and its stored filenames never disagree (the migration's ordering
+    /// invariant). Entries whose filename does not end in `.db` are left as-is,
+    /// making the rewrite idempotent.
+    pub fn rewrite_layer_filenames_to_single_file(&self) -> Result<usize> {
+        let mut rewritten = 0;
+        for reg in self.list_layers()? {
+            let Some(stem) = reg.filename.strip_suffix(".db") else {
+                continue;
+            };
+            let new_filename = format!("{stem}.grafeo");
+
+            let session = self.db.session();
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::String(reg.layer_id.as_str().into()));
+            params.insert("p1".to_owned(), Value::String(new_filename.into()));
+            session.execute_with_params(
+                "MATCH (n:_LayerEntry WHERE n.layer_id = $p0) SET n.filename = $p1",
+                params,
+            )?;
+            rewritten += 1;
+        }
+        Ok(rewritten)
+    }
+
     // ── Embedding configuration operations ─────────────────────────
 
     /// Persists embedding provider configuration in the registry.

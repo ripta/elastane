@@ -502,6 +502,28 @@ enum DbAction {
         dry_run: bool,
     },
 
+    /// Convert a database from the legacy WAL-directory format to single-file
+    /// `.grafeo` storage. Runs cold (no server attached) and one-way.
+    MigrateStorage {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Skip the safety backup taken before converting. The unsafe opt-out
+        /// for operators who maintain their own backup pipeline.
+        #[arg(long, default_value_t = false)]
+        skip_backup: bool,
+
+        /// Path for the pre-migration backup archive (`.tar.zst`). Defaults to
+        /// `<slug>-premigrate-<unixtime>.tar.zst` in the current directory.
+        #[arg(long)]
+        backup_output: Option<PathBuf>,
+
+        /// Overwrite an existing backup archive at the output path.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+
     /// Reembed Memory nodes after an embedding model change.
     Reembed {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
@@ -1108,6 +1130,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 json,
             } => cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force, json),
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
+            DbAction::MigrateStorage {
+                name,
+                skip_backup,
+                backup_output,
+                force,
+            } => cmd_db_migrate_storage(&name, skip_backup, backup_output, force),
             DbAction::Reembed {
                 name,
                 layer,
@@ -1777,6 +1805,68 @@ fn cmd_db_embedding(
 fn cmd_db_migrate_metadata(name: &str, dry_run: bool) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
     db_migrate_metadata_at(&db_dir, dry_run)
+}
+
+/// Convert a slug from the legacy WAL-directory format to single-file storage.
+///
+/// Takes a verified backup first by default (the one-way conversion's
+/// rollback path), then hands the cold, lock-held conversion to the engine. The
+/// pre-probe only decides whether a backup is warranted; the engine re-probes
+/// authoritatively under the advisory lock.
+fn cmd_db_migrate_storage(name: &str, skip_backup: bool, backup_output: Option<PathBuf>, force: bool) -> CliResult<()> {
+    use elastane_engine::{MigrationOutcome, SlugStorage};
+
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    match elastane_engine::probe_slug_storage(&db_dir) {
+        SlugStorage::SingleFile => {
+            println!("database `{name}` is already in single-file format; nothing to migrate");
+            return Ok(());
+        }
+        SlugStorage::Uninitialized => {
+            return Err(CliError::Validation {
+                reason: format!("no database to migrate at `{}`", db_dir.display()),
+            });
+        }
+        // The registry rename committed but cleanup did not finish: the
+        // conversion already happened, so resume it without a fresh backup.
+        SlugStorage::Interrupted => {
+            println!("resuming interrupted migration of `{name}`...");
+        }
+        SlugStorage::WalDirectory => {
+            if skip_backup {
+                eprintln!("warning: --skip-backup set; converting `{name}` without a safety backup");
+            } else {
+                let output = backup_output.unwrap_or_else(|| default_premigrate_backup_path(name));
+                println!("backing up `{name}` to {} before migrating...", output.display());
+                backup_cmd::create_backup(name, &output, force)?;
+            }
+        }
+    }
+
+    let report = elastane_engine::migrate_to_single_file(&db_dir).map_err(transport::map_local_open_error)?;
+    match report.outcome {
+        MigrationOutcome::Migrated => println!(
+            "migrated `{name}` to single-file format ({} database(s) converted)",
+            report.databases_converted
+        ),
+        MigrationOutcome::Resumed => println!("finished interrupted migration of `{name}`"),
+        MigrationOutcome::AlreadySingleFile => {
+            println!("database `{name}` is already in single-file format");
+        }
+    }
+    Ok(())
+}
+
+/// Default path for the pre-migration backup: `<slug>-premigrate-<unixtime>.tar.zst`
+/// in the current directory. The timestamp keeps re-runs from clobbering an
+/// earlier archive.
+fn default_premigrate_backup_path(slug: &str) -> PathBuf {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    PathBuf::from(format!("{slug}-premigrate-{ts}.tar.zst"))
 }
 
 fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
@@ -3814,6 +3904,69 @@ mod tests {
     fn clap_rejects_tiers_and_template_together() {
         let result = Cli::try_parse_from(["elastane", "db", "create", "--tiers", "a,b", "--template", "simple"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn clap_parses_db_migrate_storage_defaults() {
+        let cli = Cli::parse_from(["elastane", "db", "migrate-storage"]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::MigrateStorage {
+                        name,
+                        skip_backup,
+                        backup_output,
+                        force,
+                    },
+            } => {
+                assert_eq!(name, "default");
+                assert!(!skip_backup);
+                assert_eq!(backup_output, None);
+                assert!(!force);
+            }
+            other => panic!("expected db migrate-storage command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_migrate_storage_with_flags() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "migrate-storage",
+            "team",
+            "--skip-backup",
+            "--backup-output",
+            "/tmp/team.tar.zst",
+            "--force",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::MigrateStorage {
+                        name,
+                        skip_backup,
+                        backup_output,
+                        force,
+                    },
+            } => {
+                assert_eq!(name, "team");
+                assert!(skip_backup);
+                assert_eq!(backup_output.as_deref(), Some(Path::new("/tmp/team.tar.zst")));
+                assert!(force);
+            }
+            other => panic!("expected db migrate-storage command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_premigrate_backup_path_names_slug_and_suffix() {
+        let path = default_premigrate_backup_path("team");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("team-premigrate-"), "got: {name}");
+        assert!(name.ends_with(".tar.zst"), "got: {name}");
     }
 
     #[test]
