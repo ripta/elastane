@@ -1125,6 +1125,7 @@ dependencies = [
  "elastane-timeline",
  "fs2",
  "grafeo",
+ "grafeo-common",
  "grafeo-core",
  "libc",
  "metrics",
@@ -1137,6 +1138,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "toml 0.8.23",
  "tracing",
 ]
 

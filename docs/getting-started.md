@@ -489,5 +489,45 @@ member's SHA-256 against the manifest. `elastane backup diff <a> <b>`
 reports manifest-level differences between two archives, or between an
 archive and a live slug.
 
+#### Hot backups against a running server
+
+A long-lived shared instance can be backed up without stopping it. The
+server snapshots every database into a backup *chain* while briefly holding
+its write lock, so reads and writes pause only for the duration of the
+snapshot:
+
+```sh
+# Take a full snapshot round (server keeps serving).
+elastane backup full --instance https://memory.example.com
+
+# Later, capture only what changed since the last round.
+elastane backup incremental --instance https://memory.example.com
+
+# List the rounds available to restore from.
+elastane backup chain --instance https://memory.example.com
+```
+
+The server writes the chain to the directory given by `elastane serve
+--backup-dir`, defaulting to a `backups/<slug>` directory beside the
+database directory. Each round records the point every database reached, so
+a restore reconstructs a slug that is consistent across all of them.
+
+Restoring from a chain is cold — stop the server first — and rebuilds the
+slug at a chosen round (the latest by default):
+
+```sh
+# Restore the latest round in the chain into the `default` slug.
+elastane restore --chain ~/.local/share/elastane/backups/default --force
+
+# Or restore an earlier round under a different slug name.
+elastane restore --chain ~/.local/share/elastane/backups/default \
+  --round 3 --target-slug default-snapshot
+```
+
+`backup full` and `backup incremental` also run against a local slug with
+`--db-dir` (or a `local://` instance), acquiring the advisory lock like the
+cold path. Because a true incremental needs the database to stay open, a
+local incremental falls back to a full snapshot for each database.
+
 Cross-machine sync is available via `elastane sync` and remote instances, but
 requires additional configuration (see [reference.md](reference.md)).

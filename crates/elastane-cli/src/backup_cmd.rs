@@ -34,7 +34,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use elastane_engine::DatabaseManager;
+use elastane_protocol::{AdminBackupChainResponse, AdminBackupRequest, AdminBackupResponse};
 
+use crate::transport::{AdminTarget, Transport, connect_admin_transport, open_existing, post_json};
 use crate::{CliError, CliResult, instance, transport};
 
 /// `elastane backup` subcommands.
@@ -76,6 +78,72 @@ pub(crate) enum BackupAction {
 
         /// Second operand: a `.tar.zst` archive path or a slug name.
         b: String,
+    },
+
+    /// Take a full hot backup round into the slug's Grafeo backup chain.
+    ///
+    /// Against a running server (`--instance`), the server snapshots every
+    /// database while briefly holding its write mutex. Against a local slug,
+    /// the command acquires the advisory lock (refusing if a server holds it)
+    /// and snapshots in place.
+    Full {
+        /// Database directory path (local escape hatch; conflicts with --instance).
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
+
+        /// Path to .elastane.toml for instance resolution.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Backup-chain directory (local mode only; the server owns the root in
+        /// remote mode). Defaults to a sibling `backups/<slug>` directory.
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+    },
+
+    /// Take an incremental hot backup round into the slug's backup chain.
+    /// Requires a prior full round. See `backup full` for the local/remote split.
+    Incremental {
+        /// Database directory path (local escape hatch; conflicts with --instance).
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
+
+        /// Path to .elastane.toml for instance resolution.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Backup-chain directory (local mode only). Defaults to a sibling
+        /// `backups/<slug>` directory.
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+    },
+
+    /// List the rounds in the slug's backup chain (for restore-point selection).
+    Chain {
+        /// Database directory path (local escape hatch; conflicts with --instance).
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
+
+        /// Path to .elastane.toml for instance resolution.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Backup-chain directory (local mode only). Defaults to a sibling
+        /// `backups/<slug>` directory.
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
     },
 }
 
@@ -227,6 +295,176 @@ pub(crate) fn create_backup(slug: &str, output: &Path, force: bool) -> CliResult
             // Never leave a partial archive behind on failure.
             let _ = fs::remove_file(&staged);
             Err(e)
+        }
+    }
+}
+
+/// Sibling `backups/<slug>` beside the `dbs/` directory — local mode's default
+/// chain root when `--backup-dir` is omitted, matching the server's default so
+/// local and remote backups of one slug share a root.
+fn default_backup_root(db_dir: &Path) -> PathBuf {
+    match (db_dir.parent().and_then(|p| p.parent()), db_dir.file_name()) {
+        (Some(data_root), Some(slug)) => data_root.join("backups").join(slug),
+        _ => db_dir.join(".backups"),
+    }
+}
+
+fn round_kind_str(kind: elastane_engine::RoundKind) -> &'static str {
+    match kind {
+        elastane_engine::RoundKind::Full => "full",
+        elastane_engine::RoundKind::Incremental => "incremental",
+    }
+}
+
+/// `elastane backup full` / `elastane backup incremental`. `full` selects the
+/// round kind. Dispatches to the server (hot) or a local slug (cold).
+pub(crate) fn run_round(
+    db_dir: Option<PathBuf>,
+    project: Option<PathBuf>,
+    instance: Option<String>,
+    backup_dir: Option<PathBuf>,
+    full: bool,
+) -> CliResult<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+    runtime.block_on(async move {
+        if let Some(dir) = db_dir {
+            return round_local(&dir, backup_dir, full);
+        }
+        match connect_admin_transport(project.as_deref(), instance.as_deref()).await? {
+            AdminTarget::Local { db_dir } => round_local(&db_dir, backup_dir, full),
+            AdminTarget::Remote(transport) => round_remote(&transport, full).await,
+        }
+    })
+}
+
+fn round_local(db_dir: &Path, backup_dir: Option<PathBuf>, full: bool) -> CliResult<()> {
+    let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(db_dir));
+    let mut manager = open_existing(db_dir)?;
+    let report = if full {
+        manager.backup_full(&backup_root)
+    } else {
+        manager.backup_incremental(&backup_root)
+    }
+    .map_err(transport::map_local_open_error)?;
+    print_round_report(&report);
+    Ok(())
+}
+
+async fn round_remote(transport: &Transport, full: bool) -> CliResult<()> {
+    let path = if full {
+        "/admin/backup/full"
+    } else {
+        "/admin/backup/incremental"
+    };
+    let body = post_json(transport, path, &AdminBackupRequest::default(), None)
+        .await
+        .map_err(|reason| CliError::Server { reason })?;
+    let response: AdminBackupResponse = serde_json::from_slice(&body).map_err(|e| CliError::Server {
+        reason: format!("failed to parse admin backup response: {e}"),
+    })?;
+    print_round_response(&response);
+    Ok(())
+}
+
+/// `elastane backup chain`: list the rounds in the slug's backup chain.
+pub(crate) fn run_chain(
+    db_dir: Option<PathBuf>,
+    project: Option<PathBuf>,
+    instance: Option<String>,
+    backup_dir: Option<PathBuf>,
+) -> CliResult<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+    runtime.block_on(async move {
+        if let Some(dir) = db_dir {
+            return chain_local(&dir, backup_dir);
+        }
+        match connect_admin_transport(project.as_deref(), instance.as_deref()).await? {
+            AdminTarget::Local { db_dir } => chain_local(&db_dir, backup_dir),
+            AdminTarget::Remote(transport) => chain_remote(&transport).await,
+        }
+    })
+}
+
+fn chain_local(db_dir: &Path, backup_dir: Option<PathBuf>) -> CliResult<()> {
+    let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(db_dir));
+    match elastane_engine::read_chain_manifest(&backup_root).map_err(transport::map_local_open_error)? {
+        Some(manifest) => {
+            println!(
+                "chain for slug `{}` ({} round(s))",
+                manifest.source_slug,
+                manifest.rounds.len()
+            );
+            for r in &manifest.rounds {
+                println!(
+                    "  round {:<4} {:<11} unix {}  {} db(s)",
+                    r.round,
+                    round_kind_str(r.kind),
+                    r.created_at_unix,
+                    r.epochs.len()
+                );
+            }
+        }
+        None => println!("no backup chain at {}", backup_root.display()),
+    }
+    Ok(())
+}
+
+async fn chain_remote(transport: &Transport) -> CliResult<()> {
+    let body = post_json(transport, "/admin/backup/chain", &serde_json::json!({}), None)
+        .await
+        .map_err(|reason| CliError::Server { reason })?;
+    let response: AdminBackupChainResponse = serde_json::from_slice(&body).map_err(|e| CliError::Server {
+        reason: format!("failed to parse admin backup-chain response: {e}"),
+    })?;
+    println!(
+        "chain for slug `{}` ({} round(s))",
+        response.source_slug,
+        response.rounds.len()
+    );
+    for r in &response.rounds {
+        println!(
+            "  round {:<4} {:<11} unix {}  {} db(s)",
+            r.round, r.kind, r.created_at_unix, r.databases
+        );
+    }
+    Ok(())
+}
+
+fn print_round_report(report: &elastane_engine::BackupRoundReport) {
+    println!(
+        "backup round {} ({}) at unix {}",
+        report.round,
+        round_kind_str(report.kind),
+        report.created_at_unix
+    );
+    for d in &report.databases {
+        if d.skipped {
+            println!("  {:<20} skipped (no new data, epoch {})", d.db_name, d.end_epoch);
+        } else {
+            println!(
+                "  {:<20} {} -> epoch {} ({} bytes)",
+                d.db_name,
+                round_kind_str(d.kind),
+                d.end_epoch,
+                d.size_bytes
+            );
+        }
+    }
+}
+
+fn print_round_response(response: &AdminBackupResponse) {
+    println!(
+        "backup round {} ({}) at unix {}",
+        response.round, response.kind, response.created_at_unix
+    );
+    for d in &response.databases {
+        if d.skipped {
+            println!("  {:<20} skipped (no new data, epoch {})", d.db_name, d.end_epoch);
+        } else {
+            println!(
+                "  {:<20} {} -> epoch {} ({} bytes)",
+                d.db_name, d.kind, d.end_epoch, d.size_bytes
+            );
         }
     }
 }
@@ -886,5 +1124,203 @@ pub(crate) fn to_hex(bytes: &[u8]) -> String {
 fn io_err(context: &'static str) -> impl Fn(std::io::Error) -> CliError {
     move |e| CliError::Backup {
         reason: format!("{context}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use elastane_core::{LayerId, PrincipalType, TierHierarchy, TierName};
+    use elastane_engine::DatabaseManager;
+    use grafeo::Value;
+
+    use super::*;
+    use crate::serve;
+    use crate::serve::test_support::spawn_server_with_setup;
+    use crate::transport::BOOTSTRAP_TOKEN_ENV;
+    use crate::transport::test_support::TRANSPORT_ENV_LOCK;
+
+    struct EnvOverride {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvOverride {
+        fn new() -> Self {
+            let lock = TRANSPORT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let keys = ["ELASTANE_API_KEY", BOOTSTRAP_TOKEN_ENV];
+            let prior = keys
+                .into_iter()
+                .map(|k| {
+                    let v = std::env::var(k).ok();
+                    unsafe { std::env::remove_var(k) };
+                    (k, v)
+                })
+                .collect();
+            Self { _lock: lock, prior }
+        }
+    }
+
+    impl Drop for EnvOverride {
+        fn drop(&mut self) {
+            for (k, v) in self.prior.drain(..) {
+                match v {
+                    Some(val) => unsafe { std::env::set_var(k, val) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
+    fn hierarchy() -> TierHierarchy {
+        TierHierarchy::new(vec![TierName::new("shared").unwrap(), TierName::new("user").unwrap()]).unwrap()
+    }
+
+    /// Initializes a slug with one user-tier layer holding a single Memory node.
+    fn seed_layer(dir: &Path, layer: &str, body: &str) {
+        let mut mgr = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let id = LayerId::new(layer).unwrap();
+        let db = mgr
+            .create_layer(&id, layer, &TierName::new("user").unwrap(), None, &BTreeMap::new())
+            .unwrap();
+        let mut params = HashMap::new();
+        params.insert("b".to_owned(), Value::String(body.into()));
+        db.session()
+            .execute_with_params("INSERT (:Memory {body: $b})", params)
+            .unwrap();
+    }
+
+    fn seed_admin_token_in(dir: &Path, identity: &str) -> String {
+        let hierarchy = serve::load_locked_hierarchy(dir).unwrap();
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy).unwrap();
+        let registry = manager.registry().expect("registry");
+        let raw = elastane_core::generate_token();
+        let hash = elastane_core::hash_token(&raw);
+        registry
+            .store_token(&hash, &format!("admin-{identity}"), identity, PrincipalType::Admin)
+            .unwrap();
+        raw
+    }
+
+    fn build_remote_transport(base_url: String, bearer_token: Option<String>) -> Transport {
+        Transport::Remote {
+            client: reqwest::Client::new(),
+            base_url,
+            bearer_token,
+        }
+    }
+
+    fn memory_bodies(db: &grafeo::GrafeoDB) -> Vec<String> {
+        let result = db.session().execute("MATCH (n:Memory) RETURN n.body").unwrap();
+        let mut bodies: Vec<String> = result
+            .rows()
+            .iter()
+            .filter_map(|row| match row.first() {
+                Some(Value::String(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        bodies.sort();
+        bodies
+    }
+
+    #[test]
+    fn local_full_incremental_chain_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = tempfile::tempdir().unwrap();
+        let id = LayerId::new("notes").unwrap();
+        seed_layer(dir.path(), "notes", "hello");
+
+        let root = backups.path().to_path_buf();
+        round_local(dir.path(), Some(root.clone()), true).unwrap();
+        round_local(dir.path(), Some(root.clone()), false).unwrap();
+        chain_local(dir.path(), Some(root.clone())).unwrap();
+
+        let manifest = elastane_engine::read_chain_manifest(&root).unwrap().unwrap();
+        assert_eq!(manifest.rounds.len(), 2);
+
+        // Restore the latest round into a fresh slug and confirm the seeded node.
+        let target = tempfile::tempdir().unwrap();
+        elastane_engine::restore_chain_to_round(&root, None, target.path(), false).unwrap();
+        let mgr = DatabaseManager::open_existing(target.path()).unwrap();
+        let db = mgr.get_layer(&id).expect("restored layer");
+        assert_eq!(memory_bodies(&db), vec!["hello".to_string()]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_full_then_incremental_then_chain() {
+        let _env = EnvOverride::new();
+        let dir = tempfile::tempdir().unwrap();
+        let id = LayerId::new("notes").unwrap();
+        seed_layer(dir.path(), "notes", "hello");
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = build_remote_transport(server.base_url.clone(), Some(bearer));
+
+        let body = post_json(&transport, "/admin/backup/full", &AdminBackupRequest::default(), None)
+            .await
+            .unwrap();
+        let full: AdminBackupResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(full.round, 1);
+        assert_eq!(full.kind, "full");
+        assert!(full.databases.iter().any(|d| d.db_name == "_registry"));
+        assert!(full.databases.iter().all(|d| !d.skipped), "a full round skips nothing");
+
+        let body = post_json(
+            &transport,
+            "/admin/backup/incremental",
+            &AdminBackupRequest::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        let incr: AdminBackupResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(incr.round, 2);
+        assert_eq!(incr.kind, "incremental");
+
+        let body = post_json(&transport, "/admin/backup/chain", &serde_json::json!({}), None)
+            .await
+            .unwrap();
+        let chain: AdminBackupChainResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(chain.rounds.len(), 2);
+        assert_eq!(chain.rounds[0].round, 1);
+        assert_eq!(chain.rounds[1].kind, "incremental");
+
+        // The server wrote the chain to its in-test backup root inside the slug
+        // tempdir; restore the latest round into a fresh slug and confirm the
+        // seeded node survives the hot-backup round trip.
+        let backup_root = dir.path().join("_test_backups");
+        let target = tempfile::tempdir().unwrap();
+        elastane_engine::restore_chain_to_round(&backup_root, None, target.path(), false).unwrap();
+        let mgr = DatabaseManager::open_existing(target.path()).unwrap();
+        let db = mgr.get_layer(&id).expect("restored layer");
+        assert_eq!(memory_bodies(&db), vec!["hello".to_string()]);
+
+        drop(server);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_incremental_without_full_is_rejected() {
+        let _env = EnvOverride::new();
+        let dir = tempfile::tempdir().unwrap();
+        seed_layer(dir.path(), "notes", "hello");
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = build_remote_transport(server.base_url.clone(), Some(bearer));
+
+        let err = post_json(
+            &transport,
+            "/admin/backup/incremental",
+            &AdminBackupRequest::default(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("500") || err.contains("no backup chain"), "got: {err}");
+
+        drop(server);
     }
 }

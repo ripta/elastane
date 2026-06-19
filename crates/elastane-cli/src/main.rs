@@ -185,6 +185,12 @@ enum Command {
         #[arg(long, default_value_t = false)]
         insecure: bool,
 
+        /// Directory for the hot-backup chain written by `/admin/backup/*`.
+        /// Defaults to a `backups/<slug>` directory beside the database
+        /// directory's parent, keeping the chain outside the slug.
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+
         /// Address to bind the Prometheus /metrics scrape endpoint, such as
         /// 127.0.0.1:9100. When omitted, no metrics listener is started and no
         /// HTTP recording layer is installed (zero overhead).
@@ -292,8 +298,18 @@ enum Command {
 
     /// Restore a verified `.tar.zst` backup into a local database.
     Restore {
-        /// Backup archive path (`.tar.zst`).
-        archive: PathBuf,
+        /// Backup archive path (`.tar.zst`). Omit when using `--chain`.
+        #[arg(required_unless_present = "chain", conflicts_with = "chain")]
+        archive: Option<PathBuf>,
+
+        /// Restore from a Grafeo backup chain at this directory instead of a
+        /// `.tar.zst` archive. Cold: the server must be stopped.
+        #[arg(long)]
+        chain: Option<PathBuf>,
+
+        /// Chain round to restore to (with `--chain`). Defaults to the latest.
+        #[arg(long, requires = "chain")]
+        round: Option<u64>,
 
         /// Restore under a different slug instead of the backup's source slug.
         #[arg(long)]
@@ -1047,6 +1063,7 @@ fn run(cli: Cli) -> CliResult<()> {
             bind,
             socket,
             insecure,
+            backup_dir,
             metrics_bind,
             otlp_endpoint,
             otlp_sample_rate,
@@ -1055,6 +1072,7 @@ fn run(cli: Cli) -> CliResult<()> {
             &bind,
             socket,
             insecure,
+            backup_dir,
             metrics_bind.as_deref(),
             otlp_endpoint.as_deref(),
             otlp_sample_rate,
@@ -1309,12 +1327,40 @@ fn run(cli: Cli) -> CliResult<()> {
                     process::exit(2);
                 }
             },
+            backup_cmd::BackupAction::Full {
+                db_dir,
+                project,
+                instance,
+                backup_dir,
+            } => backup_cmd::run_round(db_dir, project, instance, backup_dir, true),
+            backup_cmd::BackupAction::Incremental {
+                db_dir,
+                project,
+                instance,
+                backup_dir,
+            } => backup_cmd::run_round(db_dir, project, instance, backup_dir, false),
+            backup_cmd::BackupAction::Chain {
+                db_dir,
+                project,
+                instance,
+                backup_dir,
+            } => backup_cmd::run_chain(db_dir, project, instance, backup_dir),
         },
         Command::Restore {
             archive,
+            chain,
+            round,
             target_slug,
             force,
-        } => restore_cmd::restore(&archive, target_slug, force),
+        } => match chain {
+            Some(backup_root) => restore_cmd::restore_chain(&backup_root, round, target_slug, force),
+            None => match archive {
+                Some(archive) => restore_cmd::restore(&archive, target_slug, force),
+                None => Err(CliError::Validation {
+                    reason: "restore requires either a <archive> path or --chain <backup-root>".to_string(),
+                }),
+            },
+        },
     }
 }
 
@@ -3234,11 +3280,13 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
         .map_err(|e| CliError::Server { reason: e.to_string() })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     db_dir: &Path,
     bind: &str,
     socket: bool,
     insecure: bool,
+    backup_dir: Option<PathBuf>,
     metrics_bind: Option<&str>,
     otlp_endpoint: Option<&str>,
     otlp_sample_rate: Option<f64>,
@@ -3251,6 +3299,7 @@ fn cmd_serve(
             .block_on(serve::run_server_unix(
                 db_dir.to_path_buf(),
                 insecure,
+                backup_dir,
                 metrics_bind,
                 otlp_endpoint,
                 otlp_sample_rate,
@@ -3262,6 +3311,7 @@ fn cmd_serve(
                 db_dir.to_path_buf(),
                 bind.to_string(),
                 insecure,
+                backup_dir,
                 metrics_bind,
                 otlp_endpoint,
                 otlp_sample_rate,

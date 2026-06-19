@@ -14,6 +14,7 @@ elastane-protocol = { path = "../elastane-protocol" }
 elastane-timeline = { path = "../elastane-timeline" }
 fs2 = "0.4"
 grafeo.workspace = true
+grafeo-common.workspace = true
 grafeo-core.workspace = true
 metrics.workspace = true
 rayon = "1"
@@ -22,6 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 strsim.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

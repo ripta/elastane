@@ -438,6 +438,75 @@ impl DatabaseManager {
         self.hierarchy.as_ref()
     }
 
+    /// Takes a full native backup of every database in the slug — the registry,
+    /// the timeline, and one per layer — into `backup_root`, appending a round
+    /// to the chain manifest.
+    ///
+    /// Each database is checkpointed and its `.grafeo` copied via Grafeo's
+    /// `backup_full`. A caller operating a live server holds the manager mutex
+    /// for the duration, which is the brief write pause the hot path trades for
+    /// not stopping the server.
+    pub fn backup_full(&mut self, backup_root: &Path) -> Result<crate::backup::BackupRoundReport> {
+        self.ensure_timeline_for_backup()?;
+        self.run_backup_round(backup_root, crate::backup::RoundKind::Full)
+    }
+
+    /// Takes an incremental native backup of every database into `backup_root`,
+    /// appending a round to the chain manifest. Requires a prior full round.
+    ///
+    /// A database with no new WAL since the last round is recorded as skipped
+    /// (its prior epoch carried forward); a layer created after the last full
+    /// round is bootstrapped with a full backup so the round stays complete.
+    pub fn backup_incremental(&mut self, backup_root: &Path) -> Result<crate::backup::BackupRoundReport> {
+        self.ensure_timeline_for_backup()?;
+        self.run_backup_round(backup_root, crate::backup::RoundKind::Incremental)
+    }
+
+    /// Opens the timeline for inclusion in a backup, but only if it already
+    /// exists on disk — backing up must not create an empty timeline in a slug
+    /// that never had one.
+    fn ensure_timeline_for_backup(&mut self) -> Result<()> {
+        if self.timeline_db.is_none() && self.base_dir.join(TIMELINE_FILENAME).exists() {
+            self.open_timeline()?;
+        }
+        Ok(())
+    }
+
+    /// Collects every open database with its chain name and runs one round.
+    fn run_backup_round(
+        &self,
+        backup_root: &Path,
+        kind: crate::backup::RoundKind,
+    ) -> Result<crate::backup::BackupRoundReport> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+
+        let mut dbs: Vec<(String, &GrafeoDB)> = Vec::new();
+        dbs.push((crate::backup::db_name_from_filename(REGISTRY_FILENAME), registry.db()));
+        if let Some(ref timeline) = self.timeline_db {
+            dbs.push((
+                crate::backup::db_name_from_filename(TIMELINE_FILENAME),
+                timeline.as_ref(),
+            ));
+        }
+        for reg in registry.list_layers()? {
+            let db = self
+                .databases
+                .get(reg.layer_id.as_str())
+                .ok_or_else(|| Error::LayerNotRegistered {
+                    id: reg.layer_id.as_str().to_owned(),
+                })?;
+            dbs.push((crate::backup::db_name_from_filename(&reg.filename), db.as_ref()));
+        }
+
+        let source_slug = self
+            .base_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        crate::backup::run_round(backup_root, &source_slug, kind, &dbs)
+    }
+
     // ── Private helpers ───────────────────────────────────────────────
 
     /// Creates the project directory and acquires the advisory file lock.

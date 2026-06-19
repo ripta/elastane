@@ -34,6 +34,40 @@ use crate::{CliError, CliResult, instance, transport};
 /// never overwritten by a restore.
 const LOCK_FILENAME: &str = ".lock";
 
+/// Restore a slug from a Grafeo backup chain to a consistent round.
+///
+/// The cold counterpart to `backup full` / `backup incremental`. Reads the
+/// chain manifest at `backup_root`, restores each database to the per-database
+/// epoch recorded for the chosen round (the latest round when `round` is
+/// `None`), and swaps the reconstructed `.grafeo` files into the slug. The
+/// target slug defaults to the chain's recorded source slug; `--target-slug`
+/// restores under a different name. A non-empty target is refused without
+/// `force`, and the engine acquires the target advisory lock (refusing loudly
+/// if a server holds it).
+pub(crate) fn restore_chain(
+    backup_root: &Path,
+    round: Option<u64>,
+    target_slug: Option<String>,
+    force: bool,
+) -> CliResult<()> {
+    let manifest = elastane_engine::read_chain_manifest(backup_root)
+        .map_err(transport::map_local_open_error)?
+        .ok_or_else(|| CliError::Restore {
+            reason: format!("no backup chain found at `{}`", backup_root.display()),
+        })?;
+    let slug = target_slug.unwrap_or_else(|| manifest.source_slug.clone());
+    let target_dir = instance::resolve_local_db_dir(&slug);
+
+    let report = elastane_engine::restore_chain_to_round(backup_root, round, &target_dir, force)
+        .map_err(transport::map_local_open_error)?;
+
+    println!(
+        "restored slug `{slug}` to round {} ({} database(s))",
+        report.round, report.databases_restored
+    );
+    Ok(())
+}
+
 /// Restore the backup at `archive` into a local slug directory.
 pub(crate) fn restore(archive: &Path, target_slug: Option<String>, force: bool) -> CliResult<()> {
     // Read the manifest first so we can enforce the version policy and resolve

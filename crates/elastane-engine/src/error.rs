@@ -195,6 +195,37 @@ pub enum Error {
         "database at `{path}` has both a single-file and a legacy registry present, indicating an interrupted storage migration"
     )]
     InterruptedMigration { path: String },
+
+    /// A filesystem step of a backup-chain operation (read, write, rename,
+    /// remove) failed.
+    #[error("backup-chain filesystem step failed at `{path}`: {reason}")]
+    BackupIoFailed { path: String, reason: String },
+
+    /// A backup-chain manifest exists but could not be parsed.
+    #[error("backup chain at `{path}` is corrupt: {reason}")]
+    BackupChainCorrupt { path: String, reason: String },
+
+    /// Grafeo's native backup of one database failed.
+    #[error("backup of database `{db}` failed: {reason}")]
+    BackupFailed { db: String, reason: String },
+
+    /// A backup-chain operation found no chain at the given root (no full
+    /// backup has been taken, or the manifest is missing).
+    #[error("no backup chain found at `{path}`")]
+    NoBackupChain { path: String },
+
+    /// A restore named a round that is not present in the chain manifest.
+    #[error("backup round {round} not found in the chain at `{path}`")]
+    BackupRoundNotFound { round: u64, path: String },
+
+    /// Grafeo's native restore of one database failed.
+    #[error("restore of database `{db}` failed: {reason}")]
+    RestoreFailed { db: String, reason: String },
+
+    /// A chain restore refused a non-empty target slug because `force` was not
+    /// set.
+    #[error("restore target `{path}` is not empty; refusing without an explicit overwrite")]
+    RestoreTargetNotEmpty { path: String },
 }
 
 #[cfg(test)]

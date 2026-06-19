@@ -1,3 +1,4 @@
+pub mod backup;
 mod database_manager;
 pub mod entity_dedup;
 pub mod entity_fuzzy;
@@ -20,6 +21,10 @@ pub mod reembed;
 pub mod storage_migration;
 mod sync;
 
+pub use backup::{
+    BackupRoundReport, ChainManifest, ChainRestoreReport, ChainRound, DbBackupOutcome, RoundKind, read_chain_manifest,
+    restore_chain_to_round,
+};
 pub use database_manager::{DatabaseManager, registry_present};
 pub use elastane_protocol::UpsertOutcome;
 pub use entity_dedup::{DEDUP_ACTOR, DedupConfig, DedupLayerResult, dedup_layer};
