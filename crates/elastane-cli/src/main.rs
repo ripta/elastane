@@ -481,7 +481,7 @@ enum DbAction {
         #[arg(default_value = "default")]
         name: String,
 
-        /// Embedding provider backend (openai, mistral, voyage, bedrock).
+        /// Embedding provider backend (openai, mistral, voyage, bedrock, openrouter).
         #[arg(long)]
         provider: String,
 

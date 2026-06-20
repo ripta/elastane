@@ -306,7 +306,7 @@ elastane db embedding [NAME] --provider PROVIDER --model MODEL --dimensions N --
 | Flag | Description |
 |------|-------------|
 | `NAME` | Database slug (default: `default`) |
-| `--provider` | Embedding backend: `openai`, `mistral`, `voyage`, `bedrock` |
+| `--provider` | Embedding backend: `openai`, `mistral`, `voyage`, `bedrock`, `openrouter` |
 | `--model` | Model identifier (e.g., `text-embedding-3-small`) |
 | `--dimensions` | Embedding vector dimensions |
 | `--api-key-env` | Environment variable holding the API key |
