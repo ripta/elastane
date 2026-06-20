@@ -102,7 +102,9 @@ After prompts, the wizard:
 2. Initializes the database with the starter template you selected (default
    `personal`, which sets up the tier hierarchy
    `shared > language > project > user`)
-3. Prints an MCP JSON fragment to stdout
+3. Detects your coding agent and offers to write the MCP config to its
+   project-local file (see [Step 4](#step-4-add-mcp-config-to-your-agent)),
+   always printing the JSON fragment to stdout as a fallback
 
 ### A few terms used throughout this guide
 
@@ -152,13 +154,37 @@ using the same JSON shown in [Step 4](#step-4-add-mcp-config-to-your-agent).
 
 ## Step 4: Add MCP config to your agent
 
-Copy the JSON fragment printed by `elastane init` into your agent's MCP
-configuration file. The wizard intentionally **does not** write this for
-you — editing the agent's config file warrants explicit consent and
-non-trivial merging with any existing MCP entries. Auto-install is
-on the roadmap.
+After detecting your agent, the wizard offers to write the MCP config for you:
 
-**Claude Code** (`~/.claude/mcp.json` or project-level `.mcp.json`):
+```
+Write MCP config to .mcp.json? [Y/n]:
+```
+
+Press Enter (the default is yes) and it merges an `elastane` entry into the
+agent's project-local config — `.mcp.json` for Claude Code, `.cursor/mcp.json`
+for Cursor. The merge is surgical:
+
+- Other `mcpServers` entries are left untouched.
+- If an identical `elastane` entry already exists, it's skipped with a message.
+- If a **different** `elastane` entry exists, the wizard shows both the existing
+  and the new value and asks `Overwrite? [y/N]` (default no). Decline to keep
+  what's there.
+- If the target file contains malformed JSON, the wizard refuses to touch it
+  (it won't attempt a repair), prints the fragment, and exits non-zero so you
+  can fix the file by hand.
+
+**Opting out:** answer `n` at the `Write MCP config to …? [Y/n]` prompt. The
+wizard then prints the JSON fragment to stdout for you to paste in manually.
+The fragment is **always** printed regardless of the write outcome, so the
+manual path is available even if the write was skipped, declined, or failed.
+
+If no agent was detected, the write is skipped entirely and only the fragment
+is printed.
+
+The entry the wizard writes (and the fragment it prints) looks like this.
+
+**Claude Code** — written to the project-local `.mcp.json` (the home-level
+`~/.claude/mcp.json` works too for a manual setup):
 
 ```json
 {
