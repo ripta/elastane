@@ -1,4 +1,4 @@
-.PHONY: build build-rust bench-rust fmt fmt-rust lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
+.PHONY: build build-rust bench-rust fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
 
 build: build-rust ## Build all components
 
@@ -15,6 +15,9 @@ build-rust: ## Build Rust workspace
 
 fmt-rust: ## Format Rust code using rustfmt
 	cargo fmt --all
+
+fmt-check: ## Verify Rust formatting without modifying files
+	cargo fmt --all -- --check
 
 test-rust: ## Run Rust tests
 	cargo test --workspace
