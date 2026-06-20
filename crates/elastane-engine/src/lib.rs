@@ -1,3 +1,4 @@
+pub mod backup;
 mod database_manager;
 pub mod entity_dedup;
 pub mod entity_fuzzy;
@@ -17,9 +18,14 @@ mod layer_stack;
 pub mod lineage;
 pub mod lineage_embedding;
 pub mod reembed;
+pub mod storage_migration;
 mod sync;
 
-pub use database_manager::DatabaseManager;
+pub use backup::{
+    BackupRoundReport, ChainManifest, ChainRestoreReport, ChainRound, DbBackupOutcome, RoundKind, read_chain_manifest,
+    restore_chain_to_round,
+};
+pub use database_manager::{DatabaseManager, registry_present};
 pub use elastane_protocol::UpsertOutcome;
 pub use entity_dedup::{DEDUP_ACTOR, DedupConfig, DedupLayerResult, dedup_layer};
 pub use entity_fuzzy::{
@@ -54,6 +60,9 @@ pub use graph_traversal::{
 pub use layer_stack::LayerStack;
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};
+pub use storage_migration::{
+    MigrationOutcome, MigrationReport, SlugStorage, migrate_to_single_file, probe_slug_storage,
+};
 pub use sync::{
     SyncConflictStrategy, SyncEndpoint, SyncMode, SyncOptions, SyncReport, SyncRequest, lookup_sync_cursor,
     sync_layers, sync_local_layers,

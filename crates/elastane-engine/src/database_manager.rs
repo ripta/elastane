@@ -14,15 +14,31 @@ use elastane_layer::SeparateDbLayer;
 
 use crate::LayerStack;
 use crate::error::{Error, Result};
+use crate::storage_migration::{SlugStorage, probe_slug_storage};
 
 /// The filename used for the advisory lock within the project database directory.
 const LOCK_FILENAME: &str = ".lock";
 
-/// The filename used for the timeline database.
-const TIMELINE_FILENAME: &str = "_timeline.db";
+/// The filename used for the timeline database in newly-created slugs.
+///
+/// The `.grafeo` extension makes Grafeo's `StorageFormat::Auto` select the
+/// single-file format. Pre-existing slugs may still hold the legacy
+/// WAL-directory [`LEGACY_TIMELINE_FILENAME`]; the open path prefers whichever
+/// container is actually present.
+pub(crate) const TIMELINE_FILENAME: &str = "_timeline.grafeo";
 
-/// The filename used for the layer registry database.
-const REGISTRY_FILENAME: &str = "_registry.db";
+/// The legacy WAL-directory timeline filename, opened when a slug predates the
+/// single-file format and has not yet been migrated.
+pub(crate) const LEGACY_TIMELINE_FILENAME: &str = "_timeline.db";
+
+/// The filename used for the layer registry database in newly-created slugs.
+///
+/// See [`TIMELINE_FILENAME`] for the format-selection rationale.
+pub(crate) const REGISTRY_FILENAME: &str = "_registry.grafeo";
+
+/// The legacy WAL-directory registry filename, opened when a slug predates the
+/// single-file format and has not yet been migrated.
+pub(crate) const LEGACY_REGISTRY_FILENAME: &str = "_registry.db";
 
 /// The label used for sentinel metadata nodes inside each layer database.
 const SENTINEL_LABEL: &str = "_ElastaneMeta";
@@ -35,8 +51,7 @@ const SENTINEL_LABEL: &str = "_ElastaneMeta";
 ///
 /// When opened with [`open_with_registry`](Self::open_with_registry), layer
 /// databases use MD5-hashed filenames looked up from the registry. The plain
-/// [`open`](Self::open) constructor preserves the legacy `{layer_id}.db` naming
-/// for backward compatibility.
+/// [`open`](Self::open) constructor uses the `{layer_id}.grafeo` naming.
 pub struct DatabaseManager {
     base_dir: PathBuf,
     _lock_file: File,
@@ -52,7 +67,7 @@ impl DatabaseManager {
     /// advisory file lock.
     ///
     /// This constructor does **not** load a registry. Layer databases use the
-    /// legacy `{layer_id}.db` naming scheme. Use
+    /// `{layer_id}.grafeo` naming scheme. Use
     /// [`open_with_registry`](Self::open_with_registry) for registry-aware
     /// operation.
     pub fn open(base_dir: &Path) -> Result<Self> {
@@ -71,7 +86,8 @@ impl DatabaseManager {
 
     /// Opens (or creates) the project database directory with registry support.
     ///
-    /// Loads the layer registry from `_registry.db`, validates the provided
+    /// Loads the layer registry (`_registry.grafeo`, or a legacy
+    /// `_registry.db` for an unmigrated slug), validates the provided
     /// tier hierarchy against any persisted (locked) hierarchy, and opens all
     /// registered layer databases using their MD5-hashed filenames.
     ///
@@ -173,7 +189,12 @@ impl DatabaseManager {
     }
 
     fn open_registry(base_dir: &Path) -> Result<LayerRegistry> {
-        let registry_path = base_dir.join(REGISTRY_FILENAME);
+        // Refuse loudly before touching any database: a single-file binary never
+        // operates on a legacy WAL-directory slug implicitly, and never guesses
+        // which registry is live when an interrupted migration left both behind.
+        ensure_openable_storage_format(base_dir)?;
+
+        let registry_path = resolve_db_path(base_dir, REGISTRY_FILENAME, LEGACY_REGISTRY_FILENAME);
         let db = Arc::new(GrafeoDB::open(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
             path: registry_path.display().to_string(),
             reason: e.to_string(),
@@ -204,7 +225,7 @@ impl DatabaseManager {
     /// [`open_with_registry`](Self::open_with_registry)). On the first call,
     /// the tier hierarchy is persisted to the registry (lock-on-first-use).
     ///
-    /// The layer database is named `{md5(layer_id)}.db` and a sentinel
+    /// The layer database is named `{md5(layer_id)}.grafeo` and a sentinel
     /// `_ElastaneMeta` node is written for disaster recovery.
     pub fn create_layer(
         &mut self,
@@ -322,7 +343,7 @@ impl DatabaseManager {
         Ok(stack)
     }
 
-    /// Opens a layer database at `{base_dir}/{id}.db` and registers it.
+    /// Opens a layer database at `{base_dir}/{id}.grafeo` and registers it.
     ///
     /// Returns an error if the layer is already managed or the database cannot
     /// be opened.
@@ -332,7 +353,7 @@ impl DatabaseManager {
             return Err(Error::LayerAlreadyExists { id: key });
         }
 
-        let db = self.open_db(&format!("{}.db", id.as_str()))?;
+        let db = self.open_db(&format!("{}.grafeo", id.as_str()))?;
         self.databases.insert(key, Arc::clone(&db));
         Ok(db)
     }
@@ -350,16 +371,19 @@ impl DatabaseManager {
         self.open_layer(id)
     }
 
-    /// Opens the timeline database at `{base_dir}/_timeline.db`.
+    /// Opens the timeline database under `{base_dir}`.
     ///
-    /// Returns an error if the database cannot be opened. If the timeline
-    /// database is already open, returns the existing instance.
+    /// New slugs use the single-file `_timeline.grafeo`; a slug predating the
+    /// single-file format opens its legacy `_timeline.db` directory. Returns an
+    /// error if the database cannot be opened. If the timeline database is
+    /// already open, returns the existing instance.
     pub fn open_timeline(&mut self) -> Result<Arc<GrafeoDB>> {
         if let Some(ref db) = self.timeline_db {
             return Ok(Arc::clone(db));
         }
 
-        let db = self.open_db(TIMELINE_FILENAME)?;
+        let filename = resolve_db_path(&self.base_dir, TIMELINE_FILENAME, LEGACY_TIMELINE_FILENAME);
+        let db = self.open_db_at(&filename)?;
         self.timeline_db = Some(Arc::clone(&db));
         Ok(db)
     }
@@ -414,10 +438,83 @@ impl DatabaseManager {
         self.hierarchy.as_ref()
     }
 
+    /// Takes a full native backup of every database in the slug — the registry,
+    /// the timeline, and one per layer — into `backup_root`, appending a round
+    /// to the chain manifest.
+    ///
+    /// Each database is checkpointed and its `.grafeo` copied via Grafeo's
+    /// `backup_full`. A caller operating a live server holds the manager mutex
+    /// for the duration, which is the brief write pause the hot path trades for
+    /// not stopping the server.
+    pub fn backup_full(&mut self, backup_root: &Path) -> Result<crate::backup::BackupRoundReport> {
+        self.ensure_timeline_for_backup()?;
+        self.run_backup_round(backup_root, crate::backup::RoundKind::Full)
+    }
+
+    /// Takes an incremental native backup of every database into `backup_root`,
+    /// appending a round to the chain manifest. Requires a prior full round.
+    ///
+    /// A database with no new WAL since the last round is recorded as skipped
+    /// (its prior epoch carried forward); a layer created after the last full
+    /// round is bootstrapped with a full backup so the round stays complete.
+    pub fn backup_incremental(&mut self, backup_root: &Path) -> Result<crate::backup::BackupRoundReport> {
+        self.ensure_timeline_for_backup()?;
+        self.run_backup_round(backup_root, crate::backup::RoundKind::Incremental)
+    }
+
+    /// Opens the timeline for inclusion in a backup, but only if it already
+    /// exists on disk — backing up must not create an empty timeline in a slug
+    /// that never had one.
+    fn ensure_timeline_for_backup(&mut self) -> Result<()> {
+        if self.timeline_db.is_none() && self.base_dir.join(TIMELINE_FILENAME).exists() {
+            self.open_timeline()?;
+        }
+        Ok(())
+    }
+
+    /// Collects every open database with its chain name and runs one round.
+    fn run_backup_round(
+        &self,
+        backup_root: &Path,
+        kind: crate::backup::RoundKind,
+    ) -> Result<crate::backup::BackupRoundReport> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+
+        let mut dbs: Vec<(String, &GrafeoDB)> = Vec::new();
+        dbs.push((crate::backup::db_name_from_filename(REGISTRY_FILENAME), registry.db()));
+        if let Some(ref timeline) = self.timeline_db {
+            dbs.push((
+                crate::backup::db_name_from_filename(TIMELINE_FILENAME),
+                timeline.as_ref(),
+            ));
+        }
+        for reg in registry.list_layers()? {
+            let db = self
+                .databases
+                .get(reg.layer_id.as_str())
+                .ok_or_else(|| Error::LayerNotRegistered {
+                    id: reg.layer_id.as_str().to_owned(),
+                })?;
+            dbs.push((crate::backup::db_name_from_filename(&reg.filename), db.as_ref()));
+        }
+
+        let source_slug = self
+            .base_dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        crate::backup::run_round(backup_root, &source_slug, kind, &dbs)
+    }
+
     // ── Private helpers ───────────────────────────────────────────────
 
     /// Creates the project directory and acquires the advisory file lock.
-    fn acquire_lock(base_dir: &Path) -> Result<(PathBuf, File)> {
+    ///
+    /// Exposed to the crate so the storage-format migration can hold the same
+    /// advisory lock that every other write path uses, keeping it the sole
+    /// mechanism preventing multi-process corruption.
+    pub(crate) fn acquire_lock(base_dir: &Path) -> Result<(PathBuf, File)> {
         fs::create_dir_all(base_dir).map_err(|e| Error::DirectoryCreationFailed {
             path: base_dir.display().to_string(),
             reason: e.to_string(),
@@ -446,8 +543,11 @@ impl DatabaseManager {
     }
 
     fn open_db(&self, filename: &str) -> Result<Arc<GrafeoDB>> {
-        let db_path = self.base_dir.join(filename);
-        let db = GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+        self.open_db_at(&self.base_dir.join(filename))
+    }
+
+    fn open_db_at(&self, db_path: &Path) -> Result<Arc<GrafeoDB>> {
+        let db = GrafeoDB::open(db_path).map_err(|e| Error::DatabaseOpenFailed {
             path: db_path.display().to_string(),
             reason: e.to_string(),
         })?;
@@ -501,5 +601,60 @@ impl DatabaseManager {
             })?;
 
         Ok(())
+    }
+}
+
+/// Returns `true` when `base_dir` already holds an initialised layer registry,
+/// in either the single-file (`_registry.grafeo`) or the legacy WAL-directory
+/// (`_registry.db`) format.
+///
+/// Callers use this as a pre-lock "is this slug initialised?" probe — for
+/// example to decide between creating a fresh database and refusing a
+/// duplicate. It recognises both formats so a freshly-created single-file slug
+/// and an unmigrated legacy slug are both reported as present.
+pub fn registry_present(base_dir: &Path) -> bool {
+    base_dir.join(REGISTRY_FILENAME).exists() || base_dir.join(LEGACY_REGISTRY_FILENAME).exists()
+}
+
+/// Resolves which on-disk container to open for a database that has both a
+/// single-file and a legacy WAL-directory name.
+///
+/// Prefers an existing single-file `{base_dir}/{filename}`, falls back to an
+/// existing legacy `{base_dir}/{legacy_filename}`, and otherwise returns the
+/// single-file path so a brand-new database is born in single-file format.
+///
+/// When both are present (an interrupted migration) this prefers the
+/// single-file container. On the registry-aware open paths the structural format
+/// probe in [`ensure_openable_storage_format`] refuses both the legacy and the
+/// both-present states before this is reached, so the legacy fallback here only
+/// ever serves a single-file slug's `.grafeo` container.
+fn resolve_db_path(base_dir: &Path, filename: &str, legacy_filename: &str) -> PathBuf {
+    let primary = base_dir.join(filename);
+    if primary.exists() {
+        return primary;
+    }
+    let legacy = base_dir.join(legacy_filename);
+    if legacy.exists() {
+        return legacy;
+    }
+    primary
+}
+
+/// Refuses to open a slug whose on-disk storage format a single-file binary must
+/// not touch implicitly.
+///
+/// Anchored on the registry container shape via [`probe_slug_storage`]: a
+/// single-file or as-yet-uninitialised slug is openable; a legacy WAL-directory
+/// slug demands an explicit operator-run conversion first; and the both-present
+/// "interrupted migration" state is refused rather than guessed.
+fn ensure_openable_storage_format(base_dir: &Path) -> Result<()> {
+    match probe_slug_storage(base_dir) {
+        SlugStorage::SingleFile | SlugStorage::Uninitialized => Ok(()),
+        SlugStorage::WalDirectory => Err(Error::LegacyStorageFormat {
+            path: base_dir.display().to_string(),
+        }),
+        SlugStorage::Interrupted => Err(Error::InterruptedMigration {
+            path: base_dir.display().to_string(),
+        }),
     }
 }

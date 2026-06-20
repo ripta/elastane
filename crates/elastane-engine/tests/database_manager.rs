@@ -1,12 +1,9 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use elastane_core::{
-    ActivationContext, LayerId, LayerRegistry, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierHierarchy,
-    TierName,
+    ActivationContext, LayerId, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierHierarchy, TierName,
 };
 use elastane_engine::DatabaseManager;
-use grafeo::GrafeoDB;
 
 #[test]
 fn open_creates_directory() {
@@ -27,7 +24,7 @@ fn open_layer_creates_db_file() {
     let id = LayerId::new("alice").unwrap();
     let _db = mgr.open_layer(&id).unwrap();
 
-    assert!(tmp.path().join("alice.db").exists());
+    assert!(tmp.path().join("alice.grafeo").exists());
 }
 
 #[test]
@@ -75,7 +72,7 @@ fn open_timeline_creates_db_file() {
 
     let _db = mgr.open_timeline().unwrap();
 
-    assert!(tmp.path().join("_timeline.db").exists());
+    assert!(tmp.path().join("_timeline.grafeo").exists());
 }
 
 #[test]
@@ -151,7 +148,7 @@ fn open_with_registry_creates_registry_db() {
 
     let _mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
 
-    assert!(tmp.path().join("_registry.db").exists());
+    assert!(tmp.path().join("_registry.grafeo").exists());
 }
 
 #[test]
@@ -228,12 +225,12 @@ fn create_layer_uses_md5_filename() {
     mgr.create_layer(&id, "Shared", &tier, None, &BTreeMap::new()).unwrap();
 
     // MD5 of "shared" = 9e81e7b963c71363e2fb3eefcfecfc0e
-    let expected = tmp.path().join("9e81e7b963c71363e2fb3eefcfecfc0e.db");
+    let expected = tmp.path().join("9e81e7b963c71363e2fb3eefcfecfc0e.grafeo");
     assert!(expected.exists(), "layer file should use MD5 filename");
 
     // Raw name should NOT exist.
     assert!(
-        !tmp.path().join("shared.db").exists(),
+        !tmp.path().join("shared.grafeo").exists(),
         "raw layer_id filename should not exist"
     );
 }
@@ -296,27 +293,11 @@ fn create_layer_creates_sentinel_node() {
 #[test]
 fn path_containment_rejects_escape() {
     let tmp = tempfile::tempdir().unwrap();
-
-    // Pre-populate the registry with a layer entry that has a traversal filename.
-    let reg_path = tmp.path().join("_registry.db");
-    let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&reg_path).unwrap()));
     let h = hierarchy(&["shared", "user"]);
-    registry
-        .store_hierarchy(&h, &elastane_core::TierConfigMap::new())
-        .unwrap();
 
-    // We can't use create_layer (it computes the MD5), so we test path
-    // containment by opening a manager and checking that a crafted path
-    // outside the base_dir would be rejected. The simplest way is to try
-    // opening with a registry that somehow has a bad filename. Since we
-    // can't inject that easily, we test the behavior indirectly: create a
-    // symlink pointing outside and confirm path containment catches it.
-    //
-    // Instead, test that a legitimate layer works and the base_dir constraint
-    // is enforced by the implementation. The actual validate_path_containment
-    // is private, so we verify the contract through the public API.
-
-    // A normal layer inside base_dir should succeed.
+    // `validate_path_containment` is private, so we verify the contract through
+    // the public API: a normal layer whose MD5 filename resolves inside
+    // base_dir should succeed.
     let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
     let id = LayerId::new("test").unwrap();
     let tier = TierName::new("user").unwrap();

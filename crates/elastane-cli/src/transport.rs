@@ -131,11 +131,14 @@ pub(crate) fn resolve_instance_target(instance_str: &str) -> CliResult<ResolvedI
 /// CLI-friendly variants. `LockHeld` becomes `LocalDbLocked` (carrying the
 /// actionable `--instance http(s)://...` hint); `UninitializedDatabase`
 /// becomes `CliError::UninitializedDatabase` so callers don't repeat the
-/// match. Every other engine error is wrapped through `CliError::Engine`.
+/// match; the two storage-format errors gain a `migrate-storage` hint. Every
+/// other engine error is wrapped through `CliError::Engine`.
 pub(crate) fn map_local_open_error(err: elastane_engine::Error) -> CliError {
     match err {
         elastane_engine::Error::LockHeld { path } => CliError::LocalDbLocked { path },
         elastane_engine::Error::UninitializedDatabase { path } => CliError::UninitializedDatabase { path },
+        elastane_engine::Error::LegacyStorageFormat { path } => CliError::LegacyStorageFormat { path },
+        elastane_engine::Error::InterruptedMigration { path } => CliError::InterruptedMigration { path },
         other => CliError::Engine(other),
     }
 }
@@ -161,7 +164,7 @@ pub(crate) fn open_with_registry(db_dir: &Path, hierarchy: TierHierarchy) -> Cli
 }
 
 pub(crate) fn ensure_database_exists(db_dir: &Path) -> CliResult<()> {
-    if db_dir.join("_registry.db").exists() {
+    if elastane_engine::registry_present(db_dir) {
         return Ok(());
     }
 
@@ -775,6 +778,52 @@ instance = "local://from-config"
             }
             other => panic!("expected UninitializedDatabase, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn map_local_open_error_translates_legacy_storage_format() {
+        let engine_err = elastane_engine::Error::LegacyStorageFormat {
+            path: "/tmp/elastane/dbs/team".to_string(),
+        };
+        let mapped = map_local_open_error(engine_err);
+        match &mapped {
+            CliError::LegacyStorageFormat { path } => {
+                assert_eq!(path, "/tmp/elastane/dbs/team");
+            }
+            other => panic!("expected LegacyStorageFormat, got {other:?}"),
+        }
+        let display = mapped.to_string();
+        assert!(
+            display.contains("migrate-storage"),
+            "display missing migrate-storage hint: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane/dbs/team"),
+            "display missing path: {display}"
+        );
+    }
+
+    #[test]
+    fn map_local_open_error_translates_interrupted_migration() {
+        let engine_err = elastane_engine::Error::InterruptedMigration {
+            path: "/tmp/elastane/dbs/team".to_string(),
+        };
+        let mapped = map_local_open_error(engine_err);
+        match &mapped {
+            CliError::InterruptedMigration { path } => {
+                assert_eq!(path, "/tmp/elastane/dbs/team");
+            }
+            other => panic!("expected InterruptedMigration, got {other:?}"),
+        }
+        let display = mapped.to_string();
+        assert!(
+            display.contains("migrate-storage"),
+            "display missing migrate-storage hint: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane/dbs/team"),
+            "display missing path: {display}"
+        );
     }
 
     #[test]

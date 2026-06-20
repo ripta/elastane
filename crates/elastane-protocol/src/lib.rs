@@ -1395,6 +1395,62 @@ pub struct AdminGcScanResponse {
     pub applied: bool,
 }
 
+/// Request to take a hot backup round (full or incremental). The slug is
+/// implied by the server's bound database; the round number is assigned by the
+/// server, so the body carries no fields today.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminBackupRequest {}
+
+/// One database's outcome within a backup round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbBackupOutcomeDto {
+    pub db_name: String,
+    /// `"full"` or `"incremental"` — what was actually written this round.
+    pub kind: String,
+    pub start_epoch: u64,
+    pub end_epoch: u64,
+    pub size_bytes: u64,
+    pub skipped: bool,
+}
+
+/// Result of one backup round across every database in the slug.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminBackupResponse {
+    pub round: u64,
+    /// `"full"` or `"incremental"` — the round as requested.
+    pub kind: String,
+    pub created_at_unix: i64,
+    pub databases: Vec<DbBackupOutcomeDto>,
+}
+
+/// Request to list the rounds in the slug's backup chain. No fields today.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminBackupChainRequest {}
+
+/// One round summarized for the chain listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainRoundDto {
+    pub round: u64,
+    /// `"full"` or `"incremental"`.
+    pub kind: String,
+    pub created_at_unix: i64,
+    /// Number of databases captured in the round.
+    pub databases: u64,
+}
+
+/// The slug's backup chain as a list of rounds, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminBackupChainResponse {
+    pub source_slug: String,
+    pub rounds: Vec<ChainRoundDto>,
+}
+
 /// One lineage-detection candidate carried over the wire. Mirrors
 /// `elastane_engine::lineage::HeuristicCandidate` and flattens
 /// `LineageHeuristicInputs` to top-level fields so clients consume one DTO

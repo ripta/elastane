@@ -30,32 +30,33 @@ use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvide
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
-    AdminAllowlistRemoveResponse, AdminGcLineageEmbeddingRequest, AdminGcLineageEmbeddingResponse,
-    AdminGcLineageRequest, AdminGcLineageResponse, AdminGcLineageRevertRequest, AdminGcLineageRevertResponse,
-    AdminGcScanRequest, AdminGcScanResponse, AdminGraphExpansionGetResponse, AdminGraphExpansionSetRequest,
-    AdminGraphExpansionSetResponse, AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse,
-    AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse, AdminIdentityListResponse,
-    AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse, AdminIdentityMapRequest,
-    AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest,
-    AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest,
-    AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
-    AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
-    AdminTokenRevokeResponse, AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto, AnchorKindDto,
-    AttributeMappingDto, CanonicalIdsResponse, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest,
-    GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest,
-    GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IngestionRunMeta,
-    InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse,
-    LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
-    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
-    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest,
-    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
-    MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
-    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse,
-    MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
-    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse,
-    OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    AdminAllowlistRemoveResponse, AdminBackupChainRequest, AdminBackupChainResponse, AdminBackupRequest,
+    AdminBackupResponse, AdminGcLineageEmbeddingRequest, AdminGcLineageEmbeddingResponse, AdminGcLineageRequest,
+    AdminGcLineageResponse, AdminGcLineageRevertRequest, AdminGcLineageRevertResponse, AdminGcScanRequest,
+    AdminGcScanResponse, AdminGraphExpansionGetResponse, AdminGraphExpansionSetRequest, AdminGraphExpansionSetResponse,
+    AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest,
+    AdminIdentityDeleteMapResponse, AdminIdentityListResponse, AdminIdentityMapAttributeRequest,
+    AdminIdentityMapAttributeResponse, AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest,
+    AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry,
+    AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse,
+    AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
+    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
+    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto,
+    DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
+    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
+    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest,
+    InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
+    LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto,
+    LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest, MemoryAddResponse,
+    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
+    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
+    MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
+    MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
+    PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
+    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
     TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
@@ -120,6 +121,21 @@ struct AppState {
     /// admin mutator hot-reloads it in place via [`refresh_graph_expansion`]
     /// rather than requiring a restart.
     graph_expansion: Arc<RwLock<GraphExpansionConfig>>,
+    /// Directory holding this slug's Grafeo backup chain. Resolved at startup
+    /// from the operator's `--backup-dir` flag or [`default_backup_root`]. The
+    /// `/admin/backup/*` endpoints write rounds here while holding the manager
+    /// mutex.
+    backup_root: PathBuf,
+}
+
+/// Default backup-chain root for a slug when `--backup-dir` is omitted: a
+/// sibling `backups/<slug>` beside the `dbs/` directory, so the chain never
+/// lives inside the slug (where a cold `.tar.zst` backup would sweep it in).
+fn default_backup_root(db_dir: &std::path::Path) -> PathBuf {
+    match (db_dir.parent().and_then(|p| p.parent()), db_dir.file_name()) {
+        (Some(data_root), Some(slug)) => data_root.join("backups").join(slug),
+        _ => db_dir.join(".backups"),
+    }
 }
 
 fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
@@ -183,6 +199,7 @@ pub(crate) async fn run_server(
     db_dir: PathBuf,
     bind: String,
     insecure: bool,
+    backup_dir: Option<PathBuf>,
     metrics_bind: Option<String>,
     otlp_endpoint: Option<String>,
     otlp_sample_rate: Option<f64>,
@@ -198,7 +215,7 @@ pub(crate) async fn run_server(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let app = router(db_dir, insecure)?;
+    let app = router(db_dir, backup_dir, insecure)?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
@@ -213,6 +230,7 @@ pub(crate) async fn run_server(
 pub(crate) async fn run_server_unix(
     db_dir: PathBuf,
     insecure: bool,
+    backup_dir: Option<PathBuf>,
     metrics_bind: Option<String>,
     otlp_endpoint: Option<String>,
     otlp_sample_rate: Option<f64>,
@@ -229,7 +247,7 @@ pub(crate) async fn run_server_unix(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let app = router(db_dir, insecure)?;
+    let app = router(db_dir, backup_dir, insecure)?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
@@ -459,7 +477,8 @@ pub(crate) fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc
     Ok(Some(verifier))
 }
 
-pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> {
+pub(crate) fn router(db_dir: PathBuf, backup_dir: Option<PathBuf>, insecure: bool) -> Result<Router, String> {
+    let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(&db_dir));
     let manager = open_manager(&db_dir)?;
 
     // Attempt to build the embedding provider from registry config.
@@ -562,6 +581,7 @@ pub(crate) fn router(db_dir: PathBuf, insecure: bool) -> Result<Router, String> 
         secret_scan_context_chars,
         sync_scan_enabled,
         graph_expansion: Arc::new(RwLock::new(graph_expansion)),
+        backup_root,
     };
 
     // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
@@ -879,11 +899,105 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/gc/lineage", post(admin_gc_lineage))
         .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
         .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
+        .route("/admin/backup/full", post(admin_backup_full))
+        .route("/admin/backup/incremental", post(admin_backup_incremental))
+        .route("/admin/backup/chain", post(admin_backup_chain))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_middleware,
         ))
         .with_state(state)
+}
+
+/// Renders a [`RoundKind`](elastane_engine::RoundKind) as the wire string.
+fn round_kind_str(kind: elastane_engine::RoundKind) -> String {
+    match kind {
+        elastane_engine::RoundKind::Full => "full",
+        elastane_engine::RoundKind::Incremental => "incremental",
+    }
+    .to_owned()
+}
+
+/// Projects an engine [`BackupRoundReport`](elastane_engine::BackupRoundReport)
+/// onto the wire DTO.
+fn round_report_to_dto(report: elastane_engine::BackupRoundReport) -> AdminBackupResponse {
+    AdminBackupResponse {
+        round: report.round,
+        kind: round_kind_str(report.kind),
+        created_at_unix: report.created_at_unix,
+        databases: report
+            .databases
+            .into_iter()
+            .map(|d| DbBackupOutcomeDto {
+                db_name: d.db_name,
+                kind: round_kind_str(d.kind),
+                start_epoch: d.start_epoch,
+                end_epoch: d.end_epoch,
+                size_bytes: d.size_bytes,
+                skipped: d.skipped,
+            })
+            .collect(),
+    }
+}
+
+/// Takes a full hot backup of every database while holding the manager mutex,
+/// then releases it. The mutex serializes writes, so the round is the brief
+/// write pause the hot path trades for not stopping the server.
+async fn admin_backup_full(
+    State(state): State<AppState>,
+    Json(_req): Json<AdminBackupRequest>,
+) -> ApiResult<AdminBackupResponse> {
+    let mut manager = lock_manager(&state)?;
+    let report = manager.backup_full(&state.backup_root).map_err(map_error)?;
+    Ok(Json(round_report_to_dto(report)))
+}
+
+/// Takes an incremental hot backup of every database. Requires a prior full
+/// round in the chain.
+async fn admin_backup_incremental(
+    State(state): State<AppState>,
+    Json(_req): Json<AdminBackupRequest>,
+) -> ApiResult<AdminBackupResponse> {
+    let mut manager = lock_manager(&state)?;
+    let report = manager.backup_incremental(&state.backup_root).map_err(map_error)?;
+    Ok(Json(round_report_to_dto(report)))
+}
+
+/// Lists the rounds in the slug's backup chain for restore-point selection.
+/// Opens no database; reads only the chain manifest.
+async fn admin_backup_chain(
+    State(state): State<AppState>,
+    Json(_req): Json<AdminBackupChainRequest>,
+) -> ApiResult<AdminBackupChainResponse> {
+    let manifest = elastane_engine::read_chain_manifest(&state.backup_root).map_err(map_error)?;
+    let response = match manifest {
+        Some(m) => AdminBackupChainResponse {
+            source_slug: m.source_slug,
+            rounds: m
+                .rounds
+                .into_iter()
+                .map(|r| ChainRoundDto {
+                    round: r.round,
+                    kind: round_kind_str(r.kind),
+                    created_at_unix: r.created_at_unix,
+                    databases: r.epochs.len() as u64,
+                })
+                .collect(),
+        },
+        None => {
+            let manager = lock_manager(&state)?;
+            let source_slug = manager
+                .base_dir()
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            AdminBackupChainResponse {
+                source_slug,
+                rounds: Vec::new(),
+            }
+        }
+    };
+    Ok(Json(response))
 }
 
 async fn admin_token_create(
@@ -5269,6 +5383,9 @@ mod tests {
             .route("/admin/gc/lineage", post(admin_gc_lineage))
             .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
             .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
+            .route("/admin/backup/full", post(admin_backup_full))
+            .route("/admin/backup/incremental", post(admin_backup_incremental))
+            .route("/admin/backup/chain", post(admin_backup_chain))
             .route("/admin/_ping", post(admin_test_ping))
             .layer(axum::middleware::from_fn_with_state(
                 state.clone(),
@@ -5383,6 +5500,10 @@ mod tests {
                     secret_scan_context_chars,
                     sync_scan_enabled,
                     graph_expansion: Arc::new(RwLock::new(graph_expansion)),
+                    // Tests keep the chain inside the slug's tempdir so it is
+                    // cleaned up with the fixture, rather than the production
+                    // sibling `backups/<slug>` from `default_backup_root`.
+                    backup_root: db_dir.join("_test_backups"),
                 };
                 // Mirrors the production posture split in `router()`. Keep these
                 // two sub-routers in sync with the production builders so 47.3
@@ -9795,12 +9916,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "alice");
 
-        let result = router(dir.path().to_path_buf(), true);
+        let result = router(dir.path().to_path_buf(), None, true);
         assert!(result.is_ok(), "router should accept insecure=true: {:?}", result.err());
     }
 
     fn store_test_token(dir: &Path) -> String {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
@@ -9892,7 +10013,7 @@ mod tests {
 
         // Revoke the first token.
         {
-            let registry_path = dir.path().join("_registry.db");
+            let registry_path = dir.path().join("_registry.grafeo");
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             registry.revoke_token(&token_hash).unwrap();
         }
@@ -9944,7 +10065,7 @@ mod tests {
     }
 
     fn store_admin_token(dir: &Path, identity: &str) -> String {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
@@ -10151,7 +10272,7 @@ mod tests {
         // Drop the server to release the registry lock and verify persistence
         // via direct DB access.
         drop(server);
-        let registry_path = dir.path().join("_registry.db");
+        let registry_path = dir.path().join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         let lookup = registry.lookup_token_by_hash(&expected_hash).unwrap().unwrap();
         assert_eq!(lookup.label, "alice-key");
@@ -10248,7 +10369,7 @@ mod tests {
         let admin_token = store_admin_token(dir.path(), "ops@test.com");
 
         // Pre-seed an additional active token and a revoked one.
-        let registry_path = dir.path().join("_registry.db");
+        let registry_path = dir.path().join("_registry.grafeo");
         {
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             let raw = elastane_core::generate_token();
@@ -10301,7 +10422,7 @@ mod tests {
 
         // Seed an extra token to revoke (so the admin token survives).
         let target_hash = {
-            let registry_path = dir.path().join("_registry.db");
+            let registry_path = dir.path().join("_registry.grafeo");
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             let raw = elastane_core::generate_token();
             let hash = elastane_core::hash_token(&raw);
@@ -10346,7 +10467,7 @@ mod tests {
         let admin_token = store_admin_token(dir.path(), "ops@test.com");
 
         let target_hash = {
-            let registry_path = dir.path().join("_registry.db");
+            let registry_path = dir.path().join("_registry.grafeo");
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             let raw = elastane_core::generate_token();
             let hash = elastane_core::hash_token(&raw);
@@ -10382,7 +10503,7 @@ mod tests {
         // store_token treats the hash field as opaque — insert two records
         // sharing a known prefix to force the ambiguity branch deterministically.
         {
-            let registry_path = dir.path().join("_registry.db");
+            let registry_path = dir.path().join("_registry.grafeo");
             let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
             registry
                 .store_token(
@@ -10788,13 +10909,13 @@ mod tests {
     // ── Admin identity endpoint tests ────────────────────────────────
 
     fn seed_identity_mapping(dir: &Path, identity: &str, key: &str, value: &str) {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         registry.store_identity_mapping(identity, key, value).unwrap();
     }
 
     fn seed_attribute_mapping(dir: &Path, attribute: &str, selector_key: &str) {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         registry.store_attribute_mapping(attribute, selector_key).unwrap();
     }
@@ -11730,7 +11851,7 @@ mod tests {
     // ── Access control tests ─────────────────────────────────────────
 
     fn store_token_for_identity(dir: &Path, identity: &str) -> String {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         let raw_token = elastane_core::generate_token();
         let hash = elastane_core::hash_token(&raw_token);
@@ -12221,7 +12342,7 @@ mod tests {
     // ── Tier-level authorization policy tests ───────────────────────────
 
     fn store_tier_policy(dir: &Path, tier: &str, activate: &str, read: &str, write: &str) {
-        let registry_path = dir.join("_registry.db");
+        let registry_path = dir.join("_registry.grafeo");
         let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
         registry
             .store_tier_policy(&elastane_core::TierPolicy {

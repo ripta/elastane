@@ -38,7 +38,7 @@ fn init_bootstraps_project_and_database() {
         ".elastane.toml not written under {}",
         project_dir.display(),
     );
-    let registry = home.join(".local/share/elastane/dbs/project-alpha/_registry.db");
+    let registry = home.join(".local/share/elastane/dbs/project-alpha/_registry.grafeo");
     assert!(registry.exists(), "registry not created at {}", registry.display(),);
 
     redact_e2e_init(&home, &project_dir).bind(|| {

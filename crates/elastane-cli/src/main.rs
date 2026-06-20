@@ -4,6 +4,7 @@
 // so the overhead is irrelevant here.
 #![allow(clippy::result_large_err)]
 
+mod backup_cmd;
 mod connect;
 mod credential;
 mod crossref_cmd;
@@ -22,6 +23,7 @@ mod memory_cmd;
 mod otlp;
 mod policy_cmd;
 mod project_config;
+mod restore_cmd;
 mod secret_allowlist_cmd;
 mod secret_policy_cmd;
 mod secret_rules_cmd;
@@ -183,6 +185,12 @@ enum Command {
         #[arg(long, default_value_t = false)]
         insecure: bool,
 
+        /// Directory for the hot-backup chain written by `/admin/backup/*`.
+        /// Defaults to a `backups/<slug>` directory beside the database
+        /// directory's parent, keeping the chain outside the slug.
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+
         /// Address to bind the Prometheus /metrics scrape endpoint, such as
         /// 127.0.0.1:9100. When omitted, no metrics listener is started and no
         /// HTTP recording layer is installed (zero overhead).
@@ -280,6 +288,36 @@ enum Command {
     Db {
         #[command(subcommand)]
         action: DbAction,
+    },
+
+    /// Produce, inspect, or diff verified `.tar.zst` backups.
+    Backup {
+        #[command(subcommand)]
+        action: backup_cmd::BackupAction,
+    },
+
+    /// Restore a verified `.tar.zst` backup into a local database.
+    Restore {
+        /// Backup archive path (`.tar.zst`). Omit when using `--chain`.
+        #[arg(required_unless_present = "chain", conflicts_with = "chain")]
+        archive: Option<PathBuf>,
+
+        /// Restore from a Grafeo backup chain at this directory instead of a
+        /// `.tar.zst` archive. Cold: the server must be stopped.
+        #[arg(long)]
+        chain: Option<PathBuf>,
+
+        /// Chain round to restore to (with `--chain`). Defaults to the latest.
+        #[arg(long, requires = "chain")]
+        round: Option<u64>,
+
+        /// Restore under a different slug instead of the backup's source slug.
+        #[arg(long)]
+        target_slug: Option<String>,
+
+        /// Overwrite a non-empty target database directory.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Install a post-commit git hook for automatic commit ingestion.
@@ -478,6 +516,28 @@ enum DbAction {
         /// Preview what would change without modifying nodes.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+    },
+
+    /// Convert a database from the legacy WAL-directory format to single-file
+    /// `.grafeo` storage. Runs cold (no server attached) and one-way.
+    MigrateStorage {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Skip the safety backup taken before converting. The unsafe opt-out
+        /// for operators who maintain their own backup pipeline.
+        #[arg(long, default_value_t = false)]
+        skip_backup: bool,
+
+        /// Path for the pre-migration backup archive (`.tar.zst`). Defaults to
+        /// `<slug>-premigrate-<unixtime>.tar.zst` in the current directory.
+        #[arg(long)]
+        backup_output: Option<PathBuf>,
+
+        /// Overwrite an existing backup archive at the output path.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 
     /// Reembed Memory nodes after an embedding model change.
@@ -766,6 +826,20 @@ enum CliError {
     )]
     LocalDbLocked { path: String },
 
+    #[error(
+        "local database `{path}` uses the legacy WAL-directory storage format\n\
+         hint: run `elastane db migrate-storage <slug>` to convert it to the \
+         single-file format before using it."
+    )]
+    LegacyStorageFormat { path: String },
+
+    #[error(
+        "local database `{path}` has an interrupted storage migration \
+         (both a single-file and a legacy registry are present)\n\
+         hint: run `elastane db migrate-storage <slug>` to finish the migration."
+    )]
+    InterruptedMigration { path: String },
+
     #[error("git command failed: {reason}")]
     GitCommand { reason: String },
 
@@ -792,6 +866,12 @@ enum CliError {
 
     #[error("hook operation failed: {reason}")]
     Hook { reason: String },
+
+    #[error("backup failed: {reason}")]
+    Backup { reason: String },
+
+    #[error("restore failed: {reason}")]
+    Restore { reason: String },
 
     #[error(transparent)]
     Core(#[from] elastane_core::Error),
@@ -983,6 +1063,7 @@ fn run(cli: Cli) -> CliResult<()> {
             bind,
             socket,
             insecure,
+            backup_dir,
             metrics_bind,
             otlp_endpoint,
             otlp_sample_rate,
@@ -991,6 +1072,7 @@ fn run(cli: Cli) -> CliResult<()> {
             &bind,
             socket,
             insecure,
+            backup_dir,
             metrics_bind.as_deref(),
             otlp_endpoint.as_deref(),
             otlp_sample_rate,
@@ -1080,6 +1162,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 json,
             } => cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force, json),
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
+            DbAction::MigrateStorage {
+                name,
+                skip_backup,
+                backup_output,
+                force,
+            } => cmd_db_migrate_storage(&name, skip_backup, backup_output, force),
             DbAction::Reembed {
                 name,
                 layer,
@@ -1223,6 +1311,56 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::SecretPolicy { action } => secret_policy_cmd::run_secret_policy(action),
         Command::GraphExpansion { action } => graph_expansion_cmd::run_graph_expansion(action),
         Command::SecretRules { action } => secret_rules_cmd::run_secret_rules(action),
+        Command::Backup { action } => match action {
+            backup_cmd::BackupAction::Create { name, output, force } => {
+                backup_cmd::create_backup(&name, &output, force)
+            }
+            backup_cmd::BackupAction::Inspect { archive, verify } => backup_cmd::inspect(&archive, verify),
+            // Unix `diff` exit semantics: 0 identical, 1 differences, 2 error.
+            // Handled here rather than via the global error→exit-1 path so the
+            // three outcomes stay distinct without disturbing other commands.
+            backup_cmd::BackupAction::Diff { a, b } => match backup_cmd::diff(&a, &b) {
+                Ok(false) => Ok(()),
+                Ok(true) => process::exit(1),
+                Err(e) => {
+                    error!(error = %e, "command failed");
+                    process::exit(2);
+                }
+            },
+            backup_cmd::BackupAction::Full {
+                db_dir,
+                project,
+                instance,
+                backup_dir,
+            } => backup_cmd::run_round(db_dir, project, instance, backup_dir, true),
+            backup_cmd::BackupAction::Incremental {
+                db_dir,
+                project,
+                instance,
+                backup_dir,
+            } => backup_cmd::run_round(db_dir, project, instance, backup_dir, false),
+            backup_cmd::BackupAction::Chain {
+                db_dir,
+                project,
+                instance,
+                backup_dir,
+            } => backup_cmd::run_chain(db_dir, project, instance, backup_dir),
+        },
+        Command::Restore {
+            archive,
+            chain,
+            round,
+            target_slug,
+            force,
+        } => match chain {
+            Some(backup_root) => restore_cmd::restore_chain(&backup_root, round, target_slug, force),
+            None => match archive {
+                Some(archive) => restore_cmd::restore(&archive, target_slug, force),
+                None => Err(CliError::Validation {
+                    reason: "restore requires either a <archive> path or --chain <backup-root>".to_string(),
+                }),
+            },
+        },
     }
 }
 
@@ -1328,7 +1466,7 @@ fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>, json: bool
 fn cmd_db_create(name: &str, custom_tiers: Option<&str>, template_name: &str) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
 
-    if db_dir.join("_registry.db").exists() {
+    if elastane_engine::registry_present(&db_dir) {
         return Err(CliError::DatabaseAlreadyExists {
             path: db_dir.display().to_string(),
         });
@@ -1727,6 +1865,68 @@ fn cmd_db_embedding(
 fn cmd_db_migrate_metadata(name: &str, dry_run: bool) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
     db_migrate_metadata_at(&db_dir, dry_run)
+}
+
+/// Convert a slug from the legacy WAL-directory format to single-file storage.
+///
+/// Takes a verified backup first by default (the one-way conversion's
+/// rollback path), then hands the cold, lock-held conversion to the engine. The
+/// pre-probe only decides whether a backup is warranted; the engine re-probes
+/// authoritatively under the advisory lock.
+fn cmd_db_migrate_storage(name: &str, skip_backup: bool, backup_output: Option<PathBuf>, force: bool) -> CliResult<()> {
+    use elastane_engine::{MigrationOutcome, SlugStorage};
+
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    match elastane_engine::probe_slug_storage(&db_dir) {
+        SlugStorage::SingleFile => {
+            println!("database `{name}` is already in single-file format; nothing to migrate");
+            return Ok(());
+        }
+        SlugStorage::Uninitialized => {
+            return Err(CliError::Validation {
+                reason: format!("no database to migrate at `{}`", db_dir.display()),
+            });
+        }
+        // The registry rename committed but cleanup did not finish: the
+        // conversion already happened, so resume it without a fresh backup.
+        SlugStorage::Interrupted => {
+            println!("resuming interrupted migration of `{name}`...");
+        }
+        SlugStorage::WalDirectory => {
+            if skip_backup {
+                eprintln!("warning: --skip-backup set; converting `{name}` without a safety backup");
+            } else {
+                let output = backup_output.unwrap_or_else(|| default_premigrate_backup_path(name));
+                println!("backing up `{name}` to {} before migrating...", output.display());
+                backup_cmd::create_backup(name, &output, force)?;
+            }
+        }
+    }
+
+    let report = elastane_engine::migrate_to_single_file(&db_dir).map_err(transport::map_local_open_error)?;
+    match report.outcome {
+        MigrationOutcome::Migrated => println!(
+            "migrated `{name}` to single-file format ({} database(s) converted)",
+            report.databases_converted
+        ),
+        MigrationOutcome::Resumed => println!("finished interrupted migration of `{name}`"),
+        MigrationOutcome::AlreadySingleFile => {
+            println!("database `{name}` is already in single-file format");
+        }
+    }
+    Ok(())
+}
+
+/// Default path for the pre-migration backup: `<slug>-premigrate-<unixtime>.tar.zst`
+/// in the current directory. The timestamp keeps re-runs from clobbering an
+/// earlier archive.
+fn default_premigrate_backup_path(slug: &str) -> PathBuf {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    PathBuf::from(format!("{slug}-premigrate-{ts}.tar.zst"))
 }
 
 fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
@@ -3080,11 +3280,13 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
         .map_err(|e| CliError::Server { reason: e.to_string() })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     db_dir: &Path,
     bind: &str,
     socket: bool,
     insecure: bool,
+    backup_dir: Option<PathBuf>,
     metrics_bind: Option<&str>,
     otlp_endpoint: Option<&str>,
     otlp_sample_rate: Option<f64>,
@@ -3097,6 +3299,7 @@ fn cmd_serve(
             .block_on(serve::run_server_unix(
                 db_dir.to_path_buf(),
                 insecure,
+                backup_dir,
                 metrics_bind,
                 otlp_endpoint,
                 otlp_sample_rate,
@@ -3108,6 +3311,7 @@ fn cmd_serve(
                 db_dir.to_path_buf(),
                 bind.to_string(),
                 insecure,
+                backup_dir,
                 metrics_bind,
                 otlp_endpoint,
                 otlp_sample_rate,
@@ -3767,6 +3971,69 @@ mod tests {
     }
 
     #[test]
+    fn clap_parses_db_migrate_storage_defaults() {
+        let cli = Cli::parse_from(["elastane", "db", "migrate-storage"]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::MigrateStorage {
+                        name,
+                        skip_backup,
+                        backup_output,
+                        force,
+                    },
+            } => {
+                assert_eq!(name, "default");
+                assert!(!skip_backup);
+                assert_eq!(backup_output, None);
+                assert!(!force);
+            }
+            other => panic!("expected db migrate-storage command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_migrate_storage_with_flags() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "migrate-storage",
+            "team",
+            "--skip-backup",
+            "--backup-output",
+            "/tmp/team.tar.zst",
+            "--force",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::MigrateStorage {
+                        name,
+                        skip_backup,
+                        backup_output,
+                        force,
+                    },
+            } => {
+                assert_eq!(name, "team");
+                assert!(skip_backup);
+                assert_eq!(backup_output.as_deref(), Some(Path::new("/tmp/team.tar.zst")));
+                assert!(force);
+            }
+            other => panic!("expected db migrate-storage command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_premigrate_backup_path_names_slug_and_suffix() {
+        let path = default_premigrate_backup_path("team");
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("team-premigrate-"), "got: {name}");
+        assert!(name.ends_with(".tar.zst"), "got: {name}");
+    }
+
+    #[test]
     fn db_create_default_template() {
         let tmp = tempfile::tempdir().unwrap();
         let db_dir = tmp.path().join("default");
@@ -3784,7 +4051,7 @@ mod tests {
         drop(manager);
 
         // Verify registry was created with correct tiers
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         assert_eq!(
             tier_names(&loaded_hierarchy),
@@ -3814,7 +4081,7 @@ mod tests {
         }
         drop(manager);
 
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         assert_eq!(tier_names(&loaded_hierarchy), vec!["org", "team", "user"]);
     }
@@ -3830,7 +4097,7 @@ mod tests {
         drop(manager);
 
         // The registry file now exists
-        assert!(db_dir.join("_registry.db").exists());
+        assert!(db_dir.join("_registry.grafeo").exists());
 
         // Trying to create over it should fail (simulate by checking existence)
         let err = CliError::DatabaseAlreadyExists {
@@ -3962,7 +4229,7 @@ new_parent_layer_id = "shared"
             .unwrap();
         assert_eq!(alice.parent_layer_id.as_ref().map(|id| id.as_str()), Some("shared"));
 
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.db")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
         assert!(registry.get_layer(&LayerId::new("rust").unwrap()).unwrap().is_none());
         assert!(!db_dir.join(rust_filename).exists());
     }
@@ -4759,6 +5026,10 @@ new_parent_layer_id = "shared"
             elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
         bob_layer.import_subgraph(&subgraph, &meta).unwrap();
 
+        // Single-file databases hold an exclusive file lock, so release every
+        // layer handle before reopening the slug below.
+        drop(alice_layer);
+        drop(bob_layer);
         drop(manager);
 
         // Build a layer stack with context tree and evaluate consensus.
@@ -4854,6 +5125,10 @@ new_parent_layer_id = "shared"
             elastane_layer::SeparateDbLayer::from_db(bob_db, LayerId::new("bob").unwrap(), Priority::new(20));
         bob_layer.import_subgraph(&subgraph, &meta).unwrap();
 
+        // Single-file databases hold an exclusive file lock, so release every
+        // layer handle before reopening the slug below.
+        drop(alice_layer);
+        drop(bob_layer);
         drop(manager);
 
         // Build stack and trigger materialization.
@@ -5094,6 +5369,9 @@ new_parent_layer_id = "shared"
             layer.insert_node("Memory", props).unwrap();
         }
 
+        // Single-file databases hold an exclusive file lock, so release the
+        // layer handle before reopening the slug below.
+        drop(layer);
         drop(manager);
 
         // Run migrate-metadata (non-dry-run).
@@ -5157,6 +5435,9 @@ new_parent_layer_id = "shared"
         props.insert("body".to_owned(), grafeo::Value::String("test".into()));
         layer.insert_node("Memory", props).unwrap();
 
+        // Single-file databases hold an exclusive file lock, so release the
+        // layer handle before reopening the slug below.
+        drop(layer);
         drop(manager);
 
         // Run dry-run.
@@ -5221,6 +5502,9 @@ new_parent_layer_id = "shared"
         props.insert("canonical_id".to_owned(), grafeo::Value::String("unstamped".into()));
         layer.insert_node("Memory", props).unwrap();
 
+        // Single-file databases hold an exclusive file lock, so release the
+        // layer handle before reopening the slug below.
+        drop(layer);
         drop(manager);
 
         db_migrate_metadata_at(db_dir, false).unwrap();

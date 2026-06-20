@@ -143,6 +143,89 @@ pub enum Error {
         comparisons: u64,
         cap: u64,
     },
+
+    /// A storage-format migration was requested for a directory that holds no
+    /// initialised database (neither a `.db` nor a `.grafeo` registry).
+    #[error("no database to migrate at `{path}`")]
+    NothingToMigrate { path: String },
+
+    /// The storage-format migration cannot proceed because the target
+    /// filesystem lacks roughly twice the slug's size — the headroom
+    /// copy-then-swap needs to keep both the `.db` originals and the `.grafeo`
+    /// copies on disk at once.
+    #[error(
+        "insufficient free space to migrate `{path}`: need ~{needed} bytes (2x the {slug_size}-byte slug), have {available}"
+    )]
+    InsufficientFreeSpace {
+        path: String,
+        slug_size: u64,
+        available: u64,
+        needed: u64,
+    },
+
+    /// Converting one database to single-file format failed.
+    #[error("failed to convert `{path}` to single-file format: {reason}")]
+    StorageConversionFailed { path: String, reason: String },
+
+    /// The staged single-file registry failed verification before commit (it
+    /// did not open, or referenced a `.grafeo` database that is not on disk).
+    /// The migration aborts without renaming, leaving the slug in its original
+    /// WAL-directory format.
+    #[error("staged registry failed verification, migration aborted: {reason}")]
+    StagedRegistryInvalid { reason: String },
+
+    /// A filesystem step of the migration (stat, rename, remove, free-space
+    /// probe) failed.
+    #[error("storage migration filesystem step failed at `{path}`: {reason}")]
+    MigrationIoFailed { path: String, reason: String },
+
+    /// The slug uses the legacy WAL-directory storage format and a single-file
+    /// binary refuses to operate on it implicitly. The operator must convert it
+    /// first (the actionable command hint is added by the CLI layer).
+    #[error(
+        "database at `{path}` uses the legacy WAL-directory storage format and must be migrated to single-file format"
+    )]
+    LegacyStorageFormat { path: String },
+
+    /// Both a single-file (`_registry.grafeo`) and a legacy WAL-directory
+    /// (`_registry.db`) registry are present, indicating an interrupted storage
+    /// migration. The binary refuses to operate rather than guess which
+    /// registry is live.
+    #[error(
+        "database at `{path}` has both a single-file and a legacy registry present, indicating an interrupted storage migration"
+    )]
+    InterruptedMigration { path: String },
+
+    /// A filesystem step of a backup-chain operation (read, write, rename,
+    /// remove) failed.
+    #[error("backup-chain filesystem step failed at `{path}`: {reason}")]
+    BackupIoFailed { path: String, reason: String },
+
+    /// A backup-chain manifest exists but could not be parsed.
+    #[error("backup chain at `{path}` is corrupt: {reason}")]
+    BackupChainCorrupt { path: String, reason: String },
+
+    /// Grafeo's native backup of one database failed.
+    #[error("backup of database `{db}` failed: {reason}")]
+    BackupFailed { db: String, reason: String },
+
+    /// A backup-chain operation found no chain at the given root (no full
+    /// backup has been taken, or the manifest is missing).
+    #[error("no backup chain found at `{path}`")]
+    NoBackupChain { path: String },
+
+    /// A restore named a round that is not present in the chain manifest.
+    #[error("backup round {round} not found in the chain at `{path}`")]
+    BackupRoundNotFound { round: u64, path: String },
+
+    /// Grafeo's native restore of one database failed.
+    #[error("restore of database `{db}` failed: {reason}")]
+    RestoreFailed { db: String, reason: String },
+
+    /// A chain restore refused a non-empty target slug because `force` was not
+    /// set.
+    #[error("restore target `{path}` is not empty; refusing without an explicit overwrite")]
+    RestoreTargetNotEmpty { path: String },
 }
 
 #[cfg(test)]
@@ -189,6 +272,58 @@ mod tests {
         assert!(
             display.contains("permission denied"),
             "display missing reason; got: {display}"
+        );
+    }
+
+    #[test]
+    fn legacy_storage_format_display_is_operator_readable_without_cli_vocab() {
+        let err = Error::LegacyStorageFormat {
+            path: "/tmp/elastane/dbs/team".to_string(),
+        };
+        let display = err.to_string();
+        assert!(
+            display.contains("legacy WAL-directory storage format"),
+            "display should name the legacy format; got: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane/dbs/team"),
+            "display missing path; got: {display}"
+        );
+        // The actionable CLI command hint lives in the CLI layer; the engine
+        // error must not name a subcommand or CLI flag.
+        assert!(
+            !display.contains("migrate-storage") && !display.contains("--"),
+            "engine error must not contain CLI hints; got: {display}"
+        );
+    }
+
+    #[test]
+    fn interrupted_migration_display_is_operator_readable_without_cli_vocab() {
+        let err = Error::InterruptedMigration {
+            path: "/tmp/elastane/dbs/team".to_string(),
+        };
+        let display = err.to_string();
+        assert!(
+            display.contains("interrupted storage migration"),
+            "display should name the interrupted state; got: {display}"
+        );
+        assert!(
+            display.contains("/tmp/elastane/dbs/team"),
+            "display missing path; got: {display}"
+        );
+        assert!(
+            !display.contains("migrate-storage") && !display.contains("--"),
+            "engine error must not contain CLI hints; got: {display}"
+        );
+    }
+
+    #[test]
+    fn legacy_and_interrupted_have_distinct_displays() {
+        let legacy = Error::LegacyStorageFormat { path: "/x".to_string() }.to_string();
+        let interrupted = Error::InterruptedMigration { path: "/x".to_string() }.to_string();
+        assert_ne!(
+            legacy, interrupted,
+            "legacy-format and interrupted-migration must produce distinct messages"
         );
     }
 
