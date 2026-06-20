@@ -1792,13 +1792,13 @@ fn cmd_db_embedding(
 ) -> CliResult<()> {
     // Validate provider name.
     match provider {
-        "openai" | "mistral" | "voyage" | "bedrock" => {}
+        "openai" | "mistral" | "voyage" | "bedrock" | "openrouter" => {}
         #[cfg(feature = "test-fakes")]
         "fake" => {}
         _ => {
             return Err(CliError::Validation {
                 reason: format!(
-                    "unknown embedding provider `{provider}`; expected one of: openai, mistral, voyage, bedrock"
+                    "unknown embedding provider `{provider}`; expected one of: openai, mistral, voyage, bedrock, openrouter"
                 ),
             });
         }

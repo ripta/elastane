@@ -413,6 +413,12 @@ pub(crate) async fn build_embedding_provider(
             elastane_inference::openai::OpenAiEmbeddingProvider::new(api_key()?, &config.model, config.dimensions)
                 .map_err(|e| format!("failed to create OpenAI embedding provider: {e}"))?,
         ),
+        "openrouter" => Arc::new(
+            elastane_inference::openai::OpenAiEmbeddingProvider::builder(api_key()?, &config.model, config.dimensions)
+                .with_base_url("https://openrouter.ai/api/v1")
+                .build()
+                .map_err(|e| format!("failed to create OpenRouter embedding provider: {e}"))?,
+        ),
         "mistral" => Arc::new(
             elastane_inference::mistral::MistralEmbeddingProvider::new(api_key()?, &config.model, config.dimensions)
                 .map_err(|e| format!("failed to create Mistral embedding provider: {e}"))?,
