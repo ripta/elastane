@@ -42,7 +42,27 @@ lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings
 
 lint-tracing: ## Verify every #[instrument] attribute uses skip_all or skip(...)
-	@! grep -rn -E '#\[(tracing::)?instrument' crates/ | grep -vE 'skip_all|skip\('
+	@find crates -name '*.rs' -print0 | xargs -0 awk ' \
+		FNR==1 { inattr=0; buf="" } \
+		inattr { \
+			buf = buf " " $$0; \
+			if ($$0 ~ /\]/) { \
+				if (buf !~ /skip_all/ && buf !~ /skip\(/) { print FILENAME ":" start ": #[instrument] missing skip_all/skip(...)"; bad=1 } \
+				inattr=0; buf="" \
+			} \
+			next \
+		} \
+		/^[[:space:]]*\/\// { next } \
+		/#\[(tracing::)?instrument/ { \
+			start=FNR; buf=$$0; inattr=1; \
+			if ($$0 ~ /\]/) { \
+				if (buf !~ /skip_all/ && buf !~ /skip\(/) { print FILENAME ":" start ": #[instrument] missing skip_all/skip(...)"; bad=1 } \
+				inattr=0; buf="" \
+			} \
+			next \
+		} \
+		END { exit bad } \
+	'
 
 bench-rust: ## Run Rust benchmarks
 	cargo bench --workspace
