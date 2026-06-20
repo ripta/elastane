@@ -2056,7 +2056,10 @@ fn cmd_db_reembed(
     })?;
     let old_dimensions = Some(current_config.dimensions);
 
-    let provider = serve::build_embedding_provider(registry)
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    let provider = runtime
+        .block_on(serve::build_embedding_provider(registry))
         .map_err(|reason| CliError::Validation { reason })?
         .ok_or_else(|| CliError::Validation {
             reason: "embedding provider unavailable".to_string(),
@@ -2113,8 +2116,6 @@ fn cmd_db_reembed(
             return Err(sync_check::warnings_to_validation_error(&all_warnings));
         }
     }
-
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
 
     let cfg = elastane_engine::reembed::ReembedConfig {
         target_config_id,
@@ -2235,8 +2236,11 @@ fn cmd_db_dedup(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_ru
         reason: "registry unavailable after opening DatabaseManager".to_string(),
     })?;
 
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
     // The semantic tier embeds entities with the configured fact provider.
-    let provider = serve::build_embedding_provider(registry)
+    let provider = runtime
+        .block_on(serve::build_embedding_provider(registry))
         .map_err(|reason| CliError::Validation { reason })?
         .ok_or_else(|| CliError::Validation {
             reason: "embedding provider unavailable; run `db embedding` first".to_string(),
@@ -2257,8 +2261,6 @@ fn cmd_db_dedup(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_ru
         debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
         state.layers.iter().collect()
     };
-
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
 
     let cfg = elastane_engine::DedupConfig {
         dry_run,

@@ -215,7 +215,7 @@ pub(crate) async fn run_server(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let app = router(db_dir, backup_dir, insecure)?;
+    let app = router(db_dir, backup_dir, insecure).await?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
@@ -247,7 +247,7 @@ pub(crate) async fn run_server_unix(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let app = router(db_dir, backup_dir, insecure)?;
+    let app = router(db_dir, backup_dir, insecure).await?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
@@ -383,7 +383,9 @@ async fn shutdown_signal() {
     }
 }
 
-pub(crate) fn build_embedding_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
+pub(crate) async fn build_embedding_provider(
+    registry: &LayerRegistry,
+) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
     let config = registry
         .load_embedding_config()
         .map_err(|e| format!("failed to load embedding config: {e}"))?;
@@ -398,21 +400,31 @@ pub(crate) fn build_embedding_provider(registry: &LayerRegistry) -> Result<Optio
         ))));
     }
 
-    let api_key = std::env::var(&config.api_key_env)
-        .map_err(|_| format!("embedding API key env var `{}` not set", config.api_key_env))?;
+    // Only the HTTP-key providers read a single bearer key from the environment.
+    // Bedrock authenticates through the AWS credential chain, so its arm never
+    // touches `api_key_env`.
+    let api_key = || {
+        std::env::var(&config.api_key_env)
+            .map_err(|_| format!("embedding API key env var `{}` not set", config.api_key_env))
+    };
 
     let provider: Arc<dyn EmbeddingProvider> = match config.provider.as_str() {
         "openai" => Arc::new(
-            elastane_inference::openai::OpenAiEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+            elastane_inference::openai::OpenAiEmbeddingProvider::new(api_key()?, &config.model, config.dimensions)
                 .map_err(|e| format!("failed to create OpenAI embedding provider: {e}"))?,
         ),
         "mistral" => Arc::new(
-            elastane_inference::mistral::MistralEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+            elastane_inference::mistral::MistralEmbeddingProvider::new(api_key()?, &config.model, config.dimensions)
                 .map_err(|e| format!("failed to create Mistral embedding provider: {e}"))?,
         ),
         "voyage" => Arc::new(
-            elastane_inference::voyage::VoyageEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+            elastane_inference::voyage::VoyageEmbeddingProvider::new(api_key()?, &config.model, config.dimensions)
                 .map_err(|e| format!("failed to create Voyage embedding provider: {e}"))?,
+        ),
+        "bedrock" => Arc::new(
+            elastane_inference::bedrock::BedrockEmbeddingProvider::from_default_chain(&config.model, config.dimensions)
+                .await
+                .map_err(|e| format!("failed to create Bedrock embedding provider: {e}"))?,
         ),
         other => return Err(format!("unknown embedding provider: {other}")),
     };
@@ -477,14 +489,14 @@ pub(crate) fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc
     Ok(Some(verifier))
 }
 
-pub(crate) fn router(db_dir: PathBuf, backup_dir: Option<PathBuf>, insecure: bool) -> Result<Router, String> {
+pub(crate) async fn router(db_dir: PathBuf, backup_dir: Option<PathBuf>, insecure: bool) -> Result<Router, String> {
     let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(&db_dir));
     let manager = open_manager(&db_dir)?;
 
     // Attempt to build the embedding provider from registry config.
     // Failures are logged but do not prevent the server from starting.
     let embedding_provider = match manager.registry() {
-        Some(registry) => match build_embedding_provider(registry) {
+        Some(registry) => match build_embedding_provider(registry).await {
             Ok(provider) => provider,
             Err(msg) => {
                 warn!(error = %msg, "embedding provider not available");
@@ -9911,12 +9923,12 @@ mod tests {
 
     // ── Auth middleware tests ──────────────────────────────────────
 
-    #[test]
-    fn router_builds_with_insecure_flag() {
+    #[tokio::test]
+    async fn router_builds_with_insecure_flag() {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "alice");
 
-        let result = router(dir.path().to_path_buf(), None, true);
+        let result = router(dir.path().to_path_buf(), None, true).await;
         assert!(result.is_ok(), "router should accept insecure=true: {:?}", result.err());
     }
 
