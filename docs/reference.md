@@ -135,7 +135,10 @@ require an `admin`-principal token when targeting a remote instance.
 
 ### elastane init
 
-Initialize a project. Creates `.elastane.toml` and prints MCP JSON.
+Initialize a project. Creates `.elastane.toml` and prints MCP JSON. For a
+`local://` instance, the wizard also prompts for a starter template
+(`personal`, `organizational`, or `simple`, defaulting to `personal`) and
+creates the local database with the chosen tier topology.
 
 ```
 elastane init [--agent claude-code|cursor] [--project-dir PATH]

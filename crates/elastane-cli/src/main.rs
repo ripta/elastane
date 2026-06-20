@@ -1174,10 +1174,9 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Token { action } => token_cmd::run_token(action),
         Command::Credential { action } => match action {
             CredentialAction::Store { server } => {
-                let token =
-                    rpassword::prompt_password("API token: ").map_err(|e| CliError::Validation {
-                        reason: format!("failed to read token: {e}"),
-                    })?;
+                let token = rpassword::prompt_password("API token: ").map_err(|e| CliError::Validation {
+                    reason: format!("failed to read token: {e}"),
+                })?;
                 let token = token.trim();
                 if token.is_empty() {
                     return Err(CliError::Validation {
@@ -1249,7 +1248,8 @@ fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>, json: bool
 
     let mut db_created = false;
     if let Some(ref slug) = result.db_slug {
-        db_created = init::ensure_local_database(slug)?;
+        let template = result.db_template.as_deref().unwrap_or("personal");
+        db_created = init::ensure_local_database(slug, template)?;
         if db_created && !json {
             let db_dir = instance::resolve_local_db_dir(slug);
             eprintln!("Created database `{}` at {}", slug, db_dir.display());
@@ -1264,6 +1264,7 @@ fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>, json: bool
             agent: String,
             project_toml_path: String,
             db_slug: Option<String>,
+            db_template: Option<String>,
             db_created: bool,
             mcp_config: serde_json::Value,
         }
@@ -1275,6 +1276,7 @@ fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>, json: bool
             agent: result.agent.to_string(),
             project_toml_path: result.project_toml_path.display().to_string(),
             db_slug: result.db_slug.clone(),
+            db_template: result.db_template.clone(),
             db_created,
             mcp_config,
         };
@@ -1286,8 +1288,38 @@ fn cmd_init(agent_override: Option<&str>, project_dir: Option<&Path>, json: bool
         );
     } else {
         eprintln!("Wrote {}", result.project_toml_path.display());
-        eprintln!("\nAdd this to your {} MCP config:\n", result.agent);
+
+        // Auto-install the MCP entry into the detected agent's project-local
+        // config. Skipped when no agent was detected, since there is then no
+        // safe write target; the fragment below covers the manual path.
+        let mcp_result = if result.agent_detected {
+            Some(init::write_mcp_config(
+                result.agent,
+                &project_dir,
+                &result.project_toml_path,
+                &mut reader,
+                &mut writer,
+            ))
+        } else {
+            None
+        };
+
+        // The fragment is always printed to stdout so the manual fallback is
+        // available even when the write was skipped, declined, or failed.
+        let installed = matches!(
+            mcp_result,
+            Some(Ok(init::McpWriteOutcome::Wrote(_))) | Some(Ok(init::McpWriteOutcome::AlreadyMatches))
+        );
+        if !installed {
+            eprintln!("\nAdd this to your {} MCP config:\n", result.agent);
+        }
         println!("{}", result.mcp_json);
+
+        // A requested-but-failed write surfaces loudly (non-zero exit) only
+        // after the fragment has been printed.
+        if let Some(Err(e)) = mcp_result {
+            return Err(e);
+        }
     }
 
     Ok(())

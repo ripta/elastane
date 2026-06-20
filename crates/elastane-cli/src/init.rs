@@ -36,7 +36,9 @@ pub(crate) struct InitResult {
     pub project_toml_path: PathBuf,
     pub mcp_json: String,
     pub agent: Agent,
+    pub agent_detected: bool,
     pub db_slug: Option<String>,
+    pub db_template: Option<String>,
 }
 
 pub(crate) fn detect_agents(home: &Path, project_dir: &Path) -> Vec<Agent> {
@@ -154,13 +156,9 @@ struct McpServerEntry {
     args: Vec<String>,
 }
 
-#[derive(Serialize)]
-struct McpFragment {
-    #[serde(rename = "mcpServers")]
-    mcp_servers: std::collections::HashMap<String, McpServerEntry>,
-}
-
-pub(crate) fn render_mcp_json(project_toml_path: &Path) -> String {
+/// The inner `elastane` entry value (`{command, args}`) shared by the
+/// stdout fragment and the merge planner so the two never drift.
+fn render_mcp_entry(project_toml_path: &Path) -> serde_json::Value {
     let entry = McpServerEntry {
         command: "elastane".to_string(),
         args: vec![
@@ -169,12 +167,223 @@ pub(crate) fn render_mcp_json(project_toml_path: &Path) -> String {
             project_toml_path.display().to_string(),
         ],
     };
+    serde_json::to_value(entry).expect("MCP entry serialization cannot fail")
+}
 
-    let mut servers = std::collections::HashMap::new();
-    servers.insert("elastane".to_string(), entry);
+pub(crate) fn render_mcp_json(project_toml_path: &Path) -> String {
+    let mut servers = serde_json::Map::new();
+    servers.insert("elastane".to_string(), render_mcp_entry(project_toml_path));
 
-    let fragment = McpFragment { mcp_servers: servers };
+    let fragment = serde_json::json!({ "mcpServers": servers });
     serde_json::to_string_pretty(&fragment).expect("MCP fragment serialization cannot fail")
+}
+
+/// Project-local MCP config path for the detected agent. The wizard always
+/// writes project-local, never a home-level file: the entry uses a single
+/// fixed `elastane` key with the project path inside `args`, so a shared
+/// home-level config could hold only one project's entry.
+pub(crate) fn mcp_config_path(agent: Agent, project_dir: &Path) -> PathBuf {
+    match agent {
+        Agent::ClaudeCode => project_dir.join(".mcp.json"),
+        Agent::Cursor => project_dir.join(".cursor").join("mcp.json"),
+    }
+}
+
+/// Outcome of planning a per-key merge of the `elastane` entry into an
+/// existing (or absent) MCP config file.
+#[derive(Debug)]
+enum McpMergePlan {
+    /// The existing `elastane` entry already matches; nothing to write.
+    Matches,
+    /// The entry is absent (or the file is); `String` is the full file
+    /// content to write.
+    Write(String),
+    /// An existing `elastane` entry differs. `overwrite` is the full file
+    /// content to write only if the user confirms.
+    Conflict {
+        existing: serde_json::Value,
+        overwrite: String,
+    },
+}
+
+/// Plan a per-key merge of `new_entry` under the `elastane` key of
+/// `mcpServers`, leaving every other key untouched. `existing` is the current
+/// file content, or `None` when the file does not exist. Malformed JSON is
+/// refused, never repaired: unbounded repair risks destroying hand-written
+/// config.
+fn plan_mcp_merge(existing: Option<&str>, new_entry: &serde_json::Value) -> CliResult<McpMergePlan> {
+    let mut root = match existing {
+        None => serde_json::json!({}),
+        Some(content) if content.trim().is_empty() => serde_json::json!({}),
+        Some(content) => serde_json::from_str(content).map_err(|e| CliError::Init {
+            reason: format!("malformed JSON: {e}"),
+        })?,
+    };
+
+    let root_obj = root.as_object_mut().ok_or_else(|| CliError::Init {
+        reason: "malformed JSON: top-level value is not an object".to_string(),
+    })?;
+
+    let servers = root_obj.entry("mcpServers").or_insert_with(|| serde_json::json!({}));
+    let servers_obj = servers.as_object_mut().ok_or_else(|| CliError::Init {
+        reason: "malformed JSON: `mcpServers` is not an object".to_string(),
+    })?;
+
+    match servers_obj.get("elastane") {
+        Some(existing_entry) if existing_entry == new_entry => Ok(McpMergePlan::Matches),
+        Some(existing_entry) => {
+            let existing = existing_entry.clone();
+            servers_obj.insert("elastane".to_string(), new_entry.clone());
+            Ok(McpMergePlan::Conflict {
+                existing,
+                overwrite: serialize_pretty(&root),
+            })
+        }
+        None => {
+            servers_obj.insert("elastane".to_string(), new_entry.clone());
+            Ok(McpMergePlan::Write(serialize_pretty(&root)))
+        }
+    }
+}
+
+fn serialize_pretty(value: &serde_json::Value) -> String {
+    let mut out = serde_json::to_string_pretty(value).expect("MCP config serialization cannot fail");
+    out.push('\n');
+    out
+}
+
+/// What `write_mcp_config` did, for the caller's status messaging and tests.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum McpWriteOutcome {
+    /// Wrote (or merged into) the config file at this path.
+    Wrote(PathBuf),
+    /// An existing matching entry was already present; no write performed.
+    AlreadyMatches,
+    /// The user declined the write or kept a differing existing entry.
+    Skipped,
+}
+
+/// Prompt to auto-install the `elastane` MCP entry into the agent's
+/// project-local config, merging per-key and refusing to clobber a differing
+/// entry without confirmation. Human-readable status is written to `writer`;
+/// the machine-readable fragment is printed by the caller.
+pub(crate) fn write_mcp_config(
+    agent: Agent,
+    project_dir: &Path,
+    project_toml_path: &Path,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> CliResult<McpWriteOutcome> {
+    let path = mcp_config_path(agent, project_dir);
+
+    if !prompt_yes_no(
+        &format!("Write MCP config to {}?", path.display()),
+        true,
+        reader,
+        writer,
+    )
+    .map_err(|e| CliError::Init { reason: e.to_string() })?
+    {
+        return Ok(McpWriteOutcome::Skipped);
+    }
+
+    let existing = match fs::read_to_string(&path) {
+        Ok(content) => Some(content),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(CliError::Init {
+                reason: format!("failed to read {}: {e}", path.display()),
+            });
+        }
+    };
+
+    let new_entry = render_mcp_entry(project_toml_path);
+    let plan = plan_mcp_merge(existing.as_deref(), &new_entry).map_err(|e| match e {
+        CliError::Init { reason } => CliError::Init {
+            reason: format!("{}: {reason}", path.display()),
+        },
+        other => other,
+    })?;
+
+    match plan {
+        McpMergePlan::Matches => {
+            writeln!(
+                writer,
+                "MCP config already has matching elastane entry at {}",
+                path.display()
+            )
+            .map_err(|e| CliError::Init { reason: e.to_string() })?;
+            Ok(McpWriteOutcome::AlreadyMatches)
+        }
+        McpMergePlan::Write(content) => {
+            persist_mcp_config(&path, &content)?;
+            writeln!(writer, "Wrote MCP config to {}", path.display())
+                .map_err(|e| CliError::Init { reason: e.to_string() })?;
+            Ok(McpWriteOutcome::Wrote(path))
+        }
+        McpMergePlan::Conflict { existing, overwrite } => {
+            writeln!(writer, "{} already has a different elastane entry:", path.display())
+                .map_err(|e| CliError::Init { reason: e.to_string() })?;
+            writeln!(
+                writer,
+                "  existing: {}",
+                serde_json::to_string(&existing).unwrap_or_default()
+            )
+            .map_err(|e| CliError::Init { reason: e.to_string() })?;
+            writeln!(
+                writer,
+                "  new:      {}",
+                serde_json::to_string(&new_entry).unwrap_or_default()
+            )
+            .map_err(|e| CliError::Init { reason: e.to_string() })?;
+
+            if prompt_yes_no("Overwrite?", false, reader, writer)
+                .map_err(|e| CliError::Init { reason: e.to_string() })?
+            {
+                persist_mcp_config(&path, &overwrite)?;
+                writeln!(writer, "Wrote MCP config to {}", path.display())
+                    .map_err(|e| CliError::Init { reason: e.to_string() })?;
+                Ok(McpWriteOutcome::Wrote(path))
+            } else {
+                writeln!(writer, "Keeping existing entry.").map_err(|e| CliError::Init { reason: e.to_string() })?;
+                Ok(McpWriteOutcome::Skipped)
+            }
+        }
+    }
+}
+
+fn persist_mcp_config(path: &Path, content: &str) -> CliResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| CliError::Init {
+            reason: format!("failed to create {}: {e}", parent.display()),
+        })?;
+    }
+    fs::write(path, content).map_err(|e| CliError::Init {
+        reason: format!("failed to write {}: {e}", path.display()),
+    })
+}
+
+/// Prompt a `[Y/n]` / `[y/N]` question, returning the boolean answer. Empty
+/// input takes `default_yes`. Mirrors the inline idiom used for the
+/// `.elastane.toml` overwrite confirmation.
+fn prompt_yes_no(
+    label: &str,
+    default_yes: bool,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> io::Result<bool> {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
+    write!(writer, "{label} {hint}: ")?;
+    writer.flush()?;
+
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let answer = line.trim().to_lowercase();
+
+    if answer.is_empty() {
+        return Ok(default_yes);
+    }
+    Ok(answer == "y" || answer == "yes")
 }
 
 pub(crate) fn run_init(
@@ -220,8 +429,27 @@ pub(crate) fn run_init(
     let instance = prompt_value("Instance", Some(&default_instance), reader, writer)
         .map_err(|e| CliError::Init { reason: e.to_string() })?;
 
+    let db_slug = instance.strip_prefix("local://").map(|s| s.to_string());
+
+    let db_template = if db_slug.is_some() {
+        let templates = elastane_core::StarterTemplate::all();
+        let names: Vec<&str> = templates.iter().map(|t| t.name()).collect();
+        writeln!(writer, "\nStarter template (tier topology for the new database):")
+            .map_err(|e| CliError::Init { reason: e.to_string() })?;
+        for template in templates {
+            writeln!(writer, "  - {}: {}", template.name(), template.description())
+                .map_err(|e| CliError::Init { reason: e.to_string() })?;
+        }
+        let chosen = prompt_choice("Template", &names, Some("personal"), reader, writer)
+            .map_err(|e| CliError::Init { reason: e.to_string() })?;
+        Some(chosen)
+    } else {
+        None
+    };
+
     let home = home_dir();
     let detected = detect_agents(&home, project_dir);
+    let mut agent_detected = true;
     let agent = if let Some(override_name) = agent_override {
         match override_name {
             "claude-code" => Agent::ClaudeCode,
@@ -235,6 +463,7 @@ pub(crate) fn run_init(
     } else if detected.is_empty() {
         writeln!(writer, "No coding agent detected. Defaulting to claude-code.")
             .map_err(|e| CliError::Init { reason: e.to_string() })?;
+        agent_detected = false;
         Agent::ClaudeCode
     } else if detected.len() == 1 {
         detected[0]
@@ -258,14 +487,14 @@ pub(crate) fn run_init(
     let project_toml = render_project_toml(&slug, &instance);
     let mcp_json = render_mcp_json(&project_toml_path);
 
-    let db_slug = instance.strip_prefix("local://").map(|s| s.to_string());
-
     Ok(InitResult {
         project_toml,
         project_toml_path,
         mcp_json,
         agent,
+        agent_detected,
         db_slug,
+        db_template,
     })
 }
 
@@ -276,14 +505,16 @@ pub(crate) fn write_init_result(result: &InitResult) -> CliResult<()> {
     Ok(())
 }
 
-pub(crate) fn ensure_local_database(slug: &str) -> CliResult<bool> {
+pub(crate) fn ensure_local_database(slug: &str, template_name: &str) -> CliResult<bool> {
     let db_dir = instance::resolve_local_db_dir(slug);
 
     if db_dir.join("_registry.db").exists() {
         return Ok(false);
     }
 
-    let template = elastane_core::StarterTemplate::from_name("personal").expect("personal template must exist");
+    let template = elastane_core::StarterTemplate::from_name(template_name).ok_or_else(|| CliError::Init {
+        reason: format!("unknown starter template `{template_name}`"),
+    })?;
     let hierarchy = template.tier_hierarchy();
     let tier_configs = template.tier_config_map();
 
@@ -409,8 +640,8 @@ mod tests {
         let project_dir = tmp.path().join("my-cool-project");
         fs::create_dir_all(&project_dir).unwrap();
 
-        // Simulate user pressing Enter for each prompt (accept all defaults)
-        let input = "\n\n";
+        // Simulate user pressing Enter for each prompt (slug, instance, template)
+        let input = "\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
 
@@ -419,7 +650,23 @@ mod tests {
         assert!(result.project_toml.contains("local://my-cool-project"));
         assert!(result.project_toml.contains("project = \"my-cool-project\""));
         assert_eq!(result.db_slug, Some("my-cool-project".to_string()));
+        assert_eq!(result.db_template, Some("personal".to_string()));
         assert_eq!(result.agent, Agent::ClaudeCode);
+    }
+
+    #[test]
+    fn run_init_selects_non_default_template() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+
+        // slug (default), instance (default local), template = simple
+        let input = "\n\nsimple\n";
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut writer = Vec::new();
+
+        let result = run_init(&project_dir, None, &mut reader, &mut writer).unwrap();
+        assert_eq!(result.db_template, Some("simple".to_string()));
     }
 
     #[test]
@@ -437,6 +684,8 @@ mod tests {
         assert!(result.project_toml.contains("https://elastane.example.com"));
         assert!(result.project_toml.contains("project = \"custom-slug\""));
         assert_eq!(result.db_slug, None);
+        // Non-local instance creates no database, so no template prompt.
+        assert_eq!(result.db_template, None);
     }
 
     #[test]
@@ -458,12 +707,14 @@ mod tests {
         let project_dir = tmp.path().join("proj");
         fs::create_dir_all(&project_dir).unwrap();
 
-        let input = "\n\n";
+        let input = "\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
 
         let result = run_init(&project_dir, Some("cursor"), &mut reader, &mut writer).unwrap();
         assert_eq!(result.agent, Agent::Cursor);
+        // An explicit `--agent` override is a confident write target.
+        assert!(result.agent_detected);
     }
 
     #[test]
@@ -472,7 +723,7 @@ mod tests {
         let project_dir = tmp.path().join("proj");
         fs::create_dir_all(&project_dir).unwrap();
 
-        let input = "\n\n";
+        let input = "\n\n\n";
         let mut reader = Cursor::new(input.as_bytes());
         let mut writer = Vec::new();
 
@@ -490,7 +741,9 @@ mod tests {
             project_toml_path: path.clone(),
             mcp_json: render_mcp_json(&path),
             agent: Agent::ClaudeCode,
+            agent_detected: true,
             db_slug: Some("test".to_string()),
+            db_template: Some("personal".to_string()),
         };
 
         write_init_result(&result).unwrap();
@@ -505,5 +758,184 @@ mod tests {
         assert_eq!(toml_quote("simple"), "\"simple\"");
         assert_eq!(toml_quote("has \"quotes\""), "\"has \\\"quotes\\\"\"");
         assert_eq!(toml_quote("has\\backslash"), "\"has\\\\backslash\"");
+    }
+
+    #[test]
+    fn mcp_config_path_is_project_local_per_agent() {
+        let dir = Path::new("/proj");
+        assert_eq!(mcp_config_path(Agent::ClaudeCode, dir), dir.join(".mcp.json"));
+        assert_eq!(
+            mcp_config_path(Agent::Cursor, dir),
+            dir.join(".cursor").join("mcp.json")
+        );
+    }
+
+    #[test]
+    fn plan_mcp_merge_writes_when_absent() {
+        let entry = render_mcp_entry(Path::new("/proj/.elastane.toml"));
+        let plan = plan_mcp_merge(None, &entry).unwrap();
+        match plan {
+            McpMergePlan::Write(content) => {
+                let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
+                assert_eq!(parsed["mcpServers"]["elastane"], entry);
+            }
+            _ => panic!("expected Write"),
+        }
+    }
+
+    #[test]
+    fn plan_mcp_merge_skips_matching_entry() {
+        let path = Path::new("/proj/.elastane.toml");
+        let entry = render_mcp_entry(path);
+        let existing = render_mcp_json(path);
+        let plan = plan_mcp_merge(Some(&existing), &entry).unwrap();
+        assert!(matches!(plan, McpMergePlan::Matches));
+    }
+
+    #[test]
+    fn plan_mcp_merge_preserves_other_keys_and_flags_conflict() {
+        let entry = render_mcp_entry(Path::new("/proj/.elastane.toml"));
+        let existing = r#"{
+            "mcpServers": {
+                "other": {"command": "other-tool", "args": []},
+                "elastane": {"command": "elastane", "args": ["connect", "--project", "/old/.elastane.toml"]}
+            }
+        }"#;
+        let plan = plan_mcp_merge(Some(existing), &entry).unwrap();
+        match plan {
+            McpMergePlan::Conflict { existing: _, overwrite } => {
+                let parsed: serde_json::Value = serde_json::from_str(&overwrite).unwrap();
+                // The elastane entry is updated.
+                assert_eq!(parsed["mcpServers"]["elastane"], entry);
+                // The unrelated entry is left untouched.
+                assert_eq!(parsed["mcpServers"]["other"]["command"], "other-tool");
+            }
+            _ => panic!("expected Conflict"),
+        }
+    }
+
+    #[test]
+    fn plan_mcp_merge_refuses_malformed_json() {
+        let entry = render_mcp_entry(Path::new("/proj/.elastane.toml"));
+        let err = plan_mcp_merge(Some("{not valid json"), &entry).unwrap_err();
+        assert!(err.to_string().contains("malformed JSON"));
+    }
+
+    #[test]
+    fn write_mcp_config_skips_when_declined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+
+        let mut reader = Cursor::new(b"n\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+        assert_eq!(outcome, McpWriteOutcome::Skipped);
+        assert!(!mcp_config_path(Agent::ClaudeCode, tmp.path()).exists());
+    }
+
+    #[test]
+    fn write_mcp_config_writes_to_missing_parent_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+
+        // Cursor writes to `.cursor/mcp.json`; the `.cursor` dir does not exist.
+        let mut reader = Cursor::new(b"\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::Cursor, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+
+        let path = mcp_config_path(Agent::Cursor, tmp.path());
+        assert_eq!(outcome, McpWriteOutcome::Wrote(path.clone()));
+        assert!(path.exists());
+
+        let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["mcpServers"]["elastane"], render_mcp_entry(&toml_path));
+    }
+
+    #[test]
+    fn write_mcp_config_skips_matching_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+        let path = mcp_config_path(Agent::ClaudeCode, tmp.path());
+
+        let seed = render_mcp_json(&toml_path);
+        fs::write(&path, &seed).unwrap();
+
+        let mut reader = Cursor::new(b"\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+        assert_eq!(outcome, McpWriteOutcome::AlreadyMatches);
+        // Matching entry: file is left untouched.
+        assert_eq!(fs::read_to_string(&path).unwrap(), seed);
+    }
+
+    #[test]
+    fn write_mcp_config_overwrites_differing_entry_on_confirm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+        let path = mcp_config_path(Agent::ClaudeCode, tmp.path());
+
+        let seed = r#"{
+            "mcpServers": {
+                "other": {"command": "other-tool", "args": []},
+                "elastane": {"command": "elastane", "args": ["connect", "--project", "/old/.elastane.toml"]}
+            }
+        }"#;
+        fs::write(&path, seed).unwrap();
+
+        // Proceed with the write, then confirm the overwrite.
+        let mut reader = Cursor::new(b"y\ny\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+        assert_eq!(outcome, McpWriteOutcome::Wrote(path.clone()));
+
+        let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["mcpServers"]["elastane"], render_mcp_entry(&toml_path));
+        // The unrelated entry is preserved.
+        assert_eq!(written["mcpServers"]["other"]["command"], "other-tool");
+    }
+
+    #[test]
+    fn write_mcp_config_keeps_differing_entry_when_declined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+        let path = mcp_config_path(Agent::ClaudeCode, tmp.path());
+
+        let seed = r#"{
+            "mcpServers": {
+                "elastane": {"command": "elastane", "args": ["connect", "--project", "/old/.elastane.toml"]}
+            }
+        }"#;
+        fs::write(&path, seed).unwrap();
+
+        // Proceed with the write, then decline the overwrite.
+        let mut reader = Cursor::new(b"y\nn\n".to_vec());
+        let mut writer = Vec::new();
+
+        let outcome = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap();
+        assert_eq!(outcome, McpWriteOutcome::Skipped);
+        // Declined: the original entry stays on disk.
+        assert_eq!(fs::read_to_string(&path).unwrap(), seed);
+    }
+
+    #[test]
+    fn write_mcp_config_refuses_malformed_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml_path = tmp.path().join(".elastane.toml");
+        let path = mcp_config_path(Agent::ClaudeCode, tmp.path());
+
+        let seed = "{not valid json";
+        fs::write(&path, seed).unwrap();
+
+        let mut reader = Cursor::new(b"\n".to_vec());
+        let mut writer = Vec::new();
+
+        let err = write_mcp_config(Agent::ClaudeCode, tmp.path(), &toml_path, &mut reader, &mut writer).unwrap_err();
+        assert!(err.to_string().contains("malformed JSON"));
+        // Refused without repair: the file is left exactly as it was.
+        assert_eq!(fs::read_to_string(&path).unwrap(), seed);
     }
 }
