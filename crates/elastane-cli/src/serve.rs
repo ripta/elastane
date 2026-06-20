@@ -12713,4 +12713,75 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
     }
+
+    // ── Embedding provider wiring tests ─────────────────────────────────
+
+    /// RAII guard that pins the AWS region and disables EC2 instance-metadata
+    /// lookups for the lifetime of the guard, restoring prior values on drop.
+    /// Pinning the region keeps the default credential chain off the network:
+    /// without a configured region the chain falls through to IMDS, which would
+    /// attempt to reach the link-local metadata endpoint. Serializes against the
+    /// crate's other env-mutating tests via the shared transport lock.
+    struct AwsEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl AwsEnvGuard {
+        fn set() -> Self {
+            let lock = crate::transport::test_support::TRANSPORT_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let vars = [("AWS_REGION", "us-east-1"), ("AWS_EC2_METADATA_DISABLED", "true")];
+            let prior = vars
+                .iter()
+                .map(|(key, value)| {
+                    let prior = std::env::var(key).ok();
+                    unsafe { std::env::set_var(key, value) };
+                    (*key, prior)
+                })
+                .collect();
+            Self { _lock: lock, prior }
+        }
+    }
+
+    impl Drop for AwsEnvGuard {
+        fn drop(&mut self) {
+            for (key, prior) in &self.prior {
+                match prior {
+                    Some(v) => unsafe { std::env::set_var(key, v) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    /// A `--provider bedrock` config must build a real Bedrock embedding
+    /// provider through the serve path, not fail with `unknown embedding
+    /// provider`. The build only loads the AWS credential chain (lazy, no
+    /// model invocation), so the test runs without AWS credentials or network;
+    /// stub-driven `embed()` behavior is covered in `bedrock.rs`.
+    #[tokio::test]
+    async fn build_embedding_provider_wires_bedrock_config() {
+        let _guard = AwsEnvGuard::set();
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_embedding_config(&elastane_core::EmbeddingConfig {
+                provider: "bedrock".to_string(),
+                model: "amazon.titan-embed-text-v2:0".to_string(),
+                dimensions: 1024,
+                // Ignored by the bedrock arm, which uses the AWS chain; left
+                // empty to confirm the arm never reads it.
+                api_key_env: String::new(),
+            })
+            .unwrap();
+
+        let provider = build_embedding_provider(&registry)
+            .await
+            .expect("bedrock provider builds")
+            .expect("config present");
+
+        assert_eq!(provider.model_id(), "amazon.titan-embed-text-v2:0");
+        assert_eq!(provider.dimensions(), 1024);
+    }
 }
