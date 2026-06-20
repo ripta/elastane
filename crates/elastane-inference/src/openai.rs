@@ -885,6 +885,40 @@ mod tests {
         assert!(matches!(error, Error::EmbeddingResponse { provider: "OpenAI", .. }));
     }
 
+    /// An OpenRouter-backed provider is this same client with a base-URL
+    /// override, so the configured `dimensions` is validated against the
+    /// response width. A model returning a width other than the locked value
+    /// must fail loudly rather than silently corrupt the vector space. The
+    /// response returns the right embedding *count* (one per input) to isolate
+    /// the dimension check from the count and index checks.
+    #[tokio::test]
+    async fn openrouter_config_rejects_dimension_mismatch() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    { "index": 0, "embedding": [0.1, 0.2] }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        // Built exactly as the OpenRouter serve arm builds it: the OpenAI
+        // client with a base-URL override (the mock stands in for OpenRouter).
+        let provider = OpenAiEmbeddingProvider::builder("test-key", "google/gemini-embedding-001", 3)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+
+        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::EmbeddingResponse { provider: "OpenAI", reason }
+                if reason.contains("did not match configured dimensions")
+        ));
+    }
+
     #[tokio::test]
     async fn extracts_structured_json() {
         let server = MockServer::start().await;
