@@ -76,6 +76,14 @@ impl BedrockEmbeddingProvider {
         }
     }
 
+    /// Builds a provider from the default AWS credential chain (env vars, shared
+    /// config files, IAM roles, SSO). The chain also supplies the region label
+    /// rendered on the embed span. Async because the chain load is async.
+    pub async fn from_default_chain(model: impl Into<String>, dimensions: usize) -> Result<BedrockEmbeddingProvider> {
+        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        Self::new(&config, model, dimensions)
+    }
+
     /// Creates a provider from a preconfigured Bedrock Runtime client and an
     /// optional region label. `region` rides the embed span so dashboards can
     /// apply the right per-region Bedrock rate; `None` resolves to `"unknown"`.

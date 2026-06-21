@@ -215,7 +215,7 @@ pub(crate) async fn run_server(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let app = router(db_dir, backup_dir, insecure)?;
+    let app = router(db_dir, backup_dir, insecure).await?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
@@ -247,7 +247,7 @@ pub(crate) async fn run_server_unix(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let app = router(db_dir, backup_dir, insecure)?;
+    let app = router(db_dir, backup_dir, insecure).await?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
@@ -383,7 +383,9 @@ async fn shutdown_signal() {
     }
 }
 
-pub(crate) fn build_embedding_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
+pub(crate) async fn build_embedding_provider(
+    registry: &LayerRegistry,
+) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
     let config = registry
         .load_embedding_config()
         .map_err(|e| format!("failed to load embedding config: {e}"))?;
@@ -398,21 +400,37 @@ pub(crate) fn build_embedding_provider(registry: &LayerRegistry) -> Result<Optio
         ))));
     }
 
-    let api_key = std::env::var(&config.api_key_env)
-        .map_err(|_| format!("embedding API key env var `{}` not set", config.api_key_env))?;
+    // Only the HTTP-key providers read a single bearer key from the environment.
+    // Bedrock authenticates through the AWS credential chain, so its arm never
+    // touches `api_key_env`.
+    let api_key = || {
+        std::env::var(&config.api_key_env)
+            .map_err(|_| format!("embedding API key env var `{}` not set", config.api_key_env))
+    };
 
     let provider: Arc<dyn EmbeddingProvider> = match config.provider.as_str() {
         "openai" => Arc::new(
-            elastane_inference::openai::OpenAiEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+            elastane_inference::openai::OpenAiEmbeddingProvider::new(api_key()?, &config.model, config.dimensions)
                 .map_err(|e| format!("failed to create OpenAI embedding provider: {e}"))?,
         ),
+        "openrouter" => Arc::new(
+            elastane_inference::openai::OpenAiEmbeddingProvider::builder(api_key()?, &config.model, config.dimensions)
+                .with_base_url("https://openrouter.ai/api/v1")
+                .build()
+                .map_err(|e| format!("failed to create OpenRouter embedding provider: {e}"))?,
+        ),
         "mistral" => Arc::new(
-            elastane_inference::mistral::MistralEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+            elastane_inference::mistral::MistralEmbeddingProvider::new(api_key()?, &config.model, config.dimensions)
                 .map_err(|e| format!("failed to create Mistral embedding provider: {e}"))?,
         ),
         "voyage" => Arc::new(
-            elastane_inference::voyage::VoyageEmbeddingProvider::new(api_key, &config.model, config.dimensions)
+            elastane_inference::voyage::VoyageEmbeddingProvider::new(api_key()?, &config.model, config.dimensions)
                 .map_err(|e| format!("failed to create Voyage embedding provider: {e}"))?,
+        ),
+        "bedrock" => Arc::new(
+            elastane_inference::bedrock::BedrockEmbeddingProvider::from_default_chain(&config.model, config.dimensions)
+                .await
+                .map_err(|e| format!("failed to create Bedrock embedding provider: {e}"))?,
         ),
         other => return Err(format!("unknown embedding provider: {other}")),
     };
@@ -477,14 +495,14 @@ pub(crate) fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc
     Ok(Some(verifier))
 }
 
-pub(crate) fn router(db_dir: PathBuf, backup_dir: Option<PathBuf>, insecure: bool) -> Result<Router, String> {
+pub(crate) async fn router(db_dir: PathBuf, backup_dir: Option<PathBuf>, insecure: bool) -> Result<Router, String> {
     let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(&db_dir));
     let manager = open_manager(&db_dir)?;
 
     // Attempt to build the embedding provider from registry config.
     // Failures are logged but do not prevent the server from starting.
     let embedding_provider = match manager.registry() {
-        Some(registry) => match build_embedding_provider(registry) {
+        Some(registry) => match build_embedding_provider(registry).await {
             Ok(provider) => provider,
             Err(msg) => {
                 warn!(error = %msg, "embedding provider not available");
@@ -9911,12 +9929,12 @@ mod tests {
 
     // ── Auth middleware tests ──────────────────────────────────────
 
-    #[test]
-    fn router_builds_with_insecure_flag() {
+    #[tokio::test]
+    async fn router_builds_with_insecure_flag() {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "alice");
 
-        let result = router(dir.path().to_path_buf(), None, true);
+        let result = router(dir.path().to_path_buf(), None, true).await;
         assert!(result.is_ok(), "router should accept insecure=true: {:?}", result.err());
     }
 
@@ -12700,5 +12718,76 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // ── Embedding provider wiring tests ─────────────────────────────────
+
+    /// RAII guard that pins the AWS region and disables EC2 instance-metadata
+    /// lookups for the lifetime of the guard, restoring prior values on drop.
+    /// Pinning the region keeps the default credential chain off the network:
+    /// without a configured region the chain falls through to IMDS, which would
+    /// attempt to reach the link-local metadata endpoint. Serializes against the
+    /// crate's other env-mutating tests via the shared transport lock.
+    struct AwsEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prior: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl AwsEnvGuard {
+        fn set() -> Self {
+            let lock = crate::transport::test_support::TRANSPORT_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let vars = [("AWS_REGION", "us-east-1"), ("AWS_EC2_METADATA_DISABLED", "true")];
+            let prior = vars
+                .iter()
+                .map(|(key, value)| {
+                    let prior = std::env::var(key).ok();
+                    unsafe { std::env::set_var(key, value) };
+                    (*key, prior)
+                })
+                .collect();
+            Self { _lock: lock, prior }
+        }
+    }
+
+    impl Drop for AwsEnvGuard {
+        fn drop(&mut self) {
+            for (key, prior) in &self.prior {
+                match prior {
+                    Some(v) => unsafe { std::env::set_var(key, v) },
+                    None => unsafe { std::env::remove_var(key) },
+                }
+            }
+        }
+    }
+
+    /// A `--provider bedrock` config must build a real Bedrock embedding
+    /// provider through the serve path, not fail with `unknown embedding
+    /// provider`. The build only loads the AWS credential chain (lazy, no
+    /// model invocation), so the test runs without AWS credentials or network;
+    /// stub-driven `embed()` behavior is covered in `bedrock.rs`.
+    #[tokio::test]
+    async fn build_embedding_provider_wires_bedrock_config() {
+        let _guard = AwsEnvGuard::set();
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_embedding_config(&elastane_core::EmbeddingConfig {
+                provider: "bedrock".to_string(),
+                model: "amazon.titan-embed-text-v2:0".to_string(),
+                dimensions: 1024,
+                // Ignored by the bedrock arm, which uses the AWS chain; left
+                // empty to confirm the arm never reads it.
+                api_key_env: String::new(),
+            })
+            .unwrap();
+
+        let provider = build_embedding_provider(&registry)
+            .await
+            .expect("bedrock provider builds")
+            .expect("config present");
+
+        assert_eq!(provider.model_id(), "amazon.titan-embed-text-v2:0");
+        assert_eq!(provider.dimensions(), 1024);
     }
 }
