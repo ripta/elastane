@@ -39,7 +39,10 @@ pub const CLI_BIN_NAME: &str = "elastane";
 /// The Makefile sets `ELASTANE_E2E_BIN` to a copy outside cargo's link destination. Parallel test
 /// processes must not rebuild that executable while another process tries to launch it. Direct
 /// callers without a prebuilt executable use the shared cargo output through `escargot`.
-fn cli_binary_path() -> &'static Path {
+///
+/// The wiki-eval benchmark uses the same executable to ingest fixtures; journey tests use
+/// [`Project::cmd`], which wraps this path.
+pub fn cli_binary_path() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         if let Some(path) = std::env::var_os("ELASTANE_E2E_BIN") {
