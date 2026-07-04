@@ -1,4 +1,4 @@
-.PHONY: build build-rust build-cli-no-connectors bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest help
+.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest help
 
 # Cargo build output; honor the caller's target directory.
 CARGO_TARGET_DIR ?= target
@@ -19,6 +19,9 @@ build-rust: ## Build Rust workspace
 build-cli-no-connectors: ## Build elastane-cli with no connectors to verify per-connector feature gating
 	cargo build -p elastane-cli --no-default-features
 
+build-ui: ## Build elastane-cli with the operator browser UI feature enabled
+	cargo build -p elastane-cli --features ui
+
 fmt-rust: ## Format Rust code using rustfmt
 	cargo fmt --all
 
@@ -27,6 +30,9 @@ fmt-check: ## Verify Rust formatting without modifying files
 
 test-rust: ## Run Rust tests
 	cargo test --workspace --no-fail-fast
+
+test-ui: ## Run elastane-cli tests with the operator browser UI feature enabled
+	cargo test -p elastane-cli --features ui
 
 test-engine-error: ## Run elastane-engine error Display unit tests
 	cargo test -p elastane-engine --lib error::tests
@@ -77,6 +83,9 @@ test-select: ## Run a chosen subset of tests by test-fn substring, e.g. make tes
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings
+
+lint-ui: ## Lint elastane-cli with the operator browser UI feature enabled
+	cargo clippy -p elastane-cli --features ui -- -D warnings
 
 lint-tracing: ## Verify every #[instrument] attribute uses skip_all or skip(...)
 	@find crates -name '*.rs' -print0 | xargs -0 awk ' \
