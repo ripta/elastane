@@ -995,12 +995,12 @@ async fn cmd_add(
         OutputFormat::Table => {
             println!("ID:    {}", response.canonical_id);
             println!("Layer: {}", response.layer_id.as_str());
-            if let Some(facts) = &response.extracted_facts {
-                if !facts.is_empty() {
-                    println!("Extracted facts:");
-                    for f in facts {
-                        println!("  - {f}");
-                    }
+            if let Some(facts) = &response.extracted_facts
+                && !facts.is_empty()
+            {
+                println!("Extracted facts:");
+                for f in facts {
+                    println!("  - {f}");
                 }
             }
         }

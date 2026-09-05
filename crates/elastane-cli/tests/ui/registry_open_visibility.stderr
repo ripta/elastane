@@ -1,8 +1,8 @@
-error[E0599]: no function or associated item named `open` found for struct `LayerRegistry` in the current scope
+error[E0599]: no associated function or constant named `open` found for struct `LayerRegistry` in the current scope
   --> tests/ui/registry_open_visibility.rs:12:28
    |
 12 |     let _ = LayerRegistry::open(Path::new("/tmp/example"));
-   |                            ^^^^ function or associated item not found in `LayerRegistry`
+   |                            ^^^^ associated function or constant not found in `LayerRegistry`
    |
 note: if you're trying to build a new `LayerRegistry` consider using one of the following associated functions:
       LayerRegistry::from_db

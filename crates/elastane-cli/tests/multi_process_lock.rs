@@ -63,6 +63,13 @@ fn assert_local_db_locked(output: &std::process::Output) {
         stderr.contains("--instance"),
         "expected --instance hint in stderr; got: {stderr}"
     );
+    // The parent is the lock owner, so the child must name the parent's PID.
+    // This is the cross-process half of the diagnostic; the same-process half
+    // is covered by the engine's own lock tests.
+    assert!(
+        stderr.contains(&format!("pid {}", std::process::id())),
+        "expected the holding parent's pid in stderr; got: {stderr}"
+    );
 }
 
 #[test]

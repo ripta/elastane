@@ -156,12 +156,12 @@ fn validate_layer_topology(hierarchy: &TierHierarchy, layers: &[LayerRegistratio
             });
         }
 
-        if let Some(parent) = &left.parent_layer_id {
-            if !layers.iter().any(|candidate| candidate.layer_id == *parent) {
-                return Err(Error::ActivationTopologyInconsistent {
-                    reason: format!("layer `{}` references missing parent `{}`", left.layer_id, parent),
-                });
-            }
+        if let Some(parent) = &left.parent_layer_id
+            && !layers.iter().any(|candidate| candidate.layer_id == *parent)
+        {
+            return Err(Error::ActivationTopologyInconsistent {
+                reason: format!("layer `{}` references missing parent `{}`", left.layer_id, parent),
+            });
         }
 
         for right in layers.iter().skip(left_index + 1) {

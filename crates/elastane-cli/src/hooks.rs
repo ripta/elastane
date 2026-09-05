@@ -58,10 +58,10 @@ fn hook_path(repo: &Path) -> CliResult<PathBuf> {
 /// Return a command string for invoking elastane.
 fn elastane_binary() -> String {
     // We're already running from the Rust binary, so use our own path.
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(s) = exe.to_str() {
-            return s.to_string();
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(s) = exe.to_str()
+    {
+        return s.to_string();
     }
     // Fallback: assume it's on PATH.
     "elastane".to_string()

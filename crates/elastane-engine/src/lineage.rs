@@ -543,10 +543,10 @@ fn build_heuristic_edge_properties(candidate: &HeuristicCandidate, now_ms: i64) 
         EDGE_PROP_DETECTION_METHOD.to_owned(),
         Value::String(candidate.method.into()),
     );
-    if candidate.method == METHOD_BODY_SIMILARITY {
-        if let Some(score) = candidate.inputs.body_similarity_score {
-            props.insert(EDGE_PROP_CONFIDENCE.to_owned(), Value::Float64(score));
-        }
+    if candidate.method == METHOD_BODY_SIMILARITY
+        && let Some(score) = candidate.inputs.body_similarity_score
+    {
+        props.insert(EDGE_PROP_CONFIDENCE.to_owned(), Value::Float64(score));
     }
     props.insert(EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(now_ms));
     props

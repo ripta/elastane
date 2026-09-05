@@ -4,7 +4,7 @@ This guide walks you through setting up Elastane for a project from scratch.
 
 ## Prerequisites
 
-- **Rust 1.85+** (for building from source) or a prebuilt `elastane` binary
+- **Rust 1.98.1** (for building from source) or a prebuilt `elastane` binary
 - **An OpenAI API key** — see [Step 2](#step-2-configure-your-api-key)
 - **A coding agent** that supports MCP: Claude Code or Cursor
 

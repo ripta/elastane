@@ -111,10 +111,10 @@ fn prompt_choice(
         reader.read_line(&mut line)?;
         let raw = line.trim();
 
-        if raw.is_empty() {
-            if let Some(d) = default {
-                return Ok(d.to_string());
-            }
+        if raw.is_empty()
+            && let Some(d) = default
+        {
+            return Ok(d.to_string());
         }
 
         if let Ok(idx) = raw.parse::<usize>() {
@@ -523,10 +523,10 @@ pub(crate) fn ensure_local_database(slug: &str, template_name: &str) -> CliResul
     })?;
 
     let manager = transport::open_with_registry(&db_dir, hierarchy.clone())?;
-    if let Some(registry) = manager.registry() {
-        if registry.load_hierarchy()?.is_none() {
-            registry.store_hierarchy(&hierarchy, &tier_configs)?;
-        }
+    if let Some(registry) = manager.registry()
+        && registry.load_hierarchy()?.is_none()
+    {
+        registry.store_hierarchy(&hierarchy, &tier_configs)?;
     }
 
     Ok(true)

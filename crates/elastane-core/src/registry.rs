@@ -316,12 +316,12 @@ impl LayerRegistry {
         }
 
         // Validate tier exists in persisted hierarchy (if one exists).
-        if let Some((hierarchy, _)) = self.load_hierarchy()? {
-            if !hierarchy.contains(tier) {
-                return Err(Error::TierNotInHierarchy {
-                    tier: tier.as_str().to_string(),
-                });
-            }
+        if let Some((hierarchy, _)) = self.load_hierarchy()?
+            && !hierarchy.contains(tier)
+        {
+            return Err(Error::TierNotInHierarchy {
+                tier: tier.as_str().to_string(),
+            });
         }
 
         self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, selectors)?;
@@ -481,20 +481,20 @@ impl LayerRegistry {
             id: layer_id.as_str().to_string(),
         })?;
 
-        if let Some((hierarchy, _)) = self.load_hierarchy()? {
-            if !hierarchy.contains(tier) {
-                return Err(Error::TierNotInHierarchy {
-                    tier: tier.as_str().to_string(),
-                });
-            }
+        if let Some((hierarchy, _)) = self.load_hierarchy()?
+            && !hierarchy.contains(tier)
+        {
+            return Err(Error::TierNotInHierarchy {
+                tier: tier.as_str().to_string(),
+            });
         }
 
-        if let Some(parent_id) = parent_layer_id {
-            if self.get_layer(parent_id)?.is_none() {
-                return Err(Error::ParentLayerNotFound {
-                    id: parent_id.as_str().to_string(),
-                });
-            }
+        if let Some(parent_id) = parent_layer_id
+            && self.get_layer(parent_id)?.is_none()
+        {
+            return Err(Error::ParentLayerNotFound {
+                id: parent_id.as_str().to_string(),
+            });
         }
 
         self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, &existing.selectors)?;

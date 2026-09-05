@@ -170,10 +170,10 @@ pub fn resolve_credential(
     env_var_value: Option<&str>,
     keychain_lookup: impl FnOnce(&str) -> Option<String>,
 ) -> Option<Credential> {
-    if let Some(token) = env_var_value {
-        if !token.is_empty() {
-            return Some(Credential::BearerToken(token.to_owned()));
-        }
+    if let Some(token) = env_var_value
+        && !token.is_empty()
+    {
+        return Some(Credential::BearerToken(token.to_owned()));
     }
     keychain_lookup(server_url).map(Credential::BearerToken)
 }

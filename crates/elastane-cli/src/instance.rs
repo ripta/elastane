@@ -12,10 +12,10 @@ const DEFAULT_LOCAL_DB_BASE_DIR: &str = "~/.local/share/elastane/dbs";
 const INSTANCE_KEY_HEX_LEN: usize = 16;
 
 pub(crate) fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(suffix) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(suffix);
-        }
+    if let Some(suffix) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(suffix);
     }
 
     PathBuf::from(path)
@@ -40,10 +40,10 @@ pub(crate) fn xdg_cache_home() -> PathBuf {
 }
 
 fn xdg_cache_home_with_env<F: Fn(&str) -> Option<String>>(getter: F) -> PathBuf {
-    if let Some(val) = getter("XDG_CACHE_HOME") {
-        if !val.is_empty() {
-            return PathBuf::from(val);
-        }
+    if let Some(val) = getter("XDG_CACHE_HOME")
+        && !val.is_empty()
+    {
+        return PathBuf::from(val);
     }
     expand_tilde("~/.cache")
 }

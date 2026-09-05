@@ -499,15 +499,15 @@ fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, reques
     )?;
     let latest_entry_id = source.latest_layer_entry_id(&request.source_layer)?.unwrap_or(0);
 
-    if let Some(ref cursor) = cursor {
-        if cursor.last_entry_id > latest_entry_id {
-            return Err(Error::InvalidSyncCursor {
-                reason: format!(
-                    "stored cursor {} is ahead of source layer `{}` latest entry {}; rerun a full sync",
-                    cursor.last_entry_id, request.source_layer, latest_entry_id
-                ),
-            });
-        }
+    if let Some(ref cursor) = cursor
+        && cursor.last_entry_id > latest_entry_id
+    {
+        return Err(Error::InvalidSyncCursor {
+            reason: format!(
+                "stored cursor {} is ahead of source layer `{}` latest entry {}; rerun a full sync",
+                cursor.last_entry_id, request.source_layer, latest_entry_id
+            ),
+        });
     }
 
     if cursor.is_none() {
