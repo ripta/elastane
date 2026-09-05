@@ -135,7 +135,7 @@ pub(crate) fn resolve_instance_target(instance_str: &str) -> CliResult<ResolvedI
 /// other engine error is wrapped through `CliError::Engine`.
 pub(crate) fn map_local_open_error(err: elastane_engine::Error) -> CliError {
     match err {
-        elastane_engine::Error::LockHeld { path } => CliError::LocalDbLocked { path },
+        elastane_engine::Error::LockHeld { path, holder } => CliError::LocalDbLocked { path, holder },
         elastane_engine::Error::UninitializedDatabase { path } => CliError::UninitializedDatabase { path },
         elastane_engine::Error::LegacyStorageFormat { path } => CliError::LegacyStorageFormat { path },
         elastane_engine::Error::InterruptedMigration { path } => CliError::InterruptedMigration { path },
@@ -747,11 +747,13 @@ instance = "local://from-config"
     fn map_local_open_error_translates_lock_held() {
         let engine_err = elastane_engine::Error::LockHeld {
             path: "/tmp/elastane-locked/.lock".to_string(),
+            holder: None,
         };
         let mapped = map_local_open_error(engine_err);
         match &mapped {
-            CliError::LocalDbLocked { path } => {
+            CliError::LocalDbLocked { path, holder } => {
                 assert_eq!(path, "/tmp/elastane-locked/.lock");
+                assert_eq!(*holder, None);
             }
             other => panic!("expected LocalDbLocked, got {other:?}"),
         }
@@ -763,6 +765,25 @@ instance = "local://from-config"
         assert!(
             display.contains("/tmp/elastane-locked/.lock"),
             "display missing path: {display}"
+        );
+    }
+
+    #[test]
+    fn map_local_open_error_carries_the_lock_holder_pid_through() {
+        // The PID is the only handle an operator has on which process to go
+        // look at, so the CLI translation must not drop it.
+        let engine_err = elastane_engine::Error::LockHeld {
+            path: "/tmp/elastane-locked/.lock".to_string(),
+            holder: Some(4242),
+        };
+        let mapped = map_local_open_error(engine_err);
+        match &mapped {
+            CliError::LocalDbLocked { holder, .. } => assert_eq!(*holder, Some(4242)),
+            other => panic!("expected LocalDbLocked, got {other:?}"),
+        }
+        assert!(
+            mapped.to_string().contains("pid 4242"),
+            "display missing holder pid: {mapped}"
         );
     }
 

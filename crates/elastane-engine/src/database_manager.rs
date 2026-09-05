@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,12 +55,16 @@ const SENTINEL_LABEL: &str = "_ElastaneMeta";
 /// [`open`](Self::open) constructor uses the `{layer_id}.grafeo` naming.
 pub struct DatabaseManager {
     base_dir: PathBuf,
-    _lock_file: File,
     databases: HashMap<String, Arc<GrafeoDB>>,
     timeline_db: Option<Arc<GrafeoDB>>,
     registry: Option<LayerRegistry>,
     hierarchy: Option<TierHierarchy>,
     tier_configs: TierConfigMap,
+    /// Must stay the last field. Rust drops fields in declaration order, and
+    /// releasing the advisory lock before the `GrafeoDB` handles above close
+    /// would let another process open the slug while our files are still
+    /// flushing.
+    _lock_file: File,
 }
 
 impl DatabaseManager {
@@ -521,15 +526,25 @@ impl DatabaseManager {
         })?;
 
         let lock_path = base_dir.join(LOCK_FILENAME);
-        let lock_file = File::create(&lock_path).map_err(|e| Error::LockAcquisitionFailed {
-            path: lock_path.display().to_string(),
-            reason: e.to_string(),
-        })?;
+        // Deliberately not `File::create`, which truncates on open: that would
+        // erase the owner's PID from a lock file another process is actively
+        // holding, before we learn whether we can take it ourselves.
+        let mut lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| Error::LockAcquisitionFailed {
+                path: lock_path.display().to_string(),
+                reason: e.to_string(),
+            })?;
 
         lock_file.try_lock_exclusive().map_err(|e| {
             if e.kind() == std::io::ErrorKind::WouldBlock {
                 Error::LockHeld {
                     path: lock_path.display().to_string(),
+                    holder: read_lock_holder(&lock_path),
                 }
             } else {
                 Error::LockAcquisitionFailed {
@@ -538,6 +553,11 @@ impl DatabaseManager {
                 }
             }
         })?;
+
+        // Stamp the owner under the lock so a blocked acquirer can name the
+        // process holding it. Best-effort: failing to record the PID costs a
+        // diagnostic, and must not fail an acquisition that already succeeded.
+        let _ = write_lock_holder(&mut lock_file);
 
         Ok((base_dir.to_path_buf(), lock_file))
     }
@@ -604,6 +624,25 @@ impl DatabaseManager {
     }
 }
 
+/// Reads the PID stamped into a lock file by its current owner.
+///
+/// Returns `None` when the file is unreadable, empty, or does not parse. An
+/// owner writes its PID just after taking the lock, so a reader that arrives
+/// inside that window sees an empty file. Treating every such case as "not
+/// known" keeps a diagnostic detail from failing the error path it decorates.
+fn read_lock_holder(lock_path: &Path) -> Option<u32> {
+    fs::read_to_string(lock_path).ok()?.trim().parse().ok()
+}
+
+/// Stamps the current PID into the lock file. Callers must already hold the
+/// lock, since this rewrites the file from the start.
+fn write_lock_holder(lock_file: &mut File) -> std::io::Result<()> {
+    lock_file.set_len(0)?;
+    lock_file.seek(SeekFrom::Start(0))?;
+    write!(lock_file, "{}", std::process::id())?;
+    lock_file.flush()
+}
+
 /// Returns `true` when `base_dir` already holds an initialised layer registry,
 /// in either the single-file (`_registry.grafeo`) or the legacy WAL-directory
 /// (`_registry.db`) format.
@@ -656,5 +695,90 @@ fn ensure_openable_storage_format(base_dir: &Path) -> Result<()> {
         SlugStorage::Interrupted => Err(Error::InterruptedMigration {
             path: base_dir.display().to_string(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquire_lock_stamps_the_owning_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, _guard) = DatabaseManager::acquire_lock(dir.path()).expect("acquire lock");
+
+        let stamped = read_lock_holder(&dir.path().join(LOCK_FILENAME));
+        assert_eq!(
+            stamped,
+            Some(std::process::id()),
+            "the lock file should name its owner while the lock is held"
+        );
+    }
+
+    #[test]
+    fn contending_within_one_process_reports_self_as_the_holder() {
+        // `flock` scopes a lock to the open file description, not the process,
+        // so a second handle in the same process is refused exactly like a
+        // rival process. Without the PID an operator cannot tell the two apart,
+        // and the distinction decides where to go looking.
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, _guard) = DatabaseManager::acquire_lock(dir.path()).expect("acquire lock");
+
+        let err = DatabaseManager::acquire_lock(dir.path()).expect_err("second acquisition must be refused");
+        match err {
+            Error::LockHeld { holder, .. } => assert_eq!(
+                holder,
+                Some(std::process::id()),
+                "a same-process conflict should name our own pid"
+            ),
+            other => panic!("expected LockHeld, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refused_acquisition_leaves_the_owners_pid_intact() {
+        // The refused caller opens the same file the owner is using. If that
+        // open truncated, it would wipe the owner's PID and every later
+        // contender would report an unknown holder.
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, _guard) = DatabaseManager::acquire_lock(dir.path()).expect("acquire lock");
+
+        let _ = DatabaseManager::acquire_lock(dir.path()).expect_err("second acquisition must be refused");
+
+        assert_eq!(
+            read_lock_holder(&dir.path().join(LOCK_FILENAME)),
+            Some(std::process::id()),
+            "a refused acquisition must not disturb the recorded owner"
+        );
+    }
+
+    #[test]
+    fn releasing_the_lock_lets_the_next_acquisition_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_base, guard) = DatabaseManager::acquire_lock(dir.path()).expect("acquire lock");
+        drop(guard);
+
+        DatabaseManager::acquire_lock(dir.path()).expect("lock should be free once the owner drops it");
+    }
+
+    #[test]
+    fn an_unparseable_lock_file_reads_as_an_unknown_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(LOCK_FILENAME);
+        fs::write(&lock_path, b"not-a-pid").unwrap();
+
+        assert_eq!(read_lock_holder(&lock_path), None);
+    }
+
+    #[test]
+    fn an_empty_lock_file_reads_as_an_unknown_holder() {
+        // An owner writes its PID just after taking the lock. A contender that
+        // arrives inside that window sees an empty file and must degrade to
+        // "not known" rather than failing the error path it decorates.
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(LOCK_FILENAME);
+        fs::write(&lock_path, b"").unwrap();
+
+        assert_eq!(read_lock_holder(&lock_path), None);
     }
 }

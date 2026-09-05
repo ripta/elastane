@@ -3,6 +3,21 @@ use thiserror::Error;
 /// Alias for `Result<T, elastane_engine::Error>`.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Renders the lock-holder PID of [`Error::LockHeld`] as a trailing clause,
+/// or nothing when the holder could not be identified.
+///
+/// The comparison against our own PID is deliberate. `flock` treats two open
+/// handles inside one process as distinct owners, so a slug can block on a
+/// lock it already holds. That is a different bug from two processes racing,
+/// and an operator reading the message should not have to work it out.
+fn lock_holder_suffix(holder: Option<u32>) -> String {
+    match holder {
+        Some(pid) if pid == std::process::id() => format!(" (held by this process, pid {pid})"),
+        Some(pid) => format!(" (held by pid {pid})"),
+        None => String::new(),
+    }
+}
+
 /// Errors produced by `elastane-engine`.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -41,8 +56,13 @@ pub enum Error {
     DirectoryCreationFailed { path: String, reason: String },
 
     /// Another process holds the advisory file lock on the project directory.
-    #[error("another process holds the lock on `{path}`")]
-    LockHeld { path: String },
+    ///
+    /// `holder` is the PID stamped into the lock file by whoever owns it, when
+    /// one could be read. It is best-effort: an owner that has taken the lock
+    /// but not yet written its PID leaves the file empty, so `None` means "not
+    /// known", never "nobody".
+    #[error("another process holds the lock on `{path}`{}", lock_holder_suffix(*holder))]
+    LockHeld { path: String, holder: Option<u32> },
 
     /// Failed to set up the advisory file lock on the project directory.
     ///
@@ -236,6 +256,7 @@ mod tests {
     fn lock_held_display_is_operator_readable_without_cli_vocab() {
         let err = Error::LockHeld {
             path: "/tmp/elastane/.lock".to_string(),
+            holder: None,
         };
         let display = err.to_string();
         assert!(
@@ -251,6 +272,55 @@ mod tests {
         assert!(
             !display.contains("--instance"),
             "engine error must not contain CLI hints; got: {display}"
+        );
+    }
+
+    #[test]
+    fn lock_held_display_names_a_foreign_holder_pid() {
+        // Pick a PID that cannot be ours so the "this process" branch is not
+        // reached by accident.
+        let foreign = std::process::id().wrapping_add(1);
+        let display = Error::LockHeld {
+            path: "/tmp/elastane/.lock".to_string(),
+            holder: Some(foreign),
+        }
+        .to_string();
+        assert!(
+            display.contains(&format!("pid {foreign}")),
+            "display should name the holding pid; got: {display}"
+        );
+        assert!(
+            !display.contains("this process"),
+            "a foreign holder must not be reported as self-contention; got: {display}"
+        );
+    }
+
+    #[test]
+    fn lock_held_display_calls_out_self_contention() {
+        // Blocking on a lock our own process already holds means two open
+        // handles inside one process, not two processes racing. The message
+        // has to say so, because the two have entirely different fixes.
+        let display = Error::LockHeld {
+            path: "/tmp/elastane/.lock".to_string(),
+            holder: Some(std::process::id()),
+        }
+        .to_string();
+        assert!(
+            display.contains("this process"),
+            "self-contention should be called out explicitly; got: {display}"
+        );
+    }
+
+    #[test]
+    fn lock_held_display_omits_holder_clause_when_unknown() {
+        let display = Error::LockHeld {
+            path: "/tmp/elastane/.lock".to_string(),
+            holder: None,
+        }
+        .to_string();
+        assert!(
+            !display.contains("pid"),
+            "an unknown holder should add no pid clause; got: {display}"
         );
     }
 
@@ -329,7 +399,11 @@ mod tests {
 
     #[test]
     fn lock_held_and_lock_acquisition_failed_have_distinct_displays() {
-        let held = Error::LockHeld { path: "/x".to_string() }.to_string();
+        let held = Error::LockHeld {
+            path: "/x".to_string(),
+            holder: None,
+        }
+        .to_string();
         let failed = Error::LockAcquisitionFailed {
             path: "/x".to_string(),
             reason: "oops".to_string(),
