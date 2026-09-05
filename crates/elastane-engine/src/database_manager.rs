@@ -55,16 +55,12 @@ const SENTINEL_LABEL: &str = "_ElastaneMeta";
 /// [`open`](Self::open) constructor uses the `{layer_id}.grafeo` naming.
 pub struct DatabaseManager {
     base_dir: PathBuf,
+    _lock_file: File,
     databases: HashMap<String, Arc<GrafeoDB>>,
     timeline_db: Option<Arc<GrafeoDB>>,
     registry: Option<LayerRegistry>,
     hierarchy: Option<TierHierarchy>,
     tier_configs: TierConfigMap,
-    /// Must stay the last field. Rust drops fields in declaration order, and
-    /// releasing the advisory lock before the `GrafeoDB` handles above close
-    /// would let another process open the slug while our files are still
-    /// flushing.
-    _lock_file: File,
 }
 
 impl DatabaseManager {
@@ -243,10 +239,10 @@ impl DatabaseManager {
         let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
 
         // Lock-on-first-use: persist hierarchy if not yet stored.
-        if let Some(ref hierarchy) = self.hierarchy {
-            if registry.load_hierarchy()?.is_none() {
-                registry.store_hierarchy(hierarchy, &self.tier_configs)?;
-            }
+        if let Some(ref hierarchy) = self.hierarchy
+            && registry.load_hierarchy()?.is_none()
+        {
+            registry.store_hierarchy(hierarchy, &self.tier_configs)?;
         }
 
         // Register (validates tier, checks collision, computes MD5 filename).

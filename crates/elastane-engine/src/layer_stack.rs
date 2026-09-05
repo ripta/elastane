@@ -462,10 +462,10 @@ impl LayerStack {
     ) where
         F: FnOnce() -> Option<serde_json::Value>,
     {
-        if let Some(ref timeline) = self.timeline {
-            if let Err(e) = timeline.record(actor, layer_id, action, EntityKind::Node, entity_id, before, after()) {
-                warn!(error = %e, "failed to record changelog entry");
-            }
+        if let Some(ref timeline) = self.timeline
+            && let Err(e) = timeline.record(actor, layer_id, action, EntityKind::Node, entity_id, before, after())
+        {
+            warn!(error = %e, "failed to record changelog entry");
         }
     }
 
@@ -1327,10 +1327,10 @@ impl LayerStack {
                         Some(p) => p.clone(),
                         None => break,
                     };
-                    if let Some(pl) = self.layers.get(cascade_parent.as_str()) {
-                        if pl.node_by_canonical_id(canonical_id)?.is_some() {
-                            pl.remove_node(canonical_id)?;
-                        }
+                    if let Some(pl) = self.layers.get(cascade_parent.as_str())
+                        && pl.node_by_canonical_id(canonical_id)?.is_some()
+                    {
+                        pl.remove_node(canonical_id)?;
                     }
 
                     let cascade_tier_config = self.tier_configs.get(cascade_tier);
@@ -2431,10 +2431,10 @@ fn is_consensus_system_property(key: &str) -> bool {
 fn extract_updated_at(row: &[Value], columns: &[String]) -> Option<i64> {
     // Strategy 1: column name match.
     for (i, col) in columns.iter().enumerate() {
-        if col == "updated_at" || col.ends_with(".updated_at") {
-            if let Some(Value::Int64(ts)) = row.get(i) {
-                return Some(*ts);
-            }
+        if (col == "updated_at" || col.ends_with(".updated_at"))
+            && let Some(Value::Int64(ts)) = row.get(i)
+        {
+            return Some(*ts);
         }
     }
 
@@ -2442,10 +2442,10 @@ fn extract_updated_at(row: &[Value], columns: &[String]) -> Option<i64> {
     for val in row {
         if let Some(map) = val.as_map() {
             for (key, value) in map {
-                if key.to_string() == "updated_at" {
-                    if let Value::Int64(ts) = value {
-                        return Some(*ts);
-                    }
+                if key.to_string() == "updated_at"
+                    && let Value::Int64(ts) = value
+                {
+                    return Some(*ts);
                 }
             }
         }
@@ -2465,10 +2465,10 @@ fn extract_updated_at(row: &[Value], columns: &[String]) -> Option<i64> {
 fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
     // Strategy 1: column name match.
     for (i, col) in columns.iter().enumerate() {
-        if col == "canonical_id" || col.ends_with(".canonical_id") {
-            if let Some(Value::String(s)) = row.get(i) {
-                return Some(s.to_string());
-            }
+        if (col == "canonical_id" || col.ends_with(".canonical_id"))
+            && let Some(Value::String(s)) = row.get(i)
+        {
+            return Some(s.to_string());
         }
     }
 
@@ -2476,10 +2476,10 @@ fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
     for val in row {
         if let Some(map) = val.as_map() {
             for (key, value) in map {
-                if key.to_string() == "canonical_id" {
-                    if let Value::String(s) = value {
-                        return Some(s.to_string());
-                    }
+                if key.to_string() == "canonical_id"
+                    && let Value::String(s) = value
+                {
+                    return Some(s.to_string());
                 }
             }
         }

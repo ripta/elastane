@@ -157,10 +157,10 @@ impl Project {
 /// tempdir when `/tmp` is not writable.
 pub fn tempdir() -> tempfile::TempDir {
     let short = Path::new("/tmp");
-    if short.exists() {
-        if let Ok(td) = tempfile::Builder::new().prefix("elastane-e2e-").tempdir_in(short) {
-            return td;
-        }
+    if short.exists()
+        && let Ok(td) = tempfile::Builder::new().prefix("elastane-e2e-").tempdir_in(short)
+    {
+        return td;
     }
     tempfile::Builder::new()
         .prefix("elastane-e2e-")
@@ -371,11 +371,11 @@ impl ServeChild {
     pub fn wait_until_ready_with_timeout(&self, timeout: Duration) -> std::io::Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.sock_path.exists() {
-                if let Ok(stream) = UnixStream::connect(&self.sock_path) {
-                    drop(stream);
-                    return Ok(());
-                }
+            if self.sock_path.exists()
+                && let Ok(stream) = UnixStream::connect(&self.sock_path)
+            {
+                drop(stream);
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(std::io::Error::new(

@@ -77,16 +77,16 @@ pub(crate) enum Transport {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn resolve_instance(project_config_path: Option<&Path>) -> CliResult<String> {
-    if let Ok(val) = std::env::var("ELASTANE_INSTANCE") {
-        if !val.is_empty() {
-            return Ok(val);
-        }
+    if let Ok(val) = std::env::var("ELASTANE_INSTANCE")
+        && !val.is_empty()
+    {
+        return Ok(val);
     }
 
-    if let Some(path) = project_config_path {
-        if let Some(inst) = project_config::load_project_defaults(path)? {
-            return Ok(inst);
-        }
+    if let Some(path) = project_config_path
+        && let Some(inst) = project_config::load_project_defaults(path)?
+    {
+        return Ok(inst);
     }
 
     Ok(DEFAULT_INSTANCE.to_string())
@@ -177,10 +177,10 @@ pub(crate) fn ensure_database_exists(db_dir: &Path) -> CliResult<()> {
     let tier_configs = template.tier_config_map();
 
     let manager = open_with_registry(db_dir, hierarchy.clone())?;
-    if let Some(registry) = manager.registry() {
-        if registry.load_hierarchy()?.is_none() {
-            registry.store_hierarchy(&hierarchy, &tier_configs)?;
-        }
+    if let Some(registry) = manager.registry()
+        && registry.load_hierarchy()?.is_none()
+    {
+        registry.store_hierarchy(&hierarchy, &tier_configs)?;
     }
 
     info!(db_dir = %db_dir.display(), "created database");
@@ -326,10 +326,10 @@ pub(crate) async fn post_json(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn resolve_user_identity() -> Option<String> {
-    if let Ok(val) = std::env::var("ELASTANE_USER") {
-        if !val.is_empty() {
-            return Some(val);
-        }
+    if let Ok(val) = std::env::var("ELASTANE_USER")
+        && !val.is_empty()
+    {
+        return Some(val);
     }
     // Fall back to OS username.
     #[cfg(unix)]

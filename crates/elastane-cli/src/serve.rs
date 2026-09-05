@@ -835,26 +835,26 @@ async fn admin_auth_middleware(
 
     // Bootstrap escape hatch: only honored at the token-create path, only when
     // the env var is set, only when no active tokens exist yet.
-    if path == BOOTSTRAP_ADMIN_PATH {
-        if let Ok(boot) = std::env::var(BOOTSTRAP_TOKEN_ENV) {
-            if !boot.is_empty() && boot == token {
-                let no_active_tokens = {
-                    let manager = state.manager.lock().unwrap();
-                    match manager.registry() {
-                        Some(registry) => !registry.has_active_tokens().unwrap_or(true),
-                        None => false,
-                    }
-                };
-                if no_active_tokens {
-                    let user = AuthenticatedUser {
-                        identity: BOOTSTRAP_IDENTITY.to_string(),
-                        principal_type: PrincipalType::Admin,
-                        attributes: HashMap::new(),
-                    };
-                    request.extensions_mut().insert(user);
-                    return next.run(request).await;
-                }
+    if path == BOOTSTRAP_ADMIN_PATH
+        && let Ok(boot) = std::env::var(BOOTSTRAP_TOKEN_ENV)
+        && !boot.is_empty()
+        && boot == token
+    {
+        let no_active_tokens = {
+            let manager = state.manager.lock().unwrap();
+            match manager.registry() {
+                Some(registry) => !registry.has_active_tokens().unwrap_or(true),
+                None => false,
             }
+        };
+        if no_active_tokens {
+            let user = AuthenticatedUser {
+                identity: BOOTSTRAP_IDENTITY.to_string(),
+                principal_type: PrincipalType::Admin,
+                attributes: HashMap::new(),
+            };
+            request.extensions_mut().insert(user);
+            return next.run(request).await;
         }
     }
 
@@ -2474,16 +2474,16 @@ async fn session_create(
         // Reject if the client supplied an identity that doesn't match the
         // verified session identity.  Silent acceptance would violate the
         // "verified identity is authoritative" contract.
-        if let Some(ref client_id) = client_identity {
-            if client_id != &user.identity {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "identity mismatch: session authenticated as `{}` but request supplied `{}`",
-                        user.identity, client_id
-                    ),
-                ));
-            }
+        if let Some(ref client_id) = client_identity
+            && client_id != &user.identity
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "identity mismatch: session authenticated as `{}` but request supplied `{}`",
+                    user.identity, client_id
+                ),
+            ));
         }
 
         Some(user.identity.clone())
@@ -4135,20 +4135,20 @@ async fn memory_list(
     memories.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
 
     // Apply cursor: skip items up to and including the cursor value.
-    if let Some(ref cursor) = request.after {
-        if let Some(pos) = memories.iter().position(|m| m.canonical_id == *cursor) {
-            memories.drain(..=pos);
-        }
+    if let Some(ref cursor) = request.after
+        && let Some(pos) = memories.iter().position(|m| m.canonical_id == *cursor)
+    {
+        memories.drain(..=pos);
     }
 
     let total_count = memories.len();
 
     // Enforce hard max of 1000; reject explicit requests above it.
     const HARD_MAX: usize = 1000;
-    if let Some(limit) = request.limit {
-        if limit > HARD_MAX {
-            return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
-        }
+    if let Some(limit) = request.limit
+        && limit > HARD_MAX
+    {
+        return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
     }
 
     let has_more = match request.limit {
@@ -4393,10 +4393,10 @@ async fn memory_add_batch(
 
     // Validate all per-item layer overrides before writing anything (fail-fast).
     for item in &request_items {
-        if let Some(ref override_id) = item.layer_id {
-            if override_id.as_str() != default_layer_id.as_str() {
-                check_write_authorization(&state, &headers, &manager, override_id.as_str(), auth)?;
-            }
+        if let Some(ref override_id) = item.layer_id
+            && override_id.as_str() != default_layer_id.as_str()
+        {
+            check_write_authorization(&state, &headers, &manager, override_id.as_str(), auth)?;
         }
     }
 

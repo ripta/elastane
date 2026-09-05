@@ -1500,10 +1500,10 @@ fn cmd_db_create(name: &str, custom_tiers: Option<&str>, template_name: &str) ->
     })?;
 
     let manager = transport::open_with_registry(&db_dir, hierarchy.clone())?;
-    if let Some(registry) = manager.registry() {
-        if registry.load_hierarchy()?.is_none() {
-            registry.store_hierarchy(&hierarchy, &tier_configs)?;
-        }
+    if let Some(registry) = manager.registry()
+        && registry.load_hierarchy()?.is_none()
+    {
+        registry.store_hierarchy(&hierarchy, &tier_configs)?;
     }
 
     println!("Created database `{}` at {}", name, db_dir.display());

@@ -188,10 +188,10 @@ impl EmbeddingProvider for BedrockEmbeddingProvider {
             completed += chunk.len();
             all_embeddings.extend(embeddings);
 
-            if let Some(callback) = progress {
-                if let ControlFlow::Break(()) = callback(EmbedProgress { completed, total }) {
-                    return Err(Error::Cancelled);
-                }
+            if let Some(callback) = progress
+                && let ControlFlow::Break(()) = callback(EmbedProgress { completed, total })
+            {
+                return Err(Error::Cancelled);
             }
         }
 

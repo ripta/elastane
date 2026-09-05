@@ -521,10 +521,10 @@ fn sort_by_date(files: &mut [PathBuf]) {
         if let Ok(content) = fs::read_to_string(path) {
             let (fm, _) = extract_frontmatter(&content);
             for key in &["Created", "created", "Date", "date"] {
-                if let Some(date_str) = fm.get_ci(key) {
-                    if let Some(ts) = parse_frontmatter_date(date_str) {
-                        return ts;
-                    }
+                if let Some(date_str) = fm.get_ci(key)
+                    && let Some(ts) = parse_frontmatter_date(date_str)
+                {
+                    return ts;
                 }
             }
         }

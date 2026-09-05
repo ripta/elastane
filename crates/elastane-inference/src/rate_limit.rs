@@ -255,10 +255,10 @@ where
             completed += chunk.len();
             all_embeddings.extend(embeddings);
 
-            if let Some(callback) = progress {
-                if let std::ops::ControlFlow::Break(()) = callback(EmbedProgress { completed, total }) {
-                    return Err(Error::Cancelled);
-                }
+            if let Some(callback) = progress
+                && let std::ops::ControlFlow::Break(()) = callback(EmbedProgress { completed, total })
+            {
+                return Err(Error::Cancelled);
             }
         }
 

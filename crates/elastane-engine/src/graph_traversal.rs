@@ -653,15 +653,17 @@ pub fn aggregate_scan(
                 _ => None,
             };
 
-            if let Some(rel) = relation {
-                if edge_type != rel && edge_relation != Some(rel) {
-                    continue;
-                }
+            if let Some(rel) = relation
+                && edge_type != rel
+                && edge_relation != Some(rel)
+            {
+                continue;
             }
-            if let Some(et) = entity_type {
-                if label == "Entity" && property_str(&properties, "entity_type").as_deref() != Some(et) {
-                    continue;
-                }
+            if let Some(et) = entity_type
+                && label == "Entity"
+                && property_str(&properties, "entity_type").as_deref() != Some(et)
+            {
+                continue;
             }
 
             counts.entry(cid.clone()).and_modify(|(_, c)| *c += 1).or_insert((

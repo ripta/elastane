@@ -58,10 +58,10 @@ fn scan_rule(text: &str, rule: &Rule, allowlist: &Allowlist, out: &mut Vec<Hit>)
         return;
     };
     for m in regex.find_iter(text) {
-        if let Some(threshold) = rule.entropy {
-            if shannon_entropy(m.as_str().as_bytes()) < threshold {
-                continue;
-            }
+        if let Some(threshold) = rule.entropy
+            && shannon_entropy(m.as_str().as_bytes()) < threshold
+        {
+            continue;
         }
         if allowlist.suppresses(&rule.id, m.as_str()) {
             continue;

@@ -82,13 +82,13 @@ impl ContextTree {
         // Build nodes, validating parent references.
         let mut nodes: HashMap<LayerId, ContextNode> = HashMap::with_capacity(layers.len());
         for reg in layers {
-            if let Some(parent_id) = &reg.parent_layer_id {
-                if !by_id.contains_key(parent_id.as_str()) {
-                    return Err(Error::ContextTreeOrphan {
-                        layer_id: reg.layer_id.to_string(),
-                        parent_id: parent_id.to_string(),
-                    });
-                }
+            if let Some(parent_id) = &reg.parent_layer_id
+                && !by_id.contains_key(parent_id.as_str())
+            {
+                return Err(Error::ContextTreeOrphan {
+                    layer_id: reg.layer_id.to_string(),
+                    parent_id: parent_id.to_string(),
+                });
             }
             nodes.insert(
                 reg.layer_id.clone(),
