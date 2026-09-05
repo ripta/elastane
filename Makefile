@@ -20,7 +20,7 @@ fmt-check: ## Verify Rust formatting without modifying files
 	cargo fmt --all -- --check
 
 test-rust: ## Run Rust tests
-	cargo test --workspace
+	cargo test --workspace --no-fail-fast
 
 test-engine-error: ## Run elastane-engine error Display unit tests
 	cargo test -p elastane-engine --lib error::tests
