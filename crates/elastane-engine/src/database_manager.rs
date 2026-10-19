@@ -255,10 +255,12 @@ impl DatabaseManager {
         ensure_openable_storage_format(base_dir)?;
 
         let registry_path = resolve_db_path(base_dir, REGISTRY_FILENAME, LEGACY_REGISTRY_FILENAME);
-        let db = Arc::new(GrafeoDB::open(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
-            path: registry_path.display().to_string(),
-            reason: e.to_string(),
-        })?);
+        let db = Arc::new(
+            elastane_core::open_database(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
+                path: registry_path.display().to_string(),
+                reason: e.to_string(),
+            })?,
+        );
         Ok(LayerRegistry::from_db(db))
     }
 
@@ -270,10 +272,12 @@ impl DatabaseManager {
         for reg in registry.list_layers()? {
             let db_path = base_dir.join(&reg.filename);
             Self::validate_path_containment(base_dir, &db_path)?;
-            let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
-                path: db_path.display().to_string(),
-                reason: e.to_string(),
-            })?);
+            let db = Arc::new(
+                elastane_core::open_database(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+                    path: db_path.display().to_string(),
+                    reason: e.to_string(),
+                })?,
+            );
             databases.insert(reg.layer_id.as_str().to_owned(), db);
         }
         Ok(databases)
@@ -312,10 +316,12 @@ impl DatabaseManager {
         Self::validate_path_containment(&self.base_dir, &db_path)?;
 
         // Open database.
-        let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
-            path: db_path.display().to_string(),
-            reason: e.to_string(),
-        })?);
+        let db = Arc::new(
+            elastane_core::open_database(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+                path: db_path.display().to_string(),
+                reason: e.to_string(),
+            })?,
+        );
 
         // Sentinel node.
         Self::create_sentinel_node(&db, layer_id, name, registration.created_at)?;
@@ -702,7 +708,7 @@ impl DatabaseManager {
     }
 
     fn open_db_at(&self, db_path: &Path) -> Result<Arc<GrafeoDB>> {
-        let db = GrafeoDB::open(db_path).map_err(|e| Error::DatabaseOpenFailed {
+        let db = elastane_core::open_database(db_path).map_err(|e| Error::DatabaseOpenFailed {
             path: db_path.display().to_string(),
             reason: e.to_string(),
         })?;
