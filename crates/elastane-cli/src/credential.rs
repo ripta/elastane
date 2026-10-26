@@ -238,10 +238,11 @@ impl LoginSessionRefresher {
     pub(crate) async fn initial_bearer(&self, now: i64) -> Result<String, RefreshError> {
         {
             let session = self.session.lock().await;
-            if let Some(bearer) = session.bearer() {
-                if !bearer.is_empty() && !bearer_near_expiry(session.expires_at, now) {
-                    return Ok(bearer.to_string());
-                }
+            if let Some(bearer) = session.bearer()
+                && !bearer.is_empty()
+                && !bearer_near_expiry(session.expires_at, now)
+            {
+                return Ok(bearer.to_string());
             }
         }
         self.refresh_now(now).await
