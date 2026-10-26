@@ -2238,12 +2238,11 @@ fn inject_ui_session(request: &mut Request, data_session_id: &str, user: Authent
 /// Drops a browser session and its backing read-scope session.
 #[cfg(feature = "ui")]
 fn drop_ui_session(state: &AppState, cookie_id: &str) {
-    if let Ok(mut ui) = state.ui_sessions.write() {
-        if let Some(sess) = ui.remove(cookie_id) {
-            if let Ok(mut data) = state.sessions.write() {
-                data.remove(&sess.data_session_id);
-            }
-        }
+    if let Ok(mut ui) = state.ui_sessions.write()
+        && let Some(sess) = ui.remove(cookie_id)
+        && let Ok(mut data) = state.sessions.write()
+    {
+        data.remove(&sess.data_session_id);
     }
 }
 
@@ -2281,10 +2280,8 @@ fn ui_login_redirect_or_401(request: &Request, secure: bool, clear_cookie: bool)
         )
             .into_response()
     };
-    if clear_cookie {
-        if let Ok(value) = axum::http::HeaderValue::from_str(&clear_session_cookie(secure)) {
-            resp.headers_mut().append(axum::http::header::SET_COOKIE, value);
-        }
+    if clear_cookie && let Ok(value) = axum::http::HeaderValue::from_str(&clear_session_cookie(secure)) {
+        resp.headers_mut().append(axum::http::header::SET_COOKIE, value);
     }
     resp
 }
