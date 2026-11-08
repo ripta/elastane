@@ -22,6 +22,8 @@ use elastane_core::StarterTemplate;
 use elastane_engine::DatabaseManager;
 use insta::Settings;
 
+pub mod wiki_eval;
+
 /// Project slug used by the harness. Stable across all e2e tests so snapshots
 /// can hard-code it; uniqueness is provided by the per-test tempdir's `HOME`.
 pub const PROJECT_SLUG: &str = "e2e";
@@ -37,7 +39,10 @@ pub const CLI_BIN_NAME: &str = "elastane";
 /// The Makefile sets `ELASTANE_E2E_BIN` to a copy outside cargo's link destination. Parallel test
 /// processes must not rebuild that executable while another process tries to launch it. Direct
 /// callers without a prebuilt executable use the shared cargo output through `escargot`.
-fn cli_binary_path() -> &'static Path {
+///
+/// The wiki-eval benchmark uses the same executable to ingest fixtures; journey tests use
+/// [`Project::cmd`], which wraps this path.
+pub fn cli_binary_path() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         if let Some(path) = std::env::var_os("ELASTANE_E2E_BIN") {
@@ -332,6 +337,24 @@ pub fn doc_tree(root: &Path, files: &[(&str, &str)]) {
         }
         let mut handle = fs::File::create(&target).expect("create doc-tree file");
         handle.write_all(contents.as_bytes()).expect("write doc-tree contents");
+    }
+}
+
+/// Recursively copies the directory tree at `src` into `dst`, creating `dst`
+/// and any intermediate directories. Used to obtain a mutable working copy of a
+/// read-only fixture corpus so a test can edit it (e.g. removing a section) and
+/// re-ingest without touching the committed fixtures.
+pub fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create copy-dir destination");
+    for entry in fs::read_dir(src).expect("read copy-dir source") {
+        let entry = entry.expect("read copy-dir entry");
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().expect("stat copy-dir entry").is_dir() {
+            copy_dir_all(&from, &to);
+        } else {
+            fs::copy(&from, &to).expect("copy fixture file");
+        }
     }
 }
 

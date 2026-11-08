@@ -17,5 +17,15 @@ escargot = "0.5"
 insta = { version = "1", features = ["filters", "json"] }
 libc = "0.2"
 predicates = "3"
+serde = { workspace = true }
 serde_json.workspace = true
 tempfile = "3"
+toml = { workspace = true }
+
+[dev-dependencies]
+elastane-inference = { path = "../elastane-inference", features = ["test-fakes"] }
+tokio.workspace = true
+
+[[bench]]
+name = "wiki_eval"
+harness = false
