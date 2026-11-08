@@ -521,12 +521,12 @@ fn resolve_source_system(flag: Option<&str>, config_path: &Path) -> CliResult<Op
             return Ok(Some(trimmed.to_string()));
         }
     }
-    if config_path.exists() {
-        if let Some(system) = project_config::load_ingest_source_system(config_path)? {
-            let trimmed = system.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_string()));
-            }
+    if config_path.exists()
+        && let Some(system) = project_config::load_ingest_source_system(config_path)?
+    {
+        let trimmed = system.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
         }
     }
     Ok(None)
