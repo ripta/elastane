@@ -28,9 +28,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::CliResult;
-use crate::ingest_docs::{ROOT_SECTION_ANCHOR, assemble_doc_canonical_id};
+use crate::ingest_docs::{
+    Frontmatter, ROOT_SECTION_ANCHOR, SOURCE_DIR_BYTE_CAP, SOURCE_PAGE_ID_BYTE_CAP, assemble_doc_canonical_id,
+};
 use crate::slug::slug_section_anchor;
+use crate::{CliError, CliResult};
 
 /// A normalized source document: one logical page from a corpus, split into
 /// ordered sections.
@@ -59,6 +61,10 @@ pub(crate) struct SourceDocument {
     pub updated_at: Option<String>,
     /// Content hash of the whole document, used to short-circuit re-ingest.
     pub content_hash: String,
+    /// Non-identity frontmatter carried as typed queryable passthrough, already
+    /// keyed `frontmatter.<key>`. Document-level; replicated onto every chunk's
+    /// metadata at persistence time.
+    pub frontmatter: BTreeMap<String, Value>,
     pub sections: Vec<SourceSection>,
 }
 
@@ -96,6 +102,176 @@ pub(crate) struct SourceChunk {
     pub sub_chunk_total: usize,
 }
 
+// ---------------------------------------------------------------------------
+// Frontmatter identity/metadata mapping
+// ---------------------------------------------------------------------------
+
+/// Fixed, case-insensitive frontmatter key aliases that map to `source_page_id`.
+/// The set is closed; a configurable override is deferred until a concrete
+/// export format the fixed set cannot express appears.
+const PAGE_ID_ALIASES: &[&str] = &["page_id", "page-id", "id"];
+
+/// Fixed, case-insensitive frontmatter key aliases that map to `source_url`.
+const SOURCE_URL_ALIASES: &[&str] = &["url", "source_url"];
+
+/// Fixed, case-insensitive frontmatter key aliases that map to `title`.
+const TITLE_ALIASES: &[&str] = &["title"];
+
+/// Frontmatter keys consumed for existing ingest behavior (file sort order and
+/// the enriched-body status line), excluded from metadata passthrough so they
+/// are not duplicated as `frontmatter.<key>` properties.
+const CONSUMED_BEHAVIOR_KEYS: &[&str] = &["created", "date", "status"];
+
+/// Namespace prefix for non-identity frontmatter persisted as queryable node
+/// properties. The flat prefix is structural, not cosmetic: it keeps a
+/// frontmatter key from colliding with a reserved property — including
+/// `canonical_id`, which the ingest service re-reads back out of the merged
+/// property map to recover the computed identity.
+const FRONTMATTER_PROPERTY_PREFIX: &str = "frontmatter.";
+
+/// Build the typed, namespaced metadata passthrough from a document's
+/// frontmatter.
+///
+/// Every key not already consumed as identity (the alias sets) or for existing
+/// behavior ([`CONSUMED_BEHAVIOR_KEYS`]) is emitted as
+/// `frontmatter.<lowercased-key>` carrying its parsed value verbatim, so list
+/// and numeric metadata persist with their natural types. Exclusion matching is
+/// case-insensitive.
+pub(crate) fn frontmatter_passthrough(fm: &Frontmatter) -> BTreeMap<String, Value> {
+    let excluded: Vec<String> = PAGE_ID_ALIASES
+        .iter()
+        .chain(SOURCE_URL_ALIASES)
+        .chain(TITLE_ALIASES)
+        .chain(CONSUMED_BEHAVIOR_KEYS)
+        .map(|k| k.to_lowercase())
+        .collect();
+
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    for (key, value) in fm.entries() {
+        let lower = key.to_lowercase();
+        if excluded.contains(&lower) {
+            continue;
+        }
+        out.insert(format!("{FRONTMATTER_PROPERTY_PREFIX}{lower}"), value.clone());
+    }
+    out
+}
+
+/// Identity and metadata fields resolved from a document's frontmatter.
+///
+/// `source_page_id` selects the layered identity form; `source_url` and `title`
+/// are metadata only, never identity.
+#[derive(Debug)]
+pub(crate) struct FrontmatterIdentity {
+    pub source_page_id: Option<String>,
+    /// Metadata only — never identity. Mapped onto `SourceDocument.source_url`.
+    pub source_url: Option<String>,
+    /// Metadata only — never identity. Mapped onto `SourceDocument.title`.
+    pub title: Option<String>,
+}
+
+/// Resolve identity/metadata fields from frontmatter via the fixed alias sets.
+///
+/// Each field draws from a closed, case-insensitive set of frontmatter keys.
+/// When two aliases for the same field co-occur with different values,
+/// resolution fails loudly rather than silently choosing one — the keying
+/// fields must be unambiguous.
+pub(crate) fn resolve_frontmatter_identity(fm: &Frontmatter) -> CliResult<FrontmatterIdentity> {
+    Ok(FrontmatterIdentity {
+        source_page_id: resolve_aliased_field(fm, "source_page_id", PAGE_ID_ALIASES)?,
+        source_url: resolve_aliased_field(fm, "source_url", SOURCE_URL_ALIASES)?,
+        title: resolve_aliased_field(fm, "title", TITLE_ALIASES)?,
+    })
+}
+
+/// Resolve one field from its alias set. Empty/whitespace-only values are
+/// treated as absent (`extract_frontmatter` already trims, so a bare `id:` is
+/// "absent", not a malformed id). Two aliases present with different non-empty
+/// values fail loudly; identical values collapse to one.
+fn resolve_aliased_field(fm: &Frontmatter, field: &str, aliases: &[&str]) -> CliResult<Option<String>> {
+    let mut chosen: Option<(&str, String)> = None;
+    for alias in aliases {
+        let Some(raw) = fm.get_ci(alias) else {
+            continue;
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match &chosen {
+            None => chosen = Some((alias, value.to_string())),
+            Some((prev_alias, prev_value)) if prev_value != value => {
+                return Err(CliError::IngestDocs {
+                    reason: format!(
+                        "frontmatter keys `{prev_alias}` and `{alias}` both map to `{field}` \
+                        but disagree (`{prev_value}` vs `{value}`); remove or reconcile one"
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(chosen.map(|(_, value)| value))
+}
+
+/// Validate a page-ID-form keying field (`source_system` or `source_page_id`)
+/// before it is positionally embedded in a canonical ID.
+///
+/// These fields are rejected loudly at construction rather than escaped, so the
+/// stored ID stays byte-identical to the source page ID. Each rejected character
+/// maps to a concrete parse mechanism:
+///
+/// - `:` is the canonical-ID segment separator that orphan-GC namespace grouping
+///   splits on positionally, so a colon would fork the namespace.
+/// - `#` is the reserved sub-chunk separator [`assemble_doc_canonical_id`]
+///   appends, so a `#` in a keying field is ambiguous with that suffix.
+/// - ASCII control characters corrupt both the line-based frontmatter parse and
+///   the ID string.
+/// - An empty/whitespace-only field yields a malformed namespace.
+/// - A field over its byte cap risks pushing the assembled ID past its cap.
+///
+/// Interior spaces remain allowed — they do not break the positional parse.
+fn validate_page_id_keying_field(value: &str, label: &str, byte_cap: usize) -> CliResult<()> {
+    if value.trim().is_empty() {
+        return Err(CliError::IngestDocs {
+            reason: format!("page-ID-form keying field `{label}` is empty or whitespace-only"),
+        });
+    }
+    if value.contains(':') {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "page-ID-form keying field `{label}` contains a `:`, which is the canonical-ID \
+                segment separator; it must be colon-free so orphan-GC namespace grouping stays sound"
+            ),
+        });
+    }
+    if value.contains('#') {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "page-ID-form keying field `{label}` contains a `#`, which is the reserved \
+                sub-chunk separator and is ambiguous with that suffix"
+            ),
+        });
+    }
+    if value.chars().any(|c| c.is_ascii_control()) {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "page-ID-form keying field `{label}` contains an ASCII control character \
+                (newline/tab/CR included), which corrupts the canonical-ID string"
+            ),
+        });
+    }
+    if value.len() > byte_cap {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "page-ID-form keying field `{label}` is {} bytes, exceeds {byte_cap}-byte cap",
+                value.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Derive the section anchor for a section, layering a source-provided section
 /// ID over the heading-slug fallback.
 pub(crate) fn section_anchor(section: &SourceSection) -> String {
@@ -126,12 +302,19 @@ pub(crate) fn derive_canonical_id(
 ) -> CliResult<String> {
     let anchor = section_anchor(section);
     let (seg_a, seg_a_label, seg_b, seg_b_label) = match &doc.source_page_id {
-        Some(page_id) => (
-            doc.source_system.as_str(),
-            "source_system",
-            page_id.as_str(),
-            "source_page_id",
-        ),
+        Some(page_id) => {
+            // The page-ID form's keying fields come from frontmatter / config, so
+            // they are validated here at construction; the path form's fields keep
+            // their existing colon/byte checks in the shared assemble step.
+            validate_page_id_keying_field(&doc.source_system, "source_system", SOURCE_DIR_BYTE_CAP)?;
+            validate_page_id_keying_field(page_id, "source_page_id", SOURCE_PAGE_ID_BYTE_CAP)?;
+            (
+                doc.source_system.as_str(),
+                "source_system",
+                page_id.as_str(),
+                "source_page_id",
+            )
+        }
         None => (
             doc.source_dir.as_str(),
             "source_dir",
@@ -191,6 +374,81 @@ pub(crate) fn chunk_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest_docs::extract_frontmatter;
+
+    /// Parse a frontmatter block from its body-less YAML lines.
+    fn fm(lines: &str) -> Frontmatter {
+        let (fm, _) = extract_frontmatter(&format!("---\n{lines}\n---\n")).unwrap();
+        fm
+    }
+
+    // ── frontmatter identity alias resolution ───────────────────────
+
+    #[test]
+    fn resolves_each_identity_field_from_canonical_alias() {
+        let id = resolve_frontmatter_identity(&fm("page_id: 12345\nurl: https://wiki/x\ntitle: Setup Guide")).unwrap();
+        assert_eq!(id.source_page_id.as_deref(), Some("12345"));
+        assert_eq!(id.source_url.as_deref(), Some("https://wiki/x"));
+        assert_eq!(id.title.as_deref(), Some("Setup Guide"));
+    }
+
+    #[test]
+    fn page_id_accepts_each_alias() {
+        for line in ["page_id: p1", "page-id: p1", "id: p1"] {
+            let id = resolve_frontmatter_identity(&fm(line)).unwrap();
+            assert_eq!(id.source_page_id.as_deref(), Some("p1"), "alias `{line}`");
+        }
+    }
+
+    #[test]
+    fn source_url_accepts_each_alias() {
+        for line in ["url: https://w/x", "source_url: https://w/x"] {
+            let id = resolve_frontmatter_identity(&fm(line)).unwrap();
+            assert_eq!(id.source_url.as_deref(), Some("https://w/x"), "alias `{line}`");
+        }
+    }
+
+    #[test]
+    fn alias_lookup_is_case_insensitive() {
+        let id = resolve_frontmatter_identity(&fm("PAGE_ID: 99")).unwrap();
+        assert_eq!(id.source_page_id.as_deref(), Some("99"));
+    }
+
+    #[test]
+    fn agreeing_aliases_collapse_to_one_value() {
+        let id = resolve_frontmatter_identity(&fm("page_id: same\nid: same")).unwrap();
+        assert_eq!(id.source_page_id.as_deref(), Some("same"));
+    }
+
+    #[test]
+    fn conflicting_aliases_fail_loudly() {
+        let err = resolve_frontmatter_identity(&fm("page_id: 111\nid: 222")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_page_id"), "got: {msg}");
+        assert!(msg.contains("111") && msg.contains("222"), "got: {msg}");
+    }
+
+    #[test]
+    fn empty_alias_value_is_absent() {
+        let id = resolve_frontmatter_identity(&fm("id:   \ntitle: Real")).unwrap();
+        assert_eq!(id.source_page_id, None);
+        assert_eq!(id.title.as_deref(), Some("Real"));
+    }
+
+    #[test]
+    fn empty_alias_does_not_conflict_with_real_value() {
+        // A present-but-empty alias must not trip the conflict check.
+        let id = resolve_frontmatter_identity(&fm("id:\npage_id: p1")).unwrap();
+        assert_eq!(id.source_page_id.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn no_frontmatter_identity_is_all_none() {
+        let id = resolve_frontmatter_identity(&Frontmatter::default()).unwrap();
+        assert_eq!(id.source_page_id, None);
+        assert_eq!(id.source_url, None);
+        assert_eq!(id.title, None);
+    }
 
     fn doc_with(page_id: Option<&str>) -> SourceDocument {
         SourceDocument {
@@ -203,6 +461,7 @@ mod tests {
             relative_path: "guide.md".into(),
             updated_at: None,
             content_hash: "deadbeef".into(),
+            frontmatter: BTreeMap::new(),
             sections: vec![],
         }
     }
@@ -346,14 +605,79 @@ mod tests {
     }
 
     #[test]
-    fn rejects_over_cap_with_page_id_label() {
-        let mut doc = doc_with(Some(&"x".repeat(2100)));
+    fn rejects_over_cap_page_id_with_per_field_cap() {
+        // A page id over the per-component cap is rejected by keying-field
+        // validation before the assembled-ID total cap is reached.
+        let mut doc = doc_with(Some(&"x".repeat(SOURCE_PAGE_ID_BYTE_CAP + 1)));
         doc.source_system = "s".into();
         let section = section_with(&["Intro"], None);
         let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_page_id"), "got: {msg}");
-        assert!(msg.contains("2048"), "got: {msg}");
+        assert!(msg.contains(&SOURCE_PAGE_ID_BYTE_CAP.to_string()), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_hash_in_page_id() {
+        let doc = doc_with(Some("page#1"));
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_page_id"), "got: {msg}");
+        assert!(msg.contains('#'), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_control_char_in_page_id() {
+        let doc = doc_with(Some("page\nid"));
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_page_id"), "got: {msg}");
+        assert!(msg.contains("control"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_whitespace_only_page_id() {
+        let doc = doc_with(Some("   "));
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        assert!(err.to_string().contains("source_page_id"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_unsafe_source_system_in_page_id_form() {
+        // `source_system` is the other page-ID-form keying field, validated too.
+        for bad in ["ns:1", "ns#1", "ns\tx"] {
+            let mut doc = doc_with(Some("p1"));
+            doc.source_system = bad.into();
+            let section = section_with(&["Intro"], None);
+            let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+            assert!(err.to_string().contains("source_system"), "input `{bad}`, got: {err}");
+        }
+    }
+
+    #[test]
+    fn over_cap_source_system_in_page_id_form() {
+        let mut doc = doc_with(Some("p1"));
+        doc.source_system = "s".repeat(SOURCE_DIR_BYTE_CAP + 1);
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_system"), "got: {msg}");
+        assert!(msg.contains(&SOURCE_DIR_BYTE_CAP.to_string()), "got: {msg}");
+    }
+
+    #[test]
+    fn path_form_unaffected_by_page_id_keying_validation() {
+        // A `#` in a path-form keying field is not newly rejected: the page-ID
+        // validation runs only on the page-ID branch, leaving the path form's
+        // existing rules (colon, empty-segment, byte cap) the sole authority.
+        let mut doc = doc_with(None);
+        doc.relative_path = "weird#path.md".into();
+        let section = section_with(&["Intro"], None);
+        let id = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap();
+        assert_eq!(id, "ingest:doc:docs:weird#path.md:intro");
     }
 
     // ── metadata contract ───────────────────────────────────────────
@@ -395,5 +719,49 @@ mod tests {
         // Required coordinates are still present.
         assert!(meta.contains_key("source_system"));
         assert_eq!(meta["section_anchor"], Value::String("_root".into()));
+    }
+
+    // ── frontmatter passthrough ─────────────────────────────────────
+
+    #[test]
+    fn passthrough_namespaces_and_lowercases_keys() {
+        let pass = frontmatter_passthrough(&fm("Author: Ada\nTeam: Platform"));
+        assert_eq!(pass["frontmatter.author"], serde_json::json!("Ada"));
+        assert_eq!(pass["frontmatter.team"], serde_json::json!("Platform"));
+    }
+
+    #[test]
+    fn passthrough_preserves_list_and_numeric_types() {
+        let pass = frontmatter_passthrough(&fm("tags:\n  - a\n  - b\ncount: 7"));
+        assert_eq!(pass["frontmatter.tags"], serde_json::json!(["a", "b"]));
+        assert_eq!(pass["frontmatter.count"], serde_json::json!(7));
+    }
+
+    #[test]
+    fn passthrough_excludes_identity_aliases() {
+        let pass = frontmatter_passthrough(&fm("page_id: 1\nid: 1\nurl: https://w/x\ntitle: T\nauthor: Ada"));
+        // Identity-consumed keys keep their dedicated homes, never duplicated.
+        assert!(!pass.keys().any(|k| k.contains("page_id")));
+        assert!(!pass.keys().any(|k| k.contains("url")));
+        assert!(!pass.keys().any(|k| k.contains("title")));
+        assert_eq!(pass["frontmatter.author"], serde_json::json!("Ada"));
+    }
+
+    #[test]
+    fn passthrough_excludes_existing_behavior_keys() {
+        let pass = frontmatter_passthrough(&fm("Status: draft\nCreated: 2026-04-12\nDate: 2026-04-12\nteam: P"));
+        assert!(!pass.keys().any(|k| k.contains("status")));
+        assert!(!pass.keys().any(|k| k.contains("created")));
+        assert!(!pass.keys().any(|k| k.contains("date")));
+        assert_eq!(pass["frontmatter.team"], serde_json::json!("P"));
+    }
+
+    #[test]
+    fn passthrough_namespaces_reserved_property_name() {
+        // A frontmatter `canonical_id` lands under the prefix, so it can never
+        // overwrite the computed identity the ingest service re-reads.
+        let pass = frontmatter_passthrough(&fm("canonical_id: attacker-supplied"));
+        assert_eq!(pass["frontmatter.canonical_id"], serde_json::json!("attacker-supplied"));
+        assert!(!pass.contains_key("canonical_id"));
     }
 }

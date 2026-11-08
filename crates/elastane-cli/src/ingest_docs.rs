@@ -8,6 +8,7 @@ use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::info;
+use yaml_rust2::{Yaml, YamlLoader};
 
 use elastane_core::LayerId;
 use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
@@ -19,7 +20,11 @@ use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
 use crate::instance;
-use crate::source_document::{SourceChunk, SourceDocument, SourceSection, chunk_metadata, derive_canonical_id};
+use crate::project_config;
+use crate::source_document::{
+    SourceChunk, SourceDocument, SourceSection, chunk_metadata, derive_canonical_id, frontmatter_passthrough,
+    resolve_frontmatter_identity,
+};
 use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
@@ -28,8 +33,15 @@ use crate::{CliError, CliResult};
 // ---------------------------------------------------------------------------
 
 /// Maximum byte length accepted for the `--directory` basename used as
-/// `source_dir` in canonical IDs.
-const SOURCE_DIR_BYTE_CAP: usize = 256;
+/// `source_dir` in canonical IDs. Also caps `source_system` in the page-ID
+/// identity form, which occupies the same positional namespace slot.
+pub(crate) const SOURCE_DIR_BYTE_CAP: usize = 256;
+
+/// Maximum byte length accepted for a frontmatter-supplied `source_page_id` in
+/// the page-ID identity form. Sized to match the per-field threshold
+/// [`assemble_doc_canonical_id`] already uses, keeping a single keying field
+/// comfortably under [`DOC_CANONICAL_ID_BYTE_CAP`].
+pub(crate) const SOURCE_PAGE_ID_BYTE_CAP: usize = 1024;
 
 /// Static prefix shared by every document canonical ID.
 const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
@@ -67,36 +79,145 @@ pub(crate) enum IngestMode {
 // Frontmatter
 // ---------------------------------------------------------------------------
 
-/// Parsed YAML-style frontmatter as a string-keyed map.
+/// Parsed YAML frontmatter, with each top-level key mapped to its value
+/// normalized as `serde_json::Value` — the same shape `MemoryAddRequest`
+/// metadata carries on the wire, so typed values reach persistence without a
+/// second mapping.
 #[derive(Debug, Clone, Default)]
-struct Frontmatter {
-    raw: HashMap<String, String>,
+pub(crate) struct Frontmatter {
+    values: BTreeMap<String, serde_json::Value>,
 }
 
 impl Frontmatter {
-    /// Case-insensitive lookup.
-    fn get_ci(&self, key: &str) -> Option<&str> {
+    /// Case-insensitive lookup returning the value coerced to a scalar string.
+    ///
+    /// A YAML scalar that parses as a number or bool renders in canonical form
+    /// (`12345`, `true`), so a numeric page id like `id: 12345` still resolves to
+    /// the keying string `"12345"`. Non-scalar values (lists, maps, null) and
+    /// missing keys return `None`.
+    pub(crate) fn get_ci(&self, key: &str) -> Option<String> {
         let lower = key.to_lowercase();
-        self.raw
+        self.values
             .iter()
             .find(|(k, _)| k.to_lowercase() == lower)
-            .map(|(_, v)| v.as_str())
+            .and_then(|(_, v)| scalar_to_string(v))
+    }
+
+    /// Iterate top-level entries with their parsed values, for metadata
+    /// passthrough.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &serde_json::Value)> {
+        self.values.iter().map(|(k, v)| (k.as_str(), v))
     }
 }
 
-/// Extract YAML-style frontmatter delimited by `---`.
+/// Render a JSON scalar as its canonical keying string. Lists, maps, and null
+/// are not scalars and yield `None`.
+fn scalar_to_string(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => None,
+    }
+}
+
+/// Map a parsed YAML value into `serde_json::Value`, the normalized wire shape.
 ///
-/// Returns the frontmatter and the byte offset where the remaining content starts.
-fn extract_frontmatter(text: &str) -> (Frontmatter, &str) {
+/// YAML implicit typing is preserved: integers and floats stay numeric, bools
+/// stay bool, `null`/empty stays null, sequences become arrays, and mappings
+/// become objects (scalar keys coerced to strings). A real that does not parse
+/// as a finite float degrades to its source string; an anchor alias or
+/// unparseable node degrades to null.
+fn yaml_to_json(value: Yaml) -> serde_json::Value {
+    match value {
+        Yaml::String(s) => serde_json::Value::String(s),
+        Yaml::Integer(i) => serde_json::Value::Number(i.into()),
+        Yaml::Boolean(b) => serde_json::Value::Bool(b),
+        Yaml::Real(s) => s
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::String(s)),
+        Yaml::Array(items) => serde_json::Value::Array(items.into_iter().map(yaml_to_json).collect()),
+        Yaml::Hash(hash) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in hash {
+                if let Some(key) = yaml_scalar_key(&k) {
+                    map.insert(key, yaml_to_json(v));
+                }
+            }
+            serde_json::Value::Object(map)
+        }
+        Yaml::Null | Yaml::BadValue | Yaml::Alias(_) => serde_json::Value::Null,
+    }
+}
+
+/// Coerce a YAML mapping key to a string. Only scalar keys are accepted; a
+/// non-scalar key (a sequence or mapping used as a key) yields `None`.
+fn yaml_scalar_key(key: &Yaml) -> Option<String> {
+    match key {
+        Yaml::String(s) | Yaml::Real(s) => Some(s.clone()),
+        Yaml::Integer(i) => Some(i.to_string()),
+        Yaml::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Parse the YAML block between the `---` fences into normalized values.
+///
+/// A malformed block, or one whose top level is not a mapping, fails loudly
+/// rather than silently falling back to path identity and dropping all metadata
+/// — the orphan-and-recreate churn the page-id identity form exists to avoid.
+fn parse_frontmatter_block(block: &str) -> CliResult<Frontmatter> {
+    if block.trim().is_empty() {
+        return Ok(Frontmatter::default());
+    }
+    let docs = YamlLoader::load_from_str(block).map_err(|e| CliError::IngestDocs {
+        reason: format!("frontmatter is not valid YAML: {e}"),
+    })?;
+    let Some(doc) = docs.into_iter().next() else {
+        return Ok(Frontmatter::default());
+    };
+    let mut values: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    match doc {
+        Yaml::Hash(hash) => {
+            for (k, v) in hash {
+                let Some(key) = yaml_scalar_key(&k) else {
+                    return Err(CliError::IngestDocs {
+                        reason: format!("frontmatter has a non-scalar key {k:?}; keys must be scalars"),
+                    });
+                };
+                values.insert(key, yaml_to_json(v));
+            }
+        }
+        // An empty block parses to Null; treat it as no frontmatter.
+        Yaml::Null | Yaml::BadValue => {}
+        other => {
+            return Err(CliError::IngestDocs {
+                reason: format!("frontmatter top level must be a mapping, found {other:?}"),
+            });
+        }
+    }
+    Ok(Frontmatter { values })
+}
+
+/// Extract YAML frontmatter delimited by `---`, returning the parsed
+/// frontmatter and the document body that follows it.
+///
+/// Input with no leading `---` fence, or no closing fence, carries no
+/// frontmatter and returns the original text untouched. A present-but-invalid
+/// frontmatter block is a loud error.
+pub(crate) fn extract_frontmatter(text: &str) -> CliResult<(Frontmatter, &str)> {
     let lines: Vec<&str> = text.split('\n').collect();
 
     if lines.is_empty() || lines[0].trim() != "---" {
-        return (Frontmatter::default(), text);
+        return Ok((Frontmatter::default(), text));
     }
 
-    let mut raw: HashMap<String, String> = HashMap::new();
     for (i, line) in lines.iter().enumerate().skip(1) {
         if line.trim() == "---" {
+            let block = lines[1..i].join("\n");
             let remainder_start = lines[..=i]
                 .iter()
                 .map(|l| l.len() + 1) // +1 for the '\n'
@@ -108,19 +229,12 @@ fn extract_frontmatter(text: &str) -> (Frontmatter, &str) {
             };
             // Strip single leading blank line after frontmatter.
             let remainder = remainder.strip_prefix('\n').unwrap_or(remainder);
-            return (Frontmatter { raw }, remainder);
-        }
-        if let Some((key, value)) = line.split_once(':') {
-            let key = key.trim();
-            let value = value.trim();
-            if !key.is_empty() {
-                raw.insert(key.to_string(), value.to_string());
-            }
+            return Ok((parse_frontmatter_block(&block)?, remainder));
         }
     }
 
     // No closing delimiter — treat entire text as content, no frontmatter.
-    (Frontmatter::default(), text)
+    Ok((Frontmatter::default(), text))
 }
 
 // ---------------------------------------------------------------------------
@@ -393,6 +507,31 @@ fn derive_source_dir(directory: &Path) -> CliResult<String> {
     Ok(basename)
 }
 
+/// Resolve the corpus `source_system`: the `--source-system` flag wins, then
+/// `[ingest].source_system` in `.elastane.toml`, else `None`.
+///
+/// `source_system` is a keying field of the page-ID identity form, so it is
+/// drawn from the flag or per-directory config — both stable across runs — and
+/// never from per-file frontmatter, which would let the namespace vary
+/// file-to-file. A whitespace-only value is treated as unset.
+fn resolve_source_system(flag: Option<&str>, config_path: &Path) -> CliResult<Option<String>> {
+    if let Some(system) = flag {
+        let trimmed = system.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if config_path.exists()
+        && let Some(system) = project_config::load_ingest_source_system(config_path)?
+    {
+        let trimmed = system.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 /// First `SUB_CHUNK_HASH_LEN` hex characters of `sha256(text)`.
 fn sub_chunk_hash(text: &str) -> String {
     let mut hasher = Sha256::new();
@@ -509,22 +648,44 @@ const MARKDOWN_SOURCE_SYSTEM: &str = "markdown";
 
 /// Parse a Markdown document into the normalized [`SourceDocument`] shape.
 ///
-/// Markdown has no external page ID or per-section ID, so every document takes
-/// the path-fallback identity form (`source_page_id`/`source_section_id` stay
-/// `None`) and the heading-slug section anchor. `source_url`, `title`, and
-/// `updated_at` are left unset; mapping frontmatter into those fields is
-/// deferred. Each sub-chunk body is the enriched text (metadata prefix +
-/// content), which is both what gets persisted/embedded and what the canonical
-/// ID hashes for sub-chunk disambiguation.
+/// The origin tag comes from the resolved corpus `source_system` (flag or
+/// config), falling back to [`MARKDOWN_SOURCE_SYSTEM`]. Frontmatter identity is
+/// resolved here and mapped onto the document: a valid `source_page_id` selects
+/// the page-ID identity form, while `source_url` and `title` ride as metadata
+/// only. A page id present without a resolved `source_system` fails loudly — the
+/// two are the keying fields of the page-ID identity form and must not be
+/// half-namespaced. When no page id is present the document takes the path
+/// fallback (`source_page_id` stays `None`) exactly as before. Per-section
+/// anchors still use the heading-slug fallback (source-provided section IDs are a
+/// later connector concern). Each sub-chunk body is the enriched text (metadata
+/// prefix + content), which is both what gets persisted/embedded and what the
+/// canonical ID hashes for sub-chunk disambiguation.
 fn build_source_document(
     relative_path: &Path,
     source_dir: &str,
+    source_system: Option<&str>,
     frontmatter: &Frontmatter,
     body: &str,
     content_hash: &str,
     max_tokens: usize,
 ) -> CliResult<SourceDocument> {
     let relative_path_str = relative_path.display().to_string();
+
+    // A frontmatter page id is a keying field; minting an id without its
+    // companion `source_system` would half-namespace the canonical ID, so
+    // refuse loudly rather than silently degrade to the path form.
+    let identity = resolve_frontmatter_identity(frontmatter)?;
+    if identity.source_page_id.is_some() && source_system.is_none() {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "document `{relative_path_str}` supplies a frontmatter page id but no \
+                source_system is resolved; set `[ingest].source_system` in .elastane.toml \
+                or pass --source-system"
+            ),
+        });
+    }
+    let resolved_system = source_system.unwrap_or(MARKDOWN_SOURCE_SYSTEM).to_string();
+
     let parsed = parse_sections(body, max_tokens);
 
     let mut sections: Vec<SourceSection> = Vec::with_capacity(parsed.len());
@@ -552,15 +713,16 @@ fn build_source_document(
     }
 
     let mut doc = SourceDocument {
-        source_system: MARKDOWN_SOURCE_SYSTEM.to_string(),
+        source_system: resolved_system,
         source_collection: source_dir.to_string(),
-        source_page_id: None,
-        source_url: None,
-        title: None,
+        source_page_id: identity.source_page_id,
+        source_url: identity.source_url,
+        title: identity.title,
         source_dir: source_dir.to_string(),
         relative_path: relative_path_str,
         updated_at: None,
         content_hash: content_hash.to_string(),
+        frontmatter: frontmatter_passthrough(frontmatter),
         sections,
     };
 
@@ -622,10 +784,17 @@ fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<MemoryAddReques
     for doc in prepared {
         for section in &doc.sections {
             for chunk in &section.chunks {
-                let metadata: HashMap<String, serde_json::Value> = chunk_metadata_string_props(doc, section, chunk)
+                let mut metadata: HashMap<String, serde_json::Value> = chunk_metadata_string_props(doc, section, chunk)
                     .into_iter()
                     .map(|(k, v)| (k, serde_json::Value::String(v)))
                     .collect();
+
+                // Typed frontmatter passthrough rides untouched: the
+                // `frontmatter.` prefix cannot collide with a source coordinate,
+                // and persistence maps each JSON type to its natural value.
+                for (k, v) in &doc.frontmatter {
+                    metadata.insert(k.clone(), v.clone());
+                }
 
                 items.push(MemoryAddRequest {
                     content: chunk.body.clone(),
@@ -680,12 +849,15 @@ fn parse_frontmatter_date(date_str: &str) -> Option<i64> {
 fn sort_by_date(files: &mut [PathBuf]) {
     files.sort_by_key(|path| {
         if let Ok(content) = fs::read_to_string(path) {
-            let (fm, _) = extract_frontmatter(&content);
-            for key in &["Created", "created", "Date", "date"] {
-                if let Some(date_str) = fm.get_ci(key)
-                    && let Some(ts) = parse_frontmatter_date(date_str)
-                {
-                    return ts;
+            // Sorting is best-effort: a malformed frontmatter block is surfaced
+            // loudly later during ingestion, so here it just falls back to mtime.
+            if let Ok((fm, _)) = extract_frontmatter(&content) {
+                for key in &["Created", "created", "Date", "date"] {
+                    if let Some(date_str) = fm.get_ci(key)
+                        && let Some(ts) = parse_frontmatter_date(&date_str)
+                    {
+                        return ts;
+                    }
                 }
             }
         }
@@ -840,6 +1012,7 @@ pub(crate) fn run(
     mode: IngestMode,
     dry_run: bool,
     instance_override: Option<&str>,
+    source_system_override: Option<&str>,
     argv_subset: Vec<String>,
     json: bool,
 ) -> CliResult<()> {
@@ -856,6 +1029,10 @@ pub(crate) fn run(
         None => transport::resolve_instance(Some(&config_path))?,
     };
     let target = transport::resolve_instance_target(&instance_str)?;
+
+    // Resolve the corpus origin tag once (--source-system flag >
+    // .elastane.toml > none); it is uniform per corpus, never per file.
+    let resolved_source_system = resolve_source_system(source_system_override, &config_path)?;
 
     // Mint a single run UUID per invocation; the same UUID rides on every
     // sub-batch so the server's idempotent IngestionRun creation kicks in.
@@ -934,9 +1111,17 @@ pub(crate) fn run(
     let mut total_chunks = 0usize;
 
     for (path, content, hash) in &to_process {
-        let (frontmatter, body) = extract_frontmatter(content);
+        let (frontmatter, body) = extract_frontmatter(content)?;
         let relative_path = path.strip_prefix(&directory).unwrap_or(path);
-        let doc = build_source_document(relative_path, &source_dir, &frontmatter, body, hash, 800)?;
+        let doc = build_source_document(
+            relative_path,
+            &source_dir,
+            resolved_source_system.as_deref(),
+            &frontmatter,
+            body,
+            hash,
+            800,
+        )?;
         let doc_chunks: usize = doc.sections.iter().map(|s| s.chunks.len()).sum();
 
         if dry_run && !json {
@@ -1329,39 +1514,97 @@ async fn run_remote(
 mod tests {
     use super::*;
 
+    /// Build a [`Frontmatter`] from inline YAML key/value lines.
+    fn fm_from(lines: &str) -> Frontmatter {
+        let (fm, _) = extract_frontmatter(&format!("---\n{lines}\n---\n")).unwrap();
+        fm
+    }
+
     // ── extract_frontmatter ─────────────────────────────────────────
 
     #[test]
     fn frontmatter_basic() {
         let text = "---\nStatus: draft\nCreated: 2026-04-12\n---\n\n# Hello\n\nWorld.\n";
-        let (fm, body) = extract_frontmatter(text);
-        assert_eq!(fm.raw.get("Status").map(|s| s.as_str()), Some("draft"));
-        assert_eq!(fm.raw.get("Created").map(|s| s.as_str()), Some("2026-04-12"));
+        let (fm, body) = extract_frontmatter(text).unwrap();
+        assert_eq!(fm.get_ci("Status").as_deref(), Some("draft"));
+        assert_eq!(fm.get_ci("Created").as_deref(), Some("2026-04-12"));
         assert!(body.starts_with("# Hello"));
     }
 
     #[test]
     fn frontmatter_none() {
         let text = "# No frontmatter\n\nJust content.\n";
-        let (fm, body) = extract_frontmatter(text);
-        assert!(fm.raw.is_empty());
+        let (fm, body) = extract_frontmatter(text).unwrap();
+        assert_eq!(fm.entries().count(), 0);
         assert_eq!(body, text);
     }
 
     #[test]
     fn frontmatter_no_closing() {
         let text = "---\nKey: value\nMore text without closing.\n";
-        let (fm, body) = extract_frontmatter(text);
-        assert!(fm.raw.is_empty());
+        let (fm, body) = extract_frontmatter(text).unwrap();
+        assert_eq!(fm.entries().count(), 0);
         assert_eq!(body, text);
     }
 
     #[test]
     fn frontmatter_case_insensitive_lookup() {
         let text = "---\nSTATUS: active\n---\n\ncontent";
-        let (fm, _) = extract_frontmatter(text);
-        assert_eq!(fm.get_ci("status"), Some("active"));
-        assert_eq!(fm.get_ci("Status"), Some("active"));
+        let (fm, _) = extract_frontmatter(text).unwrap();
+        assert_eq!(fm.get_ci("status").as_deref(), Some("active"));
+        assert_eq!(fm.get_ci("Status").as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn frontmatter_numeric_scalar_coerces_to_string() {
+        // A YAML number parses as numeric but a keying lookup needs the string.
+        let text = "---\nid: 12345\n---\n\nbody";
+        let (fm, _) = extract_frontmatter(text).unwrap();
+        assert_eq!(fm.get_ci("id").as_deref(), Some("12345"));
+    }
+
+    #[test]
+    fn frontmatter_quoted_value_keeps_embedded_colon() {
+        // The old line parser truncated at the first `:`; a real YAML parser
+        // keeps the full quoted value.
+        let text = "---\ntitle: \"Foo: Bar\"\n---\n\nbody";
+        let (fm, _) = extract_frontmatter(text).unwrap();
+        assert_eq!(fm.get_ci("title").as_deref(), Some("Foo: Bar"));
+    }
+
+    #[test]
+    fn frontmatter_parses_list_and_typed_values() {
+        let text = "---\ntags:\n  - alpha\n  - beta\ncount: 7\nactive: true\n---\n\nbody";
+        let (fm, _) = extract_frontmatter(text).unwrap();
+        let map: std::collections::BTreeMap<&str, &serde_json::Value> = fm.entries().collect();
+        assert_eq!(map["tags"], &serde_json::json!(["alpha", "beta"]));
+        assert_eq!(map["count"], &serde_json::json!(7));
+        assert_eq!(map["active"], &serde_json::json!(true));
+        // A list value is not a scalar, so get_ci yields nothing.
+        assert_eq!(fm.get_ci("tags"), None);
+    }
+
+    #[test]
+    fn frontmatter_parses_nested_map() {
+        let text = "---\nowner:\n  team: platform\n  oncall: 3\n---\n\nbody";
+        let (fm, _) = extract_frontmatter(text).unwrap();
+        let map: std::collections::BTreeMap<&str, &serde_json::Value> = fm.entries().collect();
+        assert_eq!(map["owner"], &serde_json::json!({"team": "platform", "oncall": 3}));
+    }
+
+    #[test]
+    fn frontmatter_malformed_yaml_is_loud() {
+        // Unbalanced flow brackets are a parse error, not a silent empty map.
+        let text = "---\ntags: [unterminated\n---\n\nbody";
+        let err = extract_frontmatter(text).unwrap_err();
+        assert!(err.to_string().contains("not valid YAML"), "got: {err}");
+    }
+
+    #[test]
+    fn frontmatter_non_mapping_top_level_is_loud() {
+        let text = "---\n- just\n- a\n- list\n---\n\nbody";
+        let err = extract_frontmatter(text).unwrap_err();
+        assert!(err.to_string().contains("must be a mapping"), "got: {err}");
     }
 
     // ── parse_sections ──────────────────────────────────────────────
@@ -1424,8 +1667,7 @@ mod tests {
 
     #[test]
     fn metadata_prefix_all_fields() {
-        let mut fm = Frontmatter::default();
-        fm.raw.insert("Status".to_string(), "implemented".to_string());
+        let fm = fm_from("Status: implemented");
         let heading = vec!["Design".to_string(), "Details".to_string()];
         let prefix = build_metadata_prefix(Path::new("spec/proposal.md"), &fm, &heading);
         assert!(prefix.contains("[Document: spec/proposal.md]"));
@@ -1595,8 +1837,17 @@ mod tests {
     #[test]
     fn full_parse_enrich_pipeline() {
         let text = "---\nStatus: draft\n---\n\n# Design\n\nSome design notes.\n\n## Details\n\nMore details here.\n";
-        let (fm, body) = extract_frontmatter(text);
-        let doc = build_source_document(Path::new("spec/proposals/test.md"), "proposals", &fm, body, "h", 800).unwrap();
+        let (fm, body) = extract_frontmatter(text).unwrap();
+        let doc = build_source_document(
+            Path::new("spec/proposals/test.md"),
+            "proposals",
+            None,
+            &fm,
+            body,
+            "h",
+            800,
+        )
+        .unwrap();
         assert!(!doc.sections.is_empty());
 
         for section in &doc.sections {
@@ -1704,7 +1955,7 @@ mod tests {
     fn build_doc_uses_markdown_path_form_identity() {
         let fm = Frontmatter::default();
         let text = "# Setup\n\n## Configure DB\n\nbody.\n";
-        let doc = build_source_document(Path::new("guide.md"), "docs", &fm, text, "h", 800).unwrap();
+        let doc = build_source_document(Path::new("guide.md"), "docs", None, &fm, text, "h", 800).unwrap();
 
         // Markdown never has an external page or section ID, so identity uses
         // the path fallback and the heading-slug anchor.
@@ -1721,10 +1972,9 @@ mod tests {
 
     #[test]
     fn build_doc_assigns_sequential_ordinals_and_enriched_bodies() {
-        let mut fm = Frontmatter::default();
-        fm.raw.insert("Status".to_string(), "draft".to_string());
+        let fm = fm_from("Status: draft");
         let text = "Preamble.\n\n# A\n\nAlpha.\n\n# B\n\nBeta.\n";
-        let doc = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap();
+        let doc = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap();
 
         assert_eq!(doc.sections.len(), 3);
         for (i, section) in doc.sections.iter().enumerate() {
@@ -1741,7 +1991,7 @@ mod tests {
     fn build_doc_splits_oversized_section_with_hash_ids() {
         let fm = Frontmatter::default();
         let text = "# Big\n\nFirst para has several words here.\n\nSecond para also has several words here.\n\nThird para has even more words inside.\n";
-        let doc = build_source_document(Path::new("long.md"), "docs", &fm, text, "h", 5).unwrap();
+        let doc = build_source_document(Path::new("long.md"), "docs", None, &fm, text, "h", 5).unwrap();
 
         let section = doc.sections.iter().find(|s| s.heading_path == ["Big"]).unwrap();
         assert!(section.chunks.len() >= 2);
@@ -1766,8 +2016,94 @@ mod tests {
         // ID assembler rejects loudly.
         let fm = Frontmatter::default();
         let text = "# 日本語\n\n## Setup\n\nbody.\n";
-        let err = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap_err();
+        let err = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap_err();
         assert!(err.to_string().contains("empty segment"), "got: {err}");
+    }
+
+    // ── resolve_source_system ───────────────────────────────────────
+
+    #[test]
+    fn source_system_flag_wins_over_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(&path, "[ingest]\nsource_system = \"from_config\"\n").unwrap();
+        let resolved = resolve_source_system(Some("from_flag"), &path).unwrap();
+        assert_eq!(resolved.as_deref(), Some("from_flag"));
+    }
+
+    #[test]
+    fn source_system_falls_back_to_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(&path, "[ingest]\nsource_system = \"confluence\"\n").unwrap();
+        let resolved = resolve_source_system(None, &path).unwrap();
+        assert_eq!(resolved.as_deref(), Some("confluence"));
+    }
+
+    #[test]
+    fn source_system_is_none_when_unset_and_missing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        // No file written: a corpus without config and without the flag resolves
+        // to no source_system rather than erroring.
+        let resolved = resolve_source_system(None, &path).unwrap();
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn source_system_blank_flag_is_treated_as_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(&path, "[ingest]\nsource_system = \"confluence\"\n").unwrap();
+        let resolved = resolve_source_system(Some("   "), &path).unwrap();
+        assert_eq!(resolved.as_deref(), Some("confluence"));
+    }
+
+    // ── build_source_document: source_system + page-id guard ────────
+
+    #[test]
+    fn build_doc_uses_resolved_source_system() {
+        let fm = Frontmatter::default();
+        let text = "# Setup\n\nbody.\n";
+        let doc =
+            build_source_document(Path::new("guide.md"), "docs", Some("confluence"), &fm, text, "h", 800).unwrap();
+        assert_eq!(doc.source_system, "confluence");
+    }
+
+    #[test]
+    fn build_doc_page_id_without_source_system_fails_loudly() {
+        let fm = fm_from("page_id: 12345");
+        let text = "# Setup\n\nbody.\n";
+        let err = build_source_document(Path::new("guide.md"), "docs", None, &fm, text, "h", 800).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_system"), "got: {msg}");
+        assert!(msg.contains("guide.md"), "got: {msg}");
+    }
+
+    #[test]
+    fn build_doc_maps_frontmatter_identity_into_document() {
+        let fm = fm_from("page_id: 12345\nurl: https://wiki/x\ntitle: Setup Guide");
+        let text = "# Setup\n\nbody.\n";
+        let doc =
+            build_source_document(Path::new("guide.md"), "docs", Some("confluence"), &fm, text, "h", 800).unwrap();
+
+        // The resolved page id selects the id-form canonical ID, and url/title
+        // ride along as metadata on the document.
+        assert_eq!(doc.source_system, "confluence");
+        assert_eq!(doc.source_page_id.as_deref(), Some("12345"));
+        assert_eq!(doc.source_url.as_deref(), Some("https://wiki/x"));
+        assert_eq!(doc.title.as_deref(), Some("Setup Guide"));
+        let chunk = &doc.sections.last().unwrap().chunks[0];
+        assert_eq!(chunk.canonical_id, "ingest:doc:confluence:12345:setup");
+    }
+
+    #[test]
+    fn build_doc_unsafe_frontmatter_page_id_fails_loudly() {
+        let fm = fm_from("page_id: ns:12345");
+        let text = "# Setup\n\nbody.\n";
+        let err =
+            build_source_document(Path::new("guide.md"), "docs", Some("confluence"), &fm, text, "h", 800).unwrap_err();
+        assert!(err.to_string().contains("source_page_id"), "got: {err}");
     }
 
     // ── chunk_metadata_string_props ─────────────────────────────────
@@ -1776,7 +2112,7 @@ mod tests {
     fn metadata_props_are_all_strings_including_ordinal() {
         let fm = Frontmatter::default();
         let text = "# A\n\nAlpha.\n\n# B\n\nBeta.\n";
-        let doc = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap();
+        let doc = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap();
         let section = &doc.sections[1]; // ordinal 1
         let props = chunk_metadata_string_props(&doc, section, &section.chunks[0]);
 
