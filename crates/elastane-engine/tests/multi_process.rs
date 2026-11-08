@@ -129,3 +129,56 @@ fn database_manager_lock_prevents_second_process() {
     );
     assert!(stderr.contains("lock"), "error message should mention lock: {stderr}");
 }
+
+/// A forked child must not prolong the manager's lock after its owner drops it.
+/// The child only holds inherited descriptors; it never opens the database.
+#[cfg(unix)]
+#[test]
+fn database_manager_releases_lock_before_forked_child_exits() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = DatabaseManager::open(tmp.path()).unwrap();
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    let parent_fd = parent.as_raw_fd();
+    let child_fd = child.as_raw_fd();
+
+    // SAFETY: the child uses only async-signal-safe libc calls and exits without running Rust destructors.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork failed: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        // SAFETY: both descriptors came from the live socket pair; the one-byte buffers remain valid for each call.
+        unsafe {
+            libc::close(parent_fd);
+            let ready = [1_u8];
+            if libc::write(child_fd, ready.as_ptr().cast(), ready.len()) != 1 {
+                libc::_exit(1);
+            }
+            let mut release = [0_u8];
+            let received = libc::read(child_fd, release.as_mut_ptr().cast(), release.len());
+            libc::_exit(if received == 1 { 0 } else { 2 });
+        }
+    }
+
+    drop(child);
+    let mut ready = [0_u8];
+    parent.read_exact(&mut ready).unwrap();
+    drop(manager);
+
+    let reopened = DatabaseManager::open(tmp.path());
+    let release = parent.write_all(&[1]);
+    let mut status = 0;
+    // SAFETY: pid identifies the child created above, and status is a valid writable wait-status buffer.
+    let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+
+    release.unwrap();
+    assert_eq!(waited, pid);
+    assert_eq!(status, 0, "child failed before releasing its inherited descriptors");
+    assert!(
+        reopened.is_ok(),
+        "manager drop must release its lock while the child lives: {:?}",
+        reopened.as_ref().err()
+    );
+}

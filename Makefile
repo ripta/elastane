@@ -1,5 +1,8 @@
 .PHONY: build build-rust bench-rust fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
 
+# Cargo build output; honor the caller's target directory.
+CARGO_TARGET_DIR ?= target
+
 build: build-rust ## Build all components
 
 fmt: fmt-rust ## Format all code
@@ -25,6 +28,10 @@ test-rust: ## Run Rust tests
 test-engine-error: ## Run elastane-engine error Display unit tests
 	cargo test -p elastane-engine --lib error::tests
 
+.PHONY: test-engine-lock
+test-engine-lock: ## Run database lock and multi-process regression tests
+	cargo test -p elastane-engine --test multi_process
+
 test-cli-compile-fail: ## Run elastane-cli trybuild compile-fail snapshot tests
 	cargo test -p elastane-cli --test compile_fail
 
@@ -37,9 +44,14 @@ test-cli-multi-process: ## Run elastane-cli multi-process advisory-lock contenti
 install-nextest: ## Install cargo-nextest (required for the e2e suite)
 	cargo install --locked cargo-nextest
 
+# Keep the suite's executable stable while cargo builds or relinks other artifacts.
+E2E_BIN_DIR = $(CARGO_TARGET_DIR)/e2e
+
 test-e2e: ## Run end-to-end CLI tests (requires cargo-nextest; see install-nextest)
 	cargo build -p elastane-cli --features test-fakes
-	cargo nextest run -p elastane-e2e
+	mkdir -p $(E2E_BIN_DIR)
+	cp $(CARGO_TARGET_DIR)/debug/elastane $(E2E_BIN_DIR)/elastane
+	ELASTANE_E2E_BIN=$(abspath $(E2E_BIN_DIR)/elastane) cargo nextest run -p elastane-e2e
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings
