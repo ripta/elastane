@@ -44,6 +44,21 @@ pub(crate) const LEGACY_REGISTRY_FILENAME: &str = "_registry.db";
 /// The label used for sentinel metadata nodes inside each layer database.
 const SENTINEL_LABEL: &str = "_ElastaneMeta";
 
+#[derive(Debug)]
+pub(crate) struct ProjectLock {
+    file: File,
+    path: PathBuf,
+}
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        // A forked child can retain the open file description until exec, so closing our descriptor is insufficient.
+        if let Err(error) = FileExt::unlock(&self.file) {
+            tracing::warn!(path = %self.path.display(), error = %error, "failed to release project lock");
+        }
+    }
+}
+
 /// Manages the lifecycle of per-layer and timeline [`GrafeoDB`] instances.
 ///
 /// `DatabaseManager` creates the project database directory, opens per-layer
@@ -55,12 +70,13 @@ const SENTINEL_LABEL: &str = "_ElastaneMeta";
 /// [`open`](Self::open) constructor uses the `{layer_id}.grafeo` naming.
 pub struct DatabaseManager {
     base_dir: PathBuf,
-    _lock_file: File,
     databases: HashMap<String, Arc<GrafeoDB>>,
     timeline_db: Option<Arc<GrafeoDB>>,
     registry: Option<LayerRegistry>,
     hierarchy: Option<TierHierarchy>,
     tier_configs: TierConfigMap,
+    // Fields drop in declaration order; keep ownership until the managed databases have closed.
+    _lock_file: ProjectLock,
 }
 
 impl DatabaseManager {
@@ -515,7 +531,7 @@ impl DatabaseManager {
     /// Exposed to the crate so the storage-format migration can hold the same
     /// advisory lock that every other write path uses, keeping it the sole
     /// mechanism preventing multi-process corruption.
-    pub(crate) fn acquire_lock(base_dir: &Path) -> Result<(PathBuf, File)> {
+    pub(crate) fn acquire_lock(base_dir: &Path) -> Result<(PathBuf, ProjectLock)> {
         fs::create_dir_all(base_dir).map_err(|e| Error::DirectoryCreationFailed {
             path: base_dir.display().to_string(),
             reason: e.to_string(),
@@ -555,7 +571,13 @@ impl DatabaseManager {
         // diagnostic, and must not fail an acquisition that already succeeded.
         let _ = write_lock_holder(&mut lock_file);
 
-        Ok((base_dir.to_path_buf(), lock_file))
+        Ok((
+            base_dir.to_path_buf(),
+            ProjectLock {
+                file: lock_file,
+                path: lock_path,
+            },
+        ))
     }
 
     fn open_db(&self, filename: &str) -> Result<Arc<GrafeoDB>> {

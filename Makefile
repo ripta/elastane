@@ -25,6 +25,10 @@ test-rust: ## Run Rust tests
 test-engine-error: ## Run elastane-engine error Display unit tests
 	cargo test -p elastane-engine --lib error::tests
 
+.PHONY: test-engine-lock
+test-engine-lock: ## Run database lock and multi-process regression tests
+	cargo test -p elastane-engine --test multi_process
+
 test-cli-compile-fail: ## Run elastane-cli trybuild compile-fail snapshot tests
 	cargo test -p elastane-cli --test compile_fail
 
