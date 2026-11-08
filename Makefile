@@ -66,7 +66,9 @@ SPACE := $(EMPTY) $(EMPTY)
 TESTS_RE = $(subst $(SPACE),|,$(strip $(TESTS)))
 test-select: ## Run a chosen subset of tests, e.g. make test-select TESTS='journey_03_serve_memory journey_12_init_first_write_server'
 	cargo build -p elastane-cli --features test-fakes
-	cargo nextest run --workspace -E 'binary(/$(TESTS_RE)/) | test(/$(TESTS_RE)/)'
+	mkdir -p $(E2E_BIN_DIR)
+	cp $(CARGO_TARGET_DIR)/debug/elastane $(E2E_BIN_DIR)/elastane
+	ELASTANE_E2E_BIN=$(abspath $(E2E_BIN_DIR)/elastane) cargo nextest run --workspace -E 'binary(/$(TESTS_RE)/) | test(/$(TESTS_RE)/)'
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings
