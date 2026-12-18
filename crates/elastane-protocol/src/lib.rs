@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
-    ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, OidcAttributeClaimRecord,
-    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion,
-    ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
-    VectorQuery,
+    ActivationContext, CrossLayerFusionExplain, DiversityPolicy, ExpansionExplain, ExpansionRequest, HitClassification,
+    HitExplain, ImportMetadata, LayerId, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
+    OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion, PerLayerFusionExplain, ProjectActivationConfig,
+    RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery, VectorQuery,
 };
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
@@ -357,6 +357,110 @@ impl IngestionRunMeta {
     }
 }
 
+/// Maximum number of [`IngestionRunException`] entries retained on a single
+/// run's persisted report.
+///
+/// The exception list is bounded by failure count rather than corpus size, but a
+/// pathological reject-heavy run could still produce thousands of entries; the
+/// cap keeps the inline report on the `IngestionRun` node bounded. When the cap
+/// is reached, [`IngestionRunReport::exceptions_truncated`] is set and
+/// [`IngestionRunReport::total_exceptions`] continues to count every exception
+/// observed so the operator can tell the list was clipped.
+pub const MAX_RUN_REPORT_EXCEPTIONS: usize = 256;
+
+/// A single non-persisting outcome recorded on an [`IngestionRunReport`].
+///
+/// Currently only secret-scan rejections are captured (`kind ==
+/// "secret_rejected"`); the `kind` field exists so future non-persisting
+/// outcomes can extend the list without a wire-shape change. Matched bytes never
+/// appear here — the fields mirror [`MemoryAddRejection`], so the `context`
+/// window is the elided form (matched span replaced by `[...]`) and the no-leak
+/// disclosure contract is inherited verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunException {
+    /// The outcome class. Currently always `"secret_rejected"`.
+    pub kind: String,
+    /// Identifier of the offending item (source page id, path, or `item[N]`),
+    /// when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The scanner rule that fired, when the exception is a secret rejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    /// Byte offset of the matched span's first byte in the offending content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Elided context window: a small slice of surrounding text with the matched
+    /// span replaced by `[...]`. The matched bytes never appear in this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// One-line remediation pointer the operator can act on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+/// Compact, cumulative outcome report persisted on an `IngestionRun` node.
+///
+/// Records only the outcomes the shared add-batch service authoritatively
+/// observes: the `created` / `updated` / `unchanged` upsert tallies and the
+/// bounded secret-rejected [`exceptions`](Self::exceptions) list. Connector- and
+/// GC-level outcomes (skipped, failed-to-fetch, retired) are deliberately not
+/// recorded here — they are produced outside the service path and would be
+/// client-asserted. The report accumulates across the multiple add-batch
+/// sub-batches of a single run (joined by `run_uuid`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IngestionRunReport {
+    /// Count of items that created a new node.
+    pub created: u64,
+    /// Count of items that updated an existing node.
+    pub updated: u64,
+    /// Count of items whose upsert was a no-op.
+    pub unchanged: u64,
+    /// Bounded list of non-persisting outcomes (secret rejections), capped at
+    /// [`MAX_RUN_REPORT_EXCEPTIONS`].
+    pub exceptions: Vec<IngestionRunException>,
+    /// `true` when more exceptions were observed than the cap retains.
+    pub exceptions_truncated: bool,
+    /// Total exceptions observed across the run, including any beyond the cap.
+    pub total_exceptions: u64,
+}
+
+impl IngestionRunReport {
+    /// Folds `other`'s tallies and exceptions into `self`. Counts add; exceptions
+    /// append until [`MAX_RUN_REPORT_EXCEPTIONS`] is reached, after which further
+    /// entries are dropped from the list but still counted in
+    /// [`total_exceptions`](Self::total_exceptions) and flagged via
+    /// [`exceptions_truncated`](Self::exceptions_truncated).
+    pub fn merge(&mut self, other: IngestionRunReport) {
+        self.created += other.created;
+        self.updated += other.updated;
+        self.unchanged += other.unchanged;
+        self.total_exceptions += other.total_exceptions;
+        for exc in other.exceptions {
+            if self.exceptions.len() < MAX_RUN_REPORT_EXCEPTIONS {
+                self.exceptions.push(exc);
+            } else {
+                self.exceptions_truncated = true;
+            }
+        }
+        // A merged-in report may itself have been truncated.
+        self.exceptions_truncated |= other.exceptions_truncated;
+    }
+
+    /// Records one secret-rejection exception, honoring the cap and updating the
+    /// truncation/total bookkeeping.
+    pub fn push_exception(&mut self, exc: IngestionRunException) {
+        self.total_exceptions += 1;
+        if self.exceptions.len() < MAX_RUN_REPORT_EXCEPTIONS {
+            self.exceptions.push(exc);
+        } else {
+            self.exceptions_truncated = true;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddBatchRequest {
@@ -377,6 +481,53 @@ pub struct MemoryAddBatchRequest {
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddBatchResponse {
     pub results: Vec<MemoryAddResponse>,
+}
+
+// ---------------------------------------------------------------------------
+// Ingestion-run query protocol DTOs
+// ---------------------------------------------------------------------------
+
+/// Query for persisted `IngestionRun` summaries. Reads run through the same
+/// server-side `LayerStack` read path as `memory_search`, so the `read_scope`
+/// and `retired_at` filters apply with no new authorization surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunListRequest {
+    /// Restrict to a single layer; otherwise the session's active layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    /// Restrict to a single run by its UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Cursor: `canonical_id` of the last run on the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// One persisted ingestion run, its invocation provenance, and its compact
+/// outcome report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunSummary {
+    pub run_uuid: String,
+    pub canonical_id: String,
+    pub layer_id: LayerId,
+    pub started_at: i64,
+    pub operator_identity: String,
+    pub operator_identity_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_revision: Option<String>,
+    pub argv: Vec<String>,
+    pub report: IngestionRunReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunListResponse {
+    pub runs: Vec<IngestionRunSummary>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -573,6 +724,96 @@ pub enum PerLayerFusionDto {
     Weighted { text_weight: f64, vector_weight: f64 },
 }
 
+/// A layer's contribution to a hit's fused score in a search-explain
+/// breakdown, listed only for layers that actually carried the hit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerContributionDto {
+    pub layer_id: LayerId,
+    pub contribution: f64,
+}
+
+/// Classifies how a search-explain hit relates to the query. See
+/// [`HitClassification`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitClassificationDto {
+    Direct,
+    Derived,
+    Expanded,
+}
+
+/// Stage-1 (within-layer) fusion breakdown for a search-explain hit. See
+/// [`PerLayerFusionExplain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+pub enum PerLayerFusionExplainDto {
+    Rrf {
+        k: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_contribution: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vector_contribution: Option<f64>,
+    },
+    Weighted {
+        text_weight: f64,
+        vector_weight: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_contribution: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vector_contribution: Option<f64>,
+    },
+}
+
+/// Stage-2 (cross-layer) fusion breakdown for a search-explain hit. See
+/// [`CrossLayerFusionExplain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+pub enum CrossLayerFusionExplainDto {
+    Rrf {
+        k: usize,
+        layer_contributions: Vec<LayerContributionDto>,
+    },
+    PriorityWeighted {
+        base_weight: f64,
+        layer_contributions: Vec<LayerContributionDto>,
+    },
+    RelevanceOnly {
+        layer_contributions: Vec<LayerContributionDto>,
+    },
+    ConflictPolicy {
+        contribution: f64,
+    },
+}
+
+/// Graph-expansion provenance for a search-explain hit. See [`ExpansionExplain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpansionExplainDto {
+    pub anchor_canonical_id: String,
+    pub decay: f64,
+    pub discount: f64,
+}
+
+/// Per-stage scoring breakdown for one search hit, present on
+/// [`RankedHitDto`] only when [`MemorySearchRequest::explain`] was set. See
+/// [`HitExplain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HitExplainDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_layer_fusion: Option<PerLayerFusionExplainDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_layer_fusion: Option<CrossLayerFusionExplainDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<ExpansionExplainDto>,
+    pub classification: HitClassificationDto,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiversityPolicyDto {
@@ -618,6 +859,11 @@ pub struct MemorySearchRequest {
     pub tier_names: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_score: Option<f64>,
+    /// Opt-in per-hit scoring breakdown. When `true`, each hit's
+    /// [`RankedHitDto::explain`] is populated. Normal search keeps its lean
+    /// hot path when this is `false` (the default).
+    #[serde(default)]
+    pub explain: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -630,6 +876,9 @@ pub struct RankedHitDto {
     pub properties: HashMap<String, serde_json::Value>,
     pub source_layer: LayerId,
     pub source_priority: i32,
+    /// Present only when the request set [`MemorySearchRequest::explain`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<HitExplainDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -974,6 +1223,107 @@ impl From<RankedHit> for RankedHitDto {
                 .collect(),
             source_layer: hit.source_layer,
             source_priority: hit.source_priority.value(),
+            explain: None,
+        }
+    }
+}
+
+impl RankedHitDto {
+    /// As [`From<RankedHit>`], but also attaches the hit's search-explain
+    /// breakdown.
+    pub fn from_explained(hit: RankedHit, explain: HitExplain) -> Self {
+        Self {
+            explain: Some(explain.into()),
+            ..Self::from(hit)
+        }
+    }
+}
+
+fn layer_contributions_dto(contributions: Vec<(LayerId, f64)>) -> Vec<LayerContributionDto> {
+    contributions
+        .into_iter()
+        .map(|(layer_id, contribution)| LayerContributionDto { layer_id, contribution })
+        .collect()
+}
+
+impl From<HitClassification> for HitClassificationDto {
+    fn from(classification: HitClassification) -> Self {
+        match classification {
+            HitClassification::Direct => Self::Direct,
+            HitClassification::Derived => Self::Derived,
+            HitClassification::Expanded => Self::Expanded,
+        }
+    }
+}
+
+impl From<PerLayerFusionExplain> for PerLayerFusionExplainDto {
+    fn from(explain: PerLayerFusionExplain) -> Self {
+        match explain {
+            PerLayerFusionExplain::Rrf {
+                k,
+                text_contribution,
+                vector_contribution,
+            } => Self::Rrf {
+                k,
+                text_contribution,
+                vector_contribution,
+            },
+            PerLayerFusionExplain::Weighted {
+                text_weight,
+                vector_weight,
+                text_contribution,
+                vector_contribution,
+            } => Self::Weighted {
+                text_weight,
+                vector_weight,
+                text_contribution,
+                vector_contribution,
+            },
+        }
+    }
+}
+
+impl From<CrossLayerFusionExplain> for CrossLayerFusionExplainDto {
+    fn from(explain: CrossLayerFusionExplain) -> Self {
+        match explain {
+            CrossLayerFusionExplain::Rrf { k, layer_contributions } => Self::Rrf {
+                k,
+                layer_contributions: layer_contributions_dto(layer_contributions),
+            },
+            CrossLayerFusionExplain::PriorityWeighted {
+                base_weight,
+                layer_contributions,
+            } => Self::PriorityWeighted {
+                base_weight,
+                layer_contributions: layer_contributions_dto(layer_contributions),
+            },
+            CrossLayerFusionExplain::RelevanceOnly { layer_contributions } => Self::RelevanceOnly {
+                layer_contributions: layer_contributions_dto(layer_contributions),
+            },
+            CrossLayerFusionExplain::ConflictPolicy { contribution } => Self::ConflictPolicy { contribution },
+        }
+    }
+}
+
+impl From<ExpansionExplain> for ExpansionExplainDto {
+    fn from(explain: ExpansionExplain) -> Self {
+        Self {
+            anchor_canonical_id: explain.anchor_canonical_id,
+            decay: explain.decay,
+            discount: explain.discount,
+        }
+    }
+}
+
+impl From<HitExplain> for HitExplainDto {
+    fn from(explain: HitExplain) -> Self {
+        Self {
+            text_score: explain.text_score,
+            vector_score: explain.vector_score,
+            per_layer_fusion: explain.per_layer_fusion.map(Into::into),
+            cross_layer_fusion: explain.cross_layer_fusion.map(Into::into),
+            expansion: explain.expansion.map(Into::into),
+            classification: explain.classification.into(),
         }
     }
 }
@@ -2010,5 +2360,101 @@ mod tests {
             err.contains("argv[0]"),
             "expected error to name the offending argv index, got: {err}"
         );
+    }
+
+    fn secret_exception(source: &str) -> IngestionRunException {
+        IngestionRunException {
+            kind: "secret_rejected".to_string(),
+            source: Some(source.to_string()),
+            rule_id: Some("aws-access-key-id".to_string()),
+            offset: Some(42),
+            context: Some("AWS_KEY = '[...]'".to_string()),
+            remediation: Some("verify the source or allowlist a false positive".to_string()),
+        }
+    }
+
+    #[test]
+    fn run_report_round_trips_through_json() {
+        let mut report = IngestionRunReport {
+            created: 3,
+            updated: 1,
+            unchanged: 5,
+            ..IngestionRunReport::default()
+        };
+        report.push_exception(secret_exception("item[0]"));
+
+        let json = serde_json::to_string(&report).unwrap();
+        let round_trip: IngestionRunReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, report);
+        assert!(
+            !json.contains("[...]") || !json.contains("AKIA"),
+            "elided context must not carry matched bytes: {json}"
+        );
+    }
+
+    #[test]
+    fn run_report_defaults_fill_missing_fields() {
+        // A report persisted before a field existed (or an empty node) still
+        // deserializes, defaulting every absent field.
+        let report: IngestionRunReport = serde_json::from_str("{}").unwrap();
+        assert_eq!(report, IngestionRunReport::default());
+        assert_eq!(report.total_exceptions, 0);
+        assert!(!report.exceptions_truncated);
+    }
+
+    #[test]
+    fn run_report_merge_adds_counts_and_appends_exceptions() {
+        let mut base = IngestionRunReport {
+            created: 2,
+            updated: 1,
+            unchanged: 0,
+            ..IngestionRunReport::default()
+        };
+        base.push_exception(secret_exception("item[0]"));
+
+        let mut next = IngestionRunReport {
+            created: 1,
+            updated: 0,
+            unchanged: 4,
+            ..IngestionRunReport::default()
+        };
+        next.push_exception(secret_exception("item[1]"));
+
+        base.merge(next);
+
+        assert_eq!(base.created, 3);
+        assert_eq!(base.updated, 1);
+        assert_eq!(base.unchanged, 4);
+        assert_eq!(base.exceptions.len(), 2);
+        assert_eq!(base.total_exceptions, 2);
+        assert!(!base.exceptions_truncated);
+    }
+
+    #[test]
+    fn run_report_caps_exception_list_but_keeps_total() {
+        let mut report = IngestionRunReport::default();
+        let overflow = MAX_RUN_REPORT_EXCEPTIONS + 10;
+        for i in 0..overflow {
+            report.push_exception(secret_exception(&format!("item[{i}]")));
+        }
+        assert_eq!(report.exceptions.len(), MAX_RUN_REPORT_EXCEPTIONS);
+        assert_eq!(report.total_exceptions, overflow as u64);
+        assert!(report.exceptions_truncated);
+    }
+
+    #[test]
+    fn run_report_merge_propagates_truncation_flag() {
+        let mut base = IngestionRunReport::default();
+        let mut truncated = IngestionRunReport::default();
+        for i in 0..(MAX_RUN_REPORT_EXCEPTIONS + 1) {
+            truncated.push_exception(secret_exception(&format!("item[{i}]")));
+        }
+        assert!(truncated.exceptions_truncated);
+        let total = truncated.total_exceptions;
+
+        base.merge(truncated);
+        assert!(base.exceptions_truncated);
+        assert_eq!(base.total_exceptions, total);
+        assert_eq!(base.exceptions.len(), MAX_RUN_REPORT_EXCEPTIONS);
     }
 }
