@@ -2995,17 +2995,17 @@ fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
 fn decree_winner_priorities<'a>(hits: impl Iterator<Item = (i32, &'a SearchHit)>) -> Result<HashMap<String, i32>> {
     let mut winners: HashMap<String, i32> = HashMap::new();
     for (priority, hit) in hits {
-        if hit.decree_strength().map_err(Error::Core)?.is_some() {
-            if let Some(cid) = &hit.canonical_id {
-                winners
-                    .entry(cid.clone())
-                    .and_modify(|best| {
-                        if priority < *best {
-                            *best = priority;
-                        }
-                    })
-                    .or_insert(priority);
-            }
+        if hit.decree_strength().map_err(Error::Core)?.is_some()
+            && let Some(cid) = &hit.canonical_id
+        {
+            winners
+                .entry(cid.clone())
+                .and_modify(|best| {
+                    if priority < *best {
+                        *best = priority;
+                    }
+                })
+                .or_insert(priority);
         }
     }
     Ok(winners)
