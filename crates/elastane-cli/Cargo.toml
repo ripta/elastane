@@ -34,6 +34,7 @@ schemars.workspace = true
 keyring.workspace = true
 rpassword.workspace = true
 pulldown-cmark = "0.12"
+quick-xml = { version = "0.40", optional = true }
 sha2 = "0.10"
 http.workspace = true
 regex = "1"
@@ -67,15 +68,22 @@ tempfile = "3"
 trybuild = { workspace = true }
 
 [features]
-# The default build ships the first connector. Operators who do not need it can
-# drop it with `--no-default-features` (re-enabling any others they want).
-default = ["connector-mediawiki"]
+# The default build ships the in-tree connectors. Operators who do not need them
+# can drop them with `--no-default-features` (re-enabling any they want).
+default = ["connector-mediawiki", "connector-confluence"]
 test-fakes = ["elastane-inference/test-fakes"]
 
 # Per-connector gates: a build carries only the connectors it enables, so a
 # connector's source-specific API dependencies never bloat a build that omits it.
 # `connectors` is the umbrella that turns on every in-tree connector.
-connectors = ["connector-mediawiki"]
-# The MediaWiki connector renders source HTML to Markdown via `htmd`, pulled only
-# when this connector is enabled so a build that omits it carries no HTML parser.
+connectors = ["connector-mediawiki", "connector-confluence"]
+# The MediaWiki connector renders source HTML to Markdown via `htmd` (shared with
+# the Confluence normalization pass); a build that enables neither connector carries
+# no HTML parser.
 connector-mediawiki = ["dep:htmd"]
+# The Confluence connector authenticates to Atlassian Cloud (reqwest, base64,
+# serde_json — already carried) and normalizes storage-format XHTML to Markdown:
+# `quick-xml` rewrites the Confluence `ac:`/`ri:` macro vocabulary to clean HTML,
+# then `htmd` runs the generic HTML-to-Markdown pass. Both are pulled only when
+# this connector is enabled.
+connector-confluence = ["dep:htmd", "dep:quick-xml"]
