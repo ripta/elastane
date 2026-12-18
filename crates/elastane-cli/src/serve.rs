@@ -36,31 +36,39 @@ use elastane_protocol::{
     AdminGraphExpansionSetRequest, AdminGraphExpansionSetResponse, AdminIdentityDeleteAttributeRequest,
     AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse,
     AdminIdentityListResponse, AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse,
-    AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse,
-    AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse,
-    AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest,
-    AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
-    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto,
-    AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto, DbBackupOutcomeDto, DroppedLineageEdgeDto,
-    FilteredLayer, GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse,
-    GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse,
-    IdentityMappingDto, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
-    LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
-    LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
-    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
-    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
-    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
-    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
-    MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest,
-    MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto,
-    OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse,
-    TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminIdentityMapRequest, AdminIdentityMapResponse, AdminIdpDeleteRequest, AdminIdpDeleteResponse,
+    AdminIdpGetRequest, AdminIdpGetResponse, AdminIdpListResponse, AdminIdpRevocationsResponse, AdminIdpRevokeRequest,
+    AdminIdpRevokeResponse, AdminIdpSetRequest, AdminIdpSetResponse, AdminPolicyDeleteRequest,
+    AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry,
+    AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse,
+    AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
+    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
+    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto,
+    DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
+    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
+    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IdpIssuerDto, IdpRevocationDto,
+    InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse,
+    LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
+    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
+    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
+    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
+    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
+    MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
+    MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
+    PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
+    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+use crate::oidc::{
+    HttpJwksFetcher, HttpTokenIntrospector, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator,
+    TokenIntrospector,
+};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
@@ -130,6 +138,115 @@ struct AppState {
     /// `/admin/backup/*` endpoints write rounds here while holding the manager
     /// mutex.
     backup_root: PathBuf,
+    /// OIDC/JWT validation runtime, resolved at startup from the issuer trust
+    /// config in `_registry.db`. `None` when no issuer is configured, so a
+    /// deployment that uses only static API keys behaves exactly as before.
+    /// Snapshotted at startup like [`AppState::secret_scan_policy`]: an issuer
+    /// change via the `/admin/idp/*` plane takes effect on the next restart.
+    oidc: Option<OidcRuntime>,
+}
+
+/// The long-lived pieces needed to validate an OIDC/JWT bearer token at request
+/// time: the validator (which owns the per-issuer signing-key cache, so it must
+/// outlive a single request) and the JWKS fetcher it calls on a cache miss.
+#[derive(Clone)]
+struct OidcRuntime {
+    validator: Arc<OidcValidator>,
+    fetcher: Arc<dyn JwksFetcher>,
+    /// RFC 7662 introspection client, present only when at least one issuer is
+    /// configured for introspection. `None` for JWT-only deployments, so the
+    /// opaque-token path is never taken there.
+    introspector: Option<Arc<dyn TokenIntrospector>>,
+}
+
+/// Builds the OIDC validation runtime from the issuer trust config persisted in
+/// the registry. Returns `None` when no issuer is configured (the static-key-only
+/// deployment) or when the redirect-hardened HTTP client cannot be constructed.
+///
+/// Records that fail to parse into a usable [`IssuerConfig`] are logged and
+/// skipped rather than aborting startup: each was validated when stored through
+/// the `/admin/idp/*` plane, so a parse failure here means a record predates a
+/// schema change, and dropping it is safer than refusing to serve.
+fn build_oidc_runtime(registry: &LayerRegistry) -> Option<OidcRuntime> {
+    let records = match registry.list_oidc_issuers() {
+        Ok(records) => records,
+        Err(e) => {
+            warn!(error = %e, "failed to load OIDC issuer trust config; OIDC validation disabled");
+            return None;
+        }
+    };
+    if records.is_empty() {
+        return None;
+    }
+
+    let mut config = OidcConfig::new();
+    for record in &records {
+        match IssuerConfig::from_record(record) {
+            Ok(cfg) => config.insert(cfg),
+            Err(e) => warn!(issuer = %record.issuer, error = %e, "skipping unusable OIDC issuer trust config"),
+        }
+    }
+    if config.is_empty() {
+        return None;
+    }
+
+    let fetcher = match HttpJwksFetcher::new() {
+        Ok(fetcher) => fetcher,
+        Err(e) => {
+            warn!(error = %e, "failed to build JWKS HTTP client; OIDC validation disabled");
+            return None;
+        }
+    };
+
+    // Build the introspection client only when an issuer needs it. A build failure
+    // disables the opaque-token path but leaves JWT validation intact, matching the
+    // JWKS-fetcher fallback above.
+    let introspector: Option<Arc<dyn TokenIntrospector>> = if config.has_introspection() {
+        match HttpTokenIntrospector::new() {
+            Ok(introspector) => Some(Arc::new(introspector)),
+            Err(e) => {
+                warn!(error = %e, "failed to build introspection HTTP client; introspection-mode issuers disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    info!(issuers = config.len(), "OIDC/JWT authentication enabled");
+    Some(OidcRuntime {
+        validator: Arc::new(OidcValidator::new(config)),
+        fetcher: Arc::new(fetcher),
+        introspector,
+    })
+}
+
+/// Adapts the registry's `jti` revocation denylist to the validator's
+/// [`JtiDenylist`] contract. Constructed per request from the shared manager so
+/// the lookup always reflects the live denylist (revocations take effect without
+/// a restart, unlike the issuer trust config snapshot).
+///
+/// Fails closed: a poisoned mutex or registry error is surfaced as
+/// [`OidcError::RevocationUnavailable`], which the validator turns into a
+/// rejection rather than admitting a token on an unknown revocation state. A
+/// database with no registry revokes nothing.
+struct RegistryDenylist {
+    manager: Arc<Mutex<DatabaseManager>>,
+}
+
+impl JtiDenylist for RegistryDenylist {
+    fn is_revoked(&self, issuer: &str, jti: &str) -> Result<bool, crate::oidc::OidcError> {
+        let manager = self
+            .manager
+            .lock()
+            .map_err(|_| crate::oidc::OidcError::RevocationUnavailable("manager mutex poisoned".to_string()))?;
+        match manager.registry() {
+            Some(registry) => registry
+                .is_jti_revoked(issuer, jti)
+                .map_err(|e| crate::oidc::OidcError::RevocationUnavailable(e.to_string())),
+            None => Ok(false),
+        }
+    }
 }
 
 /// Default backup-chain root for a slug when `--backup-dir` is omitted: a
@@ -703,6 +820,11 @@ pub(crate) async fn router(
         None => GraphExpansionConfig::default(),
     };
 
+    let oidc = match manager.registry() {
+        Some(registry) => build_oidc_runtime(registry),
+        None => None,
+    };
+
     let state = AppState {
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -717,6 +839,7 @@ pub(crate) async fn router(
         sync_scan_enabled,
         graph_expansion: Arc::new(RwLock::new(graph_expansion)),
         backup_root,
+        oidc,
     };
 
     // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
@@ -819,7 +942,7 @@ or restart with --insecure to allow unauthenticated data-plane requests";
 /// Shared by [`auth_middleware`] and [`data_plane_always_auth_middleware`] so
 /// the lookup logic and 401 bodies stay identical between the two postures —
 /// the only difference between them is whether `--insecure` is honored.
-fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> Result<(), axum::response::Response> {
+async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> Result<(), axum::response::Response> {
     let auth_header = request
         .headers()
         .get("authorization")
@@ -836,6 +959,28 @@ fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> Result
         }
     };
 
+    // Token shape selects the path: a structurally-valid JWT is validated against
+    // the configured OIDC issuers; anything else is looked up as a static API key.
+    // A JWT is never a valid static key, so a JWT-shaped token that fails OIDC
+    // validation is rejected outright rather than retried against the registry.
+    if let Some(oidc) = &state.oidc
+        && looks_like_jwt(token)
+    {
+        let denylist = RegistryDenylist {
+            manager: state.manager.clone(),
+        };
+        return match oidc.validator.validate(token, oidc.fetcher.as_ref(), &denylist).await {
+            Ok(user) => {
+                request.extensions_mut().insert(user);
+                Ok(())
+            }
+            Err(e) => {
+                debug!(error = %e, "OIDC token validation failed");
+                Err(locked_or_generic_unauthorized(state, "invalid or expired token"))
+            }
+        };
+    }
+
     let token_hash = hash_token(token);
 
     let record = {
@@ -846,18 +991,43 @@ fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> Result
         }
     };
 
-    match record {
-        Some(rec) => {
-            let user = AuthenticatedUser {
-                identity: rec.identity,
-                principal_type: rec.principal_type,
-                attributes: HashMap::new(),
-            };
-            request.extensions_mut().insert(user);
-            Ok(())
-        }
-        None => Err(locked_or_generic_unauthorized(state, "invalid or revoked token")),
+    if let Some(rec) = record {
+        let user = AuthenticatedUser {
+            identity: rec.identity,
+            principal_type: rec.principal_type,
+            attributes: HashMap::new(),
+        };
+        request.extensions_mut().insert(user);
+        return Ok(());
     }
+
+    // Not a JWT and not a known static key: it may be an opaque token an
+    // introspection-mode issuer can validate. Static keys are matched above first,
+    // so a real API key is never sent to an IdP. Tried only when an introspector is
+    // configured, so JWT-only / static-only deployments are unaffected.
+    if let Some(oidc) = &state.oidc
+        && let Some(introspector) = &oidc.introspector
+    {
+        match oidc.validator.introspect(token, introspector.as_ref()).await {
+            Ok(user) => {
+                request.extensions_mut().insert(user);
+                return Ok(());
+            }
+            Err(e) => debug!(error = %e, "OIDC introspection failed"),
+        }
+    }
+
+    Err(locked_or_generic_unauthorized(state, "invalid or revoked token"))
+}
+
+/// Whether a bearer token is shaped like a JWT and should take the OIDC path
+/// rather than the static API-key lookup. Requires three non-empty
+/// `.`-separated segments and a decodable JWT header (which rejects `alg: none`,
+/// whose header the JWT library refuses to parse). Opaque static keys carry no
+/// dots, so they never match.
+fn looks_like_jwt(token: &str) -> bool {
+    let segments: Vec<&str> = token.split('.').collect();
+    segments.len() == 3 && segments.iter().all(|s| !s.is_empty()) && jsonwebtoken::decode_header(token).is_ok()
 }
 
 /// Auth middleware that validates `Authorization: Bearer <token>` headers.
@@ -870,7 +1040,7 @@ async fn auth_middleware(State(state): State<AppState>, mut request: Request, ne
         return next.run(request).await;
     }
 
-    match validate_bearer_and_attach(&state, &mut request) {
+    match validate_bearer_and_attach(&state, &mut request).await {
         Ok(()) => next.run(request).await,
         Err(resp) => resp,
     }
@@ -887,7 +1057,7 @@ async fn data_plane_always_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> axum::response::Response {
-    match validate_bearer_and_attach(&state, &mut request) {
+    match validate_bearer_and_attach(&state, &mut request).await {
         Ok(()) => next.run(request).await,
         Err(resp) => resp,
     }
@@ -979,6 +1149,31 @@ async fn admin_auth_middleware(
         }
     }
 
+    // OIDC/JWT admins: a token shaped like a JWT is validated against the
+    // configured issuers and reaches the admin plane only if its derived
+    // principal_type is Admin (the per-issuer opt-in elevation). A JWT-shaped
+    // token never falls through to the static lookup.
+    if let Some(oidc) = &state.oidc
+        && looks_like_jwt(&token)
+    {
+        let denylist = RegistryDenylist {
+            manager: state.manager.clone(),
+        };
+        return match oidc.validator.validate(&token, oidc.fetcher.as_ref(), &denylist).await {
+            Ok(user) => {
+                if !user.principal_type.is_admin() {
+                    return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
+                }
+                request.extensions_mut().insert(user);
+                next.run(request).await
+            }
+            Err(e) => {
+                debug!(error = %e, "OIDC admin token validation failed");
+                (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response()
+            }
+        };
+    }
+
     let token_hash = hash_token(&token);
     let record = {
         let manager = state.manager.lock().unwrap();
@@ -1026,6 +1221,12 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/policy/get", post(admin_policy_get))
         .route("/admin/policy/list", post(admin_policy_list))
         .route("/admin/policy/delete", post(admin_policy_delete))
+        .route("/admin/idp/set", post(admin_idp_set))
+        .route("/admin/idp/get", post(admin_idp_get))
+        .route("/admin/idp/list", post(admin_idp_list))
+        .route("/admin/idp/delete", post(admin_idp_delete))
+        .route("/admin/idp/revoke", post(admin_idp_revoke))
+        .route("/admin/idp/revocations", post(admin_idp_revocations))
         .route("/admin/allowlist/add", post(admin_allowlist_add))
         .route("/admin/allowlist/remove", post(admin_allowlist_remove))
         .route("/admin/allowlist/list", post(admin_allowlist_list))
@@ -1555,6 +1756,158 @@ async fn admin_policy_delete(
     };
 
     Ok(Json(AdminPolicyDeleteResponse { deleted }))
+}
+
+// ---------------------------------------------------------------------------
+// Admin — OIDC issuer trust config (idp)
+// ---------------------------------------------------------------------------
+
+async fn admin_idp_set(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdpSetRequest>,
+) -> ApiResult<AdminIdpSetResponse> {
+    if req.issuer.issuer.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "issuer must not be empty".to_string()));
+    }
+    let record: elastane_core::OidcIssuerRecord = req.issuer.into();
+    // Validate the record can become a usable IssuerConfig before storing, so a
+    // config that could never validate a token is rejected at the boundary.
+    crate::oidc::IssuerConfig::from_record(&record).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.store_oidc_issuer(&record).map_err(map_core_error)?;
+    }
+
+    Ok(Json(AdminIdpSetResponse { issuer: record.into() }))
+}
+
+async fn admin_idp_get(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdpGetRequest>,
+) -> ApiResult<AdminIdpGetResponse> {
+    let issuer = req.issuer.trim();
+    if issuer.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "issuer must not be empty".to_string()));
+    }
+
+    let record = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.load_oidc_issuer(issuer).map_err(map_core_error)?
+    };
+
+    match record {
+        Some(record) => Ok(Json(AdminIdpGetResponse { issuer: record.into() })),
+        None => Err((StatusCode::NOT_FOUND, format!("no trust config for issuer `{issuer}`"))),
+    }
+}
+
+async fn admin_idp_list(State(state): State<AppState>) -> ApiResult<AdminIdpListResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let issuers = registry
+        .list_oidc_issuers()
+        .map_err(map_core_error)?
+        .into_iter()
+        .map(IdpIssuerDto::from)
+        .collect();
+    Ok(Json(AdminIdpListResponse { issuers }))
+}
+
+async fn admin_idp_delete(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdpDeleteRequest>,
+) -> ApiResult<AdminIdpDeleteResponse> {
+    let issuer = req.issuer.trim();
+    if issuer.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "issuer must not be empty".to_string()));
+    }
+
+    let deleted = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.delete_oidc_issuer(issuer).map_err(map_core_error)?
+    };
+
+    Ok(Json(AdminIdpDeleteResponse { deleted }))
+}
+
+/// Fallback retention for a `jti` revocation when the request omits `expires_at`
+/// and the issuer configures no maximum lifetime. The denylist row is reclaimed
+/// after this window; the revoked token's own `exp` rejects it regardless, so an
+/// over-estimate only delays GC, never weakens revocation.
+const DEFAULT_REVOCATION_TTL_SECS: i64 = 24 * 60 * 60;
+
+async fn admin_idp_revoke(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdpRevokeRequest>,
+) -> ApiResult<AdminIdpRevokeResponse> {
+    let issuer = req.issuer.trim();
+    let jti = req.jti.trim();
+    if issuer.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "issuer must not be empty".to_string()));
+    }
+    if jti.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "jti must not be empty".to_string()));
+    }
+    let reason = req.reason.unwrap_or_default();
+
+    let expires_at = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+
+        let expires_at = match req.expires_at {
+            Some(at) => at,
+            None => {
+                // Default the retention window to the issuer's configured maximum
+                // lifetime when set, else the fixed fallback.
+                let max = registry
+                    .load_oidc_issuer(issuer)
+                    .map_err(map_core_error)?
+                    .and_then(|r| r.max_token_lifetime_secs)
+                    .map(|s| s as i64)
+                    .unwrap_or(DEFAULT_REVOCATION_TTL_SECS);
+                elastane_core::now_epoch_secs() + max
+            }
+        };
+
+        registry
+            .revoke_jti(issuer, jti, expires_at, &reason)
+            .map_err(map_core_error)?;
+        expires_at
+    };
+
+    Ok(Json(AdminIdpRevokeResponse {
+        issuer: issuer.to_string(),
+        jti: jti.to_string(),
+        expires_at,
+    }))
+}
+
+async fn admin_idp_revocations(State(state): State<AppState>) -> ApiResult<AdminIdpRevocationsResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let revocations = registry
+        .list_jti_revocations()
+        .map_err(map_core_error)?
+        .into_iter()
+        .map(IdpRevocationDto::from)
+        .collect();
+    Ok(Json(AdminIdpRevocationsResponse { revocations }))
 }
 
 // ---------------------------------------------------------------------------
@@ -5480,6 +5833,23 @@ mod tests {
         }))
     }
 
+    /// Test-only data-plane handler that echoes the authenticated user (identity,
+    /// principal type, and the mapped attributes) so the OIDC coexistence tests
+    /// can assert the full validate → claim-map → `AuthenticatedUser` path over
+    /// the wire. A request with no authenticated user reports `authenticated:
+    /// false` rather than failing, so the unauthenticated case is observable too.
+    async fn data_test_whoami(user: Option<axum::Extension<AuthenticatedUser>>) -> Json<serde_json::Value> {
+        match user {
+            Some(axum::Extension(user)) => Json(serde_json::json!({
+                "authenticated": true,
+                "identity": user.identity,
+                "principal_type": user.principal_type.to_string(),
+                "attributes": user.attributes,
+            })),
+            None => Json(serde_json::json!({ "authenticated": false })),
+        }
+    }
+
     /// Builds an admin sub-router for tests that mirrors the production
     /// `admin_router` plus a `/admin/_ping` route used by the 36.1 middleware
     /// regression tests (a generic admin path that bootstrap must not honor).
@@ -5500,6 +5870,12 @@ mod tests {
             .route("/admin/policy/get", post(admin_policy_get))
             .route("/admin/policy/list", post(admin_policy_list))
             .route("/admin/policy/delete", post(admin_policy_delete))
+            .route("/admin/idp/set", post(admin_idp_set))
+            .route("/admin/idp/get", post(admin_idp_get))
+            .route("/admin/idp/list", post(admin_idp_list))
+            .route("/admin/idp/delete", post(admin_idp_delete))
+            .route("/admin/idp/revoke", post(admin_idp_revoke))
+            .route("/admin/idp/revocations", post(admin_idp_revocations))
             .route("/admin/allowlist/add", post(admin_allowlist_add))
             .route("/admin/allowlist/remove", post(admin_allowlist_remove))
             .route("/admin/allowlist/list", post(admin_allowlist_list))
@@ -5617,6 +5993,10 @@ mod tests {
                     Some(registry) => registry.load_graph_expansion_config().unwrap_or_default(),
                     None => GraphExpansionConfig::default(),
                 };
+                let oidc = match manager.registry() {
+                    Some(registry) => build_oidc_runtime(registry),
+                    None => None,
+                };
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -5634,6 +6014,7 @@ mod tests {
                     // cleaned up with the fixture, rather than the production
                     // sibling `backups/<slug>` from `default_backup_root`.
                     backup_root: db_dir.join("_test_backups"),
+                    oidc,
                 };
                 // Mirrors the production posture split in `router()`. Keep these
                 // two sub-routers in sync with the production builders so 47.3
@@ -5680,6 +6061,10 @@ mod tests {
                     .route("/graph/orphans", post(graph_orphans))
                     .route("/graph/aggregate", post(graph_aggregate))
                     .route("/search", post(memory_search))
+                    // Test-only echo route, gated through the same data-plane
+                    // `auth_middleware`, so the OIDC coexistence tests can read
+                    // back the authenticated user the middleware produced.
+                    .route("/_whoami", post(data_test_whoami))
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state.clone());
 
@@ -10604,6 +10989,408 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[tokio::test]
+    async fn connect_refreshes_credential_on_401_and_retries() {
+        use crate::credential::CredentialRefresher;
+        use crate::transport::Transport;
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let valid_token = store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+
+        // The transport starts with a stale token (the server answers 401) but
+        // carries a credential command that prints the valid token. The first
+        // request 401s, the command re-mints, and the retry succeeds — the
+        // session survives an expired/rejected token.
+        let refresher = CredentialRefresher::new(format!("printf %s '{valid_token}'"));
+        let transport = Transport::Remote {
+            client: reqwest::Client::new(),
+            base_url: server.base_url.clone(),
+            bearer_token: tokio::sync::Mutex::new(Some("stale-token".to_string())),
+            refresher: Some(refresher),
+        };
+
+        let result = crate::transport::post_json(&transport, "/session/create", &serde_json::json!({}), None).await;
+        assert!(result.is_ok(), "expected refresh+retry to succeed, got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_without_refresher_surfaces_401() {
+        use crate::transport::Transport;
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+
+        // No credential command configured: a rejected token surfaces as an
+        // error rather than being retried.
+        let transport = Transport::remote_static(server.base_url.clone(), Some("stale-token".to_string()));
+        let result = crate::transport::post_json(&transport, "/session/create", &serde_json::json!({}), None).await;
+        let err = result.unwrap_err();
+        assert!(err.contains("401"), "expected the 401 to surface, got {err}");
+    }
+
+    // ── OIDC/JWT coexistence (mock IdP) ───────────────────────────────
+
+    /// A throwaway HTTP server standing in for an OIDC identity provider: it
+    /// serves the discovery document and the JWKS the real [`HttpJwksFetcher`]
+    /// fetches during validation, so the coexistence tests exercise the whole
+    /// network path rather than an injected key set.
+    struct MockIdp {
+        base_url: String,
+        shutdown: Option<oneshot::Sender<()>>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for MockIdp {
+        fn drop(&mut self) {
+            if let Some(shutdown) = self.shutdown.take() {
+                let _ = shutdown.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+        }
+    }
+
+    fn spawn_mock_idp() -> MockIdp {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base_url = format!("http://{addr}");
+        let discovery = serde_json::json!({
+            "issuer": base_url,
+            "jwks_uri": format!("{base_url}/jwks"),
+        })
+        .to_string();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let handle = thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let app = Router::new()
+                    .route(
+                        "/.well-known/openid-configuration",
+                        get(move || {
+                            let discovery = discovery.clone();
+                            async move { ([(axum::http::header::CONTENT_TYPE, "application/json")], discovery) }
+                        }),
+                    )
+                    .route(
+                        "/jwks",
+                        get(|| async {
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                crate::oidc::test_support::jwks_json(),
+                            )
+                        }),
+                    );
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+        MockIdp {
+            base_url,
+            shutdown: Some(shutdown_tx),
+            handle: Some(handle),
+        }
+    }
+
+    /// Mint an RS256 token signed with the test key, overriding `iss`/`aud` and
+    /// attaching a `groups` claim.
+    fn mint_jwt(issuer: &str, audience: &str, groups: &[&str]) -> String {
+        let mut claims = crate::oidc::test_support::base_claims();
+        claims["iss"] = serde_json::json!(issuer);
+        claims["aud"] = serde_json::json!(audience);
+        claims["groups"] = serde_json::json!(groups);
+        crate::oidc::test_support::encode_rs256(&claims, Some(crate::oidc::test_support::KID))
+    }
+
+    /// Trust config for `issuer` resolved through OIDC discovery, accepting the
+    /// `elastane` audience and allow-listing the `groups` claim.
+    fn store_issuer_trust(registry: &LayerRegistry, issuer: &str) {
+        let cfg = crate::oidc::IssuerConfig::new(
+            issuer,
+            crate::oidc::KeySource::Discovery(format!("{issuer}/.well-known/openid-configuration")),
+        )
+        .with_audiences(["elastane"])
+        .with_attribute_claims([crate::oidc::AttributeClaim::new("groups")]);
+        registry.store_oidc_issuer(&cfg.to_record()).unwrap();
+    }
+
+    #[test]
+    fn oidc_jwt_validates_end_to_end_against_mock_idp() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        // A static token both proves coexistence and flips auth on (so the JWT
+        // path is actually exercised rather than short-circuited).
+        let static_raw = elastane_core::generate_token();
+        let static_hash = elastane_core::hash_token(&static_raw);
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            store_issuer_trust(registry, &setup_issuer);
+            registry
+                .store_token(&static_hash, "svc", "svc@corp.example.com", Default::default())
+                .unwrap();
+        });
+
+        let client = reqwest::blocking::Client::new();
+
+        // A valid JWT is validated through discovery + JWKS and yields the mapped
+        // identity, principal type, and group attributes.
+        let token = mint_jwt(&issuer, "elastane", &["infra", "search"]);
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["authenticated"], serde_json::json!(true));
+        assert_eq!(body["identity"], serde_json::json!("alice@corp.example.com"));
+        assert_eq!(body["principal_type"], serde_json::json!("interactive"));
+        assert_eq!(body["attributes"]["groups"], serde_json::json!(["infra", "search"]));
+
+        // The static API key keeps working side by side.
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {static_raw}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["identity"], serde_json::json!("svc@corp.example.com"));
+    }
+
+    #[test]
+    fn oidc_jwt_with_tampered_signature_is_rejected() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            store_issuer_trust(manager.registry().expect("registry"), &setup_issuer);
+        });
+
+        let token = mint_jwt(&issuer, "elastane", &["infra"]);
+        // Flip the last character of the signature so it no longer verifies.
+        let mut parts: Vec<&str> = token.split('.').collect();
+        let sig = parts[2].to_string();
+        let last = sig.chars().next_back().unwrap();
+        let replacement = if last == 'A' { 'B' } else { 'A' };
+        let tampered_sig = format!("{}{}", &sig[..sig.len() - 1], replacement);
+        parts[2] = &tampered_sig;
+        let tampered = parts.join(".");
+
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {tampered}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn oidc_jwt_from_unconfigured_issuer_is_rejected() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            store_issuer_trust(manager.registry().expect("registry"), &setup_issuer);
+        });
+
+        // A well-formed JWT whose `iss` is not the configured issuer.
+        let token = mint_jwt("https://evil.example.com", "elastane", &["infra"]);
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    /// Mint an RS256 token overriding `iss`/`aud`, carrying a `jti`, and
+    /// optionally adjusting the `iat`/`exp` span (seconds from now).
+    fn mint_jwt_with_jti(issuer: &str, audience: &str, jti: &str, span_secs: Option<(i64, i64)>) -> String {
+        let mut claims = crate::oidc::test_support::base_claims();
+        claims["iss"] = serde_json::json!(issuer);
+        claims["aud"] = serde_json::json!(audience);
+        claims["jti"] = serde_json::json!(jti);
+        if let Some((iat_delta, exp_delta)) = span_secs {
+            let now = elastane_core::now_epoch_secs();
+            claims["iat"] = serde_json::json!(now + iat_delta);
+            claims["nbf"] = serde_json::json!(now + iat_delta - 10);
+            claims["exp"] = serde_json::json!(now + exp_delta);
+        }
+        crate::oidc::test_support::encode_rs256(&claims, Some(crate::oidc::test_support::KID))
+    }
+
+    #[test]
+    fn oidc_jwt_with_revoked_jti_is_rejected() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            store_issuer_trust(registry, &setup_issuer);
+            // Revoke the jti the rejected token below will carry; the denylist is
+            // read live, so this takes effect for the running server.
+            let future = elastane_core::now_epoch_secs() + 3600;
+            registry
+                .revoke_jti(&setup_issuer, "revoked-1", future, "compromised")
+                .unwrap();
+        });
+
+        let client = reqwest::blocking::Client::new();
+
+        let revoked = mint_jwt_with_jti(&issuer, "elastane", "revoked-1", None);
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {revoked}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+
+        // A token with an unrevoked jti still authenticates.
+        let live = mint_jwt_with_jti(&issuer, "elastane", "live-1", None);
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {live}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn oidc_jwt_over_max_lifetime_is_rejected() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            // Cap accepted lifetime at 60s.
+            let cfg = crate::oidc::IssuerConfig::new(
+                &setup_issuer,
+                crate::oidc::KeySource::Discovery(format!("{setup_issuer}/.well-known/openid-configuration")),
+            )
+            .with_audiences(["elastane"])
+            .with_max_token_lifetime_secs(Some(60));
+            registry.store_oidc_issuer(&cfg.to_record()).unwrap();
+        });
+
+        let client = reqwest::blocking::Client::new();
+
+        // 3600s lifetime exceeds the 60s cap.
+        let long = mint_jwt_with_jti(&issuer, "elastane", "long-1", Some((0, 3600)));
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {long}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+
+        // A 30s-lifetime token is within the cap.
+        let short = mint_jwt_with_jti(&issuer, "elastane", "short-1", Some((0, 30)));
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {short}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn oidc_admin_jwt_with_revoked_jti_is_rejected() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            // Issuer elevates `roles: elastane-admin` to Admin so the JWT can
+            // reach the admin plane.
+            let cfg = crate::oidc::IssuerConfig::new(
+                &setup_issuer,
+                crate::oidc::KeySource::Discovery(format!("{setup_issuer}/.well-known/openid-configuration")),
+            )
+            .with_audiences(["elastane"])
+            .with_principal_type_rules([crate::oidc::PrincipalTypeRule::new(
+                "roles",
+                "elastane-admin",
+                PrincipalType::Admin,
+            )]);
+            registry.store_oidc_issuer(&cfg.to_record()).unwrap();
+
+            let future = elastane_core::now_epoch_secs() + 3600;
+            registry.revoke_jti(&setup_issuer, "admin-revoked", future, "").unwrap();
+        });
+
+        let mint_admin = |jti: &str| {
+            let mut claims = crate::oidc::test_support::base_claims();
+            claims["iss"] = serde_json::json!(issuer);
+            claims["aud"] = serde_json::json!("elastane");
+            claims["jti"] = serde_json::json!(jti);
+            claims["roles"] = serde_json::json!(["elastane-admin"]);
+            crate::oidc::test_support::encode_rs256(&claims, Some(crate::oidc::test_support::KID))
+        };
+
+        let client = reqwest::blocking::Client::new();
+
+        // The revoked admin token is rejected on the admin plane.
+        let resp = client
+            .post(format!("{}/admin/idp/list", server.base_url))
+            .header("Authorization", format!("Bearer {}", mint_admin("admin-revoked")))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+
+        // A fresh admin token reaches the admin plane.
+        let resp = client
+            .post(format!("{}/admin/idp/list", server.base_url))
+            .header("Authorization", format!("Bearer {}", mint_admin("admin-live")))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
     }
 
     // ── Admin middleware tests ────────────────────────────────────────

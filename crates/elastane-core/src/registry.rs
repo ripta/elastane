@@ -27,6 +27,100 @@ pub struct AttributeMapping {
     pub selector_key: String,
 }
 
+/// A principal-type elevation rule within an OIDC issuer trust config.
+///
+/// The `principal_type` is the canonical string form (e.g. `interactive`,
+/// `service`, `admin`); the CLI/server side validates and parses it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OidcPrincipalTypeRuleRecord {
+    pub claim: String,
+    pub value: String,
+    pub principal_type: String,
+}
+
+/// An allow-listed claim copied into the user's attributes, within an OIDC
+/// issuer trust config.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OidcAttributeClaimRecord {
+    pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+}
+
+/// Per-issuer OIDC trust configuration persisted in the registry.
+///
+/// The nested collections are JSON-encoded into string columns when stored, so
+/// this carries only std/serde types — the `jsonwebtoken::Algorithm` and
+/// `PrincipalType` parsing lives with the validator that consumes the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcIssuerRecord {
+    /// The expected `iss` claim value; also this record's key.
+    pub issuer: String,
+    /// `"discovery"` or `"jwks"`.
+    pub key_source_kind: String,
+    /// The OIDC discovery document or direct JWKS URL.
+    pub key_source_url: String,
+    /// Accepted `aud` values.
+    pub audiences: Vec<String>,
+    /// Whether an `aud` claim is required.
+    pub audience_required: bool,
+    /// Accepted signing-algorithm names (e.g. `"RS256"`).
+    pub algorithms: Vec<String>,
+    /// Tolerated clock skew, in seconds.
+    pub leeway_secs: u64,
+    /// Which claim becomes the identity (`"email"` / `"sub"` / `"preferred_username"`).
+    pub identity_claim: String,
+    /// Ordered principal-type elevation rules.
+    pub principal_type_rules: Vec<OidcPrincipalTypeRuleRecord>,
+    /// Allow-listed attribute claims.
+    pub attribute_claims: Vec<OidcAttributeClaimRecord>,
+    /// Hard maximum accepted token lifetime, in seconds. When set, the validator
+    /// rejects a token whose `exp - iat` exceeds this bound, capping the exposure
+    /// window even if the IdP issues long-lived tokens. `None` means no cap.
+    /// Applies to local-JWT validation only; introspection delegates validity to
+    /// the IdP.
+    pub max_token_lifetime_secs: Option<u64>,
+    /// How this issuer's tokens are validated: `"local_jwt"` (default — verify the
+    /// JWT signature against `key_source`) or `"introspection"` (delegate to the
+    /// IdP's RFC 7662 endpoint). An older record without this column reads back as
+    /// `"local_jwt"`.
+    pub validation_mode: String,
+    /// RFC 7662 introspection endpoint URL. Meaningful only when `validation_mode`
+    /// is `"introspection"`; empty otherwise.
+    pub introspection_endpoint: String,
+    /// Client identifier the resource server presents to the introspection
+    /// endpoint. An identifier, not a secret, so it lives in config.
+    pub introspection_client_id: Option<String>,
+    /// Name of the environment variable holding the introspection client secret.
+    /// The *name* is config; the secret itself is never stored plaintext on disk
+    /// and is resolved from the environment or keychain at request time.
+    pub introspection_client_secret_env: Option<String>,
+    /// Upper bound, in seconds, on how long an introspection response is cached.
+    /// The effective TTL is the lesser of this and the token's remaining `exp`.
+    /// `None` means the engine default applies.
+    pub introspection_cache_max_secs: Option<u64>,
+}
+
+/// A revoked-token denylist entry persisted in the registry.
+///
+/// Bounded to revoked-but-not-yet-expired `jti`s: an entry is reclaimed once
+/// `expires_at` passes, since the token's own `exp` rejects it thereafter. Keyed
+/// by `(issuer, jti)` so the same `jti` minted by two issuers stays independent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcJtiRevocationRecord {
+    /// The issuer (`iss`) that minted the revoked token.
+    pub issuer: String,
+    /// The token's `jti` claim.
+    pub jti: String,
+    /// Epoch seconds after which the entry may be garbage-collected; should be
+    /// at least the revoked token's `exp` so the denylist covers its whole life.
+    pub expires_at: i64,
+    /// Epoch seconds the revocation was recorded.
+    pub revoked_at: i64,
+    /// Operator-supplied note explaining the revocation; may be empty.
+    pub reason: String,
+}
+
 /// Extraction (LLM) provider configuration stored in the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionConfig {
@@ -1476,6 +1570,227 @@ impl LayerRegistry {
 
         Ok(!result.is_empty())
     }
+
+    // ── OIDC issuer trust config operations ──────────────────────
+
+    /// Stores per-issuer OIDC trust configuration. Upserts on issuer.
+    pub fn store_oidc_issuer(&self, record: &OidcIssuerRecord) -> Result<()> {
+        let session = self.db.session();
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(record.issuer.as_str().into()));
+        session.execute_with_params(
+            "MATCH (n:_OidcIssuerEntry WHERE n.issuer = $p0) DELETE n",
+            delete_params,
+        )?;
+
+        let audiences_json = serde_json::to_string(&record.audiences).expect("Vec<String> serialization cannot fail");
+        let algorithms_json = serde_json::to_string(&record.algorithms).expect("Vec<String> serialization cannot fail");
+        let rules_json = serde_json::to_string(&record.principal_type_rules).expect("rule serialization cannot fail");
+        let attrs_json =
+            serde_json::to_string(&record.attribute_claims).expect("attribute-claim serialization cannot fail");
+        let created_at = crate::auth::now_epoch_secs();
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(record.issuer.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(record.key_source_kind.as_str().into()));
+        params.insert("p2".to_owned(), Value::String(record.key_source_url.as_str().into()));
+        params.insert("p3".to_owned(), Value::String(audiences_json.into()));
+        params.insert("p4".to_owned(), Value::Int64(i64::from(record.audience_required)));
+        params.insert("p5".to_owned(), Value::String(algorithms_json.into()));
+        params.insert("p6".to_owned(), Value::Int64(record.leeway_secs as i64));
+        params.insert("p7".to_owned(), Value::String(record.identity_claim.as_str().into()));
+        params.insert("p8".to_owned(), Value::String(rules_json.into()));
+        params.insert("p9".to_owned(), Value::String(attrs_json.into()));
+        params.insert("p10".to_owned(), Value::Int64(created_at));
+        // Sentinel `-1` encodes "no cap"; oidc_issuer_from_row maps -1 (and a
+        // missing column on a pre-87.1 record) back to `None`.
+        params.insert(
+            "p11".to_owned(),
+            Value::Int64(
+                record
+                    .max_token_lifetime_secs
+                    .map(|s| s as i64)
+                    .unwrap_or(NO_EXPIRY_SENTINEL),
+            ),
+        );
+        params.insert("p12".to_owned(), Value::String(record.validation_mode.as_str().into()));
+        params.insert(
+            "p13".to_owned(),
+            Value::String(record.introspection_endpoint.as_str().into()),
+        );
+        params.insert(
+            "p14".to_owned(),
+            Value::String(record.introspection_client_id.clone().unwrap_or_default().into()),
+        );
+        params.insert(
+            "p15".to_owned(),
+            Value::String(
+                record
+                    .introspection_client_secret_env
+                    .clone()
+                    .unwrap_or_default()
+                    .into(),
+            ),
+        );
+        // Sentinel `-1` encodes "use the engine default"; oidc_issuer_from_row maps
+        // -1 (and a missing column on an older record) back to `None`.
+        params.insert(
+            "p16".to_owned(),
+            Value::Int64(
+                record
+                    .introspection_cache_max_secs
+                    .map(|s| s as i64)
+                    .unwrap_or(NO_EXPIRY_SENTINEL),
+            ),
+        );
+
+        session.execute_with_params(
+            "INSERT (:_OidcIssuerEntry {\
+                issuer: $p0, key_source_kind: $p1, key_source_url: $p2, \
+                audiences_json: $p3, audience_required: $p4, algorithms_json: $p5, \
+                leeway_secs: $p6, identity_claim: $p7, principal_type_rules_json: $p8, \
+                attribute_claims_json: $p9, created_at: $p10, max_token_lifetime_secs: $p11, \
+                validation_mode: $p12, introspection_endpoint: $p13, introspection_client_id: $p14, \
+                introspection_client_secret_env: $p15, introspection_cache_max_secs: $p16\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Loads the OIDC trust configuration for a single issuer.
+    pub fn load_oidc_issuer(&self, issuer: &str) -> Result<Option<OidcIssuerRecord>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(issuer.into()));
+
+        let result = session.execute_with_params(
+            &format!("MATCH (n:_OidcIssuerEntry WHERE n.issuer = $p0) RETURN {OIDC_ISSUER_RETURN_COLUMNS}"),
+            params,
+        )?;
+
+        match result.rows().first() {
+            Some(row) => Ok(Some(oidc_issuer_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all OIDC issuer trust configurations.
+    pub fn list_oidc_issuers(&self) -> Result<Vec<OidcIssuerRecord>> {
+        let session = self.db.session();
+        let result = session.execute(&format!(
+            "MATCH (n:_OidcIssuerEntry) RETURN {OIDC_ISSUER_RETURN_COLUMNS} ORDER BY n.issuer"
+        ))?;
+
+        result.rows().iter().map(|row| oidc_issuer_from_row(row)).collect()
+    }
+
+    /// Deletes the OIDC trust configuration for an issuer. Returns true if it existed.
+    pub fn delete_oidc_issuer(&self, issuer: &str) -> Result<bool> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(issuer.into()));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_OidcIssuerEntry WHERE n.issuer = $p0) \
+             DELETE n RETURN n.issuer",
+            params,
+        )?;
+
+        Ok(!result.is_empty())
+    }
+
+    // ── OIDC jti revocation denylist operations ──────────────────
+
+    /// Revokes a token by its `(issuer, jti)`. Upserts: an existing entry for the
+    /// same pair is replaced. Expired entries are pruned first so the denylist
+    /// stays bounded to revoked-but-not-yet-expired tokens without a background
+    /// task. `expires_at` should be at least the token's `exp`.
+    pub fn revoke_jti(&self, issuer: &str, jti: &str, expires_at: i64, reason: &str) -> Result<()> {
+        let now = crate::auth::now_epoch_secs();
+        self.gc_expired_jti(now)?;
+
+        let session = self.db.session();
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(issuer.into()));
+        delete_params.insert("p1".to_owned(), Value::String(jti.into()));
+        session.execute_with_params(
+            "MATCH (n:_OidcJtiDenylistEntry WHERE n.issuer = $p0 AND n.jti = $p1) DELETE n",
+            delete_params,
+        )?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(issuer.into()));
+        params.insert("p1".to_owned(), Value::String(jti.into()));
+        params.insert("p2".to_owned(), Value::Int64(expires_at));
+        params.insert("p3".to_owned(), Value::Int64(now));
+        params.insert("p4".to_owned(), Value::String(reason.into()));
+
+        session.execute_with_params(
+            "INSERT (:_OidcJtiDenylistEntry {\
+                issuer: $p0, jti: $p1, expires_at: $p2, revoked_at: $p3, reason: $p4\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Returns true if `(issuer, jti)` is on the active denylist. An entry whose
+    /// `expires_at` has passed is not considered active (the token's own `exp`
+    /// rejects it anyway), so a not-yet-pruned row never blocks.
+    pub fn is_jti_revoked(&self, issuer: &str, jti: &str) -> Result<bool> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(issuer.into()));
+        params.insert("p1".to_owned(), Value::String(jti.into()));
+        params.insert("p2".to_owned(), Value::Int64(crate::auth::now_epoch_secs()));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_OidcJtiDenylistEntry \
+             WHERE n.issuer = $p0 AND n.jti = $p1 AND n.expires_at > $p2) \
+             RETURN n.jti",
+            params,
+        )?;
+
+        Ok(!result.is_empty())
+    }
+
+    /// Lists every active (not-yet-expired) revocation, ordered by `expires_at`.
+    pub fn list_jti_revocations(&self) -> Result<Vec<OidcJtiRevocationRecord>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(crate::auth::now_epoch_secs()));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_OidcJtiDenylistEntry WHERE n.expires_at > $p0) \
+                 RETURN {OIDC_JTI_RETURN_COLUMNS} ORDER BY n.expires_at"
+            ),
+            params,
+        )?;
+
+        Ok(result.rows().iter().map(|row| oidc_jti_from_row(row)).collect())
+    }
+
+    /// Deletes revocation entries whose `expires_at` is at or before `now`.
+    /// Returns the number removed. Called before each [`revoke_jti`] so the
+    /// denylist stays bounded.
+    pub fn gc_expired_jti(&self, now: i64) -> Result<usize> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(now));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_OidcJtiDenylistEntry WHERE n.expires_at <= $p0) DELETE n RETURN n.jti",
+            params,
+        )?;
+
+        Ok(result.rows().len())
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -1501,6 +1816,16 @@ const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, 
 
 /// Columns returned by tier policy queries, in fixed order.
 const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
+
+/// Columns returned by OIDC issuer queries, in fixed order.
+const OIDC_ISSUER_RETURN_COLUMNS: &str = "n.issuer, n.key_source_kind, n.key_source_url, n.audiences_json, \
+     n.audience_required, n.algorithms_json, n.leeway_secs, n.identity_claim, \
+     n.principal_type_rules_json, n.attribute_claims_json, n.max_token_lifetime_secs, \
+     n.validation_mode, n.introspection_endpoint, n.introspection_client_id, \
+     n.introspection_client_secret_env, n.introspection_cache_max_secs";
+
+/// Columns returned by OIDC jti-revocation queries, in fixed order.
+const OIDC_JTI_RETURN_COLUMNS: &str = "n.issuer, n.jti, n.expires_at, n.revoked_at, n.reason";
 
 /// Columns returned by allowlist queries, in fixed order.
 const ALLOWLIST_RETURN_COLUMNS: &str =
@@ -1550,6 +1875,112 @@ fn tier_policy_from_row(row: &[Value]) -> Result<TierPolicy> {
         read_scope,
         write_scope,
     })
+}
+
+/// Parses a JSON-array column into a `Vec`, treating an empty/missing column as
+/// an empty vector and a decode failure as a corrupt record.
+fn parse_oidc_json_vec<T: serde::de::DeserializeOwned>(value: Option<&str>, issuer: &str) -> Result<Vec<T>> {
+    match value {
+        Some(s) if !s.is_empty() => serde_json::from_str(s).map_err(|e| Error::InvalidOidcIssuerRecord {
+            issuer: issuer.to_string(),
+            reason: e.to_string(),
+        }),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Reconstructs an [`OidcIssuerRecord`] from a query result row.
+///
+/// Expects columns in the order defined by [`OIDC_ISSUER_RETURN_COLUMNS`].
+fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
+    let issuer = value_as_str(&row[0]).unwrap_or_default().to_string();
+    let key_source_kind = value_as_str(&row[1]).unwrap_or_default().to_string();
+    let key_source_url = value_as_str(&row[2]).unwrap_or_default().to_string();
+    let audiences = parse_oidc_json_vec(value_as_str(&row[3]), &issuer)?;
+    let audience_required = matches!(&row[4], Value::Int64(n) if *n != 0);
+    let algorithms = parse_oidc_json_vec(value_as_str(&row[5]), &issuer)?;
+    let leeway_secs = match &row[6] {
+        Value::Int64(n) if *n >= 0 => *n as u64,
+        _ => 0,
+    };
+    let identity_claim = value_as_str(&row[7]).unwrap_or_default().to_string();
+    let principal_type_rules = parse_oidc_json_vec(value_as_str(&row[8]), &issuer)?;
+    let attribute_claims = parse_oidc_json_vec(value_as_str(&row[9]), &issuer)?;
+    // Backward-compatible: an older record has no column here, and the `-1`
+    // sentinel means "no cap"; both map to `None`.
+    let max_token_lifetime_secs = match row.get(10) {
+        Some(Value::Int64(n)) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    };
+    // Introspection columns are absent on records written before introspection
+    // support, in which case the issuer is local-JWT and the fields are empty.
+    let validation_mode = match row.get(11) {
+        Some(Value::String(s)) if !s.is_empty() => s.to_string(),
+        _ => "local_jwt".to_string(),
+    };
+    let introspection_endpoint = value_as_str(row.get(12).unwrap_or(&Value::Null))
+        .unwrap_or_default()
+        .to_string();
+    let introspection_client_id = non_empty_string(row.get(13));
+    let introspection_client_secret_env = non_empty_string(row.get(14));
+    let introspection_cache_max_secs = match row.get(15) {
+        Some(Value::Int64(n)) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    };
+
+    Ok(OidcIssuerRecord {
+        issuer,
+        key_source_kind,
+        key_source_url,
+        audiences,
+        audience_required,
+        algorithms,
+        leeway_secs,
+        identity_claim,
+        principal_type_rules,
+        attribute_claims,
+        max_token_lifetime_secs,
+        validation_mode,
+        introspection_endpoint,
+        introspection_client_id,
+        introspection_client_secret_env,
+        introspection_cache_max_secs,
+    })
+}
+
+/// Reads a non-empty `String` column, returning `None` for an absent, empty, or
+/// non-string value. Used for optional introspection fields stored as `""` when
+/// unset.
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+/// Reconstructs an [`OidcJtiRevocationRecord`] from a query result row.
+///
+/// Expects columns in the order defined by [`OIDC_JTI_RETURN_COLUMNS`].
+fn oidc_jti_from_row(row: &[Value]) -> OidcJtiRevocationRecord {
+    let issuer = value_as_str(&row[0]).unwrap_or_default().to_string();
+    let jti = value_as_str(&row[1]).unwrap_or_default().to_string();
+    let expires_at = match &row[2] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let revoked_at = match &row[3] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let reason = value_as_str(&row[4]).unwrap_or_default().to_string();
+
+    OidcJtiRevocationRecord {
+        issuer,
+        jti,
+        expires_at,
+        revoked_at,
+        reason,
+    }
 }
 
 /// Reconstructs a [`LayerRegistration`] from a query result row.
@@ -3224,5 +3655,271 @@ mod tests {
     fn delete_tier_policy_returns_false_when_missing() {
         let reg = LayerRegistry::in_memory().unwrap();
         assert!(!reg.delete_tier_policy(&TierName::new("nonexistent").unwrap()).unwrap());
+    }
+
+    // ── OIDC issuer trust config ─────────────────────────────────
+
+    fn make_oidc_record(issuer: &str) -> OidcIssuerRecord {
+        OidcIssuerRecord {
+            issuer: issuer.to_string(),
+            key_source_kind: "discovery".to_string(),
+            key_source_url: format!("{issuer}/.well-known/openid-configuration"),
+            audiences: vec!["elastane".to_string()],
+            audience_required: true,
+            algorithms: vec!["RS256".to_string()],
+            leeway_secs: 60,
+            identity_claim: "email".to_string(),
+            principal_type_rules: vec![OidcPrincipalTypeRuleRecord {
+                claim: "roles".to_string(),
+                value: "elastane-admin".to_string(),
+                principal_type: "admin".to_string(),
+            }],
+            attribute_claims: vec![
+                OidcAttributeClaimRecord {
+                    claim: "groups".to_string(),
+                    delimiter: None,
+                },
+                OidcAttributeClaimRecord {
+                    claim: "scope".to_string(),
+                    delimiter: Some(" ".to_string()),
+                },
+            ],
+            max_token_lifetime_secs: Some(3600),
+            validation_mode: "local_jwt".to_string(),
+            introspection_endpoint: String::new(),
+            introspection_client_id: None,
+            introspection_client_secret_env: None,
+            introspection_cache_max_secs: None,
+        }
+    }
+
+    fn make_oidc_introspection_record(issuer: &str) -> OidcIssuerRecord {
+        OidcIssuerRecord {
+            issuer: issuer.to_string(),
+            key_source_kind: String::new(),
+            key_source_url: String::new(),
+            audiences: vec!["elastane".to_string()],
+            audience_required: true,
+            algorithms: Vec::new(),
+            leeway_secs: 60,
+            identity_claim: "email".to_string(),
+            principal_type_rules: Vec::new(),
+            attribute_claims: vec![OidcAttributeClaimRecord {
+                claim: "scope".to_string(),
+                delimiter: Some(" ".to_string()),
+            }],
+            max_token_lifetime_secs: None,
+            validation_mode: "introspection".to_string(),
+            introspection_endpoint: format!("{issuer}/oauth2/introspect"),
+            introspection_client_id: Some("elastane-rs".to_string()),
+            introspection_client_secret_env: Some("ELASTANE_INTROSPECT_SECRET".to_string()),
+            introspection_cache_max_secs: Some(30),
+        }
+    }
+
+    #[test]
+    fn store_and_load_oidc_issuer_round_trip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = make_oidc_record("https://idp.example.com");
+        reg.store_oidc_issuer(&record).unwrap();
+
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert_eq!(loaded, record);
+    }
+
+    #[test]
+    fn store_oidc_issuer_upsert_replaces() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://idp.example.com"))
+            .unwrap();
+
+        let mut updated = make_oidc_record("https://idp.example.com");
+        updated.leeway_secs = 5;
+        updated.audiences = vec!["elastane".to_string(), "elastane-admin".to_string()];
+        reg.store_oidc_issuer(&updated).unwrap();
+
+        let all = reg.list_oidc_issuers().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].leeway_secs, 5);
+        assert_eq!(
+            all[0].audiences,
+            vec!["elastane".to_string(), "elastane-admin".to_string()]
+        );
+    }
+
+    #[test]
+    fn load_oidc_issuer_returns_none_when_missing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(reg.load_oidc_issuer("https://unknown.example.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn list_oidc_issuers_returns_all_sorted() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://b.example.com"))
+            .unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://a.example.com"))
+            .unwrap();
+
+        let all = reg.list_oidc_issuers().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].issuer, "https://a.example.com");
+        assert_eq!(all[1].issuer, "https://b.example.com");
+    }
+
+    #[test]
+    fn delete_oidc_issuer_removes_and_reports() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://idp.example.com"))
+            .unwrap();
+
+        assert!(reg.delete_oidc_issuer("https://idp.example.com").unwrap());
+        assert!(reg.load_oidc_issuer("https://idp.example.com").unwrap().is_none());
+        assert!(!reg.delete_oidc_issuer("https://idp.example.com").unwrap());
+    }
+
+    #[test]
+    fn oidc_issuer_preserves_empty_collections_and_delimiters() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = OidcIssuerRecord {
+            issuer: "https://minimal.example.com".to_string(),
+            key_source_kind: "jwks".to_string(),
+            key_source_url: "https://minimal.example.com/jwks".to_string(),
+            audiences: Vec::new(),
+            audience_required: false,
+            algorithms: vec!["ES256".to_string()],
+            leeway_secs: 0,
+            identity_claim: "sub".to_string(),
+            principal_type_rules: Vec::new(),
+            attribute_claims: Vec::new(),
+            max_token_lifetime_secs: None,
+            validation_mode: "local_jwt".to_string(),
+            introspection_endpoint: String::new(),
+            introspection_client_id: None,
+            introspection_client_secret_env: None,
+            introspection_cache_max_secs: None,
+        };
+        reg.store_oidc_issuer(&record).unwrap();
+
+        let loaded = reg.load_oidc_issuer("https://minimal.example.com").unwrap().unwrap();
+        assert_eq!(loaded, record);
+        assert!(loaded.audiences.is_empty());
+        assert!(loaded.principal_type_rules.is_empty());
+        assert!(loaded.attribute_claims.is_empty());
+        assert!(!loaded.audience_required);
+        assert!(loaded.max_token_lifetime_secs.is_none());
+    }
+
+    #[test]
+    fn oidc_issuer_round_trip_preserves_max_lifetime() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = make_oidc_record("https://idp.example.com");
+        reg.store_oidc_issuer(&record).unwrap();
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert_eq!(loaded.max_token_lifetime_secs, Some(3600));
+    }
+
+    #[test]
+    fn oidc_issuer_round_trip_preserves_introspection_config() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = make_oidc_introspection_record("https://opaque.example.com");
+        reg.store_oidc_issuer(&record).unwrap();
+
+        let loaded = reg.load_oidc_issuer("https://opaque.example.com").unwrap().unwrap();
+        assert_eq!(loaded, record);
+        assert_eq!(loaded.validation_mode, "introspection");
+        assert_eq!(
+            loaded.introspection_endpoint,
+            "https://opaque.example.com/oauth2/introspect"
+        );
+        assert_eq!(loaded.introspection_client_id.as_deref(), Some("elastane-rs"));
+        assert_eq!(
+            loaded.introspection_client_secret_env.as_deref(),
+            Some("ELASTANE_INTROSPECT_SECRET")
+        );
+        assert_eq!(loaded.introspection_cache_max_secs, Some(30));
+    }
+
+    #[test]
+    fn oidc_issuer_local_jwt_defaults_when_introspection_absent() {
+        // A local-JWT record carries no introspection fields; they round-trip as
+        // the local-JWT default rather than leaking an empty introspection mode.
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = make_oidc_record("https://idp.example.com");
+        reg.store_oidc_issuer(&record).unwrap();
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert_eq!(loaded.validation_mode, "local_jwt");
+        assert!(loaded.introspection_endpoint.is_empty());
+        assert!(loaded.introspection_client_id.is_none());
+        assert!(loaded.introspection_client_secret_env.is_none());
+        assert!(loaded.introspection_cache_max_secs.is_none());
+    }
+
+    // ── OIDC jti revocation denylist ─────────────────────────────
+
+    #[test]
+    fn revoke_jti_then_is_revoked() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let future = crate::auth::now_epoch_secs() + 3600;
+        reg.revoke_jti("https://idp.example.com", "tok-1", future, "compromised")
+            .unwrap();
+
+        assert!(reg.is_jti_revoked("https://idp.example.com", "tok-1").unwrap());
+        assert!(!reg.is_jti_revoked("https://idp.example.com", "tok-2").unwrap());
+    }
+
+    #[test]
+    fn jti_revocation_is_issuer_qualified() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let future = crate::auth::now_epoch_secs() + 3600;
+        reg.revoke_jti("https://a.example.com", "shared-jti", future, "")
+            .unwrap();
+
+        assert!(reg.is_jti_revoked("https://a.example.com", "shared-jti").unwrap());
+        // The same jti minted by a different issuer is independent.
+        assert!(!reg.is_jti_revoked("https://b.example.com", "shared-jti").unwrap());
+    }
+
+    #[test]
+    fn revoke_jti_upserts() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let future = crate::auth::now_epoch_secs() + 3600;
+        reg.revoke_jti("https://idp.example.com", "tok-1", future, "first")
+            .unwrap();
+        reg.revoke_jti("https://idp.example.com", "tok-1", future + 100, "second")
+            .unwrap();
+
+        let active = reg.list_jti_revocations().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].reason, "second");
+        assert_eq!(active[0].expires_at, future + 100);
+    }
+
+    #[test]
+    fn expired_jti_is_not_active_and_gc_reclaims_it() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let past = crate::auth::now_epoch_secs() - 10;
+        // revoke_jti prunes before inserting, so a past-expiry row lands in the
+        // table but is already inactive.
+        reg.revoke_jti("https://idp.example.com", "stale", past, "").unwrap();
+
+        // An expired entry never counts as revoked and never lists as active.
+        assert!(!reg.is_jti_revoked("https://idp.example.com", "stale").unwrap());
+        assert!(reg.list_jti_revocations().unwrap().is_empty());
+
+        // GC reclaims the lingering row.
+        let now = crate::auth::now_epoch_secs();
+        assert_eq!(reg.gc_expired_jti(now).unwrap(), 1);
+    }
+
+    #[test]
+    fn gc_expired_jti_keeps_active_entries() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let future = crate::auth::now_epoch_secs() + 3600;
+        reg.revoke_jti("https://idp.example.com", "live", future, "").unwrap();
+
+        let now = crate::auth::now_epoch_secs();
+        assert_eq!(reg.gc_expired_jti(now).unwrap(), 0);
+        assert!(reg.is_jti_revoked("https://idp.example.com", "live").unwrap());
     }
 }

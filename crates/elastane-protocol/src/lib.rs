@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
-    ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, PathLanguageContext, PerLayerFusion,
+    ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, OidcAttributeClaimRecord,
+    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion,
     ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
     VectorQuery,
 };
@@ -1183,6 +1184,253 @@ pub struct AdminPolicyDeleteRequest {
 #[serde(deny_unknown_fields)]
 pub struct AdminPolicyDeleteResponse {
     pub deleted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Admin API — OIDC issuer trust config (idp) management DTOs
+// ---------------------------------------------------------------------------
+
+/// A principal-type elevation rule on the wire. `principal_type` is the
+/// canonical lowercase string (`interactive` / `service` / `admin`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpPrincipalTypeRuleDto {
+    pub claim: String,
+    pub value: String,
+    pub principal_type: String,
+}
+
+/// An allow-listed attribute claim on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpAttributeClaimDto {
+    pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+}
+
+/// Wire shape for one issuer's trust configuration. `key_source_kind` is
+/// `"discovery"` or `"jwks"`; `identity_claim` is `"email"` / `"sub"` /
+/// `"preferred_username"`; `algorithms` are the canonical names (`"RS256"`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpIssuerDto {
+    pub issuer: String,
+    pub key_source_kind: String,
+    pub key_source_url: String,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    pub audience_required: bool,
+    #[serde(default)]
+    pub algorithms: Vec<String>,
+    pub leeway_secs: u64,
+    pub identity_claim: String,
+    #[serde(default)]
+    pub principal_type_rules: Vec<IdpPrincipalTypeRuleDto>,
+    #[serde(default)]
+    pub attribute_claims: Vec<IdpAttributeClaimDto>,
+    /// Hard maximum accepted token lifetime in seconds; `None` means no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_token_lifetime_secs: Option<u64>,
+    /// Validation mode: `"local_jwt"` (default) or `"introspection"`. Omitted on
+    /// the wire when local so older peers round-trip unchanged.
+    #[serde(default = "default_validation_mode", skip_serializing_if = "is_local_jwt")]
+    pub validation_mode: String,
+    /// RFC 7662 introspection endpoint URL; empty unless `validation_mode` is
+    /// `"introspection"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub introspection_endpoint: String,
+    /// Client identifier presented to the introspection endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_client_id: Option<String>,
+    /// Name of the environment variable holding the introspection client secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_client_secret_env: Option<String>,
+    /// Upper bound, in seconds, on caching of introspection responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_cache_max_secs: Option<u64>,
+}
+
+/// Default `validation_mode` for a DTO deserialized from a peer that predates
+/// introspection support.
+fn default_validation_mode() -> String {
+    "local_jwt".to_string()
+}
+
+/// Whether the mode is the local-JWT default, used to omit it on the wire.
+fn is_local_jwt(mode: &str) -> bool {
+    mode == "local_jwt"
+}
+
+/// Sets (upserts) one issuer's trust configuration. The body is the issuer
+/// definition itself, flattened onto the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminIdpSetRequest {
+    #[serde(flatten)]
+    pub issuer: IdpIssuerDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpSetResponse {
+    pub issuer: IdpIssuerDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpGetRequest {
+    pub issuer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpGetResponse {
+    pub issuer: IdpIssuerDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpListResponse {
+    pub issuers: Vec<IdpIssuerDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpDeleteRequest {
+    pub issuer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpDeleteResponse {
+    pub deleted: bool,
+}
+
+impl From<OidcIssuerRecord> for IdpIssuerDto {
+    fn from(r: OidcIssuerRecord) -> Self {
+        Self {
+            issuer: r.issuer,
+            key_source_kind: r.key_source_kind,
+            key_source_url: r.key_source_url,
+            audiences: r.audiences,
+            audience_required: r.audience_required,
+            algorithms: r.algorithms,
+            leeway_secs: r.leeway_secs,
+            identity_claim: r.identity_claim,
+            principal_type_rules: r
+                .principal_type_rules
+                .into_iter()
+                .map(|rule| IdpPrincipalTypeRuleDto {
+                    claim: rule.claim,
+                    value: rule.value,
+                    principal_type: rule.principal_type,
+                })
+                .collect(),
+            attribute_claims: r
+                .attribute_claims
+                .into_iter()
+                .map(|c| IdpAttributeClaimDto {
+                    claim: c.claim,
+                    delimiter: c.delimiter,
+                })
+                .collect(),
+            max_token_lifetime_secs: r.max_token_lifetime_secs,
+            validation_mode: r.validation_mode,
+            introspection_endpoint: r.introspection_endpoint,
+            introspection_client_id: r.introspection_client_id,
+            introspection_client_secret_env: r.introspection_client_secret_env,
+            introspection_cache_max_secs: r.introspection_cache_max_secs,
+        }
+    }
+}
+
+impl From<IdpIssuerDto> for OidcIssuerRecord {
+    fn from(d: IdpIssuerDto) -> Self {
+        Self {
+            issuer: d.issuer,
+            key_source_kind: d.key_source_kind,
+            key_source_url: d.key_source_url,
+            audiences: d.audiences,
+            audience_required: d.audience_required,
+            algorithms: d.algorithms,
+            leeway_secs: d.leeway_secs,
+            identity_claim: d.identity_claim,
+            principal_type_rules: d
+                .principal_type_rules
+                .into_iter()
+                .map(|rule| OidcPrincipalTypeRuleRecord {
+                    claim: rule.claim,
+                    value: rule.value,
+                    principal_type: rule.principal_type,
+                })
+                .collect(),
+            attribute_claims: d
+                .attribute_claims
+                .into_iter()
+                .map(|c| OidcAttributeClaimRecord {
+                    claim: c.claim,
+                    delimiter: c.delimiter,
+                })
+                .collect(),
+            max_token_lifetime_secs: d.max_token_lifetime_secs,
+            validation_mode: d.validation_mode,
+            introspection_endpoint: d.introspection_endpoint,
+            introspection_client_id: d.introspection_client_id,
+            introspection_client_secret_env: d.introspection_client_secret_env,
+            introspection_cache_max_secs: d.introspection_cache_max_secs,
+        }
+    }
+}
+
+/// Revokes a still-valid token by its `jti`. `expires_at` (epoch seconds) bounds
+/// how long the denylist entry is retained; absent, the server defaults it to the
+/// issuer's configured maximum lifetime, falling back to a fixed cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpRevokeRequest {
+    pub issuer: String,
+    pub jti: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpRevokeResponse {
+    pub issuer: String,
+    pub jti: String,
+    pub expires_at: i64,
+}
+
+/// Wire shape for one active revocation-denylist entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpRevocationDto {
+    pub issuer: String,
+    pub jti: String,
+    pub expires_at: i64,
+    pub revoked_at: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpRevocationsResponse {
+    pub revocations: Vec<IdpRevocationDto>,
+}
+
+impl From<OidcJtiRevocationRecord> for IdpRevocationDto {
+    fn from(r: OidcJtiRevocationRecord) -> Self {
+        Self {
+            issuer: r.issuer,
+            jti: r.jti,
+            expires_at: r.expires_at,
+            revoked_at: r.revoked_at,
+            reason: r.reason,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
