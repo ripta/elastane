@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Operator{% endblock %} · elastane</title>
+  <link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+  <header>
+    <span class="brand">elastane operator</span>
+    {% block nav %}
+    <nav>
+      <a href="/ui">Overview</a>
+      <a href="/ui/runs">Ingestion runs</a>
+      <a href="/ui/search">Search explain</a>
+      <a href="/ui/duplicates/entities">Duplicates</a>
+      <a href="/ui/stale">Stale</a>
+    </nav>
+    <form class="logout" method="post" action="/ui/logout">
+      <button type="submit">Log out</button>
+    </form>
+    {% endblock %}
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

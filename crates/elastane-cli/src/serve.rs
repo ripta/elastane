@@ -84,8 +84,66 @@ struct SessionState {
     identity: Option<String>,
 }
 
+/// Name of the browser session cookie set by the operator UI login. Opaque; its
+/// value is a random session id resolved server-side, so the credential itself
+/// is never carried in the cookie.
+#[cfg(feature = "ui")]
+const UI_SESSION_COOKIE: &str = "elastane_ui_session";
+
+/// A browser UI session: the cookie's opaque id maps here. It holds only what is
+/// needed to re-resolve the authenticated identity on each request (the cookie is
+/// a credential *carrier*, not a second authorization surface) and to find the
+/// read-scoped [`SessionState`] stored in [`AppState::sessions`] under the same id.
+#[cfg(feature = "ui")]
+struct UiSession {
+    credential: BrowserCredential,
+    /// Key into [`AppState::sessions`] for this browser's read stack. Equal to the
+    /// cookie id, so the middleware can inject it as the `x-elastane-session`
+    /// header and reuse the existing session-aware read path unchanged.
+    data_session_id: String,
+}
+
+/// How a browser session re-derives its [`AuthenticatedUser`] on each request so
+/// the session tracks the underlying identity's revocation rather than floating
+/// free.
+#[cfg(feature = "ui")]
 #[derive(Clone)]
-struct AppState {
+enum BrowserCredential {
+    /// A bearer credential the operator presented at login (static key, JWT, or
+    /// opaque token). Re-resolved through the normal bearer path every request, so
+    /// a revoked key or expired JWT ends the session.
+    Bearer(String),
+    /// An identity established by the OIDC Authorization Code flow. The ID token is
+    /// not re-verified per request (it is short-lived); instead the session lives
+    /// until `expires_at` and is dropped early if its `jti` is revoked.
+    Oidc {
+        user: AuthenticatedUser,
+        issuer: String,
+        jti: Option<String>,
+        expires_at: i64,
+    },
+}
+
+/// A browser OIDC login in flight: created when the authorize redirect is issued
+/// and consumed by the callback, keyed by the OAuth `state`. Binds the callback to
+/// this browser via `state` and the ID token to this attempt via `nonce`/PKCE.
+#[cfg(feature = "ui")]
+struct PendingLogin {
+    issuer: String,
+    nonce: String,
+    pkce_verifier: String,
+    redirect_uri: String,
+    token_endpoint: String,
+    return_to: String,
+    created_at: i64,
+}
+
+/// How long a pending OIDC login (authorize → callback) stays valid, in seconds.
+#[cfg(feature = "ui")]
+const OIDC_PENDING_TTL_SECS: i64 = 600;
+
+#[derive(Clone)]
+pub(crate) struct AppState {
     manager: Arc<Mutex<DatabaseManager>>,
     sessions: Arc<RwLock<HashMap<String, SessionState>>>,
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
@@ -145,6 +203,19 @@ struct AppState {
     /// Snapshotted at startup like [`AppState::secret_scan_policy`]: an issuer
     /// change via the `/admin/idp/*` plane takes effect on the next restart.
     oidc: Option<OidcRuntime>,
+    /// Browser UI sessions, keyed by the opaque cookie id. Present only under the
+    /// `ui` feature; a browser login inserts here and into [`AppState::sessions`]
+    /// under the same id. In-memory, so sessions clear on restart.
+    #[cfg(feature = "ui")]
+    ui_sessions: Arc<RwLock<HashMap<String, UiSession>>>,
+    /// In-flight browser OIDC logins, keyed by the OAuth `state`. Present only
+    /// under the `ui` feature.
+    #[cfg(feature = "ui")]
+    oidc_pending: Arc<RwLock<HashMap<String, PendingLogin>>>,
+    /// Transport for the browser OIDC Authorization Code flow (discovery + token
+    /// exchange). Injectable so the login handlers are testable without a live IdP.
+    #[cfg(feature = "ui")]
+    authcode_client: Arc<dyn crate::oidc::AuthCodeTransport>,
 }
 
 /// The long-lived pieces needed to validate an OIDC/JWT bearer token at request
@@ -875,6 +946,15 @@ pub(crate) async fn router(
         graph_expansion: Arc::new(RwLock::new(graph_expansion)),
         backup_root,
         oidc,
+        #[cfg(feature = "ui")]
+        ui_sessions: Arc::new(RwLock::new(HashMap::new())),
+        #[cfg(feature = "ui")]
+        oidc_pending: Arc::new(RwLock::new(HashMap::new())),
+        #[cfg(feature = "ui")]
+        authcode_client: Arc::new(
+            crate::oidc::HttpOidcClient::new()
+                .map_err(|e| format!("could not build OIDC browser-login client: {e}"))?,
+        ),
     };
 
     // Data-plane endpoints split by posture (see ALWAYS_AUTH_DATA_PLANE_PATHS
@@ -958,11 +1038,713 @@ pub(crate) async fn router(
     // Clone the manager handle before `state` is consumed by the sub-routers so
     // the health listener can share the same opened database for `/readyz`.
     let manager = state.manager.clone();
+
+    // The operator browser UI read surface is compiled only under the
+    // off-by-default `ui` feature. It is a separate, opt-in sub-router outside
+    // the two audited data-plane posture arrays; its routes ride the same
+    // `auth_middleware` as the opt-out data plane, so they inherit
+    // auth-required-by-default and honor `--insecure`. Built here before `state`
+    // is moved into `admin_router`.
+    #[cfg(feature = "ui")]
+    let ui = ui_read_router(state.clone());
+
     let app = always_auth_data_plane
         .merge(opt_out_data_plane)
-        .merge(admin_router(state))
-        .layer(http_trace);
+        .merge(admin_router(state));
+
+    #[cfg(feature = "ui")]
+    let app = app.merge(ui);
+
+    let app = app.layer(http_trace);
     Ok((app, manager))
+}
+
+// ===========================================================================
+// Operator browser UI read endpoints (off-by-default `ui` feature)
+// ===========================================================================
+//
+// Thin adapters over the same in-process operator services the CLI calls, so a
+// rendered read cannot diverge from the equivalent CLI read. Compiled only under
+// the `ui` feature, so CLI-only and agent installs carry none of them. Each
+// handler builds the session-aware read stack (session's active layers when a
+// session header is present, else every registered layer), so `read_scope`
+// narrows the readable layers structurally — the UI adds no authorization logic.
+//
+// The provenance handlers are deliberately retired-inclusive, matching the
+// `graph provenance` CLI: tracing a fact to a since-retired or drifted source
+// chunk is the whole point. Exposing that over HTTP is bounded by the
+// off-by-default feature gate and by the session read-scope still limiting which
+// layers the stack spans. No secret bytes reach these bodies — secret material
+// is neutralized when it is written, so there is nothing to mask at read time.
+
+/// Addresses a single fact or entity node for a provenance trace.
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiProvenanceNodeRequest {
+    layer: String,
+    canonical_id: String,
+}
+
+/// Addresses a directed relation between two entities for a provenance trace.
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiProvenanceRelationRequest {
+    layer: String,
+    source: String,
+    relation_type: String,
+    target: String,
+}
+
+/// Names the layer whose open duplicate candidates to list.
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiDuplicatesRequest {
+    layer: String,
+}
+
+/// Traces a fact back to the source chunk(s) it was derived from.
+#[cfg(feature = "ui")]
+async fn ui_provenance_fact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiProvenanceNodeRequest>,
+) -> ApiResult<elastane_engine::FactProvenance> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let trace = elastane_engine::trace_fact(&stack, &request.layer, &request.canonical_id)
+        .map_err(map_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("no node with canonical id `{}`", request.canonical_id),
+            )
+        })?;
+    Ok(Json(trace))
+}
+
+/// Traces an entity back to every fact that mentions it and each fact's chunks.
+#[cfg(feature = "ui")]
+async fn ui_provenance_entity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiProvenanceNodeRequest>,
+) -> ApiResult<elastane_engine::EntityProvenance> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let trace = elastane_engine::trace_entity(&stack, &request.layer, &request.canonical_id)
+        .map_err(map_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("no node with canonical id `{}`", request.canonical_id),
+            )
+        })?;
+    Ok(Json(trace))
+}
+
+/// Traces a named relation back to whether its edge exists and its candidate facts.
+#[cfg(feature = "ui")]
+async fn ui_provenance_relation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiProvenanceRelationRequest>,
+) -> ApiResult<elastane_engine::RelationProvenance> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let trace = elastane_engine::trace_relation(
+        &stack,
+        &request.layer,
+        &request.source,
+        &request.relation_type,
+        &request.target,
+    )
+    .map_err(map_error)?
+    .ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("no relation endpoint `{}` or `{}`", request.source, request.target),
+        )
+    })?;
+    Ok(Json(trace))
+}
+
+/// Lists the open `POSSIBLE_DUPLICATE` entity candidate pairs in a layer. The
+/// service drops any pair whose endpoint is already merged/retired, so this is a
+/// live-only read that inherits the read-path filtering.
+#[cfg(feature = "ui")]
+async fn ui_duplicates_entities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiDuplicatesRequest>,
+) -> ApiResult<Vec<elastane_engine::PossibleDuplicatePair>> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let pairs = elastane_engine::list_possible_duplicates(&stack, &request.layer).map_err(map_error)?;
+    Ok(Json(pairs))
+}
+
+/// Lists the open `POSSIBLE_DUPLICATE` fact candidate pairs in a layer. Like the
+/// entity variant, merged/retired endpoints are already filtered out.
+#[cfg(feature = "ui")]
+async fn ui_duplicates_facts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiDuplicatesRequest>,
+) -> ApiResult<Vec<elastane_engine::FactDuplicatePair>> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let pairs = elastane_engine::list_fact_duplicates(&stack, &request.layer).map_err(map_error)?;
+    Ok(Json(pairs))
+}
+
+/// Names the source connector and the config needed to list it live. Credentials
+/// are never carried here: the server resolves them itself from the named env var
+/// (then the OS keychain by URL), so no secret crosses the request.
+#[cfg(all(
+    feature = "ui",
+    any(feature = "connector-mediawiki", feature = "connector-confluence")
+))]
+#[derive(serde::Deserialize)]
+pub(crate) struct UiStaleRequest {
+    /// Connector tag: `mediawiki` or `confluence`.
+    pub(crate) connector: String,
+    /// The instance whose persisted sync cursor is diffed against the source.
+    pub(crate) instance: String,
+    pub(crate) source_base_url: Option<String>,
+    pub(crate) source_collection: Option<String>,
+    /// Env var the connector token is read from; defaults to the standard name.
+    pub(crate) credential_env: Option<String>,
+    /// Non-secret paired account identity some connectors need (e.g. an email).
+    pub(crate) email: Option<String>,
+}
+
+/// The stale-source report: how many pages the cursor held and which are gone.
+#[cfg(all(
+    feature = "ui",
+    any(feature = "connector-mediawiki", feature = "connector-confluence")
+))]
+#[derive(serde::Serialize)]
+pub(crate) struct UiStaleResponse {
+    pub(crate) cached_pages: usize,
+    pub(crate) stale_pages: Vec<String>,
+}
+
+/// Lists the live source and reports pages present in the last recorded sync
+/// cursor but absent from the source now — most often deleted or moved. Unlike
+/// the other read endpoints this performs a live source fetch (no DB read), so it
+/// is meaningful when the server is the ingesting instance that holds the cursor.
+#[cfg(all(
+    feature = "ui",
+    any(feature = "connector-mediawiki", feature = "connector-confluence")
+))]
+async fn ui_stale(State(_state): State<AppState>, Json(request): Json<UiStaleRequest>) -> ApiResult<UiStaleResponse> {
+    Ok(Json(collect_stale(request).await?))
+}
+
+/// Shared core for the stale-source read, called by the JSON handler and the
+/// operator UI's stale page. Performs the live source listing and diffs it
+/// against the persisted sync cursor.
+#[cfg(all(
+    feature = "ui",
+    any(feature = "connector-mediawiki", feature = "connector-confluence")
+))]
+pub(crate) async fn collect_stale(request: UiStaleRequest) -> HandlerResult<UiStaleResponse> {
+    use crate::connectors::Connector;
+
+    let credential_env = request
+        .credential_env
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::connector_config::DEFAULT_CREDENTIAL_ENV.to_string());
+    let cfg = crate::connector_config::ConnectorConfig {
+        source_base_url: request.source_base_url,
+        source_collection: request.source_collection,
+        instance: Some(request.instance.clone()),
+        credential_env,
+        email: request.email,
+    };
+
+    // Build the requested connector; each arm is gated by its own connector
+    // feature, so an unknown or feature-disabled connector is a bad request.
+    let connector: Box<dyn Connector> = match request.connector.as_str() {
+        #[cfg(feature = "connector-mediawiki")]
+        "mediawiki" => Box::new(
+            crate::connectors::mediawiki::MediaWikiConnector::from_config(&cfg)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+        ),
+        #[cfg(feature = "connector-confluence")]
+        "confluence" => Box::new(
+            crate::connectors::confluence::ConfluenceConnector::from_config(&cfg)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+        ),
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unknown or disabled connector `{other}`"),
+            ));
+        }
+    };
+
+    let state_dir = crate::instance::ensure_remote_state_dir(&request.instance).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to prepare connector state cache: {e}"),
+        )
+    })?;
+    let collection = cfg.source_collection.clone().unwrap_or_default();
+    let state_path = state_dir.join(crate::connectors::state::connector_state_filename(
+        connector.source_system(),
+        &collection,
+    ));
+    let prev_state = crate::connectors::state::load_connector_state(&state_path);
+
+    let summaries = crate::connectors::runner::list_all_summaries(connector.as_ref())
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let stale = crate::connectors::runner::stale_pages(&prev_state, &summaries);
+    Ok(UiStaleResponse {
+        cached_pages: prev_state.pages.len(),
+        stale_pages: stale,
+    })
+}
+
+/// Builds the operator UI sub-router.
+///
+/// The read surface (JSON endpoints + HTML pages) rides `ui_session_middleware`,
+/// so a browser reaches it with a session cookie, a bearer header still works, and
+/// `--insecure` passes through — the same posture as the opt-out data plane. The
+/// login surface (`/ui/login`, `/ui/login/oidc`, `/ui/callback`, `/ui/logout`)
+/// establishes the cookie, so it sits outside the session middleware. The stale
+/// endpoint is present only when a connector feature gives it a source to list.
+#[cfg(feature = "ui")]
+fn ui_read_router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/ui/provenance/fact", post(ui_provenance_fact))
+        .route("/ui/provenance/entity", post(ui_provenance_entity))
+        .route("/ui/provenance/relation", post(ui_provenance_relation))
+        .route("/ui/duplicates/entities", post(ui_duplicates_entities))
+        .route("/ui/duplicates/facts", post(ui_duplicates_facts));
+
+    #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
+    let protected = protected.route("/ui/stale", post(ui_stale));
+
+    // The server-rendered HTML pages ride the same session layer and state. They
+    // are GET routes; where a path already carries a JSON POST above, the GET
+    // method is merged onto it so both coexist.
+    let protected = protected
+        .merge(crate::ui::html_routes())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            ui_session_middleware,
+        ));
+
+    // The login surface establishes the session cookie, so it must be reachable
+    // without one — it carries no session middleware. The stylesheet sits here
+    // too: the login page links it before any session exists, and it carries no
+    // operator data.
+    let public = Router::new()
+        .route("/ui/app.css", get(crate::ui::stylesheet))
+        .route("/ui/login", get(ui_login).post(ui_login_submit))
+        .route("/ui/login/oidc", get(ui_login_oidc))
+        .route("/ui/callback", get(ui_callback))
+        .route("/ui/logout", post(ui_logout));
+
+    protected.merge(public).with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Browser UI login / logout / OIDC callback handlers (off-by-default `ui`)
+// ---------------------------------------------------------------------------
+
+/// Issuers with browser Authorization Code login configured, for the login page
+/// buttons. Empty when no OIDC runtime or no such issuer is configured.
+#[cfg(feature = "ui")]
+fn ui_login_issuers(state: &AppState) -> Vec<String> {
+    match &state.oidc {
+        Some(oidc) => oidc
+            .validator
+            .authcode_issuers()
+            .iter()
+            .map(|c| c.issuer.clone())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Restrict a post-login redirect target to a local UI path, never an
+/// attacker-supplied absolute or protocol-relative URL.
+#[cfg(feature = "ui")]
+fn sanitize_return_to(value: Option<&str>) -> String {
+    match value {
+        Some(v) if v.starts_with("/ui") && !v.starts_with("//") => v.to_string(),
+        _ => "/ui".to_string(),
+    }
+}
+
+/// Builds the read-scoped session, stores it under a fresh opaque id in both the
+/// data-session and UI-session maps, and returns a redirect that installs the
+/// session cookie. The data-session id equals the cookie id, so the read
+/// middleware can inject it as the session header.
+#[cfg(feature = "ui")]
+fn establish_ui_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: AuthenticatedUser,
+    credential: BrowserCredential,
+    return_to: &str,
+) -> HandlerResult<axum::response::Response> {
+    let request = SessionCreateRequest {
+        selectors: Default::default(),
+        project: Default::default(),
+        identity: None,
+    };
+    let (session_state, _filtered) = resolve_session(state, Some(&user), request)?;
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    state
+        .sessions
+        .write()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?
+        .insert(session_id.clone(), session_state);
+    state
+        .ui_sessions
+        .write()
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ui session lock poisoned: {e}"),
+            )
+        })?
+        .insert(
+            session_id.clone(),
+            UiSession {
+                credential,
+                data_session_id: session_id.clone(),
+            },
+        );
+
+    let secure = is_secure_request(headers);
+    let mut resp = axum::response::Redirect::to(return_to).into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&set_session_cookie(&session_id, secure)) {
+        resp.headers_mut().append(axum::http::header::SET_COOKIE, value);
+    }
+    Ok(resp)
+}
+
+/// `GET /ui/login` — the login page (token-paste form plus IdP buttons).
+#[cfg(feature = "ui")]
+async fn ui_login(State(state): State<AppState>) -> axum::response::Response {
+    crate::ui::render_login(ui_login_issuers(&state), None)
+}
+
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiLoginForm {
+    token: String,
+    #[serde(default)]
+    return_to: Option<String>,
+}
+
+/// `POST /ui/login` — exchange a presented bearer credential for a session cookie.
+#[cfg(feature = "ui")]
+async fn ui_login_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Form(form): axum::extract::Form<UiLoginForm>,
+) -> axum::response::Response {
+    let token = form.token.trim();
+    if token.is_empty() {
+        return crate::ui::render_login(ui_login_issuers(&state), Some("Enter a token.".to_string()));
+    }
+    let user = match resolve_bearer_token(&state, token).await {
+        Ok(user) => user,
+        Err(_) => {
+            return crate::ui::render_login(
+                ui_login_issuers(&state),
+                Some("That token was not accepted.".to_string()),
+            );
+        }
+    };
+    let return_to = sanitize_return_to(form.return_to.as_deref());
+    match establish_ui_session(
+        &state,
+        &headers,
+        user,
+        BrowserCredential::Bearer(token.to_string()),
+        &return_to,
+    ) {
+        Ok(resp) => resp,
+        Err((status, msg)) => (status, msg).into_response(),
+    }
+}
+
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiOidcStartParams {
+    issuer: String,
+    #[serde(default)]
+    return_to: Option<String>,
+}
+
+/// `GET /ui/login/oidc` — start the Authorization Code redirect for an issuer.
+#[cfg(feature = "ui")]
+async fn ui_login_oidc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(params): axum::extract::Query<UiOidcStartParams>,
+) -> axum::response::Response {
+    match start_oidc_login(&state, &headers, params).await {
+        Ok(resp) => resp,
+        Err((status, msg)) => (status, msg).into_response(),
+    }
+}
+
+/// Derives the `…/ui/callback` redirect URL from the request's host when the
+/// issuer config does not pin one.
+#[cfg(feature = "ui")]
+fn derive_redirect_uri(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok())?;
+    let scheme = if is_secure_request(headers) { "https" } else { "http" };
+    Some(format!("{scheme}://{host}/ui/callback"))
+}
+
+/// Drops pending OIDC logins whose authorize→callback window has elapsed.
+#[cfg(feature = "ui")]
+fn prune_expired_pending(pending: &mut HashMap<String, PendingLogin>) {
+    let now = elastane_core::now_epoch_secs();
+    pending.retain(|_, p| now - p.created_at < OIDC_PENDING_TTL_SECS);
+}
+
+#[cfg(feature = "ui")]
+async fn start_oidc_login(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: UiOidcStartParams,
+) -> HandlerResult<axum::response::Response> {
+    let oidc = state
+        .oidc
+        .as_ref()
+        .ok_or((StatusCode::NOT_FOUND, "no OIDC issuer configured".to_string()))?;
+    let cfg = oidc
+        .validator
+        .issuer_config(&params.issuer)
+        .filter(|c| c.has_authcode())
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            format!("issuer `{}` has no browser login configured", params.issuer),
+        ))?;
+    let authcode = cfg.authcode.as_ref().expect("has_authcode implies Some");
+    let discovery_url = match &cfg.key_source {
+        crate::oidc::KeySource::Discovery(url) => url.clone(),
+        _ => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "issuer key source is not discovery".to_string(),
+            ));
+        }
+    };
+
+    let endpoints = state
+        .authcode_client
+        .fetch_endpoints(&discovery_url)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("could not resolve issuer endpoints: {e}"),
+            )
+        })?;
+
+    let pkce = crate::oidc::generate_pkce();
+    let state_tok = crate::oidc::random_token();
+    let nonce = crate::oidc::random_token();
+    let redirect_uri = authcode
+        .redirect_url
+        .clone()
+        .or_else(|| derive_redirect_uri(headers))
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            "could not determine the callback URL; configure a redirect URL for the issuer".to_string(),
+        ))?;
+    let scopes = authcode.effective_scopes();
+    let authorize_url = crate::oidc::build_authorize_url(
+        &endpoints.authorization_endpoint,
+        &authcode.client_id,
+        &redirect_uri,
+        &scopes,
+        &state_tok,
+        &nonce,
+        &pkce.challenge,
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    {
+        let mut pending = state
+            .oidc_pending
+            .write()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("pending lock poisoned: {e}")))?;
+        prune_expired_pending(&mut pending);
+        pending.insert(
+            state_tok,
+            PendingLogin {
+                issuer: params.issuer,
+                nonce,
+                pkce_verifier: pkce.verifier,
+                redirect_uri,
+                token_endpoint: endpoints.token_endpoint,
+                return_to: sanitize_return_to(params.return_to.as_deref()),
+                created_at: elastane_core::now_epoch_secs(),
+            },
+        );
+    }
+
+    Ok(axum::response::Redirect::to(&authorize_url).into_response())
+}
+
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiCallbackParams {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// `GET /ui/callback` — the IdP redirect target: exchange the code, validate the
+/// ID token, and establish the session. On failure re-render the login page with
+/// the reason rather than a bare status.
+#[cfg(feature = "ui")]
+async fn ui_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(params): axum::extract::Query<UiCallbackParams>,
+) -> axum::response::Response {
+    match complete_oidc_login(&state, &headers, params).await {
+        Ok(resp) => resp,
+        Err((status, msg)) => {
+            let mut resp = crate::ui::render_login(ui_login_issuers(&state), Some(msg));
+            *resp.status_mut() = status;
+            resp
+        }
+    }
+}
+
+#[cfg(feature = "ui")]
+async fn complete_oidc_login(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: UiCallbackParams,
+) -> HandlerResult<axum::response::Response> {
+    if let Some(err) = params.error {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("the identity provider returned an error: {err}"),
+        ));
+    }
+    let code = params
+        .code
+        .ok_or((StatusCode::BAD_REQUEST, "callback is missing `code`".to_string()))?;
+    let state_tok = params
+        .state
+        .ok_or((StatusCode::BAD_REQUEST, "callback is missing `state`".to_string()))?;
+
+    // Consume the pending login by state: single-use, and it binds this callback
+    // to the browser that started the flow.
+    let pending = {
+        let mut pending = state
+            .oidc_pending
+            .write()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("pending lock poisoned: {e}")))?;
+        prune_expired_pending(&mut pending);
+        pending.remove(&state_tok)
+    }
+    .ok_or((
+        StatusCode::BAD_REQUEST,
+        "login session expired or unknown; start again".to_string(),
+    ))?;
+
+    let oidc = state
+        .oidc
+        .as_ref()
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "no OIDC runtime".to_string()))?;
+    let cfg = oidc
+        .validator
+        .issuer_config(&pending.issuer)
+        .filter(|c| c.has_authcode())
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            "issuer is no longer configured for browser login".to_string(),
+        ))?;
+    let authcode = cfg.authcode.as_ref().expect("has_authcode implies Some");
+
+    let secret = match &authcode.client_secret_env {
+        Some(env) => Some(
+            crate::credential::resolve_introspection_secret(&pending.token_endpoint, env).ok_or((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("browser-login client secret not found in env var `{env}`"),
+            ))?,
+        ),
+        None => None,
+    };
+
+    let token_resp = state
+        .authcode_client
+        .exchange_code(crate::oidc::TokenExchangeParams {
+            token_endpoint: &pending.token_endpoint,
+            code: &code,
+            redirect_uri: &pending.redirect_uri,
+            client_id: &authcode.client_id,
+            client_secret: secret.as_deref(),
+            code_verifier: &pending.pkce_verifier,
+        })
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("token exchange failed: {e}")))?;
+
+    let id_token = token_resp.id_token.ok_or((
+        StatusCode::BAD_GATEWAY,
+        "the token response carried no ID token".to_string(),
+    ))?;
+
+    let denylist = RegistryDenylist {
+        manager: state.manager.clone(),
+    };
+    let validated = oidc
+        .validator
+        .validate_id_token(
+            &id_token,
+            oidc.fetcher.as_ref(),
+            &denylist,
+            &authcode.client_id,
+            &pending.nonce,
+        )
+        .await
+        .map_err(|e| (StatusCode::UNAUTHORIZED, format!("ID token rejected: {e}")))?;
+
+    let expires_at = validated
+        .expires_at
+        .unwrap_or_else(|| elastane_core::now_epoch_secs() + 3600);
+    let credential = BrowserCredential::Oidc {
+        user: validated.user.clone(),
+        issuer: pending.issuer,
+        jti: validated.jti,
+        expires_at,
+    };
+    establish_ui_session(state, headers, validated.user, credential, &pending.return_to)
+}
+
+/// `POST /ui/logout` — drop the browser session and clear the cookie.
+#[cfg(feature = "ui")]
+async fn ui_logout(State(state): State<AppState>, headers: HeaderMap) -> axum::response::Response {
+    if let Some(cookie_id) = read_session_cookie(&headers) {
+        drop_ui_session(&state, &cookie_id);
+    }
+    let secure = is_secure_request(&headers);
+    let mut resp = axum::response::Redirect::to("/ui/login").into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&clear_session_cookie(secure)) {
+        resp.headers_mut().append(axum::http::header::SET_COOKIE, value);
+    }
+    resp
 }
 
 /// Body returned for 401s in the no-tokens startup window. Names both
@@ -995,10 +1777,21 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
         }
     };
 
-    // Token shape selects the path: a structurally-valid JWT is validated against
-    // the configured OIDC issuers; anything else is looked up as a static API key.
-    // A JWT is never a valid static key, so a JWT-shaped token that fails OIDC
-    // validation is rejected outright rather than retried against the registry.
+    let user = resolve_bearer_token(state, token).await?;
+    request.extensions_mut().insert(user);
+    Ok(())
+}
+
+/// Resolves a bearer token string to an [`AuthenticatedUser`], the token-shape
+/// dispatch shared by the header middleware and the browser cookie session.
+///
+/// Token shape selects the path: a structurally-valid JWT is validated against
+/// the configured OIDC issuers; anything else is looked up as a static API key,
+/// then (only if an introspector is configured) tried as an opaque token. A JWT
+/// is never a valid static key, so a JWT-shaped token that fails OIDC validation
+/// is rejected outright rather than retried against the registry. On failure the
+/// returned response is the same 401 the header path would emit.
+async fn resolve_bearer_token(state: &AppState, token: &str) -> Result<AuthenticatedUser, axum::response::Response> {
     if let Some(oidc) = &state.oidc
         && looks_like_jwt(token)
     {
@@ -1006,10 +1799,7 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
             manager: state.manager.clone(),
         };
         return match oidc.validator.validate(token, oidc.fetcher.as_ref(), &denylist).await {
-            Ok(user) => {
-                request.extensions_mut().insert(user);
-                Ok(())
-            }
+            Ok(user) => Ok(user),
             Err(e) => {
                 debug!(error = %e, "OIDC token validation failed");
                 Err(locked_or_generic_unauthorized(state, "invalid or expired token"))
@@ -1028,13 +1818,11 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
     };
 
     if let Some(rec) = record {
-        let user = AuthenticatedUser {
+        return Ok(AuthenticatedUser {
             identity: rec.identity,
             principal_type: rec.principal_type,
             attributes: HashMap::new(),
-        };
-        request.extensions_mut().insert(user);
-        return Ok(());
+        });
     }
 
     // Not a JWT and not a known static key: it may be an opaque token an
@@ -1045,10 +1833,7 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
         && let Some(introspector) = &oidc.introspector
     {
         match oidc.validator.introspect(token, introspector.as_ref()).await {
-            Ok(user) => {
-                request.extensions_mut().insert(user);
-                return Ok(());
-            }
+            Ok(user) => return Ok(user),
             Err(e) => debug!(error = %e, "OIDC introspection failed"),
         }
     }
@@ -1109,6 +1894,222 @@ fn locked_or_generic_unauthorized(state: &AppState, generic: &'static str) -> ax
     } else {
         (StatusCode::UNAUTHORIZED, LOCKED_DATA_PLANE_401_BODY).into_response()
     }
+}
+
+// ===========================================================================
+// Browser UI cookie session (off-by-default `ui` feature)
+// ===========================================================================
+//
+// The cookie carries only an opaque session id; the server maps it to a
+// `UiSession` and re-resolves the authenticated identity on every request, so the
+// browser reaches the same read path — and the same `read_scope` / retired
+// filtering — as any bearer-authenticated request. The cookie adds no
+// authorization logic of its own.
+
+/// Reads the opaque browser session id from the request's `Cookie` header.
+#[cfg(feature = "ui")]
+fn read_session_cookie(headers: &HeaderMap) -> Option<String> {
+    let cookies = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    let prefix = format!("{UI_SESSION_COOKIE}=");
+    cookies.split(';').find_map(|pair| {
+        pair.trim()
+            .strip_prefix(&prefix)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Whether the request arrived over HTTPS, so the session cookie should carry the
+/// `Secure` attribute. A local HTTP dev instance (no proxy header) omits it so the
+/// cookie still works; a real deployment terminates TLS at a proxy that sets
+/// `X-Forwarded-Proto: https`.
+#[cfg(feature = "ui")]
+fn is_secure_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|proto| {
+            proto
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("https")
+        })
+        .unwrap_or(false)
+}
+
+/// The `Set-Cookie` value that installs the browser session cookie. `HttpOnly`
+/// keeps it off page JavaScript; `SameSite=Lax` lets it ride the top-level
+/// redirect back from an IdP while blocking cross-site sends.
+#[cfg(feature = "ui")]
+fn set_session_cookie(session_id: &str, secure: bool) -> String {
+    let mut cookie = format!("{UI_SESSION_COOKIE}={session_id}; HttpOnly; SameSite=Lax; Path=/");
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+/// The `Set-Cookie` value that clears the browser session cookie (logout, or a
+/// dead session).
+#[cfg(feature = "ui")]
+fn clear_session_cookie(secure: bool) -> String {
+    let mut cookie = format!("{UI_SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+/// Whether the client accepts an HTML response (a browser navigation), so an
+/// unauthenticated read should redirect to the login page rather than 401.
+#[cfg(feature = "ui")]
+fn accepts_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.contains("text/html"))
+        .unwrap_or(false)
+}
+
+/// Attaches the resolved identity to a request the way the bearer middleware
+/// does, and points the session-aware read stack at this browser's read scope by
+/// injecting the data-session header (overwriting any client-supplied value).
+#[cfg(feature = "ui")]
+fn inject_ui_session(request: &mut Request, data_session_id: &str, user: AuthenticatedUser) {
+    if let Ok(value) = axum::http::HeaderValue::from_str(data_session_id) {
+        request
+            .headers_mut()
+            .insert(axum::http::HeaderName::from_static(SESSION_HEADER), value);
+    }
+    request.extensions_mut().insert(user);
+}
+
+/// Drops a browser session and its backing read-scope session.
+#[cfg(feature = "ui")]
+fn drop_ui_session(state: &AppState, cookie_id: &str) {
+    if let Ok(mut ui) = state.ui_sessions.write() {
+        if let Some(sess) = ui.remove(cookie_id) {
+            if let Ok(mut data) = state.sessions.write() {
+                data.remove(&sess.data_session_id);
+            }
+        }
+    }
+}
+
+/// Whether an OIDC-established browser session is still live: within its lifetime
+/// and, when the ID token carried a `jti`, not on the revocation denylist. Fails
+/// closed if the denylist cannot be consulted.
+#[cfg(feature = "ui")]
+fn oidc_session_live(state: &AppState, issuer: &str, jti: Option<&str>, expires_at: i64) -> bool {
+    if elastane_core::now_epoch_secs() >= expires_at {
+        return false;
+    }
+    match jti {
+        Some(j) => {
+            let denylist = RegistryDenylist {
+                manager: state.manager.clone(),
+            };
+            !denylist.is_revoked(issuer, j).unwrap_or(true)
+        }
+        None => true,
+    }
+}
+
+/// The response for an unauthenticated UI request: a browser navigation is
+/// redirected to the login page; anything else gets a 401. `clear_cookie` wipes a
+/// dead session cookie on the way out.
+#[cfg(feature = "ui")]
+fn ui_login_redirect_or_401(request: &Request, secure: bool, clear_cookie: bool) -> axum::response::Response {
+    let wants_html = request.method() == axum::http::Method::GET && accepts_html(request.headers());
+    let mut resp = if wants_html {
+        axum::response::Redirect::to("/ui/login").into_response()
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            "authentication required: sign in at /ui/login",
+        )
+            .into_response()
+    };
+    if clear_cookie {
+        if let Ok(value) = axum::http::HeaderValue::from_str(&clear_session_cookie(secure)) {
+            resp.headers_mut().append(axum::http::header::SET_COOKIE, value);
+        }
+    }
+    resp
+}
+
+/// Auth middleware for the operator UI read surface.
+///
+/// Resolution order when auth is required: (1) a valid session cookie re-resolves
+/// its stored credential and proceeds on the browser's read scope; (2) an
+/// `Authorization` bearer header takes the normal bearer path (proxy / tests);
+/// (3) otherwise a browser navigation is redirected to login and any other
+/// request gets a 401. Under `--insecure` it passes through unauthenticated,
+/// matching the data plane it fronts.
+#[cfg(feature = "ui")]
+async fn ui_session_middleware(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> axum::response::Response {
+    if !state.auth_required.load(Ordering::Acquire) {
+        return next.run(request).await;
+    }
+
+    let secure = is_secure_request(request.headers());
+
+    // 1. Cookie session. Snapshot the credential under the lock, then release it
+    //    before the (possibly awaiting) re-resolution.
+    if let Some(cookie_id) = read_session_cookie(request.headers()) {
+        let snapshot = match state.ui_sessions.read() {
+            Ok(sessions) => sessions
+                .get(&cookie_id)
+                .map(|s| (s.credential.clone(), s.data_session_id.clone())),
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("ui session lock poisoned: {e}"),
+                )
+                    .into_response();
+            }
+        };
+        if let Some((credential, data_session_id)) = snapshot {
+            let user = match credential {
+                BrowserCredential::Bearer(token) => resolve_bearer_token(&state, &token).await.ok(),
+                BrowserCredential::Oidc {
+                    user,
+                    issuer,
+                    jti,
+                    expires_at,
+                } => oidc_session_live(&state, &issuer, jti.as_deref(), expires_at).then_some(user),
+            };
+            match user {
+                Some(user) => {
+                    inject_ui_session(&mut request, &data_session_id, user);
+                    return next.run(request).await;
+                }
+                None => {
+                    // The underlying credential is gone (revoked/expired). Drop the
+                    // dead session and clear the cookie.
+                    drop_ui_session(&state, &cookie_id);
+                    return ui_login_redirect_or_401(&request, secure, true);
+                }
+            }
+        }
+    }
+
+    // 2. Bearer header (a proxy that injects it, or tests).
+    if request.headers().get("authorization").is_some() {
+        return match validate_bearer_and_attach(&state, &mut request).await {
+            Ok(()) => next.run(request).await,
+            Err(resp) => resp,
+        };
+    }
+
+    // 3. No credential at all.
+    ui_login_redirect_or_401(&request, secure, false)
 }
 
 /// Environment variable carrying the one-shot bootstrap token used to create
@@ -2604,7 +3605,7 @@ fn ensure_indexes(manager: &DatabaseManager, embedding_dims: Option<usize>) -> R
     Ok(())
 }
 
-fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, DatabaseManager>> {
+pub(crate) fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, DatabaseManager>> {
     state
         .manager
         .lock()
@@ -3133,6 +4134,39 @@ async fn session_create(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<SessionCreateRequest>,
 ) -> ApiResult<SessionCreateResponse> {
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let (session_state, filtered_layers) = resolve_session(&state, auth, request)?;
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let response = SessionCreateResponse {
+        session_id: session_id.clone(),
+        active_layer_ids: session_state.active_layer_ids.clone(),
+        writable_layer_id: session_state.writable_layer_id.clone(),
+        resolved_identity: session_state.identity.clone(),
+        filtered_layers,
+    };
+
+    state
+        .sessions
+        .write()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?
+        .insert(session_id, session_state);
+
+    Ok(Json(response))
+}
+
+/// Resolves an authenticated (or unauthenticated) request into the read-scoped
+/// [`SessionState`] a session carries, plus the layers dropped by `read_scope`.
+///
+/// This is the identity → activation → `read_scope` core shared by the CLI/agent
+/// `/session/create` handler and browser login, so a browser session inherits the
+/// same layer filtering as an equivalent CLI session by construction rather than
+/// through a parallel path.
+fn resolve_session(
+    state: &AppState,
+    auth_user: Option<&AuthenticatedUser>,
+    request: SessionCreateRequest,
+) -> HandlerResult<(SessionState, Vec<FilteredLayer>)> {
     // Capture client-requested selectors before into_activation consumes them.
     let requested_selectors = request.selectors.clone();
     let (mut activation, project, client_identity) = request.into_activation();
@@ -3145,8 +4179,8 @@ async fn session_create(
     // the user's own layer for writable-layer and read-scope filtering.
     let mut derived_identity_selectors = None;
 
-    let identity = if let Some(axum::Extension(ref user)) = auth_user {
-        let manager = lock_manager(&state)?;
+    let identity = if let Some(user) = auth_user {
+        let manager = lock_manager(state)?;
         let hierarchy = manager
             .hierarchy()
             .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
@@ -3209,7 +4243,7 @@ async fn session_create(
     };
 
     let (active_layer_ids, writable_layer_id, filtered_layers) = {
-        let mut manager = lock_manager(&state)?;
+        let mut manager = lock_manager(state)?;
 
         // Resolve the active set and the writable target under an immutable
         // borrow; the inner scope ends that borrow before any provisioning.
@@ -3301,7 +4335,7 @@ async fn session_create(
         // created layer also joins the active set so the session's writable
         // target is concrete for every later write and surfaces in list-layers.
         if writable.is_none() {
-            let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+            let auth = auth_user;
             let (_, identity_tier, identity_value) = request_writable_layer_target(&manager, auth)?;
             activation
                 .selectors
@@ -3321,15 +4355,6 @@ async fn session_create(
         (active_ids, writable, filtered_response)
     };
 
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let response = SessionCreateResponse {
-        session_id: session_id.clone(),
-        active_layer_ids: active_layer_ids.clone(),
-        writable_layer_id: writable_layer_id.clone(),
-        resolved_identity: identity.clone(),
-        filtered_layers,
-    };
-
     let session_state = SessionState {
         active_layer_ids,
         writable_layer_id,
@@ -3338,13 +4363,7 @@ async fn session_create(
         identity,
     };
 
-    state
-        .sessions
-        .write()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?
-        .insert(session_id, session_state);
-
-    Ok(Json(response))
+    Ok((session_state, filtered_layers))
 }
 
 async fn session_destroy(
@@ -3761,8 +4780,19 @@ async fn elastane_list_layers(
 async fn memory_search(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut request): Json<MemorySearchRequest>,
+    Json(request): Json<MemorySearchRequest>,
 ) -> ApiResult<MemorySearchResponse> {
+    let hits = run_search(&state, &headers, request).await?;
+    Ok(Json(MemorySearchResponse { hits }))
+}
+
+/// Shared search core, called by the JSON handler and the operator UI's search
+/// page so a rendered search cannot diverge from the equivalent JSON search.
+pub(crate) async fn run_search(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut request: MemorySearchRequest,
+) -> HandlerResult<Vec<RankedHitDto>> {
     // Auto-embed query text for hybrid search when an embedding provider is
     // available and no explicit vector was supplied.
     if let (Some(provider), Some(text), None) = (&state.embedding_provider, &request.text, &request.vector) {
@@ -3787,9 +4817,9 @@ async fn memory_search(
     let explain = request.explain;
 
     let engine_request = request.into_engine_request();
-    let manager = lock_manager(&state)?;
+    let manager = lock_manager(state)?;
 
-    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+    let mut stack = if let Some(sid) = extract_session_id(headers) {
         let sessions = state
             .sessions
             .read()
@@ -3853,7 +4883,7 @@ async fn memory_search(
             hits.into_iter().map(RankedHitDto::from).collect()
         }
     };
-    Ok(Json(MemorySearchResponse { hits: dto_hits }))
+    Ok(dto_hits)
 }
 
 /// One-hop graph pivot: from an anchor (a fact's `canonical_id` the agent
@@ -4100,7 +5130,7 @@ async fn graph_aggregate(
 /// when a session header is present, otherwise every registered layer — the
 /// same scoping `memory_related` applies. Returns the stack and the layer IDs
 /// it spans (for anchor resolution).
-fn build_session_stack(
+pub(crate) fn build_session_stack(
     manager: &DatabaseManager,
     state: &AppState,
     headers: &HeaderMap,
@@ -4967,12 +5997,23 @@ async fn ingestion_run_list(
     headers: HeaderMap,
     Json(request): Json<IngestionRunListRequest>,
 ) -> ApiResult<IngestionRunListResponse> {
-    let manager = lock_manager(&state)?;
+    Ok(Json(collect_ingestion_runs(&state, &headers, &request)?))
+}
+
+/// Shared core for the ingestion-run read, called by the JSON handler and the
+/// operator UI's runs page so a rendered read cannot diverge from the equivalent
+/// CLI/JSON read.
+pub(crate) fn collect_ingestion_runs(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: &IngestionRunListRequest,
+) -> HandlerResult<IngestionRunListResponse> {
+    let manager = lock_manager(state)?;
 
     let (stack, layer_ids) = if let Some(ref explicit) = request.layer_id {
         let s = manager.build_layer_stack().map_err(map_error)?;
         (s, vec![explicit.as_str().to_owned()])
-    } else if let Some(sid) = extract_session_id(&headers) {
+    } else if let Some(sid) = extract_session_id(headers) {
         let sessions = state
             .sessions
             .read()
@@ -5080,7 +6121,7 @@ async fn ingestion_run_list(
         _ => false,
     };
 
-    Ok(Json(IngestionRunListResponse { runs, has_more }))
+    Ok(IngestionRunListResponse { runs, has_more })
 }
 
 /// Provisional deterministic identity for an extracted entity node.
@@ -5839,7 +6880,7 @@ fn map_core_error(error: elastane_core::Error) -> (StatusCode, String) {
     map_error(elastane_engine::Error::Core(error))
 }
 
-fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
+pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
     let status = match &error {
         elastane_engine::Error::LayerNotFound { .. } | elastane_engine::Error::NodeNotFound { .. } => {
             StatusCode::NOT_FOUND
@@ -5974,6 +7015,1115 @@ mod tests {
             props.insert("updated_at".to_owned(), Value::Int64(updated_at));
         }
         layer.insert_node("Concept", props).unwrap();
+    }
+
+    // ── Operator browser UI read-endpoint tests (`ui` feature) ─────────
+
+    /// Builds a minimal `AppState` over the database at `dir` for calling the UI
+    /// read handlers directly. Auth is off (no session), so handlers build the
+    /// full read stack — the same path an unauthenticated `--insecure` read takes.
+    #[cfg(feature = "ui")]
+    fn ui_app_state(dir: &Path) -> AppState {
+        let manager = open_manager(dir).unwrap();
+        AppState {
+            manager: Arc::new(Mutex::new(manager)),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            embedding_provider: None,
+            extraction_provider: Arc::new(RwLock::new(None)),
+            auth_required: Arc::new(AtomicBool::new(false)),
+            has_active_tokens: Arc::new(AtomicBool::new(false)),
+            insecure: true,
+            embedding_config_id: None,
+            secret_scan_policy: SecretScanPolicy::default(),
+            secret_scan_context_chars: elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+            sync_scan_enabled: false,
+            graph_expansion: Arc::new(RwLock::new(GraphExpansionConfig::default())),
+            backup_root: dir.join("_test_backups"),
+            oidc: None,
+            ui_sessions: Arc::new(RwLock::new(HashMap::new())),
+            oidc_pending: Arc::new(RwLock::new(HashMap::new())),
+            authcode_client: Arc::new(crate::oidc::HttpOidcClient::new().unwrap()),
+        }
+    }
+
+    /// Opens the database at `dir` and hands the built stack to `f` for seeding,
+    /// then drops it so the UI handler can reopen the same on-disk layers.
+    #[cfg(feature = "ui")]
+    fn ui_seed<F: FnOnce(&elastane_engine::LayerStack)>(dir: &Path, f: F) {
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        f(&stack);
+    }
+
+    #[cfg(feature = "ui")]
+    fn ui_insert_memory(layer: &dyn Layer, cid: &str, body: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    #[cfg(feature = "ui")]
+    fn ui_insert_chunk(layer: &dyn Layer, cid: &str, source_file: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("source_file".to_owned(), Value::String(source_file.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    #[cfg(feature = "ui")]
+    fn ui_insert_entity(layer: &dyn Layer, cid: &str, name: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("name".to_owned(), Value::String(name.into()));
+        props.insert("entity_type".to_owned(), Value::String("Person".into()));
+        layer.insert_node("Entity", props).unwrap();
+    }
+
+    // ── Browser UI cookie session tests (`ui` feature) ─────────────────
+
+    /// An `AppState` with the data plane auth-required, so the UI session
+    /// middleware exercises the cookie/bearer/redirect branches rather than the
+    /// `--insecure` passthrough.
+    #[cfg(feature = "ui")]
+    fn ui_secure_state(dir: &Path) -> AppState {
+        let mut state = ui_app_state(dir);
+        state.insecure = false;
+        state.auth_required = Arc::new(AtomicBool::new(true));
+        state.has_active_tokens = Arc::new(AtomicBool::new(true));
+        state
+    }
+
+    /// Registers a static token in the registry and returns the raw value.
+    #[cfg(feature = "ui")]
+    fn store_ui_token(dir: &Path, identity: &str) -> String {
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let registry = manager.registry().unwrap();
+        let raw = elastane_core::generate_token();
+        registry
+            .store_token(&hash_token(&raw), "ui-test", identity, PrincipalType::Interactive)
+            .unwrap();
+        raw
+    }
+
+    /// The `Set-Cookie` header of a response, if any.
+    #[cfg(feature = "ui")]
+    fn set_cookie_header(resp: &axum::response::Response) -> Option<String> {
+        resp.headers()
+            .get(axum::http::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+
+    /// The `name=value` session-cookie pair from a `Set-Cookie` header, ready to
+    /// echo back in a `Cookie` request header.
+    #[cfg(feature = "ui")]
+    fn session_cookie_pair(set_cookie: &str) -> Option<String> {
+        set_cookie
+            .split(';')
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.starts_with("elastane_ui_session="))
+    }
+
+    #[cfg(feature = "ui")]
+    fn get_req(uri: &str, cookie: Option<&str>, accept_html: bool) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder().method("GET").uri(uri);
+        if let Some(cookie) = cookie {
+            builder = builder.header(axum::http::header::COOKIE, cookie);
+        }
+        if accept_html {
+            builder = builder.header(axum::http::header::ACCEPT, "text/html");
+        }
+        builder.body(axum::body::Body::empty()).unwrap()
+    }
+
+    #[cfg(feature = "ui")]
+    fn login_req(body: &str, forwarded_https: bool) -> axum::http::Request<axum::body::Body> {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri("/ui/login")
+            .header(axum::http::header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if forwarded_https {
+            builder = builder.header("x-forwarded-proto", "https");
+        }
+        builder.body(axum::body::Body::from(body.to_string())).unwrap()
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_token_login_sets_httponly_cookie_and_grants_read() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let raw = store_ui_token(dir.path(), "alice@test");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        // No credential, browser navigation → redirect to login.
+        let resp = app.clone().oneshot(get_req("/ui/runs", None, true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers().get(axum::http::header::LOCATION).unwrap(), "/ui/login");
+
+        // Token-exchange login sets an HttpOnly, Lax session cookie.
+        let resp = app
+            .clone()
+            .oneshot(login_req(&format!("token={raw}"), false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let set_cookie = set_cookie_header(&resp).expect("Set-Cookie");
+        assert!(set_cookie.contains("elastane_ui_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        let cookie = session_cookie_pair(&set_cookie).unwrap();
+
+        // The cookie alone (no bearer header) grants the read.
+        let resp = app
+            .clone()
+            .oneshot(get_req("/ui/runs", Some(&cookie), false))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_stylesheet_served_public_as_css() {
+        // The embedded stylesheet is reachable without a session on an
+        // auth-required server, so the unauthenticated login page can load it.
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app.oneshot(get_req("/ui/app.css", None, false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+            "text/css; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let css = String::from_utf8(body.to_vec()).unwrap();
+        assert!(css.contains("color-scheme"), "the embedded sheet must render: {css}");
+        assert!(css.contains(".login"), "the login rules must be present: {css}");
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_stylesheet_revalidates_with_etag() {
+        // The sheet carries an ETag and honors If-None-Match with a 304, so a
+        // browser revalidates cheaply instead of re-downloading each navigation.
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app.clone().oneshot(get_req("/ui/app.css", None, false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag")
+            .to_string();
+
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/ui/app.css")
+            .header(axum::http::header::IF_NONE_MATCH, &etag)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_base_template_links_external_stylesheet() {
+        // The CSS lives in the embedded asset, not inline in the template. The
+        // public login page proves the base layout links the sheet and dropped
+        // the inline block.
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app.oneshot(get_req("/ui/login", None, true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            html.contains(r#"<link rel="stylesheet" href="/ui/app.css">"#),
+            "the base layout must link the embedded sheet: {html}"
+        );
+        assert!(
+            !html.contains("color-scheme"),
+            "the inline style block must be gone: {html}"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_cookie_session_carries_authenticated_identity() {
+        // The browser session resolves to the same identity a CLI session would,
+        // so its read scope is derived from the real identity — not a UI-specific
+        // path. The stored data-session records that identity.
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let raw = store_ui_token(dir.path(), "alice@test");
+        let state = ui_secure_state(dir.path());
+        let app = ui_read_router(state.clone());
+
+        let resp = app.oneshot(login_req(&format!("token={raw}"), false)).await.unwrap();
+        let cookie = session_cookie_pair(&set_cookie_header(&resp).unwrap()).unwrap();
+        let session_id = cookie.trim_start_matches("elastane_ui_session=").to_string();
+
+        let sessions = state.sessions.read().unwrap();
+        let session = sessions
+            .get(&session_id)
+            .expect("data session stored under the cookie id");
+        assert_eq!(session.identity.as_deref(), Some("alice@test"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_login_rejects_unknown_token() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let _ = store_ui_token(dir.path(), "alice@test");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app.oneshot(login_req("token=not-a-real-token", false)).await.unwrap();
+        // The login page re-renders (200) and no session cookie is set.
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(set_cookie_header(&resp).is_none());
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_read_without_credential_non_browser_is_401() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app.oneshot(get_req("/ui/runs", None, false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_logout_clears_cookie_and_session() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let raw = store_ui_token(dir.path(), "alice@test");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app
+            .clone()
+            .oneshot(login_req(&format!("token={raw}"), false))
+            .await
+            .unwrap();
+        let cookie = session_cookie_pair(&set_cookie_header(&resp).unwrap()).unwrap();
+
+        // Logout drops the session and clears the cookie.
+        let logout = axum::http::Request::builder()
+            .method("POST")
+            .uri("/ui/logout")
+            .header(axum::http::header::COOKIE, cookie.clone())
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(logout).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(set_cookie_header(&resp).unwrap().contains("Max-Age=0"));
+
+        // The old cookie no longer resolves.
+        let resp = app
+            .clone()
+            .oneshot(get_req("/ui/runs", Some(&cookie), true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_insecure_reads_without_cookie() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        // ui_app_state is auth-off (`--insecure` posture).
+        let app = ui_read_router(ui_app_state(dir.path()));
+
+        let resp = app.oneshot(get_req("/ui/runs", None, true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_cookie_secure_flag_follows_forwarded_proto() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let raw = store_ui_token(dir.path(), "alice@test");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let over_https = app
+            .clone()
+            .oneshot(login_req(&format!("token={raw}"), true))
+            .await
+            .unwrap();
+        assert!(set_cookie_header(&over_https).unwrap().contains("Secure"));
+
+        let over_http = app
+            .clone()
+            .oneshot(login_req(&format!("token={raw}"), false))
+            .await
+            .unwrap();
+        assert!(!set_cookie_header(&over_http).unwrap().contains("Secure"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_revoked_token_ends_cookie_session() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let raw = store_ui_token(dir.path(), "alice@test");
+        let state = ui_secure_state(dir.path());
+        let app = ui_read_router(state.clone());
+
+        let resp = app
+            .clone()
+            .oneshot(login_req(&format!("token={raw}"), false))
+            .await
+            .unwrap();
+        let cookie = session_cookie_pair(&set_cookie_header(&resp).unwrap()).unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(get_req("/ui/runs", Some(&cookie), false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Revoke the underlying token: the session re-resolves it every request,
+        // so the cookie stops granting access.
+        {
+            let manager = state.manager.lock().unwrap();
+            manager.registry().unwrap().revoke_token(&hash_token(&raw)).unwrap();
+        }
+        let resp = app.oneshot(get_req("/ui/runs", Some(&cookie), true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    }
+
+    // ── Browser OIDC Authorization Code flow tests (`ui` feature) ──────
+
+    #[cfg(feature = "ui")]
+    struct StaticJwks {
+        set: jsonwebtoken::jwk::JwkSet,
+    }
+
+    #[cfg(feature = "ui")]
+    impl StaticJwks {
+        fn new() -> Self {
+            Self {
+                set: serde_json::from_str(&crate::oidc::test_support::jwks_json()).unwrap(),
+            }
+        }
+    }
+
+    #[cfg(feature = "ui")]
+    #[async_trait::async_trait]
+    impl crate::oidc::JwksFetcher for StaticJwks {
+        async fn fetch_jwks(&self, _jwks_uri: &str) -> Result<jsonwebtoken::jwk::JwkSet, crate::oidc::OidcError> {
+            Ok(self.set.clone())
+        }
+        async fn fetch_jwks_uri(&self, _discovery_url: &str) -> Result<String, crate::oidc::OidcError> {
+            Ok("https://idp.example.com/jwks".to_string())
+        }
+    }
+
+    /// A fake IdP transport: discovery returns fixed endpoints, and the token
+    /// exchange returns whatever ID token the test stashes after reading the
+    /// authorize redirect's nonce.
+    #[cfg(feature = "ui")]
+    struct FakeAuthCode {
+        endpoints: crate::oidc::OidcEndpoints,
+        id_token: std::sync::Mutex<Option<String>>,
+    }
+
+    #[cfg(feature = "ui")]
+    #[async_trait::async_trait]
+    impl crate::oidc::DiscoveryProvider for FakeAuthCode {
+        async fn fetch_endpoints(
+            &self,
+            _discovery_url: &str,
+        ) -> Result<crate::oidc::OidcEndpoints, crate::oidc::OidcError> {
+            Ok(self.endpoints.clone())
+        }
+    }
+
+    #[cfg(feature = "ui")]
+    #[async_trait::async_trait]
+    impl crate::oidc::TokenExchanger for FakeAuthCode {
+        async fn exchange_code(
+            &self,
+            _params: crate::oidc::TokenExchangeParams<'_>,
+        ) -> Result<crate::oidc::TokenResponse, crate::oidc::OidcError> {
+            Ok(crate::oidc::TokenResponse {
+                id_token: self.id_token.lock().unwrap().clone(),
+                access_token: None,
+                token_type: Some("Bearer".to_string()),
+                expires_in: Some(3600),
+            })
+        }
+    }
+
+    /// Builds a secure state whose OIDC runtime trusts the test key and whose
+    /// browser-login transport is the supplied fake. Returns the state and the
+    /// shared fake so the test can inject the ID token mid-flow.
+    #[cfg(feature = "ui")]
+    fn ui_oidc_state(dir: &Path) -> (AppState, Arc<FakeAuthCode>) {
+        let issuer_cfg = crate::oidc::IssuerConfig::new(
+            crate::oidc::test_support::ISSUER,
+            crate::oidc::KeySource::Discovery("https://idp.example.com/.well-known/openid-configuration".to_string()),
+        )
+        .with_audiences(["elastane"])
+        .with_authcode(crate::oidc::AuthCodeConfig {
+            client_id: "browser-client".to_string(),
+            client_secret_env: None,
+            redirect_url: Some("https://mem.test/ui/callback".to_string()),
+            scopes: Vec::new(),
+        });
+        let config = crate::oidc::OidcConfig::from_iter([issuer_cfg]);
+        let fake = Arc::new(FakeAuthCode {
+            endpoints: crate::oidc::OidcEndpoints {
+                authorization_endpoint: "https://idp.example.com/authorize".to_string(),
+                token_endpoint: "https://idp.example.com/token".to_string(),
+            },
+            id_token: std::sync::Mutex::new(None),
+        });
+        let mut state = ui_secure_state(dir);
+        state.oidc = Some(OidcRuntime {
+            validator: Arc::new(crate::oidc::OidcValidator::new(config)),
+            fetcher: Arc::new(StaticJwks::new()),
+            introspector: None,
+        });
+        let transport: Arc<dyn crate::oidc::AuthCodeTransport> = fake.clone();
+        state.authcode_client = transport;
+        (state, fake)
+    }
+
+    #[cfg(feature = "ui")]
+    fn mint_id_token(nonce: &str) -> String {
+        let now = crate::oidc::test_support::now_secs();
+        let claims = serde_json::json!({
+            "iss": crate::oidc::test_support::ISSUER,
+            "aud": "browser-client",
+            "sub": "alice",
+            "email": "alice@corp.example.com",
+            "email_verified": true,
+            "iat": now,
+            "nbf": now - 10,
+            "exp": now + 3600,
+            "nonce": nonce,
+        });
+        crate::oidc::test_support::encode_rs256(&claims, Some(crate::oidc::test_support::KID))
+    }
+
+    /// Drives `/ui/login/oidc` and returns the (state, nonce) parsed from the
+    /// authorize redirect.
+    #[cfg(feature = "ui")]
+    async fn start_oidc_and_read_redirect(app: &Router) -> (String, String) {
+        use tower::ServiceExt;
+        let resp = app
+            .clone()
+            .oneshot(get_req(
+                "/ui/login/oidc?issuer=https%3A%2F%2Fidp.example.com",
+                None,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let location = resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let url = reqwest::Url::parse(location).unwrap();
+        assert_eq!(url.host_str(), Some("idp.example.com"));
+        assert_eq!(url.path(), "/authorize");
+        let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        (params["state"].clone(), params["nonce"].clone())
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_oidc_login_establishes_session() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let (state, fake) = ui_oidc_state(dir.path());
+        let app = ui_read_router(state);
+
+        let (state_tok, nonce) = start_oidc_and_read_redirect(&app).await;
+        *fake.id_token.lock().unwrap() = Some(mint_id_token(&nonce));
+
+        let resp = app
+            .clone()
+            .oneshot(get_req(&format!("/ui/callback?code=abc&state={state_tok}"), None, true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers().get(axum::http::header::LOCATION).unwrap(), "/ui");
+        let cookie = session_cookie_pair(&set_cookie_header(&resp).unwrap()).unwrap();
+
+        let resp = app.oneshot(get_req("/ui/runs", Some(&cookie), false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_oidc_callback_rejects_bad_nonce() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let (state, fake) = ui_oidc_state(dir.path());
+        let app = ui_read_router(state);
+
+        let (state_tok, _nonce) = start_oidc_and_read_redirect(&app).await;
+        // An ID token whose nonce does not match the login attempt is rejected.
+        *fake.id_token.lock().unwrap() = Some(mint_id_token("not-the-nonce"));
+
+        let resp = app
+            .oneshot(get_req(&format!("/ui/callback?code=abc&state={state_tok}"), None, true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(set_cookie_header(&resp).is_none());
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_oidc_callback_rejects_unknown_state() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let (state, _fake) = ui_oidc_state(dir.path());
+        let app = ui_read_router(state);
+
+        // No pending login for this state → rejected, no session.
+        let resp = app
+            .oneshot(get_req("/ui/callback?code=abc&state=deadbeef", None, true))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(set_cookie_header(&resp).is_none());
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_fact_reports_source_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_memory(layer, "fact:a", "alice owns billing");
+            ui_insert_chunk(layer, "chunk:a", "guide.md");
+            layer
+                .insert_edge("fact:a", "chunk:a", "DERIVED_FROM", HashMap::new())
+                .unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceNodeRequest {
+            layer: "team".to_string(),
+            canonical_id: "fact:a".to_string(),
+        };
+        let Json(trace) = ui_provenance_fact(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("fact trace");
+        assert_eq!(trace.fact_canonical_id, "fact:a");
+        assert_eq!(trace.body.as_deref(), Some("alice owns billing"));
+        assert_eq!(trace.chunks.len(), 1);
+        assert_eq!(trace.chunks[0].source_file.as_deref(), Some("guide.md"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_fact_still_traces_a_retired_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_memory(layer, "fact:a", "alice owns billing");
+            ui_insert_chunk(layer, "chunk:a", "guide.md");
+            layer
+                .insert_edge("fact:a", "chunk:a", "DERIVED_FROM", HashMap::new())
+                .unwrap();
+            // Soft-retire the chunk: the read endpoint must still surface it.
+            stack.remove_node("team", "chunk:a", "test").unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceNodeRequest {
+            layer: "team".to_string(),
+            canonical_id: "fact:a".to_string(),
+        };
+        let Json(trace) = ui_provenance_fact(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("fact trace");
+        assert_eq!(trace.chunks.len(), 1, "retired chunk is still traced, not hidden");
+        assert!(trace.chunks[0].retired_at.is_some());
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_fact_unknown_id_is_404() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceNodeRequest {
+            layer: "team".to_string(),
+            canonical_id: "fact:ghost".to_string(),
+        };
+        let err = ui_provenance_fact(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect_err("unknown id");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_entity_aggregates_mentioning_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_memory(layer, "fact:a", "alice owns billing");
+            ui_insert_memory(layer, "fact:b", "alice manages payroll");
+            layer
+                .insert_edge("fact:a", "entity:alice", "MENTIONS", HashMap::new())
+                .unwrap();
+            layer
+                .insert_edge("fact:b", "entity:alice", "MENTIONS", HashMap::new())
+                .unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceNodeRequest {
+            layer: "team".to_string(),
+            canonical_id: "entity:alice".to_string(),
+        };
+        let Json(trace) = ui_provenance_entity(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("entity trace");
+        assert_eq!(trace.name.as_deref(), Some("Alice"));
+        assert_eq!(trace.facts.len(), 2);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_relation_reports_edge_and_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_entity(layer, "entity:billing", "Billing");
+            ui_insert_memory(layer, "fact:a", "alice owns billing");
+            layer
+                .insert_edge("fact:a", "entity:alice", "MENTIONS", HashMap::new())
+                .unwrap();
+            layer
+                .insert_edge("fact:a", "entity:billing", "MENTIONS", HashMap::new())
+                .unwrap();
+            let mut edge = HashMap::new();
+            edge.insert("relation_type".to_owned(), Value::String("owns".into()));
+            layer
+                .insert_edge("entity:alice", "entity:billing", "RELATES_TO", edge)
+                .unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceRelationRequest {
+            layer: "team".to_string(),
+            source: "entity:alice".to_string(),
+            relation_type: "owns".to_string(),
+            target: "entity:billing".to_string(),
+        };
+        let Json(trace) = ui_provenance_relation(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("relation trace");
+        assert!(trace.edge_found);
+        assert_eq!(trace.candidate_facts.len(), 1);
+        assert_eq!(trace.candidate_facts[0].fact_canonical_id, "fact:a");
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_duplicates_entities_lists_open_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_entity(layer, "entity:alicia", "Alicia");
+            let mut edge = HashMap::new();
+            edge.insert("score".to_owned(), Value::Float64(0.92));
+            edge.insert("detection_method".to_owned(), Value::String("fuzzy".into()));
+            edge.insert("detected_at".to_owned(), Value::Int64(1000));
+            layer
+                .insert_edge("entity:alice", "entity:alicia", "POSSIBLE_DUPLICATE", edge)
+                .unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiDuplicatesRequest {
+            layer: "team".to_string(),
+        };
+        let Json(pairs) = ui_duplicates_entities(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("duplicates list");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].high_canonical_id, "entity:alice");
+        assert_eq!(pairs[0].low_canonical_id, "entity:alicia");
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_duplicates_facts_empty_is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+
+        let state = ui_app_state(dir.path());
+        let request = UiDuplicatesRequest {
+            layer: "team".to_string(),
+        };
+        let Json(pairs) = ui_duplicates_facts(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("fact duplicates list");
+        assert!(pairs.is_empty());
+    }
+
+    #[cfg(all(
+        feature = "ui",
+        any(feature = "connector-mediawiki", feature = "connector-confluence")
+    ))]
+    #[tokio::test]
+    async fn ui_stale_unknown_connector_is_400() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+
+        let state = ui_app_state(dir.path());
+        let request = UiStaleRequest {
+            connector: "bogus".to_string(),
+            instance: "https://wiki.test".to_string(),
+            source_base_url: Some("https://wiki.test/w/api.php".to_string()),
+            source_collection: None,
+            credential_env: None,
+            email: None,
+        };
+        let err = ui_stale(State(state), Json(request))
+            .await
+            .err()
+            .expect("unknown connector should be rejected");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    // ── Operator browser UI HTML page tests (`ui` feature) ─────────────
+    //
+    // These drive the rendered pages over the real router (routing, the shared
+    // auth layer, query extraction, and template rendering), so a page cannot
+    // pass while diverging from the JSON read it mirrors.
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_index_page_links_the_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client.get(format!("{}/ui", server.base_url)).send().unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().unwrap();
+        assert!(body.contains("Operator inspection"));
+        assert!(body.contains("/ui/runs"));
+        assert!(body.contains("/ui/search"));
+        assert!(body.contains("/ui/duplicates/entities"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_runs_page_lists_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let run_uuid = "11111111-2222-3333-4444-555555555555";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [ { "content": "a clean body", "actor": "alice", "metadata": { "canonical_id": "ui-run-1" } } ],
+                "ingestion_run": { "run_uuid": run_uuid, "argv": ["--directory", "docs"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let page = client
+            .get(format!("{}/ui/runs?run_uuid={run_uuid}", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let body = page.text().unwrap();
+        assert!(body.contains(run_uuid), "runs page must list the run uuid");
+        assert!(body.contains("--directory"), "argv must be rendered");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_search_page_renders_explain_and_provenance_link() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "mem-fox", "the quick brown fox jumps over the lazy dog");
+        });
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/search?q=fox&explain=true", server.base_url))
+            .send()
+            .unwrap();
+        let status = page.status();
+        let body = page.text().unwrap();
+        assert_eq!(status, 200, "body: {body}");
+        assert!(
+            body.contains("/ui/provenance/fact?layer=shared"),
+            "a hit must cross-link to its fact provenance"
+        );
+        assert!(body.contains("mem-fox"), "the hit's canonical id must render");
+        assert!(body.contains("text "), "the per-hit scoring breakdown must render");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_fact_page_renders_chunk_and_escapes_body() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_memory(layer, "fact:x", "<script>alert(1)</script> danger");
+            ui_insert_chunk(layer, "chunk:x", "guide.md");
+            layer
+                .insert_edge("fact:x", "chunk:x", "DERIVED_FROM", HashMap::new())
+                .unwrap();
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/provenance/fact?layer=team&id=fact:x", server.base_url))
+            .send()
+            .unwrap();
+        let status = page.status();
+        let body = page.text().unwrap();
+        assert_eq!(status, 200, "body: {body}");
+        assert!(body.contains("guide.md"), "the source chunk must render");
+        assert!(body.contains("danger"), "the fact body must render");
+        assert!(
+            !body.contains("<script>"),
+            "the body must be HTML-escaped, not rendered as raw markup"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_fact_page_unknown_id_is_404() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!(
+                "{}/ui/provenance/fact?layer=team&id=fact:ghost",
+                server.base_url
+            ))
+            .send()
+            .unwrap();
+        assert_eq!(page.status(), 404);
+        assert!(page.text().unwrap().contains("404"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_duplicates_entities_page_lists_pair_with_links() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_entity(layer, "entity:alicia", "Alicia");
+            let mut edge = HashMap::new();
+            edge.insert("score".to_owned(), Value::Float64(0.92));
+            edge.insert("detection_method".to_owned(), Value::String("fuzzy".into()));
+            edge.insert("detected_at".to_owned(), Value::Int64(1000));
+            layer
+                .insert_edge("entity:alice", "entity:alicia", "POSSIBLE_DUPLICATE", edge)
+                .unwrap();
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/duplicates/entities?layer=team", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let body = page.text().unwrap();
+        assert!(body.contains("Alice"), "the pair endpoints must render");
+        assert!(
+            body.contains("/ui/provenance/entity?layer=team"),
+            "each endpoint must cross-link to its provenance"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_duplicates_page_is_read_only_and_points_to_the_cli() {
+        // v1 renders duplicate candidates but never mutates them: accept/reject
+        // is a CLI/local-only action. Lock in that the page carries no mutation
+        // control and that it directs the operator to the CLI instead.
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_entity(layer, "entity:alicia", "Alicia");
+            let mut edge = HashMap::new();
+            edge.insert("score".to_owned(), Value::Float64(0.92));
+            edge.insert("detection_method".to_owned(), Value::String("fuzzy".into()));
+            edge.insert("detected_at".to_owned(), Value::Int64(1000));
+            layer
+                .insert_edge("entity:alice", "entity:alicia", "POSSIBLE_DUPLICATE", edge)
+                .unwrap();
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/duplicates/entities?layer=team", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let body = page.text().unwrap();
+
+        // The candidate still renders, and the page tells the operator how to act.
+        assert!(body.contains("Alice"), "the candidate pair must still render");
+        assert!(
+            body.contains("graph duplicates"),
+            "the page must point the operator to the CLI review command"
+        );
+
+        // The only POST form is the global logout control; no form mutates data.
+        // The layer query is a read-only GET, and review stays a CLI action, so no
+        // POST form targets the duplicate surface.
+        assert_eq!(
+            body.to_lowercase().matches("method=\"post\"").count(),
+            1,
+            "the only POST form on a read-only page is the logout control"
+        );
+        assert!(
+            body.contains("action=\"/ui/logout\""),
+            "the sole POST form is the logout control"
+        );
+        for control in ["Accept", "Reject", "Merge"] {
+            assert!(!body.contains(control), "no {control} action may appear in the browser");
+        }
+
+        // No review endpoint was added to the router: a plausible mutation path
+        // is unrouted, not a live handler.
+        let mutate = client
+            .post(format!("{}/ui/duplicates/entities/accept", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(
+            mutate.status(),
+            404,
+            "the browser exposes no duplicate-review mutation endpoint"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_duplicates_facts_page_without_layer_shows_form() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/duplicates/facts", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(
+            page.status(),
+            200,
+            "a layerless duplicates page renders the form, not a 400"
+        );
+        assert!(page.text().unwrap().contains("Enter a layer id"));
+    }
+
+    #[cfg(all(
+        feature = "ui",
+        any(feature = "connector-mediawiki", feature = "connector-confluence")
+    ))]
+    #[test]
+    fn ui_stale_page_without_params_shows_form() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client.get(format!("{}/ui/stale", server.base_url)).send().unwrap();
+        assert_eq!(page.status(), 200);
+        assert!(page.text().unwrap().contains("Stale sources"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_page_inherits_the_data_plane_auth_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        // Secure default (no `--insecure`) with no tokens locks the data plane;
+        // the UI rides the same middleware, so an unauthenticated GET is 401.
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        let page = client.get(format!("{}/ui", server.base_url)).send().unwrap();
+        assert_eq!(page.status(), 401, "the UI must inherit auth-required-by-default");
     }
 
     fn timeline_insert_node(dir: &Path, layer_id: &str, canonical_id: &str, name: &str, updated_at: Option<i64>) {
@@ -6216,6 +8366,12 @@ mod tests {
                     // sibling `backups/<slug>` from `default_backup_root`.
                     backup_root: db_dir.join("_test_backups"),
                     oidc,
+                    #[cfg(feature = "ui")]
+                    ui_sessions: Arc::new(RwLock::new(HashMap::new())),
+                    #[cfg(feature = "ui")]
+                    oidc_pending: Arc::new(RwLock::new(HashMap::new())),
+                    #[cfg(feature = "ui")]
+                    authcode_client: Arc::new(crate::oidc::HttpOidcClient::new().unwrap()),
                 };
                 // Mirrors the production posture split in `router()`. Keep these
                 // two sub-routers in sync with the production builders so 47.3
@@ -6270,9 +8426,16 @@ mod tests {
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state.clone());
 
+                // Mirror the production `router()` merge so the operator UI
+                // pages are reachable in tests under the `ui` feature.
+                #[cfg(feature = "ui")]
+                let ui_state = state.clone();
                 let app = always_auth_data_plane
                     .merge(opt_out_data_plane)
                     .merge(test_admin_router(state));
+                #[cfg(feature = "ui")]
+                let app = app.merge(ui_read_router(ui_state));
+
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
                         let _ = shutdown_rx.await;

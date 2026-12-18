@@ -10,6 +10,7 @@ name = "elastane"
 path = "src/main.rs"
 
 [dependencies]
+askama = { workspace = true, optional = true }
 async-trait.workspace = true
 base64.workspace = true
 axum.workspace = true
@@ -72,6 +73,12 @@ trybuild = { workspace = true }
 # can drop them with `--no-default-features` (re-enabling any they want).
 default = ["connector-mediawiki", "connector-confluence"]
 test-fakes = ["elastane-inference/test-fakes"]
+
+# The operator browser UI. Off by default so CLI-only and agent installs that
+# never serve a UI carry none of its endpoints or embedded assets. Enabling it
+# compiles the operator read endpoints into `elastane serve`; the stale-source
+# endpoint additionally needs a connector feature to have a source to list.
+ui = ["dep:askama"]
 
 # Per-connector gates: a build carries only the connectors it enables, so a
 # connector's source-specific API dependencies never bloat a build that omits it.
