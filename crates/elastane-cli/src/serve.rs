@@ -696,6 +696,13 @@ pub(crate) async fn build_extraction_provider_from_config(
             elastane_inference::openai::OpenAiExtractionProvider::new(api_key()?, &config.model)
                 .map_err(|e| format!("failed to create OpenAI extraction provider: {e}"))?,
         ),
+        "openrouter" => Arc::new(
+            elastane_inference::openai::OpenAiExtractionProvider::builder(api_key()?, &config.model)
+                .with_base_url("https://openrouter.ai/api/v1")
+                .with_provider(elastane_inference::usage::PROVIDER_OPENROUTER)
+                .build()
+                .map_err(|e| format!("failed to create OpenRouter extraction provider: {e}"))?,
+        ),
         "bedrock" => Arc::new(
             elastane_inference::BedrockExtractionProvider::from_default_chain(&config.model)
                 .await
@@ -734,6 +741,13 @@ pub(crate) async fn build_fact_verifier(registry: &LayerRegistry) -> Result<Opti
         "openai" => Arc::new(
             elastane_inference::openai::OpenAiFactVerifier::new(api_key()?, &config.model)
                 .map_err(|e| format!("failed to create OpenAI fact verifier: {e}"))?,
+        ),
+        "openrouter" => Arc::new(
+            elastane_inference::openai::OpenAiFactVerifier::builder(api_key()?, &config.model)
+                .with_base_url("https://openrouter.ai/api/v1")
+                .with_provider(elastane_inference::usage::PROVIDER_OPENROUTER)
+                .build()
+                .map_err(|e| format!("failed to create OpenRouter fact verifier: {e}"))?,
         ),
         "bedrock" => Arc::new(
             elastane_inference::BedrockFactVerifier::from_default_chain(&config.model)
@@ -14450,6 +14464,54 @@ mod tests {
             .expect("config present");
     }
 
+    /// A `--provider openrouter` config must build a real extraction provider
+    /// through the serve path, not fall through to `unknown extraction
+    /// provider`. The arm reads the bearer key from the configured
+    /// `api_key_env`, so the test sets `OPENROUTER_API_KEY` before building.
+    /// The arm's base URL and provider label are asserted directly on the
+    /// builder chain in `openai.rs`, where the concrete fields are visible.
+    #[tokio::test]
+    async fn build_extraction_provider_wires_openrouter_config() {
+        let _guard = ExtractionKeyGuard::set("OPENROUTER_API_KEY", "sk-openrouter-test");
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "openrouter".to_string(),
+                model: "openai/gpt-5-mini".to_string(),
+                api_key_env: "OPENROUTER_API_KEY".to_string(),
+            })
+            .unwrap();
+
+        build_extraction_provider(&registry)
+            .await
+            .expect("openrouter extraction provider builds")
+            .expect("config present");
+    }
+
+    /// The extraction-config allowlist is closed: a provider name outside the
+    /// known arms must fail loudly with `unknown extraction provider`, not build
+    /// a stray provider. The unknown arm returns before any `api_key_env` read,
+    /// so no env var is set.
+    #[tokio::test]
+    async fn build_extraction_provider_rejects_unknown_provider() {
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "not-a-real-provider".to_string(),
+                model: "whatever".to_string(),
+                api_key_env: "UNUSED".to_string(),
+            })
+            .unwrap();
+
+        let Err(err) = build_extraction_provider(&registry).await else {
+            panic!("unknown extraction provider must be rejected");
+        };
+        assert!(
+            err.contains("unknown extraction provider"),
+            "expected unknown-provider error, got: {err}"
+        );
+    }
+
     /// The verifier rides the same `bedrock` arm as extraction: a `--provider
     /// bedrock` config must build a Bedrock fact verifier without an
     /// `api_key_env` or network. Stub-driven `verify()` behavior is covered in
@@ -14470,5 +14532,53 @@ mod tests {
             .await
             .expect("bedrock fact verifier builds")
             .expect("config present");
+    }
+
+    /// A `--provider openrouter` config must build a real fact verifier through
+    /// the serve path, not fall through to `unknown extraction provider`. The
+    /// arm reads the bearer key from the configured `api_key_env`, so the test
+    /// sets `OPENROUTER_API_KEY` before building. The arm's base URL and
+    /// provider label are asserted directly on the builder chain in `openai.rs`,
+    /// where the concrete fields are visible.
+    #[tokio::test]
+    async fn build_fact_verifier_wires_openrouter_config() {
+        let _guard = ExtractionKeyGuard::set("OPENROUTER_API_KEY", "sk-openrouter-test");
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "openrouter".to_string(),
+                model: "openai/gpt-5-mini".to_string(),
+                api_key_env: "OPENROUTER_API_KEY".to_string(),
+            })
+            .unwrap();
+
+        build_fact_verifier(&registry)
+            .await
+            .expect("openrouter fact verifier builds")
+            .expect("config present");
+    }
+
+    /// The verifier rides the same closed allowlist as extraction: an unknown
+    /// provider name must fail with `unknown extraction provider` rather than
+    /// build a stray verifier. The unknown arm returns before any `api_key_env`
+    /// read, so no env var is set.
+    #[tokio::test]
+    async fn build_fact_verifier_rejects_unknown_provider() {
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "not-a-real-provider".to_string(),
+                model: "whatever".to_string(),
+                api_key_env: "UNUSED".to_string(),
+            })
+            .unwrap();
+
+        let Err(err) = build_fact_verifier(&registry).await else {
+            panic!("unknown extraction provider must be rejected");
+        };
+        assert!(
+            err.contains("unknown extraction provider"),
+            "expected unknown-provider error, got: {err}"
+        );
     }
 }
