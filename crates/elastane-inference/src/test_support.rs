@@ -10,14 +10,16 @@
 //! This mirrors the seam the downstream metrics layer uses to aggregate by
 //! feature/region without requiring providers to take a feature parameter.
 //!
-//! Install with [`tracing::subscriber::with_default`] for the duration of one
-//! provider call.
+//! Wrap one provider call in [`with_capture`] to collect its events.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Once};
+use std::task::{Context as TaskContext, Poll};
 
 use tracing::field::{Field, Visit};
-use tracing::instrument::WithSubscriber;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
@@ -113,8 +115,8 @@ struct SpanFieldSnapshot {
     fields: HashMap<String, FieldValue>,
 }
 
-/// Handle returned by [`install_capture`]. Holds the captured events; drop the
-/// dispatcher guard before reading.
+/// Handle returned by [`with_capture`]. Holds the captured events; read them
+/// after the captured future resolves.
 #[derive(Clone, Default)]
 pub(crate) struct CaptureHandle {
     events: Arc<Mutex<Vec<CapturedEvent>>>,
@@ -126,9 +128,22 @@ impl CaptureHandle {
     }
 }
 
-struct CapturingLayer {
-    events: Arc<Mutex<Vec<CapturedEvent>>>,
+type Sink = Arc<Mutex<Vec<CapturedEvent>>>;
+
+thread_local! {
+    /// The sink of the capture whose future this thread is polling right now.
+    /// Usage events emitted while it is unset belong to no capture and are dropped.
+    static CURRENT_SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
 }
+
+/// Captures for every test, installed once as the process-wide default and routing each event
+/// to [`CURRENT_SINK`].
+///
+/// A per-test scoped dispatcher raced: `tracing` caches each callsite's interest globally, so a
+/// callsite first hit by a parallel test with no dispatcher could be cached as "never" and skip
+/// a later capture's event. A global subscriber that is interested in every callsite leaves
+/// nothing to cache as "never" once it is installed.
+struct CapturingLayer;
 
 /// Bounded fields the metrics layer (and these tests) read from the active
 /// span scope at event time. Kept small and explicit so the snapshot stays in
@@ -158,6 +173,10 @@ where
         if event.metadata().target() != "elastane::llm::usage" {
             return;
         }
+        let Some(sink) = CURRENT_SINK.with(|current| current.borrow().clone()) else {
+            return;
+        };
+
         let mut visitor = CapturingVisitor::default();
         event.record(&mut visitor);
 
@@ -175,30 +194,71 @@ where
             }
         }
 
-        self.events.lock().unwrap().push(CapturedEvent {
+        sink.lock().unwrap().push(CapturedEvent {
             fields: visitor.fields,
             span_fields,
         });
     }
 }
 
-/// Run `body` with a subscriber installed that captures every
-/// `elastane::llm::usage` event. The returned [`CaptureHandle`] holds the
-/// captured events; inspect after the future resolves. The subscriber is
-/// attached to the future via [`WithSubscriber::with_subscriber`] so it stays
-/// in effect across `.await` points, unlike a synchronous
-/// `with_default` guard.
+fn install_capturing_subscriber() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        tracing::subscriber::set_global_default(Registry::default().with(CapturingLayer))
+            .expect("no other global tracing subscriber is set in elastane-inference tests");
+    });
+
+    // Installing the global default rebuilds the interest cache once. A callsite whose first hit
+    // straddled that rebuild can still hold the "never" it computed beforehand. Rebuilding here
+    // heals such a callsite before this capture's body runs.
+    tracing::callsite::rebuild_interest_cache();
+}
+
+/// Sets [`CURRENT_SINK`] for each poll of the wrapped future, and restores the previous value
+/// afterwards, so the capture follows the future across `.await` points on this thread.
+struct WithSink<Fut> {
+    inner: Pin<Box<Fut>>,
+    sink: Sink,
+}
+
+impl<Fut: Future> Future for WithSink<Fut> {
+    type Output = Fut::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        struct Restore(Option<Sink>);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = self.0.take();
+                CURRENT_SINK.with(|current| *current.borrow_mut() = previous);
+            }
+        }
+
+        let previous = CURRENT_SINK.with(|current| current.replace(Some(self.sink.clone())));
+        let _restore = Restore(previous);
+
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+/// Run `body` and capture every `elastane::llm::usage` event it emits while it is being polled.
+/// The returned [`CaptureHandle`] holds the captured events; inspect after the future resolves.
+///
+/// Events from tasks the body spawns onto other threads are not captured.
 pub(crate) async fn with_capture<F, Fut, R>(body: F) -> (R, CaptureHandle)
 where
     F: FnOnce(CaptureHandle) -> Fut,
-    Fut: std::future::Future<Output = R>,
+    Fut: Future<Output = R>,
 {
+    install_capturing_subscriber();
+
     let handle = CaptureHandle::default();
-    let layer = CapturingLayer {
-        events: handle.events.clone(),
-    };
-    let subscriber = Registry::default().with(layer);
-    let result = body(handle.clone()).with_subscriber(subscriber).await;
+    let result = WithSink {
+        inner: Box::pin(body(handle.clone())),
+        sink: handle.events.clone(),
+    }
+    .await;
+
     (result, handle)
 }
 
