@@ -4979,10 +4979,10 @@ async fn ingestion_run_list(
             let props = &subgraph.properties;
 
             let run_uuid = prop_string(props, "run_uuid").unwrap_or_default();
-            if let Some(ref wanted) = request.run_uuid {
-                if &run_uuid != wanted {
-                    continue;
-                }
+            if let Some(ref wanted) = request.run_uuid
+                && &run_uuid != wanted
+            {
+                continue;
             }
 
             let started_at = match props.get("started_at") {
@@ -5024,17 +5024,17 @@ async fn ingestion_run_list(
             .then(a.canonical_id.cmp(&b.canonical_id))
     });
 
-    if let Some(ref cursor) = request.after {
-        if let Some(pos) = runs.iter().position(|r| r.canonical_id == *cursor) {
-            runs.drain(..=pos);
-        }
+    if let Some(ref cursor) = request.after
+        && let Some(pos) = runs.iter().position(|r| r.canonical_id == *cursor)
+    {
+        runs.drain(..=pos);
     }
 
     const HARD_MAX: usize = 1000;
-    if let Some(limit) = request.limit {
-        if limit > HARD_MAX {
-            return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
-        }
+    if let Some(limit) = request.limit
+        && limit > HARD_MAX
+    {
+        return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
     }
 
     let has_more = match request.limit {
