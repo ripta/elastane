@@ -12,9 +12,9 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 use elastane_core::LayerId;
 use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
-use elastane_engine::{DatabaseManager, EnsuredLayer};
+use elastane_engine::{DatabaseManager, EnsuredLayer, LayerStack};
 use elastane_protocol::{
-    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
+    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
@@ -22,7 +22,7 @@ use elastane_timeline::Timeline;
 use crate::instance;
 use crate::project_config;
 use crate::source_document::{
-    SourceChunk, SourceDocument, SourceSection, chunk_metadata, derive_canonical_id, frontmatter_passthrough,
+    SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata, frontmatter_passthrough,
     resolve_frontmatter_identity,
 };
 use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
@@ -57,6 +57,11 @@ pub(crate) const ROOT_SECTION_ANCHOR: &str = "_root";
 /// Number of hex characters from the sub-chunk content's sha256 digest used
 /// as the disambiguator suffix when a section is split into N>=2 sub-chunks.
 const SUB_CHUNK_HASH_LEN: usize = 8;
+
+/// Token budget a section may hold before the chunker splits it at paragraph
+/// boundaries. Shared so every document source — the Markdown path and the
+/// `--from-json` hatch — chunks against the same policy.
+pub(crate) const DEFAULT_CHUNK_MAX_TOKENS: usize = 800;
 
 /// Items per HTTP sub-batch when posting to `/memory/add-batch` in remote
 /// mode. Bounds wire payload size and gives the server a chance to release
@@ -650,6 +655,52 @@ pub(crate) fn assemble_doc_canonical_id(
 /// own system name when they populate the same shape.
 const MARKDOWN_SOURCE_SYSTEM: &str = "markdown";
 
+/// Chunk a Markdown body into the normalized section/chunk shape.
+///
+/// This is the shared chunking policy — heading-based sectioning
+/// ([`parse_sections`]), oversize paragraph splitting, token estimation, content
+/// hashing, and the `sub_chunk_total` that drives the canonical-ID
+/// disambiguator — factored out so no connector re-implements it. `enrich` maps
+/// a `(heading_path, raw sub-content)` pair to the final chunk body that gets
+/// persisted, embedded, and hashed; each caller supplies its own metadata-prefix
+/// policy (the Markdown path prepends a `[Document:]`/`[Section:]` header,
+/// connectors their own). Source-provided section IDs are a per-connector
+/// concern, so `source_section_id` is left `None` here. Chunk `canonical_id`s are
+/// also left empty: the caller assigns them with
+/// [`assign_canonical_ids`](crate::source_document::assign_canonical_ids) once
+/// the full document's identity fields are set.
+pub(crate) fn chunk_markdown_body(
+    body: &str,
+    max_tokens: usize,
+    enrich: impl Fn(&[String], &str) -> String,
+) -> Vec<SourceSection> {
+    let parsed = parse_sections(body, max_tokens);
+    let mut sections: Vec<SourceSection> = Vec::with_capacity(parsed.len());
+    for (ordinal, section) in parsed.into_iter().enumerate() {
+        let sub_total = section.sub_contents.len();
+        let mut chunks: Vec<SourceChunk> = Vec::with_capacity(sub_total);
+        for sub in &section.sub_contents {
+            let enriched = enrich(&section.heading_hierarchy, sub);
+            let chunk_hash = hash_content(&enriched);
+            chunks.push(SourceChunk {
+                canonical_id: String::new(),
+                token_estimate: estimate_tokens(&enriched),
+                content_hash: chunk_hash,
+                sub_chunk_total: sub_total,
+                body: enriched,
+            });
+        }
+        sections.push(SourceSection {
+            heading_path: section.heading_hierarchy,
+            source_section_id: None,
+            ordinal,
+            content: section.raw_content,
+            chunks,
+        });
+    }
+    sections
+}
+
 /// Parse a Markdown document into the normalized [`SourceDocument`] shape.
 ///
 /// The origin tag comes from the resolved corpus `source_system` (flag or
@@ -690,31 +741,12 @@ fn build_source_document(
     }
     let resolved_system = source_system.unwrap_or(MARKDOWN_SOURCE_SYSTEM).to_string();
 
-    let parsed = parse_sections(body, max_tokens);
-
-    let mut sections: Vec<SourceSection> = Vec::with_capacity(parsed.len());
-    for (ordinal, section) in parsed.into_iter().enumerate() {
-        let sub_total = section.sub_contents.len();
-        let mut chunks: Vec<SourceChunk> = Vec::with_capacity(sub_total);
-        for sub in &section.sub_contents {
-            let enriched = enrich_chunk(relative_path, frontmatter, &section.heading_hierarchy, sub);
-            let chunk_hash = hash_content(&enriched);
-            chunks.push(SourceChunk {
-                canonical_id: String::new(),
-                token_estimate: estimate_tokens(&enriched),
-                content_hash: chunk_hash,
-                sub_chunk_total: sub_total,
-                body: enriched,
-            });
-        }
-        sections.push(SourceSection {
-            heading_path: section.heading_hierarchy,
-            source_section_id: None,
-            ordinal,
-            content: section.raw_content,
-            chunks,
-        });
-    }
+    // The Markdown path's enrichment prepends the `[Document:]`/`[Status:]`/
+    // `[Section:]` prefix; the shared chunker owns sectioning, splitting,
+    // hashing, and token estimation.
+    let sections = chunk_markdown_body(body, max_tokens, |heading_path, sub| {
+        enrich_chunk(relative_path, frontmatter, heading_path, sub)
+    });
 
     let mut doc = SourceDocument {
         source_system: resolved_system,
@@ -725,29 +757,13 @@ fn build_source_document(
         source_dir: source_dir.to_string(),
         relative_path: relative_path_str,
         updated_at: None,
+        revision_id: None,
         content_hash: content_hash.to_string(),
         frontmatter: frontmatter_passthrough(frontmatter),
         sections,
     };
 
-    // Fill canonical IDs in a second pass: `derive_canonical_id` borrows the
-    // whole document, so IDs are computed up front and then assigned.
-    let ids: Vec<Vec<String>> = doc
-        .sections
-        .iter()
-        .map(|section| {
-            section
-                .chunks
-                .iter()
-                .map(|chunk| derive_canonical_id(&doc, section, chunk))
-                .collect::<CliResult<Vec<_>>>()
-        })
-        .collect::<CliResult<Vec<_>>>()?;
-    for (section, section_ids) in doc.sections.iter_mut().zip(ids) {
-        for (chunk, id) in section.chunks.iter_mut().zip(section_ids) {
-            chunk.canonical_id = id;
-        }
-    }
+    assign_canonical_ids(&mut doc)?;
 
     Ok(doc)
 }
@@ -779,7 +795,7 @@ fn chunk_metadata_string_props(
 /// The actor is the fixed `ingest-docs` label (node-attribution on the timeline)
 /// in both modes; the operator identity recorded as ingest-run provenance is
 /// resolved separately per mode (authenticated user remotely, OS user locally).
-fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<MemoryAddRequest> {
+pub(crate) fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<MemoryAddRequest> {
     let total_chunks: usize = prepared
         .iter()
         .map(|d| d.sections.iter().map(|s| s.chunks.len()).sum::<usize>())
@@ -925,7 +941,10 @@ fn save_doc_state(path: &Path, state: &DocState) -> CliResult<()> {
 }
 
 /// Compute SHA-256 hex digest of file content.
-fn hash_content(content: &str) -> String {
+///
+/// `pub(crate)` so alternate document sources (e.g. the `--from-json` hatch)
+/// stamp their whole-document content hash with the same policy ingestion uses.
+pub(crate) fn hash_content(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     format!("{:x}", hasher.finalize())
@@ -1136,7 +1155,7 @@ pub(crate) fn run(
             &frontmatter,
             body,
             hash,
-            800,
+            DEFAULT_CHUNK_MAX_TOKENS,
         )?;
         let doc_chunks: usize = doc.sections.iter().map(|s| s.chunks.len()).sum();
 
@@ -1336,17 +1355,37 @@ fn emit_run_json_remote(
 // Local (direct-DB) ingestion path
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn run_local(
+/// Open handles and tallies returned by [`persist_documents_local`].
+///
+/// The live `manager`, `stack`, and `runtime` are handed back so a caller can
+/// keep working against the same open database — the Markdown path reuses them
+/// for inline `--infer` enrichment without reopening — and `results` carries the
+/// per-chunk responses (their canonical IDs scope that enrichment pass).
+pub(crate) struct LocalPersistResult {
+    pub manager: DatabaseManager,
+    pub stack: LayerStack,
+    pub runtime: tokio::runtime::Runtime,
+    pub layer_id: LayerId,
+    pub results: Vec<MemoryAddResponse>,
+    pub processed: usize,
+    pub chunk_count: usize,
+    pub already_ingested: usize,
+}
+
+/// Persist prepared documents through the in-process add-batch service: resolve
+/// (creating on first write) the writable layer, load the same secret-scan
+/// policy/context/allowlist a server would, scan, and persist.
+///
+/// This is the shared persistence core the Markdown ingest path and the wiki
+/// connector runner both build on, so neither re-implements layer resolution,
+/// secret scanning, or persistence. Sync-state bookkeeping (which files/pages
+/// have been seen) is the caller's concern — this core only writes memories.
+pub(crate) fn persist_documents_local(
     db_dir: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
-    doc_state: &mut DocState,
-    state_path: &Path,
-    files_skipped: usize,
-    infer: bool,
     json: bool,
-) -> CliResult<()> {
+) -> CliResult<LocalPersistResult> {
     if !json {
         println!(
             "Note: local-mode ingestion does not generate embeddings. \
@@ -1452,6 +1491,40 @@ fn run_local(
         }
     }
 
+    Ok(LocalPersistResult {
+        manager,
+        stack,
+        runtime,
+        layer_id,
+        results,
+        processed,
+        chunk_count,
+        already_ingested,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local(
+    db_dir: &Path,
+    prepared: &[SourceDocument],
+    ingestion_run: &IngestionRunMeta,
+    doc_state: &mut DocState,
+    state_path: &Path,
+    files_skipped: usize,
+    infer: bool,
+    json: bool,
+) -> CliResult<()> {
+    let LocalPersistResult {
+        manager,
+        stack,
+        runtime,
+        layer_id,
+        results,
+        processed,
+        chunk_count,
+        already_ingested,
+    } = persist_documents_local(db_dir, prepared, ingestion_run, json)?;
+
     // The batch is all-or-nothing — any persist error early-returns above — so on
     // reaching here every document landed. Record each source hash so a later
     // catch-up run skips unchanged files.
@@ -1525,18 +1598,29 @@ fn run_local(
 // Remote (HTTP) ingestion path
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-async fn run_remote(
+/// Tallies returned by [`persist_documents_remote`].
+pub(crate) struct RemotePersistResult {
+    pub processed: usize,
+    pub chunk_count: usize,
+    pub already_ingested: usize,
+    pub sub_batches: usize,
+}
+
+/// Persist prepared documents through the server's `/memory/add-batch` endpoint,
+/// flattening chunks across documents and posting them in bounded sub-batches
+/// under one ingestion run.
+///
+/// The remote sibling of [`persist_documents_local`]: the shared persistence core
+/// the Markdown ingest path and the wiki connector runner both build on. Sync
+/// state is the caller's concern; this core only posts chunks.
+pub(crate) async fn persist_documents_remote(
     instance_str: &str,
     base_url: &str,
     config_path: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
-    doc_state: &mut DocState,
-    state_path: &Path,
-    files_skipped: usize,
     json: bool,
-) -> CliResult<()> {
+) -> CliResult<RemotePersistResult> {
     let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
     let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
 
@@ -1589,6 +1673,33 @@ async fn run_remote(
     if let Some(sid) = session_id.as_deref() {
         destroy_session(&transport, sid).await;
     }
+
+    Ok(RemotePersistResult {
+        processed: total_files,
+        chunk_count,
+        already_ingested,
+        sub_batches: sub_batches_sent,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote(
+    instance_str: &str,
+    base_url: &str,
+    config_path: &Path,
+    prepared: &[SourceDocument],
+    ingestion_run: &IngestionRunMeta,
+    doc_state: &mut DocState,
+    state_path: &Path,
+    files_skipped: usize,
+    json: bool,
+) -> CliResult<()> {
+    let RemotePersistResult {
+        processed: total_files,
+        chunk_count,
+        already_ingested,
+        sub_batches: sub_batches_sent,
+    } = persist_documents_remote(instance_str, base_url, config_path, prepared, ingestion_run, json).await?;
 
     // All sub-batches succeeded (any HTTP error would have early-returned via
     // `?`), so persisting per-doc hashes reflects the actual server state.
