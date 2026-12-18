@@ -354,6 +354,11 @@ pub struct Provenance {
     pub materialized_from: Vec<LayerId>,
     /// The type of materialization (e.g. `"consensus"`).
     pub materialization_type: Option<String>,
+    /// If this entity was internalized from an advisory decree, the strength of
+    /// the source decree (e.g. `"advisory"`). The `_decree_*` properties are
+    /// stripped from the derived copy, so this mark is what keeps the derivation
+    /// auditable.
+    pub derived_from_decree: Option<String>,
 }
 
 impl Provenance {
@@ -376,6 +381,7 @@ impl Provenance {
             dissenting_layers: Vec::new(),
             materialized_from: Vec::new(),
             materialization_type: None,
+            derived_from_decree: None,
         }
     }
 
@@ -406,6 +412,7 @@ impl Provenance {
             dissenting_layers: Vec::new(),
             materialized_from: Vec::new(),
             materialization_type: None,
+            derived_from_decree: None,
         }
     }
 
@@ -535,6 +542,67 @@ pub struct Subgraph {
     pub edges: Vec<SubgraphEdge>,
 }
 
+/// The strength of a decreed (pinned) fact.
+///
+/// A decree is a normal fact node carrying a reserved `_decree_strength`
+/// property. Its presence marks the node as a decree; its value grades it.
+/// The strength governs whether a contradicting copy may exist, not whether the
+/// decree wins resolution (both strengths win).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DecreeStrength {
+    /// Wins resolution, but a contradicting lower-authority copy may be kept.
+    Advisory,
+    /// Wins resolution, and a contradicting copy is refused at operation time.
+    Binding,
+}
+
+impl DecreeStrength {
+    /// Returns the canonical string stored in the `_decree_strength` property.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Advisory => "advisory",
+            Self::Binding => "binding",
+        }
+    }
+
+    /// Parses a decree strength from its canonical string form.
+    ///
+    /// Accepts only `"advisory"` and `"binding"`. Any other value is a loud
+    /// error, so a caller validating an incoming strength (e.g. a write
+    /// handler) rejects a bad value at the boundary rather than storing it and
+    /// tripping the read-boundary check later.
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        match value {
+            "advisory" => Ok(Self::Advisory),
+            "binding" => Ok(Self::Binding),
+            other => Err(Error::InvalidDecreeStrength {
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Reads and validates the decree strength from a fact node's property map.
+///
+/// Returns `Ok(None)` when the node carries no `_decree_strength` property. A
+/// present property with an unknown string or a non-string value is a loud
+/// error at the read boundary, rather than being silently ignored.
+///
+/// Callers holding a `SearchHit` or `RankedHit` should use the accessors on
+/// those types; this is for reading the strength off a raw property map, such
+/// as a node subgraph exported during query resolution.
+pub fn decree_strength_from(properties: &HashMap<String, Value>) -> crate::Result<Option<DecreeStrength>> {
+    match properties.get("_decree_strength") {
+        None => Ok(None),
+        Some(Value::String(s)) if s == "advisory" => Ok(Some(DecreeStrength::Advisory)),
+        Some(Value::String(s)) if s == "binding" => Ok(Some(DecreeStrength::Binding)),
+        Some(Value::String(s)) => Err(Error::InvalidDecreeStrength { value: s.to_string() }),
+        Some(other) => Err(Error::InvalidDecreeStrength {
+            value: format!("{other:?}"),
+        }),
+    }
+}
+
 /// A single search result from vector, text, or hybrid search.
 ///
 /// Score semantics differ by search type: distance for vector search,
@@ -571,6 +639,26 @@ impl SearchHit {
             self.properties.get("_provenance_internalized_from_entity"),
             Some(Value::String(_))
         )
+    }
+
+    /// Returns `true` if this hit represents a decreed (pinned) fact.
+    pub fn is_decree(&self) -> bool {
+        matches!(self.properties.get("_decree_strength"), Some(Value::String(_)))
+    }
+
+    /// Returns the decree strength of this hit, or `None` if it is not a decree.
+    ///
+    /// A present but unrecognized `_decree_strength` value is a loud error.
+    pub fn decree_strength(&self) -> crate::Result<Option<DecreeStrength>> {
+        decree_strength_from(&self.properties)
+    }
+
+    /// Returns `true` if this hit is a binding decree.
+    ///
+    /// Fallible so an unrecognized `_decree_strength` surfaces loudly rather
+    /// than silently answering `false`.
+    pub fn is_binding(&self) -> crate::Result<bool> {
+        Ok(matches!(self.decree_strength()?, Some(DecreeStrength::Binding)))
     }
 }
 
@@ -914,6 +1002,26 @@ impl RankedHit {
             self.properties.get("_provenance_internalized_from_entity"),
             Some(Value::String(_))
         )
+    }
+
+    /// Returns `true` if this hit represents a decreed (pinned) fact.
+    pub fn is_decree(&self) -> bool {
+        matches!(self.properties.get("_decree_strength"), Some(Value::String(_)))
+    }
+
+    /// Returns the decree strength of this hit, or `None` if it is not a decree.
+    ///
+    /// A present but unrecognized `_decree_strength` value is a loud error.
+    pub fn decree_strength(&self) -> crate::Result<Option<DecreeStrength>> {
+        decree_strength_from(&self.properties)
+    }
+
+    /// Returns `true` if this hit is a binding decree.
+    ///
+    /// Fallible so an unrecognized `_decree_strength` surfaces loudly rather
+    /// than silently answering `false`.
+    pub fn is_binding(&self) -> crate::Result<bool> {
+        Ok(matches!(self.decree_strength()?, Some(DecreeStrength::Binding)))
     }
 }
 
@@ -1857,6 +1965,108 @@ mod tests {
         assert!(!plain.is_internalized());
     }
 
+    fn search_hit_with_props(props: HashMap<String, Value>) -> SearchHit {
+        SearchHit {
+            canonical_id: Some("c1".to_owned()),
+            node_id: grafeo::NodeId(1),
+            score: 1.0,
+            label: "Memory".to_owned(),
+            properties: props,
+        }
+    }
+
+    fn ranked_hit_with_props(props: HashMap<String, Value>) -> RankedHit {
+        RankedHit {
+            canonical_id: Some("c1".to_owned()),
+            node_id: grafeo::NodeId(1),
+            score: 1.0,
+            label: "Memory".to_owned(),
+            properties: props,
+            source_layer: LayerId::new("alice").unwrap(),
+            source_priority: Priority(0),
+        }
+    }
+
+    fn props_with_strength(value: Value) -> HashMap<String, Value> {
+        let mut props = HashMap::new();
+        props.insert("_decree_strength".to_owned(), value);
+        props
+    }
+
+    #[test]
+    fn decree_strength_as_str() {
+        assert_eq!(DecreeStrength::Advisory.as_str(), "advisory");
+        assert_eq!(DecreeStrength::Binding.as_str(), "binding");
+    }
+
+    #[test]
+    fn search_hit_binding_decree() {
+        let hit = search_hit_with_props(props_with_strength(Value::String("binding".into())));
+        assert!(hit.is_decree());
+        assert_eq!(hit.decree_strength().unwrap(), Some(DecreeStrength::Binding));
+        assert!(hit.is_binding().unwrap());
+    }
+
+    #[test]
+    fn search_hit_advisory_decree() {
+        let hit = search_hit_with_props(props_with_strength(Value::String("advisory".into())));
+        assert!(hit.is_decree());
+        assert_eq!(hit.decree_strength().unwrap(), Some(DecreeStrength::Advisory));
+        assert!(!hit.is_binding().unwrap());
+    }
+
+    #[test]
+    fn search_hit_plain_is_not_a_decree() {
+        let hit = search_hit_with_props(HashMap::new());
+        assert!(!hit.is_decree());
+        assert_eq!(hit.decree_strength().unwrap(), None);
+        assert!(!hit.is_binding().unwrap());
+    }
+
+    #[test]
+    fn ranked_hit_binding_decree() {
+        let hit = ranked_hit_with_props(props_with_strength(Value::String("binding".into())));
+        assert!(hit.is_decree());
+        assert_eq!(hit.decree_strength().unwrap(), Some(DecreeStrength::Binding));
+        assert!(hit.is_binding().unwrap());
+    }
+
+    #[test]
+    fn ranked_hit_advisory_decree() {
+        let hit = ranked_hit_with_props(props_with_strength(Value::String("advisory".into())));
+        assert!(hit.is_decree());
+        assert_eq!(hit.decree_strength().unwrap(), Some(DecreeStrength::Advisory));
+        assert!(!hit.is_binding().unwrap());
+    }
+
+    #[test]
+    fn ranked_hit_plain_is_not_a_decree() {
+        let hit = ranked_hit_with_props(HashMap::new());
+        assert!(!hit.is_decree());
+        assert_eq!(hit.decree_strength().unwrap(), None);
+        assert!(!hit.is_binding().unwrap());
+    }
+
+    #[test]
+    fn unknown_decree_strength_is_a_loud_error() {
+        let hit = search_hit_with_props(props_with_strength(Value::String("mandatory".into())));
+        let err = hit.decree_strength().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid _decree_strength value `mandatory`; expected `advisory` or `binding`"
+        );
+        assert!(hit.is_binding().is_err());
+    }
+
+    #[test]
+    fn non_string_decree_strength_is_a_loud_error() {
+        let hit = ranked_hit_with_props(props_with_strength(Value::Int64(1)));
+        // A non-string value in the reserved slot is corruption, not a decree.
+        assert!(!hit.is_decree());
+        assert!(hit.decree_strength().is_err());
+        assert!(hit.is_binding().is_err());
+    }
+
     #[test]
     fn internalized_and_materialized_are_mutually_exclusive() {
         let origin = LayerId::new("user-alice").unwrap();
@@ -1864,6 +2074,8 @@ mod tests {
         let internalized = Provenance::internalized(origin, "alice", 2_000_000, "fact-123", source, "alice", 2_000_100);
         assert!(internalized.is_internalized());
         assert!(internalized.materialization_type.is_none());
+        // A plain internalization is not decree-derived until the engine marks it.
+        assert!(internalized.derived_from_decree.is_none());
 
         let mut materialized = Provenance::new(LayerId::new("team-shared").unwrap(), "system", 3_000_000);
         materialized.materialization_type = Some("consensus".to_owned());
