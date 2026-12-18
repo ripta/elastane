@@ -60,15 +60,15 @@ pub(crate) fn resolve_introspection_secret(endpoint: &str, env_var_name: &str) -
 /// from the project config. Returns `None` (and the static `ELASTANE_API_KEY` /
 /// keychain chain remains the zero-config default) when neither is set.
 pub(crate) fn resolve_credential_command(project_config_path: Option<&std::path::Path>) -> CliResult<Option<String>> {
-    if let Ok(val) = std::env::var(CREDENTIAL_COMMAND_ENV) {
-        if !val.is_empty() {
-            return Ok(Some(val));
-        }
+    if let Ok(val) = std::env::var(CREDENTIAL_COMMAND_ENV)
+        && !val.is_empty()
+    {
+        return Ok(Some(val));
     }
-    if let Some(path) = project_config_path {
-        if let Some(cmd) = crate::project_config::load_credential_command(path)? {
-            return Ok(Some(cmd));
-        }
+    if let Some(path) = project_config_path
+        && let Some(cmd) = crate::project_config::load_credential_command(path)?
+    {
+        return Ok(Some(cmd));
     }
     Ok(None)
 }

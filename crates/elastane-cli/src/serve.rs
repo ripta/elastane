@@ -963,22 +963,22 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
     // the configured OIDC issuers; anything else is looked up as a static API key.
     // A JWT is never a valid static key, so a JWT-shaped token that fails OIDC
     // validation is rejected outright rather than retried against the registry.
-    if let Some(oidc) = &state.oidc {
-        if looks_like_jwt(token) {
-            let denylist = RegistryDenylist {
-                manager: state.manager.clone(),
-            };
-            return match oidc.validator.validate(token, oidc.fetcher.as_ref(), &denylist).await {
-                Ok(user) => {
-                    request.extensions_mut().insert(user);
-                    Ok(())
-                }
-                Err(e) => {
-                    debug!(error = %e, "OIDC token validation failed");
-                    Err(locked_or_generic_unauthorized(state, "invalid or expired token"))
-                }
-            };
-        }
+    if let Some(oidc) = &state.oidc
+        && looks_like_jwt(token)
+    {
+        let denylist = RegistryDenylist {
+            manager: state.manager.clone(),
+        };
+        return match oidc.validator.validate(token, oidc.fetcher.as_ref(), &denylist).await {
+            Ok(user) => {
+                request.extensions_mut().insert(user);
+                Ok(())
+            }
+            Err(e) => {
+                debug!(error = %e, "OIDC token validation failed");
+                Err(locked_or_generic_unauthorized(state, "invalid or expired token"))
+            }
+        };
     }
 
     let token_hash = hash_token(token);
@@ -1005,15 +1005,15 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
     // introspection-mode issuer can validate. Static keys are matched above first,
     // so a real API key is never sent to an IdP. Tried only when an introspector is
     // configured, so JWT-only / static-only deployments are unaffected.
-    if let Some(oidc) = &state.oidc {
-        if let Some(introspector) = &oidc.introspector {
-            match oidc.validator.introspect(token, introspector.as_ref()).await {
-                Ok(user) => {
-                    request.extensions_mut().insert(user);
-                    return Ok(());
-                }
-                Err(e) => debug!(error = %e, "OIDC introspection failed"),
+    if let Some(oidc) = &state.oidc
+        && let Some(introspector) = &oidc.introspector
+    {
+        match oidc.validator.introspect(token, introspector.as_ref()).await {
+            Ok(user) => {
+                request.extensions_mut().insert(user);
+                return Ok(());
             }
+            Err(e) => debug!(error = %e, "OIDC introspection failed"),
         }
     }
 
@@ -1153,25 +1153,25 @@ async fn admin_auth_middleware(
     // configured issuers and reaches the admin plane only if its derived
     // principal_type is Admin (the per-issuer opt-in elevation). A JWT-shaped
     // token never falls through to the static lookup.
-    if let Some(oidc) = &state.oidc {
-        if looks_like_jwt(&token) {
-            let denylist = RegistryDenylist {
-                manager: state.manager.clone(),
-            };
-            return match oidc.validator.validate(&token, oidc.fetcher.as_ref(), &denylist).await {
-                Ok(user) => {
-                    if !user.principal_type.is_admin() {
-                        return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
-                    }
-                    request.extensions_mut().insert(user);
-                    next.run(request).await
+    if let Some(oidc) = &state.oidc
+        && looks_like_jwt(&token)
+    {
+        let denylist = RegistryDenylist {
+            manager: state.manager.clone(),
+        };
+        return match oidc.validator.validate(&token, oidc.fetcher.as_ref(), &denylist).await {
+            Ok(user) => {
+                if !user.principal_type.is_admin() {
+                    return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
                 }
-                Err(e) => {
-                    debug!(error = %e, "OIDC admin token validation failed");
-                    (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response()
-                }
-            };
-        }
+                request.extensions_mut().insert(user);
+                next.run(request).await
+            }
+            Err(e) => {
+                debug!(error = %e, "OIDC admin token validation failed");
+                (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response()
+            }
+        };
     }
 
     let token_hash = hash_token(&token);
