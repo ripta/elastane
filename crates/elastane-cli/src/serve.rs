@@ -1914,12 +1914,12 @@ or restart with --insecure to allow unauthenticated data-plane requests";
 /// fallback, so a directly-presented token still works (bootstrap, tests, or a
 /// proxy that rewrites into `Authorization`). Empty values are treated as absent.
 fn extract_bearer_token(bearer_header: Option<&str>, headers: &HeaderMap) -> Option<String> {
-    if let Some(name) = bearer_header {
-        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let token = value.trim();
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
+    if let Some(name) = bearer_header
+        && let Some(value) = headers.get(name).and_then(|v| v.to_str().ok())
+    {
+        let token = value.trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
         }
     }
 
