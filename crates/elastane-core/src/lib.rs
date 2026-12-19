@@ -14,6 +14,7 @@ mod json_value;
 mod layer;
 mod metadata_filter;
 mod page_key;
+mod page_slug;
 mod policy;
 mod registry;
 mod routing;
@@ -33,16 +34,19 @@ pub use context::{ContextPath, ContextTree};
 pub use database_open::{open_database, open_database_read_only, spill_dir_for};
 pub use error::{Error, NODE_ALREADY_EXISTS_MESSAGE, Result};
 pub use id_prefix::{
-    PAGE_ID_PREFIX, PAGE_OWNED_ID_PREFIXES, RESERVED_CANONICAL_ID_PREFIXES, has_reserved_id_prefix, is_page_owned_id,
+    COUNTED_ID_NAMESPACES, OTHER_ID_NAMESPACE, PAGE_ID_PREFIX, PAGE_OWNED_ID_PREFIXES, RESERVED_CANONICAL_ID_PREFIXES,
+    has_reserved_id_prefix, id_namespace, is_page_owned_id, page_owned_remedy,
 };
 pub use json_value::json_to_grafeo;
-pub use layer::{ContentSynthesizer, Layer, NodeMatch};
+pub use layer::{ContentSynthesizer, Layer, NodeInstance, NodeMatch, now_epoch_millis};
 pub use metadata_filter::{FilterCondition, MetadataFilter};
 pub use page_key::{
     DOC_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_PREFIX, PageKeyError, PageNamespace, ROOT_SECTION_ANCHOR,
-    SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, assemble_doc_canonical_id, mint_doc_page_key,
-    normalize_relative_path, page_key_of, parse_section_id, strip_sub_chunk_suffix, sub_chunk_hash,
+    SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, WIKI_SLUG_BYTE_CAP, assemble_doc_canonical_id,
+    assemble_wiki_section_id, mint_doc_page_key, mint_wiki_page_key, normalize_relative_path, page_key_of,
+    parse_section_id, salted_sub_chunk_hash, strip_sub_chunk_suffix, sub_chunk_hash, wiki_section_anchor,
 };
+pub use page_slug::{UNICODE_TABLE_VERSIONS, UnicodeTableVersions, slug_segment};
 pub use policy::{
     ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, resolve_effective_policy,

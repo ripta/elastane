@@ -453,6 +453,17 @@ elastane sync --run-config [--config PATH] [--once]
 | `--config` | Override sync config path |
 | `--once` | Execute due rules once and exit |
 
+A node that is part of a page (an ID that starts with `ingest:doc:`, `wiki:page:`
+or `page:`) and holds a binding decree is not synced. A decree on one page section
+would win its whole page and refuse every lower write to it. The run leaves the
+target's copy as it is and names each skipped node in its report, with the
+remedy: clear the decree at the source with `memory_clear_decree`. A later
+incremental sync then picks the node up. A node whose decree strength cannot be
+read is skipped the same way, and listed apart, with the remedy of fixing or
+clearing the decree at the source. An advisory decree on such a node is stripped
+on the way in, by a local sync and by a remote server alike, and the copy is
+marked as derived from a decree, as `memory internalize` marks its copies.
+
 ### elastane db create
 
 Create a new database with a tier hierarchy.
@@ -898,6 +909,45 @@ Remove a tier-level authorization policy (reverts to defaults).
 
 ```
 elastane policy delete --db-dir PATH TIER
+```
+
+### elastane policy grant
+
+Give an identity or an attribute group explicit authority on one layer.
+
+```
+elastane policy grant [--db-dir PATH | --instance URI] [--capability CAPABILITY] LAYER (--identity ID | --attribute KEY=VALUE)
+```
+
+| Argument | Description |
+|----------|-------------|
+| `LAYER` | The layer the grant applies to. It must exist |
+| `--capability` | What the grant authorizes: `write` (the default), `certify` or `page_publish` |
+| `--identity ID` | Grant to one authenticated identity, such as `alice@corp.com` |
+| `--attribute KEY=VALUE` | Grant to an attribute value, such as `groups=infra` |
+
+A `write` grant admits ordinary writes to a layer under `write=explicit`. A
+`certify` grant admits certification and its revocation. A `page_publish` grant
+admits the page tools on the layer: `page_publish` into it, and `page_rename`,
+`page_delete` and `page_restore` with a named `layer`. It confers no other write,
+so a holder cannot add or update a memory there. Grant it to a principal you
+trust with the whole page set of the layer. Revoke every `page_publish` grant
+before you roll the server back to a release that predates the capability.
+
+### elastane policy grants
+
+List the grants on a layer.
+
+```
+elastane policy grants [--db-dir PATH | --instance URI] LAYER
+```
+
+### elastane policy revoke
+
+Remove one grant. The capability, the layer and the grantee must match the grant.
+
+```
+elastane policy revoke [--db-dir PATH | --instance URI] [--capability CAPABILITY] LAYER (--identity ID | --attribute KEY=VALUE)
 ```
 
 ### elastane route add
@@ -1352,7 +1402,12 @@ elastane memory history ID
 
 #### memory stats
 
-Per-layer memory counts.
+Per-layer memory counts. The table shows each layer's live and retired counts,
+then the same counts split by ID namespace (`ingest:doc:`, `wiki:page:`,
+`fact:` and so on, with `other` for IDs that have no reserved prefix). It ends
+with the size of the timeline database. A rewrite of a node retires its earlier
+copy and nothing purges it, so the retired counts and the timeline size show how
+much a layer has grown. `--output json` carries the same figures.
 
 ```
 elastane memory stats
@@ -1526,6 +1581,12 @@ what would be deleted.
 elastane memory delete-all [--layer ID] [--actor NAME] [--confirm]
 ```
 
+Sections of wiki pages written with `page_put` (IDs that start with `wiki:page:`)
+are left alone, and the dry-run does not list them. The reply counts them per
+prefix, as `excluded_by_prefix`. Remove a page with `page_delete`. Other page
+sections, such as `ingest:doc:`, are still deleted until the page model covers
+them.
+
 #### memory internalize
 
 Copy a memory across layers, optionally rewriting the text in the destination.
@@ -1534,6 +1595,10 @@ Copy a memory across layers, optionally rewriting the text in the destination.
 elastane memory internalize ID --source-layer ID --target-layer ID \
     [--text-override TEXT] [--actor NAME]
 ```
+
+A section of a page is refused: an ID that starts with `ingest:doc:`,
+`wiki:page:` or `page:`. One copied section would make a version of its page that
+wins over the full page in the target layer. The error names what to do instead.
 
 #### memory add-batch
 
@@ -1552,6 +1617,9 @@ target layer and writes a derived summary memory.
 ```
 elastane memory summarize [--layer ID]
 ```
+
+Sections of wiki pages written with `page_put` are neither summarized nor
+retired. The reply counts them per prefix, as `excluded_by_prefix`.
 
 #### memory export
 
@@ -1572,6 +1640,12 @@ timeline entry with the supplied actor.
 ```
 elastane memory import [--file PATH] [--layer ID] [--actor NAME]
 ```
+
+An export whose root is a section of a page is refused, for the reason given
+under `memory internalize`: the root ID starts with `ingest:doc:`, `wiki:page:` or
+`page:`. The error names the remedy for that prefix. Only the root decides, so an
+exported fact that points at chunks still imports, and so does an `ingest:commit:`
+node.
 
 ### elastane graph
 

@@ -371,6 +371,15 @@ pub struct Provenance {
     /// stripped from the derived copy, so this mark is what keeps the derivation
     /// auditable.
     pub derived_from_decree: Option<String>,
+    /// If this entity is a published copy of a page section, the layer the page was published from.
+    #[serde(default)]
+    pub published_from_layer: Option<LayerId>,
+    /// If this entity is a published copy of a page section, who published it.
+    #[serde(default)]
+    pub published_by: Option<String>,
+    /// When the page was published (UTC milliseconds since Unix epoch).
+    #[serde(default)]
+    pub published_at: Option<i64>,
 }
 
 impl Provenance {
@@ -394,6 +403,9 @@ impl Provenance {
             materialized_from: Vec::new(),
             materialization_type: None,
             derived_from_decree: None,
+            published_from_layer: None,
+            published_by: None,
+            published_at: None,
         }
     }
 
@@ -425,6 +437,9 @@ impl Provenance {
             materialized_from: Vec::new(),
             materialization_type: None,
             derived_from_decree: None,
+            published_from_layer: None,
+            published_by: None,
+            published_at: None,
         }
     }
 
@@ -755,7 +770,10 @@ pub const CERTIFICATION_RECOVERY_ACTOR: &str = "system:certification:recover";
 /// earlier fingerprint.
 fn is_legacy_fingerprint_excluded(key: &str, value: &Value) -> bool {
     key.starts_with('_')
-        || matches!(key, "canonical_id" | "created_at" | "updated_at" | "retired_at")
+        || matches!(
+            key,
+            "canonical_id" | "created_at" | "updated_at" | "retired_at" | "inserted_at"
+        )
         || matches!(value, Value::Vector(_))
 }
 
@@ -2544,6 +2562,7 @@ mod tests {
         decorated.insert("canonical_id".to_owned(), Value::String("fact-1".into()));
         decorated.insert("created_at".to_owned(), Value::Int64(10));
         decorated.insert("updated_at".to_owned(), Value::Int64(20));
+        decorated.insert("inserted_at".to_owned(), Value::Int64(15));
         decorated.insert("_provenance_origin_layer".to_owned(), Value::String("alice".into()));
         decorated.insert("_decree_strength".to_owned(), Value::String("binding".into()));
         decorated.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::String("stamp".into()));

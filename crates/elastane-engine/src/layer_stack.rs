@@ -13,8 +13,9 @@ use elastane_core::{
     ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, CrossLayerFusionExplain,
     DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata,
     ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, MetadataFilter,
-    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
-    TierConfigMap, TierName, content_fingerprint, decompose_fusion_contributions, is_page_owned_id, page_key_of,
+    NEVER_CARRIED_KEYS, NodeInstance, PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy,
+    RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName, content_fingerprint,
+    decompose_fusion_contributions, is_page_owned_id, now_epoch_millis, page_key_of,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline, WriteProvenance};
@@ -22,6 +23,20 @@ use tracing::{info, warn};
 
 use crate::error::{Error, Result};
 use crate::graph_traversal::{self, RelatedQuery, TraversalAnchor};
+
+/// Picks the one write time for rewriting the live copy of `canonical_id`.
+///
+/// The rewrite retires the old copy and inserts a new one at this time. The time is `requested` or the current time,
+/// raised to one past the latest `inserted_at` or `retired_at` on any copy of the ID. That keeps `inserted_at` unique
+/// per ID, and keeps each `retired_at` above the copy's own `inserted_at` and any earlier retire time. A requested time
+/// that already clears the latest stamp is used as given.
+fn rewrite_time(layer: &dyn Layer, canonical_id: &str, requested: Option<i64>) -> Result<i64> {
+    let wanted = requested.unwrap_or_else(now_epoch_millis);
+    Ok(match layer.latest_write_time(canonical_id)? {
+        Some(latest) => wanted.max(latest + 1),
+        None => wanted,
+    })
+}
 
 /// Refuses a page-owned ID. This is the one check behind every manual, rematerialization and cascade entry.
 ///
@@ -272,6 +287,21 @@ impl LayerStack {
         properties: HashMap<String, Value>,
         actor: &str,
     ) -> Result<String> {
+        self.insert_node_at(layer_id, label, properties, actor, None)
+    }
+
+    /// As [`Self::insert_node`], stamping the copy's `inserted_at` with `write_time` (epoch milliseconds).
+    ///
+    /// `None` stamps the current time. A caller that writes several copies as one operation passes one time to each
+    /// call.
+    pub fn insert_node_at(
+        &self,
+        layer_id: &str,
+        label: &str,
+        properties: HashMap<String, Value>,
+        actor: &str,
+        write_time: Option<i64>,
+    ) -> Result<String> {
         let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
             id: layer_id.to_owned(),
         })?;
@@ -297,7 +327,7 @@ impl LayerStack {
             });
         }
 
-        let inserted = layer.insert_node(label, properties)?;
+        let inserted = layer.insert_node_at(label, properties, write_time)?;
         self.record_timeline_entry(actor, layer.id(), ChangeAction::Create, &inserted, None, || {
             layer
                 .export_subgraph(&inserted)
@@ -329,6 +359,23 @@ impl LayerStack {
         non_diffable: &[&str],
         actor: &str,
     ) -> Result<(String, UpsertOutcome)> {
+        self.upsert_node_at(layer_id, label, properties, non_diffable, actor, None)
+    }
+
+    /// As [`Self::upsert_node`], with one write time for the whole call.
+    ///
+    /// `write_time` (epoch milliseconds) stamps the new copy's `inserted_at` and the replaced copy's `retired_at`,
+    /// so a replaced copy's live span ends where the new copy's begins. `None` reads the clock once and uses that
+    /// time for both.
+    pub fn upsert_node_at(
+        &self,
+        layer_id: &str,
+        label: &str,
+        properties: HashMap<String, Value>,
+        non_diffable: &[&str],
+        actor: &str,
+        write_time: Option<i64>,
+    ) -> Result<(String, UpsertOutcome)> {
         let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
             id: layer_id.to_owned(),
         })?;
@@ -351,7 +398,7 @@ impl LayerStack {
         }
 
         if layer.node_by_canonical_id(&canonical_id)?.is_none() {
-            let inserted = layer.insert_node(label, properties)?;
+            let inserted = layer.insert_node_at(label, properties, write_time)?;
             self.record_timeline_entry(actor, layer.id(), ChangeAction::Create, &inserted, None, || {
                 layer
                     .export_subgraph(&inserted)
@@ -367,10 +414,11 @@ impl LayerStack {
         }
 
         // Full overwrite: soft-delete the predecessor (sets `retired_at`),
-        // then insert a fresh node carrying the new property map.
+        // then insert a fresh node carrying the new property map. Both take one time.
         let before = serde_json::to_value(&existing.properties).ok();
-        layer.remove_node(&canonical_id)?;
-        layer.insert_node(label, properties)?;
+        let at = rewrite_time(layer.as_ref(), &canonical_id, write_time)?;
+        layer.remove_node_at(&canonical_id, Some(at))?;
+        layer.insert_node_at(label, properties, Some(at))?;
         self.record_timeline_entry(actor, layer.id(), ChangeAction::Update, &canonical_id, before, || {
             layer
                 .export_subgraph(&canonical_id)
@@ -378,6 +426,32 @@ impl LayerStack {
                 .and_then(|sg| serde_json::to_value(&sg.properties).ok())
         });
         Ok((canonical_id, UpsertOutcome::Updated))
+    }
+
+    /// Refuses a write of `canonical_id` to `layer_id` that a binding decree in a higher-authority layer blocks.
+    ///
+    /// This is the check `insert_node` and `upsert_node` make before they write. A caller that writes a set of nodes as
+    /// one unit runs it for every ID first, so a refusal leaves nothing written.
+    pub fn check_binding_decree(&self, layer_id: &str, canonical_id: &str) -> Result<()> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+        self.check_binding_decree_at(layer_id, layer.priority(), canonical_id)
+    }
+
+    /// Like [`Self::check_binding_decree`], for a layer that is not in the stack yet.
+    ///
+    /// `priority` is the priority the layer will have once created. `layer_id` only names it in the error. Nothing is
+    /// written.
+    pub fn check_binding_decree_at(&self, layer_id: &str, priority: Priority, canonical_id: &str) -> Result<()> {
+        match self.binding_decree_above(canonical_id, priority)? {
+            Some(decree_layer) => Err(Error::DecreeBlocksWrite {
+                canonical_id: canonical_id.to_owned(),
+                decree_layer: decree_layer.as_str().to_owned(),
+                target_layer: layer_id.to_owned(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Predicts the [`UpsertOutcome`] of a hypothetical [`Self::upsert_node`]
@@ -560,8 +634,24 @@ impl LayerStack {
         Ok(true)
     }
 
-    /// Soft-deletes a node and records a changelog entry when a timeline is configured.
+    /// Soft-deletes the live copy of a node and records a changelog entry when a timeline is configured.
+    ///
+    /// A retired copy of the same ID keeps its own `retired_at`. Returns `Ok(false)` when the ID has no live copy,
+    /// and records nothing then.
     pub fn remove_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
+        self.remove_node_at(layer_id, canonical_id, actor, None)
+    }
+
+    /// As [`Self::remove_node`], stamping `retired_at` with `write_time` (epoch milliseconds).
+    ///
+    /// `None` stamps the current time.
+    pub fn remove_node_at(
+        &self,
+        layer_id: &str,
+        canonical_id: &str,
+        actor: &str,
+        write_time: Option<i64>,
+    ) -> Result<bool> {
         let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
             id: layer_id.to_owned(),
         })?;
@@ -570,31 +660,11 @@ impl LayerStack {
             .export_subgraph(canonical_id)
             .ok()
             .and_then(|sg| serde_json::to_value(&sg.properties).ok());
-        let removed = layer.remove_node(canonical_id)?;
+        let removed = layer.remove_node_at(canonical_id, write_time)?;
         if removed {
             self.record_timeline_entry(actor, layer.id(), ChangeAction::Delete, canonical_id, before, || None);
         }
         Ok(removed)
-    }
-
-    /// Soft-deletes only the live copy of a node and records a changelog entry when a timeline is configured.
-    ///
-    /// Unlike [`Self::remove_node`], a retired copy of the same ID keeps its own `retired_at`. Returns `Ok(false)`
-    /// when the ID has no live copy, and records nothing then.
-    pub fn retire_live_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
-
-        let before = layer
-            .export_subgraph(canonical_id)
-            .ok()
-            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
-        let retired = layer.retire_live_node(canonical_id)?;
-        if retired {
-            self.record_timeline_entry(actor, layer.id(), ChangeAction::Delete, canonical_id, before, || None);
-        }
-        Ok(retired)
     }
 
     /// Inserts an edge between the live copies of two nodes and records a node update entry for the source node.
@@ -637,12 +707,52 @@ impl LayerStack {
         Ok(inserted)
     }
 
-    /// Inverse of [`Self::remove_node`]: clears `retired_at` on a soft-deleted
-    /// node and records a `ChangeAction::Update` timeline entry with `actor`.
+    /// Inserts an edge between two node instances and records a node update entry for the source node.
     ///
-    /// Returns `Ok(true)` when a retired node existed and was un-retired,
-    /// `Ok(false)` otherwise. The timeline entry is only recorded on success
-    /// so an idempotent revive call produces no spurious changelog noise.
+    /// Each end is one copy named by `(canonical_id, inserted_at)`, live or retired. An older copy of either ID gains
+    /// no edge. Returns `Ok(false)` when either end names no copy, and records nothing then.
+    pub fn insert_edge_between_instances(
+        &self,
+        layer_id: &str,
+        from: &NodeInstance<'_>,
+        to: &NodeInstance<'_>,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+        actor: &str,
+    ) -> Result<bool> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let before = layer
+            .export_subgraph(from.canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        let inserted = layer.insert_edge_between_instances(from, to, edge_type, properties)?;
+        if inserted {
+            self.record_timeline_entry(
+                actor,
+                layer.id(),
+                ChangeAction::Update,
+                from.canonical_id,
+                before,
+                || {
+                    layer
+                        .export_subgraph(from.canonical_id)
+                        .ok()
+                        .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+                },
+            );
+        }
+        Ok(inserted)
+    }
+
+    /// Inverse of [`Self::remove_node`]: clears `retired_at` on the newest retired copy and records a
+    /// `ChangeAction::Update` timeline entry with `actor`.
+    ///
+    /// Returns `Ok(true)` when a retired copy existed and was un-retired, `Ok(false)` otherwise. A live copy of the
+    /// ID, or several retired copies tied on the newest retire time, is an error. The timeline entry is only recorded
+    /// on success so an idempotent revive call produces no spurious changelog noise.
     pub fn unretire_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
         let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
             id: layer_id.to_owned(),
@@ -3104,6 +3214,15 @@ impl LayerStack {
         actor: &str,
         text_override: Option<&str>,
     ) -> Result<ImportResult> {
+        // One section copied into another layer would form a version of its page that wins page resolution over the
+        // full page there. A page moves only as a unit.
+        if let Some(remedy) = elastane_core::page_owned_remedy(canonical_id) {
+            return Err(Error::PageOwnedOperation {
+                canonical_id: canonical_id.to_owned(),
+                operation: "internalize",
+                remedy,
+            });
+        }
         let source = self.layers.get(source_layer_id).ok_or_else(|| Error::LayerNotFound {
             id: source_layer_id.to_owned(),
         })?;
@@ -3242,8 +3361,9 @@ impl LayerStack {
         // soft-delete the decree node, then insert the demoted copy. Operates on
         // the raw layer so this same-layer rewrite does not trip the
         // higher-layer binding check that guards `insert_node`.
-        layer.remove_node(canonical_id)?;
-        layer.insert_node(&subgraph.label, properties)?;
+        let at = rewrite_time(layer.as_ref(), canonical_id, None)?;
+        layer.remove_node_at(canonical_id, Some(at))?;
+        layer.insert_node_at(&subgraph.label, properties, Some(at))?;
 
         self.record_timeline_entry(
             actor,
@@ -3321,8 +3441,9 @@ impl LayerStack {
 
         // Full-overwrite rewrite in place on the raw layer, mirroring
         // `clear_decree`, so this same-layer rewrite does not trip write guards.
-        layer.remove_node(canonical_id)?;
-        layer.insert_node(&subgraph.label, properties)?;
+        let at = rewrite_time(layer.as_ref(), canonical_id, None)?;
+        layer.remove_node_at(canonical_id, Some(at))?;
+        layer.insert_node_at(&subgraph.label, properties, Some(at))?;
 
         self.record_timeline_entry(
             certified_by,
@@ -3380,8 +3501,9 @@ impl LayerStack {
         properties.retain(|k, _| !k.starts_with("_certification_"));
         properties.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
 
-        layer.remove_node(canonical_id)?;
-        layer.insert_node(&subgraph.label, properties)?;
+        let at = rewrite_time(layer.as_ref(), canonical_id, None)?;
+        layer.remove_node_at(canonical_id, Some(at))?;
+        layer.insert_node_at(&subgraph.label, properties, Some(at))?;
 
         self.record_timeline_entry(
             actor,
@@ -3412,12 +3534,13 @@ struct ConsensusGroup {
 }
 
 /// Returns `true` when `existing` and `incoming` are equal after dropping
-/// `canonical_id` and every key in `non_diffable` from each side.
+/// `canonical_id`, every never-carried key and every key in `non_diffable` from each side.
 ///
 /// `existing` comes from [`Layer::export_subgraph`], which already strips
 /// `canonical_id`; `incoming` is the caller-supplied property map, which
 /// carries it. Stripping it on both sides keeps the helper symmetric and the
-/// caller's `non_diffable` semantics straightforward.
+/// caller's `non_diffable` semantics straightforward. A never-carried key such as `inserted_at` is stamped on
+/// the stored copy and never present in a request, so counting it would make every upsert look changed.
 ///
 /// An upsert uses it to tell `Unchanged` from `Updated`. A caller that reads the live node itself, for example to skip
 /// an embedding for a write that will change nothing, uses it to reach the same answer.
@@ -3426,7 +3549,8 @@ pub fn diff_properties_match(
     incoming: &HashMap<String, Value>,
     non_diffable: &[&str],
 ) -> bool {
-    let is_excluded = |key: &str| key == "canonical_id" || non_diffable.contains(&key);
+    let is_excluded =
+        |key: &str| key == "canonical_id" || NEVER_CARRIED_KEYS.contains(&key) || non_diffable.contains(&key);
 
     let filtered_existing: HashMap<&str, &Value> = existing
         .iter()
@@ -3561,7 +3685,10 @@ fn consensus_properties(_label: &str, properties: &HashMap<String, Value>) -> Ve
 }
 
 fn is_consensus_system_property(key: &str) -> bool {
-    matches!(key, "canonical_id" | "retired_at" | "created_at" | "updated_at")
+    matches!(
+        key,
+        "canonical_id" | "retired_at" | "inserted_at" | "created_at" | "updated_at"
+    )
         || key.starts_with("_provenance_")
         // Certification is an attestation about a fact, not part of its content.
         // Excluding it keeps consensus inert to certification: a certified fact
@@ -4622,6 +4749,7 @@ mod tests {
         properties.insert("updated_at".to_owned(), Value::Int64(42));
         properties.insert("created_at".to_owned(), Value::Int64(7));
         properties.insert("retired_at".to_owned(), Value::Int64(9));
+        properties.insert("inserted_at".to_owned(), Value::Int64(5));
         properties.insert("canonical_id".to_owned(), Value::String("person-1".into()));
         properties.insert("_provenance_origin_layer".to_owned(), Value::String("alice".into()));
 

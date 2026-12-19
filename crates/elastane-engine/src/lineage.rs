@@ -61,7 +61,7 @@ use std::collections::HashSet;
 
 use grafeo::Value;
 
-use elastane_core::{DOC_CANONICAL_ID_PREFIX, Layer, LayerId, PageNamespace, parse_section_id};
+use elastane_core::{DOC_CANONICAL_ID_PREFIX, Layer, LayerId, PageNamespace, WIKI_PAGE_ID_PREFIX, parse_section_id};
 
 use crate::{LayerStack, Result};
 
@@ -104,6 +104,10 @@ pub const METHOD_EMBEDDING: &str = "embedding";
 /// Method string recorded on edges the ingest form-migration step writes, from a new-form section to the legacy
 /// section it replaces. See [`crate::form_migration`].
 pub const METHOD_FORM_MIGRATION: &str = "form-migration";
+
+/// Method string recorded on edges a page rename writes, from a section under the new slug to the section of the old
+/// slug it replaces. The anchor mapping is exact, so no heuristic ran.
+pub const METHOD_PAGE_RENAME: &str = "page-rename";
 
 /// Reserved actor recorded on the `ChangeAction::Update` timeline entry that
 /// the heuristic lineage pass produces on each successor node. Operators
@@ -532,11 +536,94 @@ pub(crate) fn read_existing_supersedes_targets(layer: &dyn Layer, canonical_id: 
     Ok(set)
 }
 
+/// The most `SUPERSEDES` edges a successor walk follows from a retired node.
+pub const SUCCESSOR_WALK_MAX_STEPS: usize = 8;
+
+/// The most distinct nodes a successor walk looks at. It bounds a graph that fans out.
+pub const SUCCESSOR_WALK_MAX_NODES: usize = 64;
+
+/// The live node that supersedes a retired one, and how many other live nodes the same step also found.
+///
+/// Several live successors happen when one retired ID is replaced twice, for example by a rename and then by a later
+/// edit after a restore. The walk still names one. `others` is how many it set aside, so a caller can say so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSuccessor {
+    /// The smallest live candidate of the step.
+    pub canonical_id: String,
+    /// The other live candidates of the same step.
+    pub others: usize,
+}
+
+/// Finds the live node that supersedes a retired one, following `SUPERSEDES` edges from successor to predecessor.
+///
+/// `retired` holds the canonical IDs to start from. At each step the walk reads the edges that end at any copy of
+/// each ID, retired copies included, because a successor edited later leaves its outgoing edge on a retired copy of
+/// itself. It reads the source of each edge by ID, and stops at the first step that has a live copy. A step sorts its
+/// candidates before it admits any, so the smallest live one wins. The result is the same whatever order the edge rows
+/// come back in. The other live candidates of that step are counted, not dropped without a trace. The walk gives up
+/// after [`SUCCESSOR_WALK_MAX_STEPS`] steps or [`SUCCESSOR_WALK_MAX_NODES`] nodes, and then reports no successor.
+pub fn find_live_successor(layer: &dyn Layer, retired: &[String]) -> Result<Option<LiveSuccessor>> {
+    let mut seen: HashSet<String> = retired.iter().cloned().collect();
+    let mut frontier: Vec<String> = retired.to_vec();
+    frontier.sort();
+    frontier.dedup();
+    for _ in 0..SUCCESSOR_WALK_MAX_STEPS {
+        let mut sources: Vec<String> = Vec::new();
+        let mut next: Vec<String> = Vec::new();
+        for id in &frontier {
+            let mut params = HashMap::new();
+            params.insert("cid".to_owned(), Value::String(id.as_str().into()));
+            let result = layer.execute_query_with_params(
+                "MATCH (s)-[:SUPERSEDES]->(t {canonical_id: $cid}) RETURN DISTINCT s.canonical_id",
+                params,
+            )?;
+            for row in result.rows() {
+                if let Some(Value::String(source)) = row.first() {
+                    sources.push(source.to_string());
+                }
+            }
+        }
+        sources.sort();
+        sources.dedup();
+        for source in sources {
+            if seen.len() < SUCCESSOR_WALK_MAX_NODES && seen.insert(source.clone()) {
+                next.push(source);
+            }
+        }
+        let mut live = Vec::new();
+        for candidate in &next {
+            if has_live_copy(layer, candidate)? {
+                live.push(candidate.clone());
+            }
+        }
+        if !live.is_empty() {
+            let others = live.len() - 1;
+            let canonical_id = live.swap_remove(0);
+            return Ok(Some(LiveSuccessor { canonical_id, others }));
+        }
+        if next.is_empty() {
+            return Ok(None);
+        }
+        frontier = next;
+    }
+    Ok(None)
+}
+
+fn has_live_copy(layer: &dyn Layer, canonical_id: &str) -> Result<bool> {
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+    let result = layer.execute_query_with_params(
+        "MATCH (n:Memory {canonical_id: $cid}) WHERE n.retired_at IS NULL RETURN n.canonical_id",
+        params,
+    )?;
+    Ok(!result.rows().is_empty())
+}
+
 /// Builds the property bag for a heuristic-derived edge per the settled
 /// edge-property convention: `detection_method` always present;
 /// `confidence` only for [`METHOD_BODY_SIMILARITY`]; `detected_at` always
 /// present.
-fn build_heuristic_edge_properties(candidate: &HeuristicCandidate, now_ms: i64) -> HashMap<String, Value> {
+pub fn build_heuristic_edge_properties(candidate: &HeuristicCandidate, now_ms: i64) -> HashMap<String, Value> {
     let mut props = HashMap::with_capacity(3);
     props.insert(
         EDGE_PROP_DETECTION_METHOD.to_owned(),
@@ -737,6 +824,14 @@ fn read_soft_marked_orphan_rows(layer: &dyn Layer) -> Result<Vec<OrphanRow>> {
             // simply cannot win the body-similarity rule.
             _ => String::new(),
         };
+        // The page write service links the sections it retires in the same call, and only to sections it created.
+        // A later scan would link a dropped section to an unchanged sibling, so it leaves `wiki:page:` orphans alone.
+        if matches!(
+            parse_section_id(&canonical_id),
+            Some(parsed) if parsed.namespace == PageNamespace::WikiPage
+        ) {
+            continue;
+        }
         let (source_dir, relative_path, section_anchor) = match parse_namespace_and_anchor(&canonical_id) {
             Some(parts) => parts,
             None => continue,
@@ -762,7 +857,7 @@ fn read_live_namespace_rows(layer: &dyn Layer, source_dir: &str, relative_path: 
          RETURN n.canonical_id, n.body",
     )?;
 
-    let namespace_prefix = format!("{DOC_CANONICAL_ID_PREFIX}{source_dir}:{relative_path}:");
+    let namespace_prefix = namespace_prefix(source_dir, relative_path);
     let mut rows = Vec::new();
     for row in result.rows() {
         let canonical_id = match row.first() {
@@ -789,20 +884,83 @@ fn read_live_namespace_rows(layer: &dyn Layer, source_dir: &str, relative_path: 
     Ok(rows)
 }
 
-/// Returns `(source_dir, relative_path, section_anchor)` for an `ingest:doc:` canonical ID, by the parse the ingest mint
-/// shares. The section anchor is returned as everything after the keying segments (still carrying any `#<hash>`
-/// suffix); callers that need the hash-stripped form pass it through [`anchor_stem`]. Returns `None` for any other ID,
-/// and when a keying segment or the anchor is empty.
+/// The ID prefix shared by every section of one namespace.
+///
+/// An `ingest:doc:` page has two keying segments. A `wiki:page:` page has one, the slug, and passes an empty
+/// `relative_path`.
+fn namespace_prefix(source_dir: &str, relative_path: &str) -> String {
+    if relative_path.is_empty() {
+        format!("{WIKI_PAGE_ID_PREFIX}{source_dir}:")
+    } else {
+        format!("{DOC_CANONICAL_ID_PREFIX}{source_dir}:{relative_path}:")
+    }
+}
+
+/// Returns `(source_dir, relative_path, section_anchor)` for a page section canonical ID, by the parse the mint
+/// shares. A `wiki:page:` ID has no second keying segment, so it returns `(slug, "", section_anchor)`. The section
+/// anchor is returned as everything after the keying segments (still carrying any `#<hash>` suffix); callers that need
+/// the hash-stripped form pass it through [`anchor_stem`]. Returns `None` for any other ID, and when a keying segment
+/// or the anchor is empty.
 fn parse_namespace_and_anchor(canonical_id: &str) -> Option<(String, String, String)> {
     let parsed = parse_section_id(canonical_id)?;
-    if parsed.namespace != PageNamespace::IngestDoc {
-        return None;
-    }
+    let second = match parsed.namespace {
+        PageNamespace::IngestDoc => parsed.second_segment?.to_owned(),
+        PageNamespace::WikiPage => String::new(),
+    };
     Some((
         parsed.first_segment.to_owned(),
-        parsed.second_segment?.to_owned(),
+        second,
         parsed.anchor_with_suffix.to_owned(),
     ))
+}
+
+/// The id and body of one section of a page.
+#[derive(Debug, Clone)]
+pub struct PageSectionText {
+    pub canonical_id: String,
+    pub body: String,
+}
+
+/// Classifies sections that a `wiki:page:` write retired against the sections the same write created.
+///
+/// `retired` holds the sections the write dropped. `created` holds the sections the write inserted under an ID the
+/// page did not hold live. A section live before the write, changed or not, is never a candidate. Otherwise an
+/// unchanged sibling would match by anchor stem: dropping `intro/b` would link it to the untouched `intro/a`.
+///
+/// One candidate comes back per retired section, in the order given. The rule chain is the one the `gc lineage` scan
+/// uses. A candidate with no successor is reported as a no-match, and no edge is written for it. Pure: nothing is
+/// read from a layer.
+pub fn classify_page_successors(
+    slug: &str,
+    retired: &[PageSectionText],
+    created: &[PageSectionText],
+    config: &LineageHeuristicConfig,
+) -> Vec<HeuristicCandidate> {
+    let live: Vec<LiveRow> = created
+        .iter()
+        .filter_map(|section| {
+            let (_, _, section_anchor) = parse_namespace_and_anchor(&section.canonical_id)?;
+            Some(LiveRow {
+                canonical_id: section.canonical_id.clone(),
+                section_anchor,
+                body: section.body.clone(),
+            })
+        })
+        .collect();
+    retired
+        .iter()
+        .filter_map(|section| {
+            let (_, _, section_anchor) = parse_namespace_and_anchor(&section.canonical_id)?;
+            let orphan = OrphanRow {
+                canonical_id: section.canonical_id.clone(),
+                source_dir: slug.to_owned(),
+                relative_path: String::new(),
+                section_anchor,
+                body: section.body.clone(),
+            };
+            Some(classify_orphan(&orphan, &live, config))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -914,8 +1072,119 @@ mod tests {
     #[test]
     fn parse_namespace_and_anchor_ignores_other_namespaces() {
         assert!(parse_namespace_and_anchor("ingest:commit:repo:abc123").is_none());
-        assert!(parse_namespace_and_anchor("wiki:page:slug:intro").is_none());
         assert!(parse_namespace_and_anchor("docs:guide.md:setup").is_none());
+    }
+
+    #[test]
+    fn parse_namespace_and_anchor_reads_wiki_page_ids() {
+        let plain = parse_namespace_and_anchor("wiki:page:my-page:setup/db").unwrap();
+        assert_eq!(plain, ("my-page".to_owned(), String::new(), "setup/db".to_owned()));
+        let split = parse_namespace_and_anchor("wiki:page:日本語:概要#abcd1234").unwrap();
+        assert_eq!(split, ("日本語".to_owned(), String::new(), "概要#abcd1234".to_owned()));
+        assert!(parse_namespace_and_anchor("wiki:page:my-page").is_none());
+        assert!(parse_namespace_and_anchor("wiki:page::intro").is_none());
+        assert!(parse_namespace_and_anchor("wiki:page:my-page:").is_none());
+    }
+
+    #[test]
+    fn namespace_prefix_follows_the_namespace() {
+        assert_eq!(namespace_prefix("docs", "guide.md"), "ingest:doc:docs:guide.md:");
+        assert_eq!(namespace_prefix("my-page", ""), "wiki:page:my-page:");
+    }
+
+    fn text(canonical_id: &str, body: &str) -> PageSectionText {
+        PageSectionText {
+            canonical_id: canonical_id.to_owned(),
+            body: body.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_dropped_section_links_to_a_created_one_in_its_stem() {
+        let retired = [text("wiki:page:p:setup/configure-db", "old body")];
+        let created = [text("wiki:page:p:setup/configure-database", "new body")];
+        let found = classify_page_successors("p", &retired, &created, &LineageHeuristicConfig::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].successor_canonical_id.as_deref(),
+            Some("wiki:page:p:setup/configure-database")
+        );
+        assert_eq!(found[0].method, METHOD_ANCHOR_STEM);
+        assert_eq!(found[0].namespace_source_dir, "p");
+        assert_eq!(found[0].namespace_relative_path, "");
+    }
+
+    #[test]
+    fn a_dropped_section_never_links_to_a_sibling_the_call_did_not_create() {
+        // `intro/a` is live before the call and unchanged, so it is not in `created`.
+        let retired = [text("wiki:page:p:intro/b", "the dropped sibling")];
+        let found = classify_page_successors("p", &retired, &[], &LineageHeuristicConfig::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].successor_canonical_id, None);
+        assert_eq!(found[0].method, METHOD_NO_MATCH);
+    }
+
+    #[test]
+    fn an_ambiguous_stem_falls_back_to_body_similarity_or_no_match() {
+        let retired = [text("wiki:page:p:setup/a", "lorem ipsum dolor sit amet")];
+        let created = [
+            text("wiki:page:p:setup/a-close", "lorem ipsum dolor sit consectetur"),
+            text("wiki:page:p:setup/a-far", "completely different body text here"),
+        ];
+        let found = classify_page_successors("p", &retired, &created, &LineageHeuristicConfig::default());
+        assert_eq!(
+            found[0].successor_canonical_id.as_deref(),
+            Some("wiki:page:p:setup/a-close")
+        );
+        assert_eq!(found[0].method, METHOD_BODY_SIMILARITY);
+
+        let unrelated = [
+            text("wiki:page:p:setup/x", "zzzzzzzzzz"),
+            text("wiki:page:p:setup/y", "yyyyyyyyyy"),
+        ];
+        let found = classify_page_successors("p", &retired, &unrelated, &LineageHeuristicConfig::default());
+        assert_eq!(found[0].method, METHOD_NO_MATCH);
+    }
+
+    #[test]
+    fn the_orphan_scan_leaves_wiki_page_orphans_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        insert_memory(layer, "wiki:page:p:intro/b", "dropped", Some(100));
+        insert_memory(layer, "wiki:page:p:intro/a", "kept", None);
+        insert_memory(layer, "ingest:doc:docs:g.md:intro/b", "dropped", Some(100));
+        insert_memory(layer, "ingest:doc:docs:g.md:intro/a", "kept", None);
+
+        let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
+        let orphans: Vec<&str> = scan.candidates.iter().map(|c| c.orphan_canonical_id.as_str()).collect();
+        assert_eq!(orphans, ["ingest:doc:docs:g.md:intro/b"]);
+    }
+
+    #[test]
+    fn the_live_row_reader_reads_wiki_page_namespaces() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        insert_memory(layer, "wiki:page:p:a", "one", None);
+        insert_memory(layer, "wiki:page:p:b#abcd1234", "two", None);
+        insert_memory(layer, "wiki:page:p:gone", "retired", Some(5));
+        insert_memory(layer, "wiki:page:other:a", "elsewhere", None);
+        insert_memory(layer, "ingest:doc:p:x.md:a", "ingest", None);
+
+        let mut rows = read_live_namespace_rows(layer, "p", "").unwrap();
+        rows.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+        let seen: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.canonical_id.as_str(), r.section_anchor.as_str()))
+            .collect();
+        assert_eq!(seen, [("wiki:page:p:a", "a"), ("wiki:page:p:b#abcd1234", "b#abcd1234")]);
     }
 
     // ── apply_lineage_edges ────────────────────────────────────────────
@@ -1268,5 +1537,122 @@ mod tests {
         let edges = outgoing_edges(layer, "ingest:doc:docs:guide.md:setup/new");
         let (_, _, props) = edges.iter().find(|(t, _, _)| t == SUPERSEDES_EDGE_TYPE).unwrap();
         assert_eq!(props.get(EDGE_PROP_DETECTED_AT), Some(&Value::Int64(pinned)));
+    }
+
+    // ── find_live_successor ────────────────────────────────────────────
+
+    fn link(layer: &dyn Layer, successor: &str, predecessor: &str) {
+        layer
+            .insert_edge(successor, predecessor, SUPERSEDES_EDGE_TYPE, HashMap::new())
+            .unwrap();
+    }
+
+    fn successor(canonical_id: &str, others: usize) -> LiveSuccessor {
+        LiveSuccessor {
+            canonical_id: canonical_id.to_owned(),
+            others,
+        }
+    }
+
+    fn with_layer(check: impl FnOnce(&dyn Layer)) {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        check(stack.get_layer("alice").unwrap());
+    }
+
+    #[test]
+    fn a_live_successor_is_found_from_a_retired_node() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:old", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:new", "y", None);
+            link(layer, "wiki:page:p:new", "wiki:page:p:old");
+            let found = find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap();
+            assert_eq!(found, Some(successor("wiki:page:p:new", 0)));
+        });
+    }
+
+    #[test]
+    fn several_live_successors_of_one_step_are_counted_and_the_smallest_is_named() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:old", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:z", "y", None);
+            insert_memory(layer, "wiki:page:p:a", "y", None);
+            insert_memory(layer, "wiki:page:p:m", "y", None);
+            insert_memory(layer, "wiki:page:p:retired", "y", Some(200));
+            for source in ["wiki:page:p:z", "wiki:page:p:a", "wiki:page:p:m", "wiki:page:p:retired"] {
+                link(layer, source, "wiki:page:p:old");
+            }
+            let found = find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap();
+            assert_eq!(found, Some(successor("wiki:page:p:a", 2)));
+        });
+    }
+
+    #[test]
+    fn the_walk_follows_a_chain_of_retired_successors() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:a", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:b", "y", Some(200));
+            insert_memory(layer, "wiki:page:p:c", "z", None);
+            link(layer, "wiki:page:p:b", "wiki:page:p:a");
+            link(layer, "wiki:page:p:c", "wiki:page:p:b");
+            let found = find_live_successor(layer, &["wiki:page:p:a".to_owned()]).unwrap();
+            assert_eq!(found, Some(successor("wiki:page:p:c", 0)));
+        });
+    }
+
+    #[test]
+    fn an_edge_left_on_a_retired_copy_of_the_successor_still_counts() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:old", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:new", "y", Some(200));
+            link(layer, "wiki:page:p:new", "wiki:page:p:old");
+            // The successor was edited later: its live copy has no edges.
+            insert_memory(layer, "wiki:page:p:new", "y2", None);
+            let found = find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap();
+            assert_eq!(found, Some(successor("wiki:page:p:new", 0)));
+        });
+    }
+
+    #[test]
+    fn no_edge_and_no_live_end_both_report_no_successor() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:old", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:gone", "y", Some(200));
+            assert_eq!(
+                find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap(),
+                None
+            );
+            link(layer, "wiki:page:p:gone", "wiki:page:p:old");
+            assert_eq!(
+                find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn the_walk_stops_at_the_step_bound() {
+        with_layer(|layer| {
+            let ids: Vec<String> = (0..=SUCCESSOR_WALK_MAX_STEPS + 1)
+                .map(|n| format!("wiki:page:p:s{n:02}"))
+                .collect();
+            for (n, id) in ids.iter().enumerate() {
+                let retired = (n <= SUCCESSOR_WALK_MAX_STEPS).then_some(100);
+                insert_memory(layer, id, "x", retired);
+            }
+            for pair in ids.windows(2) {
+                link(layer, &pair[1], &pair[0]);
+            }
+            // The live node is one step past the bound.
+            assert_eq!(find_live_successor(layer, &ids[..1]).unwrap(), None);
+            // From the node before it, the walk reaches it in one step.
+            let near = &ids[SUCCESSOR_WALK_MAX_STEPS..=SUCCESSOR_WALK_MAX_STEPS];
+            assert_eq!(
+                find_live_successor(layer, near).unwrap(),
+                ids.last().map(|id| successor(id, 0))
+            );
+        });
     }
 }

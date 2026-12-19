@@ -40,8 +40,11 @@ mod memory_write;
 mod migration_notice;
 mod oidc;
 mod otlp;
+#[cfg(test)]
+mod page_bench;
 mod page_links;
 mod page_service;
+mod page_write_service;
 mod policy_cmd;
 mod project_config;
 mod repo_identity;
@@ -4052,6 +4055,8 @@ fn cmd_sync(
             deleted: usize,
             edges_imported: usize,
             dropped_edges: Vec<DroppedEdge<'a>>,
+            page_decrees_skipped: &'a [String],
+            page_decrees_malformed: &'a [String],
         }
 
         let dropped_edges = report
@@ -4072,6 +4077,8 @@ fn cmd_sync(
             deleted: report.deleted,
             edges_imported: report.edges_imported,
             dropped_edges,
+            page_decrees_skipped: &report.page_decrees_skipped,
+            page_decrees_malformed: &report.page_decrees_malformed,
         };
         println!(
             "{}",
@@ -4098,9 +4105,33 @@ fn cmd_sync(
             report.edges_imported,
             report.dropped_edges.len()
         );
+        print_page_decree_skips("", &report);
     }
 
     Ok(())
+}
+
+/// Names the page-owned nodes a sync run left alone because of their decree, and what to do about them.
+fn print_page_decree_skips(prefix: &str, report: &elastane_engine::SyncReport) {
+    if !report.page_decrees_skipped.is_empty() {
+        println!(
+            "{prefix}Skipped {} page-owned node(s) that hold a binding decree, and left the target copies as they are: {}",
+            report.page_decrees_skipped.len(),
+            report.page_decrees_skipped.join(", ")
+        );
+        println!("{prefix}To sync them: {}", elastane_engine::PAGE_DECREE_SKIP_REMEDY);
+    }
+    if !report.page_decrees_malformed.is_empty() {
+        println!(
+            "{prefix}Skipped {} page-owned node(s) whose decree cannot be read, and left the target copies as they are: {}",
+            report.page_decrees_malformed.len(),
+            report.page_decrees_malformed.join(", ")
+        );
+        println!(
+            "{prefix}To sync them: {}",
+            elastane_engine::PAGE_DECREE_MALFORMED_REMEDY
+        );
+    }
 }
 
 fn cmd_sync_run_config(config_path: Option<&Path>, once: bool) -> CliResult<()> {
@@ -4124,6 +4155,7 @@ fn cmd_sync_run_config(config_path: Option<&Path>, once: bool) -> CliResult<()> 
                 report.edges_imported,
                 report.dropped_edges.len()
             );
+            print_page_decree_skips(&format!("[{}] ", rule.id), &report);
         }
         return Ok(());
     }
@@ -4146,6 +4178,7 @@ fn cmd_sync_run_config(config_path: Option<&Path>, once: bool) -> CliResult<()> 
                 report.edges_imported,
                 report.dropped_edges.len()
             );
+            print_page_decree_skips(&format!("[{}] ", rule.id), &report);
         }
         thread::sleep(Duration::from_secs(60));
     }
