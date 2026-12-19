@@ -18,7 +18,6 @@
 //! `dead_code` allow rather than annotating each test-only helper.
 #![allow(dead_code)]
 
-#[cfg(feature = "ui")]
 mod authcode;
 mod claims;
 mod config;
@@ -29,12 +28,15 @@ mod validate;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-// Browser Authorization Code login mechanics, compiled only with the UI.
-#[cfg(feature = "ui")]
+// OAuth 2.0 Authorization Code + PKCE client mechanics. Shared by the browser
+// UI login (behind the `ui` feature) and the CLI `elastane login` command
+// (always compiled), so the module itself is feature-independent.
 #[allow(unused_imports)]
 pub use authcode::{
-    AuthCodeTransport, DiscoveryProvider, HttpOidcClient, OidcEndpoints, Pkce, TokenExchangeParams, TokenExchanger,
-    TokenResponse, build_authorize_url, generate_pkce, pkce_challenge, random_token,
+    AuthCodeTransport, DeviceAuthorization, DeviceAuthorizationParams, DeviceAuthorizer, DeviceFlowTransport,
+    DeviceTokenParams, DeviceTokenPoller, DeviceTokenStatus, DiscoveryProvider, HttpOidcClient, OidcEndpoints, Pkce,
+    RefreshTokenParams, RevocationParams, TokenExchangeParams, TokenExchanger, TokenRefreshExchanger, TokenResponse,
+    TokenRevoker, build_authorize_url, generate_pkce, pkce_challenge, random_token,
 };
 
 // The engine's public surface. A handful of the re-exports below are consumed
@@ -130,4 +132,9 @@ pub enum OidcError {
     /// No introspection-mode issuer reported the token as `active`.
     #[error("token is not active per introspection")]
     IntrospectionInactive,
+
+    /// A refresh-token grant was rejected with `invalid_grant`: the refresh token
+    /// is expired or revoked, so the session cannot be renewed without a new login.
+    #[error("the refresh token is expired or revoked")]
+    InvalidGrant,
 }
