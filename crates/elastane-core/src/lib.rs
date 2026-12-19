@@ -7,6 +7,7 @@
 mod activation;
 pub mod auth;
 mod context;
+mod database;
 mod database_open;
 mod error;
 mod id_prefix;
@@ -22,6 +23,9 @@ mod routing;
 mod server_keys;
 mod sync_state;
 mod templates;
+#[cfg(feature = "testing-fault-injection")]
+#[doc(hidden)]
+pub mod testing;
 mod types;
 pub use sync_state::{DatabaseSyncCursor, SyncCheckpoint, SyncKey, SyncProvenanceFilter};
 
@@ -34,7 +38,8 @@ pub use auth::{
     resolve_identity_selectors, resolve_local_layer_actor, resolve_operator_identity,
 };
 pub use context::{ContextPath, ContextTree};
-pub use database_open::{open_database, open_database_read_only, spill_dir_for};
+pub use database::{Database, DatabaseSession, FenceGroup};
+pub use database_open::{open_database, open_database_or_fenced, open_database_read_only, spill_dir_for};
 pub use error::{Error, NODE_ALREADY_EXISTS_MESSAGE, Result};
 pub use id_prefix::{
     COUNTED_ID_NAMESPACES, OTHER_ID_NAMESPACE, PAGE_ID_PREFIX, PAGE_OWNED_ID_PREFIXES, RESERVED_CANONICAL_ID_PREFIXES,

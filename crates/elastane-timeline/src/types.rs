@@ -111,6 +111,9 @@ pub struct WriteProvenance {
 /// layer it affected, what kind of action it was, and before/after snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChangelogEntry {
+    /// Stable key of a transactional outbox entry; absent on older and ordinary events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_key: Option<String>,
     /// Monotonically increasing sequence number.
     pub id: u64,
     /// Wall-clock time when the entry was recorded.
@@ -195,6 +198,7 @@ mod tests {
     #[test]
     fn changelog_entry_fields() {
         let entry = ChangelogEntry {
+            outbox_key: None,
             id: 1,
             timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             actor: "alice".to_string(),
@@ -215,6 +219,41 @@ mod tests {
         assert_eq!(entry.entity_id, "node-1");
         assert!(entry.before.is_none());
         assert!(entry.after.is_some());
+    }
+
+    #[test]
+    fn the_outbox_key_is_optional_on_the_wire_in_both_directions() {
+        let entry = ChangelogEntry {
+            outbox_key: Some("[\"alice\",100,0]".to_string()),
+            id: 1,
+            timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            actor: "alice".to_string(),
+            layer: test_layer_id("shared"),
+            action: ChangeAction::Create,
+            entity_kind: EntityKind::Node,
+            entity_id: "node-1".to_string(),
+            before: None,
+            after: None,
+            provenance: None,
+        };
+        let wire = serde_json::to_value(&entry).unwrap();
+        assert_eq!(wire["outbox_key"], "[\"alice\",100,0]");
+
+        // An entry from a build that predates the key deserializes with none.
+        let mut older = wire.clone();
+        older.as_object_mut().unwrap().remove("outbox_key");
+        let parsed: ChangelogEntry = serde_json::from_value(older).unwrap();
+        assert_eq!(parsed.outbox_key, None);
+        assert!(serde_json::to_value(&parsed).unwrap().get("outbox_key").is_none());
+
+        // A reader whose entry has no such field ignores the key.
+        #[derive(Deserialize)]
+        struct OlderEntry {
+            id: u64,
+            actor: String,
+        }
+        let reader: OlderEntry = serde_json::from_value(wire).unwrap();
+        assert_eq!((reader.id, reader.actor.as_str()), (1, "alice"));
     }
 
     #[test]
