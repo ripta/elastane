@@ -27,6 +27,7 @@ pub mod reembed;
 pub mod relation_review;
 pub mod storage_migration;
 mod sync;
+mod sync_edges;
 
 pub use backup::{
     BackupRoundReport, ChainManifest, ChainRestoreReport, ChainRound, DbBackupOutcome, RoundKind, read_chain_manifest,
@@ -84,6 +85,8 @@ pub use storage_migration::{
 };
 pub use sync::{
     PAGE_DECREE_MALFORMED_REMEDY, PAGE_DECREE_SKIP_REMEDY, PageDecreeRefusal, SyncConflictStrategy, SyncEndpoint,
-    SyncMode, SyncOptions, SyncReport, SyncRequest, apply_page_decree_rule, lookup_sync_cursor, page_decree_refusal,
-    sync_layers, sync_local_layers,
+    SyncMode, SyncOptions, SyncReport, SyncRequest, SyncRunOptions, apply_page_decree_rule, lookup_rule_sync_cursor,
+    lookup_sync_cursor, page_decree_refusal, sync_layers, sync_layers_with_options, sync_local_layers,
+    sync_local_layers_with_options,
 };
+pub use sync_edges::{complete_sync_edges, import_sync_subgraph};

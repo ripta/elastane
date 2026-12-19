@@ -452,6 +452,9 @@ impl Provenance {
 /// Sync-specific provenance envelope for cross-database imports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncMetadata {
+    /// Stable source database identity; absent on legacy imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_db_id: Option<String>,
     /// Source instance identifier or URI used for the sync import.
     pub source_instance: String,
     /// Source layer that exported the entity.
@@ -553,6 +556,14 @@ pub struct SubgraphEdge {
     pub edge_type: String,
     /// Edge properties.
     pub properties: HashMap<String, Value>,
+}
+
+/// One copy's outgoing edges, completed only while its insertion stamp still matches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncEdgeCompletion {
+    pub inserted_at: Option<i64>,
+    pub edges: Vec<SubgraphEdge>,
 }
 
 /// A portable representation of a node, its properties, and its immediate
