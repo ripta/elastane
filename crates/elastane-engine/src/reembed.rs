@@ -29,9 +29,12 @@ pub struct ReembedLayerResult {
     pub nodes_migrated: u64,
     /// Number of nodes already at the target config (skipped).
     pub nodes_skipped: u64,
-    /// Whether the HNSW index was rebuilt.
+    /// Number of retired nodes whose stale vector was (or, in dry-run mode, would be) cleared.
+    pub retired_cleared: u64,
+    /// Whether a rebuild was forced (`rebuild_index`) or a dimension change was detected.
+    /// The index is built on every real run regardless.
     pub index_rebuilt: bool,
-    /// Whether a dimension change was detected (triggers auto-rebuild).
+    /// Whether any pending node holds a vector of a different width than the provider's.
     pub dimension_change: bool,
 }
 
@@ -39,6 +42,8 @@ pub struct ReembedLayerResult {
 struct PendingNode {
     canonical_id: String,
     body: String,
+    /// Width of the vector the node holds now, when it holds one.
+    stored_width: Option<usize>,
 }
 
 /// Reembeds all Memory nodes in `layer` whose `embedding_config_id` differs
@@ -48,15 +53,18 @@ struct PendingNode {
 /// `embedding_config_id` are written together. This makes the operation
 /// resumable — re-running after a crash processes only unmigrated nodes.
 ///
-/// When `old_dimensions` differs from the provider's dimensions, the HNSW
-/// index is automatically dropped and recreated (dimension changes make the
-/// existing index invalid). The `rebuild_index` flag triggers a rebuild even
-/// when dimensions match, producing a cleaner index after bulk updates.
+/// Retired nodes are not reembedded. A retired node that holds a vector from another config
+/// has that vector and its stamp cleared instead. The vector index spans every Memory node,
+/// retired ones included, and refuses to build over mixed widths. A cleared node claims no
+/// vector space, so it is pending again if it is ever un-retired.
+///
+/// A real run ends by building the layer's vector index at the provider's width. The index
+/// is not persisted, so this checks that the stored vectors are uniform. It fails loudly
+/// when they are not. `rebuild_index` additionally forces a rebuild of the built index.
 pub async fn reembed_layer(
     layer: &dyn Layer,
     provider: &dyn EmbeddingProvider,
     config: &ReembedConfig,
-    old_dimensions: Option<usize>,
     progress: Option<&ProgressCallback>,
 ) -> Result<ReembedLayerResult> {
     let layer_id = layer.id().clone();
@@ -70,121 +78,232 @@ pub async fn reembed_layer(
     let pending = scan_pending_nodes(layer, config.target_config_id)?;
     let nodes_pending = pending.len() as u64;
     let nodes_skipped = total_count.saturating_sub(nodes_pending);
+    let dimension_change = pending
+        .iter()
+        .any(|n| n.stored_width.is_some_and(|w| w != new_dimensions));
 
     if config.dry_run {
+        let retired_cleared = count_stale_retired(layer, config.target_config_id)?;
         return Ok(ReembedLayerResult {
             layer_id,
             nodes_pending,
             nodes_migrated: 0,
             nodes_skipped,
+            retired_cleared,
             index_rebuilt: false,
-            dimension_change: old_dimensions.is_some_and(|d| d != new_dimensions),
+            dimension_change,
         });
     }
 
-    if pending.is_empty() {
-        return Ok(ReembedLayerResult {
-            layer_id,
-            nodes_pending: 0,
-            nodes_migrated: 0,
-            nodes_skipped,
-            index_rebuilt: false,
-            dimension_change: false,
-        });
+    let retired_cleared = clear_stale_retired(layer, config.target_config_id)?;
+
+    if !pending.is_empty() {
+        // Collect texts for batch embedding.
+        let texts: Vec<&str> = pending.iter().map(|n| n.body.as_str()).collect();
+
+        // Call embedding provider.
+        let embeddings = provider
+            .embed(&texts, EmbedKind::Document, progress)
+            .await
+            .map_err(|e| crate::Error::Reembed(format!("embedding provider failed: {e}")))?;
+
+        if embeddings.len() != pending.len() {
+            return Err(crate::Error::Reembed(format!(
+                "embedding provider returned {} vectors for {} texts",
+                embeddings.len(),
+                pending.len(),
+            )));
+        }
+
+        // Atomically update each node's embedding and config ID.
+        for (node, embedding) in pending.iter().zip(embeddings.iter()) {
+            let mut params = HashMap::new();
+            params.insert("cid".to_owned(), Value::String(node.canonical_id.clone().into()));
+            params.insert("vec".to_owned(), Value::from(embedding.as_slice()));
+            params.insert("config_id".to_owned(), Value::Int64(config.target_config_id));
+            layer.execute_query_with_params(
+                "MATCH (n:Memory WHERE n.canonical_id = $cid) \
+                 SET n.embedding = $vec, n.embedding_config_id = $config_id",
+                params,
+            )?;
+        }
     }
 
-    // Collect texts for batch embedding.
-    let texts: Vec<&str> = pending.iter().map(|n| n.body.as_str()).collect();
-
-    // Call embedding provider.
-    let embeddings = provider
-        .embed(&texts, EmbedKind::Document, progress)
-        .await
-        .map_err(|e| crate::Error::Reembed(format!("embedding provider failed: {e}")))?;
-
-    if embeddings.len() != pending.len() {
-        return Err(crate::Error::Reembed(format!(
-            "embedding provider returned {} vectors for {} texts",
-            embeddings.len(),
-            pending.len(),
-        )));
-    }
-
-    // Atomically update each node's embedding and config ID.
-    for (node, embedding) in pending.iter().zip(embeddings.iter()) {
-        let mut params = HashMap::new();
-        params.insert("cid".to_owned(), Value::String(node.canonical_id.clone().into()));
-        params.insert("vec".to_owned(), Value::from(embedding.as_slice()));
-        params.insert("config_id".to_owned(), Value::Int64(config.target_config_id));
-        layer.execute_query_with_params(
-            "MATCH (n:Memory WHERE n.canonical_id = $cid) \
-             SET n.embedding = $vec, n.embedding_config_id = $config_id",
-            params,
-        )?;
-    }
-
-    let nodes_migrated = pending.len() as u64;
-
-    // Handle index rebuild.
-    let dimension_change = old_dimensions.is_some_and(|d| d != new_dimensions);
-    let index_rebuilt = if dimension_change {
-        // Dimension change: must drop and recreate with new dimensions.
-        layer.remove_vector_index("Memory", "embedding")?;
-        layer.create_vector_index("Memory", "embedding", Some(new_dimensions), Some("cosine"))?;
-        true
-    } else if config.rebuild_index {
+    // Building the index scans every Memory node and fails on any vector of another width.
+    layer
+        .create_vector_index("Memory", "embedding", Some(new_dimensions), Some("cosine"))
+        .map_err(|e| {
+            crate::Error::Reembed(format!(
+                "layer `{layer_id}` still holds Memory vectors that are not {new_dimensions} dimensions wide, \
+                 so its vector index cannot be built: {e}. Reembed cannot fix this. Look for a live node \
+                 already stamped with the target config id that still holds a vector of another width"
+            ))
+        })?;
+    if config.rebuild_index {
         layer.rebuild_vector_index("Memory", "embedding")?;
-        true
-    } else {
-        false
-    };
+    }
 
     Ok(ReembedLayerResult {
         layer_id,
         nodes_pending,
-        nodes_migrated,
+        nodes_migrated: nodes_pending,
         nodes_skipped,
-        index_rebuilt,
+        retired_cleared,
+        index_rebuilt: config.rebuild_index || dimension_change,
         dimension_change,
+    })
+}
+
+/// The WHERE clause for retired Memory nodes that hold a vector the target config did not
+/// produce.
+const STALE_RETIRED: &str = "n.retired_at IS NOT NULL AND n.embedding IS NOT NULL \
+     AND (n.embedding_config_id IS NULL OR n.embedding_config_id <> $target_id)";
+
+fn target_params(target_config_id: i64) -> HashMap<String, Value> {
+    let mut params = HashMap::new();
+    params.insert("target_id".to_owned(), Value::Int64(target_config_id));
+    params
+}
+
+/// Counts retired Memory nodes whose vector `clear_stale_retired` would remove.
+fn count_stale_retired(layer: &dyn Layer, target_config_id: i64) -> Result<u64> {
+    strict_count(&layer.execute_query_with_params(
+        &format!("MATCH (n:Memory) WHERE {STALE_RETIRED} RETURN count(n)"),
+        target_params(target_config_id),
+    )?)
+}
+
+/// Removes the vector and the config stamp from retired Memory nodes that hold a vector
+/// from another config. Returns how many nodes were cleared.
+///
+/// A second run finds nothing to clear, so a crash between the count and the write is safe.
+fn clear_stale_retired(layer: &dyn Layer, target_config_id: i64) -> Result<u64> {
+    let count = count_stale_retired(layer, target_config_id)?;
+    if count > 0 {
+        layer.execute_query_with_params(
+            &format!("MATCH (n:Memory) WHERE {STALE_RETIRED} REMOVE n.embedding, n.embedding_config_id"),
+            target_params(target_config_id),
+        )?;
+    }
+    Ok(count)
+}
+
+/// Counts of non-retired Memory nodes that a reembed to some target would migrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingCounts {
+    /// Nodes with no embedding config stamp.
+    pub unstamped: u64,
+    /// Nodes stamped with an id other than the target.
+    pub other_stamp: u64,
+}
+
+impl PendingCounts {
+    /// Every node a reembed would migrate.
+    pub fn total(&self) -> u64 {
+        self.unstamped + self.other_stamp
+    }
+}
+
+/// The two halves of the pending-node predicate, as WHERE fragments over `n`.
+///
+/// This is the single source of truth. `scan_pending_nodes` and `count_pending_nodes` both
+/// build their queries from it. A `Some` target binds `$target_id`. A `None` target means no
+/// config matches, so every stamped node is pending.
+fn pending_predicates(target: Option<i64>) -> (&'static str, &'static str) {
+    let unstamped = "n.embedding_config_id IS NULL";
+    let other = match target {
+        Some(_) => "n.embedding_config_id <> $target_id",
+        None => "n.embedding_config_id IS NOT NULL",
+    };
+    (unstamped, other)
+}
+
+/// Reads a `count(...)` cell. Only a non-negative `Int64` is a count.
+fn strict_count(result: &grafeo::QueryResult) -> Result<u64> {
+    let malformed = || crate::Error::Reembed("pending-node count returned an unexpected result".to_owned());
+    let [row] = result.rows() else {
+        return Err(malformed());
+    };
+    let [cell] = row.as_slice() else {
+        return Err(malformed());
+    };
+    match cell {
+        Value::Int64(n) => u64::try_from(*n).map_err(|_| malformed()),
+        _ => Err(malformed()),
+    }
+}
+
+/// Counts the non-retired Memory nodes in `layer` that a reembed to `target` would migrate.
+///
+/// This shares its predicate with `scan_pending_nodes`. A malformed count is an error. Reading
+/// it as zero would silently hide pending nodes.
+pub fn count_pending_nodes(layer: &dyn Layer, target: Option<i64>) -> Result<PendingCounts> {
+    let (unstamped_pred, other_pred) = pending_predicates(target);
+    let unstamped = strict_count(&layer.execute_query(&format!(
+        "MATCH (n:Memory) WHERE n.retired_at IS NULL AND {unstamped_pred} RETURN count(n)"
+    ))?)?;
+
+    let other_query = format!("MATCH (n:Memory) WHERE n.retired_at IS NULL AND {other_pred} RETURN count(n)");
+    let other_result = match target {
+        Some(id) => {
+            let mut params = HashMap::new();
+            params.insert("target_id".to_owned(), Value::Int64(id));
+            layer.execute_query_with_params(&other_query, params)?
+        }
+        None => layer.execute_query(&other_query)?,
+    };
+    Ok(PendingCounts {
+        unstamped,
+        other_stamp: strict_count(&other_result)?,
     })
 }
 
 /// Finds Memory nodes whose `embedding_config_id` does not match the target.
 ///
 /// Returns nodes that either have a different config ID or are missing the
-/// property entirely (NULL).
+/// property entirely (NULL). The predicate is shared with `count_pending_nodes`.
+///
+/// A node whose `canonical_id` or `body` is not a string is an error. Skipping it would leave
+/// the node unmigrated while the pending count still includes it.
 fn scan_pending_nodes(layer: &dyn Layer, target_config_id: i64) -> Result<Vec<PendingNode>> {
     let mut params = HashMap::new();
     params.insert("target_id".to_owned(), Value::Int64(target_config_id));
 
+    let (unstamped_pred, other_pred) = pending_predicates(Some(target_config_id));
     let result = layer.execute_query_with_params(
-        "MATCH (n:Memory) \
-         WHERE n.retired_at IS NULL \
-           AND (n.embedding_config_id IS NULL OR n.embedding_config_id <> $target_id) \
-         RETURN n.canonical_id, n.body",
+        &format!(
+            "MATCH (n:Memory) \
+             WHERE n.retired_at IS NULL AND ({unstamped_pred} OR {other_pred}) \
+             RETURN n.canonical_id, n.body, n.embedding"
+        ),
         params,
     )?;
 
-    let nodes = result
+    result
         .rows()
         .iter()
-        .filter_map(|row| {
-            let cid = match row.first() {
-                Some(Value::String(s)) => s.to_string(),
-                _ => return None,
+        .map(|row| {
+            let Some(Value::String(cid)) = row.first() else {
+                return Err(crate::Error::Reembed(
+                    "pending Memory node has a missing or non-string canonical_id".to_owned(),
+                ));
             };
-            let body = match row.get(1) {
-                Some(Value::String(s)) => s.to_string(),
-                _ => return None,
+            let Some(Value::String(body)) = row.get(1) else {
+                return Err(crate::Error::Reembed(format!(
+                    "pending Memory node `{cid}` has a missing or non-string body"
+                )));
             };
-            Some(PendingNode {
-                canonical_id: cid,
-                body,
+            let stored_width = match row.get(2) {
+                Some(Value::Vector(v)) => Some(v.len()),
+                _ => None,
+            };
+            Ok(PendingNode {
+                canonical_id: cid.to_string(),
+                body: body.to_string(),
+                stored_width,
             })
         })
-        .collect();
-
-    Ok(nodes)
+        .collect()
 }
 
 /// Extracts a count from a single-row, single-column query result.
@@ -208,6 +327,45 @@ mod tests {
     fn extract_count_from_int64() {
         let result = grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![vec![Value::Int64(42)]]);
         assert_eq!(extract_count(&result), 42);
+    }
+
+    fn count_result(cell: Value) -> grafeo::QueryResult {
+        grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![vec![cell]])
+    }
+
+    #[test]
+    fn strict_count_accepts_only_non_negative_int64() {
+        assert_eq!(strict_count(&count_result(Value::Int64(7))).unwrap(), 7);
+        assert!(strict_count(&count_result(Value::Int64(-1))).is_err());
+        assert!(strict_count(&count_result(Value::String("7".into()))).is_err());
+        assert!(strict_count(&grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![])).is_err());
+        let two_rows = grafeo::QueryResult::from_rows(
+            vec!["count(n)".to_owned()],
+            vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
+        );
+        assert!(strict_count(&two_rows).is_err());
+    }
+
+    #[test]
+    fn pending_predicates_with_a_target_compare_against_it() {
+        let (unstamped, other) = pending_predicates(Some(3));
+        assert_eq!(unstamped, "n.embedding_config_id IS NULL");
+        assert_eq!(other, "n.embedding_config_id <> $target_id");
+    }
+
+    #[test]
+    fn pending_predicates_without_a_target_count_every_stamp() {
+        let (_, other) = pending_predicates(None);
+        assert_eq!(other, "n.embedding_config_id IS NOT NULL");
+    }
+
+    #[test]
+    fn pending_counts_total_adds_both_halves() {
+        let counts = PendingCounts {
+            unstamped: 2,
+            other_stamp: 5,
+        };
+        assert_eq!(counts.total(), 7);
     }
 
     #[test]
