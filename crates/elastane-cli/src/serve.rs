@@ -26,7 +26,9 @@ use elastane_engine::{
     AggregateDirection, AggregateEntry, DatabaseManager, EnsuredLayer, GraphNode, GraphPath, NeighborNode, PathEdge,
     RelatedQuery, TraversalAnchor, UpsertOutcome,
 };
-use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, FactVerifier, MemoryType};
+use elastane_inference::{
+    EmbedKind, EmbeddingProvider, ExtractionContext, ExtractionProvider, FactVerifier, MemoryType,
+};
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
@@ -687,6 +689,50 @@ async fn shutdown_signal() {
     }
 }
 
+/// Verifies the embedding config's recorded artifact digest against the
+/// serving Ollama server. Only configs carrying a digest are checked; remote
+/// providers and configs from before digest capture have none and skip.
+///
+/// Any failure to verify — mismatch, missing model, unreachable server — is
+/// an error the caller must treat as fatal to serve start. Embedding through
+/// an unverified local artifact can split the database's vector space, which
+/// degrades retrieval silently and is only recoverable by a full re-embed.
+pub(crate) async fn verify_embedding_artifact(registry: &LayerRegistry) -> Result<(), String> {
+    let config = registry
+        .load_embedding_config()
+        .map_err(|e| format!("failed to load embedding config: {e}"))?;
+    let Some(config) = config else {
+        return Ok(());
+    };
+    let Some(recorded) = &config.digest else {
+        return Ok(());
+    };
+
+    let host = elastane_inference::ollama::resolve_host(std::env::var("OLLAMA_HOST").ok().as_deref());
+    verify_embedding_artifact_at(&host, &config.model, recorded).await
+}
+
+async fn verify_embedding_artifact_at(base_url: &str, model: &str, recorded: &str) -> Result<(), String> {
+    let observed = elastane_inference::ollama::fetch_model_digest(base_url, model)
+        .await
+        .map_err(|e| {
+            format!(
+                "cannot verify embedding model `{model}` against the Ollama server at {base_url}: {e}. \
+                 The embedding config records artifact digest {recorded} and refuses to serve unverified. \
+                 Start the Ollama server with the recorded model, or re-run `db embedding` to re-capture \
+                 the digest and `db reembed` to migrate existing vectors."
+            )
+        })?;
+    if observed != recorded {
+        return Err(format!(
+            "embedding model artifact mismatch for `{model}`: the config records digest {recorded}, but the \
+             Ollama server at {base_url} serves digest {observed}. Existing vectors were embedded with \
+             different weights. Re-run `db embedding` to re-capture the digest, then `db reembed` to migrate."
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn build_embedding_provider(
     registry: &LayerRegistry,
 ) -> Result<Option<Arc<dyn EmbeddingProvider>>, String> {
@@ -706,8 +752,8 @@ pub(crate) async fn build_embedding_provider(
 
     // Only the HTTP-key providers read a single bearer key, resolved env-first
     // then from the OS keychain keyed by the same `api_key_env` name. Bedrock
-    // authenticates through the AWS credential chain, so its arm never touches
-    // `api_key_env`.
+    // authenticates through the AWS credential chain and Ollama talks to a
+    // keyless local server, so neither arm touches `api_key_env`.
     let api_key = || {
         crate::credential::resolve_provider_api_key(&config.api_key_env).ok_or_else(|| {
             format!(
@@ -740,6 +786,10 @@ pub(crate) async fn build_embedding_provider(
             elastane_inference::bedrock::BedrockEmbeddingProvider::from_default_chain(&config.model, config.dimensions)
                 .await
                 .map_err(|e| format!("failed to create Bedrock embedding provider: {e}"))?,
+        ),
+        "ollama" => Arc::new(
+            elastane_inference::ollama::OllamaEmbeddingProvider::new(&config.model, config.dimensions)
+                .map_err(|e| format!("failed to create Ollama embedding provider: {e}"))?,
         ),
         other => return Err(format!("unknown embedding provider: {other}")),
     };
@@ -865,6 +915,13 @@ pub(crate) async fn router(
 ) -> Result<(Router, Arc<Mutex<DatabaseManager>>), String> {
     let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(&db_dir));
     let manager = open_manager(&db_dir)?;
+
+    // A recorded local artifact digest must verify before serving. Unlike the
+    // provider-build failures below, this is a hard startup failure: serving
+    // against replaced weights corrupts the vector space silently.
+    if let Some(registry) = manager.registry() {
+        verify_embedding_artifact(registry).await?;
+    }
 
     // Attempt to build the embedding provider from registry config.
     // Failures are logged but do not prevent the server from starting.
@@ -5234,12 +5291,15 @@ pub(crate) async fn run_search(
     // Auto-embed query text for hybrid search when an embedding provider is
     // available and no explicit vector was supplied.
     if let (Some(provider), Some(text), None) = (&state.embedding_provider, &request.text, &request.vector) {
-        let vectors = provider.embed(&[text.query_text.as_str()], None).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("query embedding failed: {e}"),
-            )
-        })?;
+        let vectors = provider
+            .embed(&[text.query_text.as_str()], EmbedKind::Query, None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("query embedding failed: {e}"),
+                )
+            })?;
         if let Some(vec) = vectors.into_iter().next() {
             request.vector = Some(VectorQueryDto {
                 property: "embedding".to_string(),
@@ -5837,12 +5897,15 @@ async fn memory_add(
     };
 
     let embeddings = if let Some(provider) = &state.embedding_provider {
-        provider.embed(&texts_to_embed, None).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("content embedding failed: {e}"),
-            )
-        })?
+        provider
+            .embed(&texts_to_embed, EmbedKind::Document, None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("content embedding failed: {e}"),
+                )
+            })?
     } else {
         Vec::new()
     };
@@ -6109,12 +6172,15 @@ async fn memory_update(
 ) -> ApiResult<MemoryUpdateResponse> {
     // Pre-embed new content before acquiring the lock.
     let content_embedding = if let Some(provider) = &state.embedding_provider {
-        let vectors = provider.embed(&[request.content.as_str()], None).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("content embedding failed: {e}"),
-            )
-        })?;
+        let vectors = provider
+            .embed(&[request.content.as_str()], EmbedKind::Document, None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("content embedding failed: {e}"),
+                )
+            })?;
         vectors.into_iter().next()
     } else {
         None
@@ -7205,7 +7271,7 @@ async fn memory_summarize(
     let fact_texts: Vec<&str> = result.facts.iter().map(|f| f.text.as_str()).collect();
     let embeddings = if let Some(provider) = &state.embedding_provider {
         provider
-            .embed(&fact_texts, None)
+            .embed(&fact_texts, EmbedKind::Document, None)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("embedding failed: {e}")))?
     } else {
@@ -18802,6 +18868,7 @@ mod tests {
                 // Ignored by the bedrock arm, which uses the AWS chain; left
                 // empty to confirm the arm never reads it.
                 api_key_env: String::new(),
+                digest: None,
             })
             .unwrap();
 
@@ -18812,6 +18879,118 @@ mod tests {
 
         assert_eq!(provider.model_id(), "amazon.titan-embed-text-v2:0");
         assert_eq!(provider.dimensions(), 1024);
+    }
+
+    /// A `--provider ollama` config must build a real Ollama embedding
+    /// provider through the serve path, not fail with `unknown embedding
+    /// provider`. The build only resolves `OLLAMA_HOST` and parses the endpoint
+    /// URL (no server contact), so the test runs without an Ollama server;
+    /// wiremock-driven `embed()` behavior is covered in `ollama.rs`.
+    #[tokio::test]
+    async fn build_embedding_provider_wires_ollama_config() {
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_embedding_config(&elastane_core::EmbeddingConfig {
+                provider: "ollama".to_string(),
+                model: "nomic-embed-text".to_string(),
+                dimensions: 768,
+                // Ignored by the ollama arm, which talks to a keyless local
+                // server; left empty to confirm the arm never reads it.
+                api_key_env: String::new(),
+                digest: None,
+            })
+            .unwrap();
+
+        let provider = build_embedding_provider(&registry)
+            .await
+            .expect("ollama provider builds")
+            .expect("config present");
+
+        assert_eq!(provider.model_id(), "nomic-embed-text");
+        assert_eq!(provider.dimensions(), 768);
+    }
+
+    /// Spawn a mock Ollama `/api/tags` endpoint on an ephemeral port, listing
+    /// `nomic-embed-text:latest` with the given digest. Returns the base URL.
+    async fn spawn_mock_ollama_tags(digest: &'static str) -> String {
+        use axum::{Json, Router, routing::get};
+
+        let app = Router::new().route(
+            "/api/tags",
+            get(move || async move {
+                Json(serde_json::json!({
+                    "models": [{"name": "nomic-embed-text:latest", "digest": digest}]
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn verify_embedding_artifact_passes_on_matching_digest() {
+        let base_url = spawn_mock_ollama_tags("digest-a").await;
+        verify_embedding_artifact_at(&base_url, "nomic-embed-text", "digest-a")
+            .await
+            .expect("matching digest verifies");
+    }
+
+    #[tokio::test]
+    async fn verify_embedding_artifact_fails_on_mismatch_naming_both_digests() {
+        let base_url = spawn_mock_ollama_tags("digest-b").await;
+        let err = verify_embedding_artifact_at(&base_url, "nomic-embed-text", "digest-a")
+            .await
+            .unwrap_err();
+        assert!(err.contains("digest-a"), "expected recorded digest, got: {err}");
+        assert!(err.contains("digest-b"), "expected observed digest, got: {err}");
+        assert!(err.contains("db reembed"), "expected remediation, got: {err}");
+    }
+
+    #[tokio::test]
+    async fn verify_embedding_artifact_fails_when_server_unreachable() {
+        // Bind and drop a listener to obtain a port nothing serves on.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = verify_embedding_artifact_at(&format!("http://{addr}"), "nomic-embed-text", "digest-a")
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot verify"), "expected verify failure, got: {err}");
+        assert!(err.contains("db embedding"), "expected remediation, got: {err}");
+    }
+
+    #[tokio::test]
+    async fn verify_embedding_artifact_skips_config_without_digest() {
+        // No digest recorded (a remote provider, or a config predating digest
+        // capture) must skip verification without any server contact.
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_embedding_config(&elastane_core::EmbeddingConfig {
+                provider: "openai".to_string(),
+                model: "text-embedding-3-small".to_string(),
+                dimensions: 1536,
+                api_key_env: "OPENAI_API_KEY".to_string(),
+                digest: None,
+            })
+            .unwrap();
+
+        verify_embedding_artifact(&registry)
+            .await
+            .expect("absent digest skips verification");
+    }
+
+    #[tokio::test]
+    async fn verify_embedding_artifact_skips_when_no_config_stored() {
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        verify_embedding_artifact(&registry)
+            .await
+            .expect("missing config skips verification");
     }
 
     /// A `--provider bedrock` config must build a Bedrock extraction provider

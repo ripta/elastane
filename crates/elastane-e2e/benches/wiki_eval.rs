@@ -41,7 +41,7 @@ use std::time::Instant;
 use elastane_core::{ExpansionPolicy, GraphExpansionConfig, RankingPolicy, SearchRequest, TextQuery, VectorQuery};
 use elastane_engine::reembed::{ReembedConfig, reembed_layer};
 use elastane_engine::{AggregateDirection, DatabaseManager, LayerStack};
-use elastane_inference::{EmbeddingProvider, FakeEmbeddingProvider};
+use elastane_inference::{EmbedKind, EmbeddingProvider, FakeEmbeddingProvider};
 
 use elastane_e2e::wiki_eval::{
     GraphQueryCase, Label, QueryCase, Relevance, Section, load_wiki_query_set, reference_node_slug, resolve_section,
@@ -65,7 +65,7 @@ struct EvalConfig {
     mode: &'static str,
     /// Provider backend name passed to `db embedding` and used to build the
     /// in-process provider (`fake`, `openai`, `openrouter`, `mistral`, `voyage`,
-    /// `bedrock`).
+    /// `bedrock`, `ollama`).
     provider: String,
     model: String,
     dimensions: usize,
@@ -334,8 +334,12 @@ fn main() {
     // ── Run the variant grid ─────────────────────────────────────
     let query_set = load_wiki_query_set();
     let query_texts: Vec<&str> = query_set.queries.iter().map(|q| q.text.as_str()).collect();
-    let query_vectors =
-        runtime.block_on(async { provider.embed(&query_texts, None).await.expect("embed query texts") });
+    let query_vectors = runtime.block_on(async {
+        provider
+            .embed(&query_texts, EmbedKind::Query, None)
+            .await
+            .expect("embed query texts")
+    });
 
     let variants = variants();
     // outcomes[variant_index][query_index]
@@ -567,7 +571,8 @@ fn run_cli(project: &Project, args: &[&str]) -> Vec<u8> {
 }
 
 /// Builds the embedding provider for the run. Fake by default; live providers
-/// are opt-in and read their API key from the configured env var.
+/// are opt-in and read their API key from the configured env var. The keyless
+/// `bedrock` and `ollama` arms never read it.
 async fn build_provider(cfg: &EvalConfig) -> Box<dyn EmbeddingProvider> {
     let api_key = || {
         std::env::var(&cfg.api_key_env)
@@ -600,6 +605,10 @@ async fn build_provider(cfg: &EvalConfig) -> Box<dyn EmbeddingProvider> {
             )
             .await
             .expect("build bedrock provider"),
+        ),
+        "ollama" => Box::new(
+            elastane_inference::ollama::OllamaEmbeddingProvider::new(cfg.model.clone(), cfg.dimensions)
+                .expect("build ollama provider"),
         ),
         other => panic!("unknown embedding provider: {other}"),
     }

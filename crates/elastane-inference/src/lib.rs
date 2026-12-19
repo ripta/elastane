@@ -11,6 +11,7 @@ mod extraction;
 #[cfg(feature = "test-fakes")]
 mod fakes;
 pub mod mistral;
+pub mod ollama;
 pub mod openai;
 mod rate_limit;
 #[cfg(test)]
@@ -21,7 +22,7 @@ pub mod voyage;
 
 pub use bedrock_converse::{BedrockExtractionProvider, BedrockFactVerifier};
 pub use embedding::{
-    BatchedEmbeddingProvider, EmbedProgress, EmbedStream, EmbedStreamEvent, EmbeddingProvider,
+    BatchedEmbeddingProvider, EmbedKind, EmbedProgress, EmbedStream, EmbedStreamEvent, EmbeddingProvider,
     EmbeddingProviderStreamExt, ProgressCallback, embed_as_stream,
 };
 pub use error::{Error, Result};
