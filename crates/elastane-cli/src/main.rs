@@ -204,6 +204,15 @@ enum Command {
         #[arg(long, default_value_t = false)]
         insecure: bool,
 
+        /// Read the bearer token from this request header as a bare token (no
+        /// `Bearer ` prefix), instead of `Authorization: Bearer`. For an
+        /// identity-aware proxy that terminates client auth and injects a signed
+        /// JWT downstream, such as Pomerium's `X-Pomerium-Jwt-Assertion`.
+        /// `Authorization: Bearer` still works as a fallback. Only trustworthy
+        /// behind a proxy that strips this header from client requests.
+        #[arg(long)]
+        bearer_header: Option<String>,
+
         /// Directory for the hot-backup chain written by `/admin/backup/*`.
         /// Defaults to a `backups/<slug>` directory beside the database
         /// directory's parent, keeping the chain outside the slug.
@@ -1476,6 +1485,7 @@ fn run(cli: Cli) -> CliResult<()> {
             bind,
             socket,
             insecure,
+            bearer_header,
             backup_dir,
             metrics_bind,
             health_bind,
@@ -1486,6 +1496,7 @@ fn run(cli: Cli) -> CliResult<()> {
             &bind,
             socket,
             insecure,
+            bearer_header,
             backup_dir,
             metrics_bind.as_deref(),
             health_bind.as_deref(),
@@ -4399,6 +4410,7 @@ fn cmd_serve(
     bind: &str,
     socket: bool,
     insecure: bool,
+    bearer_header: Option<String>,
     backup_dir: Option<PathBuf>,
     metrics_bind: Option<&str>,
     health_bind: Option<&str>,
@@ -4414,6 +4426,7 @@ fn cmd_serve(
             .block_on(serve::run_server_unix(
                 db_dir.to_path_buf(),
                 insecure,
+                bearer_header,
                 backup_dir,
                 metrics_bind,
                 health_bind,
@@ -4427,6 +4440,7 @@ fn cmd_serve(
                 db_dir.to_path_buf(),
                 bind.to_string(),
                 insecure,
+                bearer_header,
                 backup_dir,
                 metrics_bind,
                 health_bind,
