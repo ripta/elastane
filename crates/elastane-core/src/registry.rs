@@ -7,9 +7,12 @@ use elastane_secret_scanner::{
 };
 use grafeo::{Config, GrafeoDB, Value};
 
+use crate::routing::{
+    SHARED_LAYER_ID_PREFIX, first_rule_targeting_missing_tier, is_shared_layer_id, rule_set_warnings, selectors_overlap,
+};
 use crate::{
-    ActivateScope, Error, GraphExpansionConfig, LayerId, LayerRegistration, ReadScope, Result, SyncCursor, TierConfig,
-    TierConfigMap, TierHierarchy, TierName, TierPolicy, TokenRecord, WriteScope,
+    ActivateScope, Error, GraphExpansionConfig, LayerId, LayerRegistration, ReadScope, Result, RoutePattern,
+    RoutingRule, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName, TierPolicy, TokenRecord, WriteScope,
 };
 
 /// An explicit identity-to-selector override stored in the registry.
@@ -348,6 +351,33 @@ pub struct AllowlistRecord {
     pub expires_at_ms: Option<i64>,
 }
 
+/// The result of adding a routing rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingRuleAdded {
+    /// The rule as stored, with its final position.
+    pub rule: RoutingRule,
+    /// Every rule after the insert, in evaluation order.
+    pub rules: Vec<RoutingRule>,
+    /// What the operator should know before relying on the rule.
+    pub warnings: Vec<String>,
+}
+
+/// Most ingested tips kept per (layer registration, repo identity). The oldest are evicted first.
+pub const MAX_INGEST_TIPS: usize = 128;
+
+/// Most known-missing commits one tip add may name.
+pub const MAX_KNOWN_MISSING: usize = 1000;
+
+/// An ingested commit tip and the commits behind it that never landed.
+///
+/// A secret-rejected commit fails alone inside a successful run. Its tip is still recorded, so the rejected SHAs ride
+/// along as `known_missing` and every later run sends them again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestTip {
+    pub sha: String,
+    pub known_missing: Vec<String>,
+}
+
 /// Manages the layer registry database (`_registry.db`).
 ///
 /// Stores tier hierarchy as `_TierEntry` nodes and layer metadata as
@@ -488,7 +518,11 @@ impl LayerRegistry {
     ///
     /// Existing `_TierEntry` nodes are deleted before the new hierarchy is
     /// stored. Layer registrations are not modified by this method.
+    ///
+    /// Refused, before anything is deleted, when a routing rule targets a tier
+    /// the new hierarchy drops. The error names the rule.
     pub fn replace_hierarchy(&self, hierarchy: &TierHierarchy, tier_configs: &TierConfigMap) -> Result<()> {
+        self.ensure_rules_survive_hierarchy(hierarchy)?;
         let session = self.db.session();
         session.execute("MATCH (n:_TierEntry) DELETE n")?;
         self.store_hierarchy(hierarchy, tier_configs)
@@ -552,7 +586,7 @@ impl LayerRegistry {
             });
         }
 
-        self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, selectors)?;
+        self.check_layer_placement(layer_id, tier, parent_layer_id, selectors, None)?;
 
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -725,7 +759,13 @@ impl LayerRegistry {
             });
         }
 
-        self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, &existing.selectors)?;
+        self.check_layer_placement(
+            layer_id,
+            tier,
+            parent_layer_id,
+            &existing.selectors,
+            Some(&existing.tier),
+        )?;
 
         let session = self.db.session();
         let mut params = HashMap::new();
@@ -757,6 +797,120 @@ impl LayerRegistry {
         registration_from_row(&result.rows()[0])
     }
 
+    /// Checks every placement invariant for a layer entering `tier`.
+    ///
+    /// `register_layer` and `update_layer_registration` both call it, so migrations and the shared-layer command
+    /// cannot bypass it. A dry run may call it too. `previous_tier` is the layer's tier before an update, and `None`
+    /// for a new layer.
+    pub fn check_layer_placement(
+        &self,
+        layer_id: &LayerId,
+        tier: &TierName,
+        parent_layer_id: Option<&LayerId>,
+        selectors: &BTreeMap<String, String>,
+        previous_tier: Option<&TierName>,
+    ) -> Result<()> {
+        self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, selectors)?;
+        self.ensure_shared_tier_invariants(layer_id, tier, selectors, previous_tier)
+    }
+
+    /// Enforces the shared-tier layer invariants.
+    ///
+    /// - No identity-tier layer may carry an ID in the reserved shared namespace.
+    /// - An identity-tier layer may not move out to a shared tier.
+    /// - Two layers in one tier may not overlap on selectors. An update that keeps the tier cannot change overlap, so
+    ///   it is not rechecked.
+    ///
+    /// Existing legacy layers with bare IDs outside the identity tier stay valid, so migrations can still move them.
+    fn ensure_shared_tier_invariants(
+        &self,
+        layer_id: &LayerId,
+        tier: &TierName,
+        selectors: &BTreeMap<String, String>,
+        previous_tier: Option<&TierName>,
+    ) -> Result<()> {
+        if let Some((hierarchy, _)) = self.load_hierarchy()? {
+            let identity_tier = hierarchy.identity_tier();
+            if tier == identity_tier && is_shared_layer_id(layer_id.as_str()) {
+                return Err(Error::LayerInvariantViolation {
+                    reason: format!(
+                        "layer `{layer_id}` cannot sit in identity tier `{tier}`: the `{SHARED_LAYER_ID_PREFIX}` \
+                         ID prefix is reserved for shared-tier layers"
+                    ),
+                });
+            }
+            // An identity layer follows the convention: it sits in the identity tier, selected by
+            // `<identity tier> = <its own ID>`. Layers that merely sit in the last tier without the convention
+            // selectors, such as legacy layers awaiting migration, may still move.
+            let follows_identity_convention =
+                *selectors == BTreeMap::from([(identity_tier.as_str().to_string(), layer_id.as_str().to_string())]);
+            if previous_tier == Some(identity_tier) && tier != identity_tier && follows_identity_convention {
+                return Err(Error::LayerInvariantViolation {
+                    reason: format!(
+                        "layer `{layer_id}` is an identity-tier layer in `{identity_tier}`. Moving it to tier \
+                         `{tier}` would put an identity-named layer in a shared tier"
+                    ),
+                });
+            }
+        }
+
+        if previous_tier.is_some_and(|previous| previous == tier) {
+            return Ok(());
+        }
+        for existing in self.list_layers_by_tier(tier)? {
+            if existing.layer_id == *layer_id {
+                continue;
+            }
+            if selectors_overlap(&existing.selectors, selectors) {
+                return Err(Error::LayerInvariantViolation {
+                    reason: format!(
+                        "layer `{layer_id}` with selectors {} overlaps layer `{}` with selectors {} in tier `{tier}`. \
+                         Layers in one tier must not both match a single repo. Two layers overlap when no selector \
+                         key they both define has different values, and a layer with no selectors overlaps every layer",
+                        selectors_json(selectors),
+                        existing.layer_id,
+                        selectors_json(&existing.selectors),
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists every place the reserved shared-layer ID prefix is already in use by an identity: identity-tier layers,
+    /// identity-mapping overrides, and token identities.
+    ///
+    /// The shared-layer create command refuses to run while this list is non-empty, because an identity that resolves
+    /// to a reserved ID can never write.
+    pub fn reserved_namespace_collisions(&self) -> Result<Vec<String>> {
+        let mut collisions = Vec::new();
+
+        if let Some((hierarchy, _)) = self.load_hierarchy()? {
+            for layer in self.list_layers_by_tier(hierarchy.identity_tier())? {
+                if is_shared_layer_id(layer.layer_id.as_str()) {
+                    collisions.push(format!(
+                        "identity-tier layer `{}` in tier `{}`",
+                        layer.layer_id, layer.tier
+                    ));
+                }
+            }
+        }
+        for mapping in self.list_all_identity_mappings()? {
+            if is_shared_layer_id(&mapping.selector_value) {
+                collisions.push(format!(
+                    "identity mapping of `{}` to {}=`{}`",
+                    mapping.identity, mapping.selector_key, mapping.selector_value
+                ));
+            }
+        }
+        for token in self.list_tokens()? {
+            if is_shared_layer_id(&token.identity) {
+                collisions.push(format!("token `{}` with identity `{}`", token.label, token.identity));
+            }
+        }
+        Ok(collisions)
+    }
+
     fn ensure_unique_branch_identity(
         &self,
         layer_id: &LayerId,
@@ -786,10 +940,17 @@ impl LayerRegistry {
     }
 
     /// Deletes a layer registration and returns the removed metadata.
+    ///
+    /// The layer's catch-up records go first, here and not in each caller. A layer created again under the same
+    /// derived ID then cannot inherit tips or skip entries that describe content the old layer held. A crash between
+    /// the two deletes leaves a layer with no records, which only costs one full walk. The reverse order could leave
+    /// records behind with no layer.
     pub fn delete_layer_registration(&self, layer_id: &LayerId) -> Result<LayerRegistration> {
         let existing = self.get_layer(layer_id)?.ok_or_else(|| Error::LayerNotFound {
             id: layer_id.as_str().to_string(),
         })?;
+
+        self.delete_ingest_state(layer_id)?;
 
         let session = self.db.session();
         let mut params = HashMap::new();
@@ -1593,11 +1754,427 @@ impl LayerRegistry {
         Ok(true)
     }
 
+    // ── Routing rule operations ──────────────────────────────────
+
+    /// Lists the routing rules in evaluation order.
+    pub fn list_routing_rules(&self) -> Result<Vec<RoutingRule>> {
+        let session = self.db.session();
+        let result = session.execute(&format!(
+            "MATCH (n:_RoutingRule) RETURN {ROUTING_RULE_RETURN_COLUMNS} ORDER BY n.position"
+        ))?;
+        result.rows().iter().map(|row| routing_rule_from_row(row)).collect()
+    }
+
+    /// Inserts a rule at a 1-based position, or at the end when `position` is
+    /// `None`. Later rules shift down by one.
+    ///
+    /// Refuses a target tier outside the persisted hierarchy. The outcome
+    /// carries the warnings the operator should read before relying on the rule.
+    pub fn add_routing_rule(
+        &self,
+        position: Option<usize>,
+        pattern: RoutePattern,
+        target_tier: &TierName,
+    ) -> Result<RoutingRuleAdded> {
+        let (hierarchy, _) = self.load_hierarchy()?.ok_or_else(|| Error::InvalidRoutingRule {
+            reason: "the database has no tier hierarchy yet".to_string(),
+        })?;
+        if !hierarchy.contains(target_tier) {
+            let known: Vec<&str> = hierarchy.iter().map(TierName::as_str).collect();
+            return Err(Error::InvalidRoutingRule {
+                reason: format!(
+                    "tier `{target_tier}` is not in the hierarchy (tiers: {})",
+                    known.join(", ")
+                ),
+            });
+        }
+
+        let mut rules = self.list_routing_rules()?;
+        let position = position.unwrap_or(rules.len() + 1);
+        if position == 0 || position > rules.len() + 1 {
+            return Err(Error::InvalidRoutingRule {
+                reason: format!(
+                    "position {position} is out of range: rules are numbered from 1, and the next free position is {}",
+                    rules.len() + 1
+                ),
+            });
+        }
+
+        rules.insert(
+            position - 1,
+            RoutingRule {
+                position,
+                pattern,
+                target_tier: target_tier.clone(),
+            },
+        );
+        for (index, rule) in rules.iter_mut().enumerate() {
+            rule.position = index + 1;
+        }
+        self.rewrite_routing_rules(&rules)?;
+
+        let rule = rules[position - 1].clone();
+        let tier_has_layers = !self.list_layers_by_tier(target_tier)?.is_empty();
+        let warnings = rule_set_warnings(&rules, &rule, hierarchy.identity_tier(), tier_has_layers);
+        Ok(RoutingRuleAdded { rule, rules, warnings })
+    }
+
+    /// Deletes the rule at a 1-based position and closes the gap.
+    pub fn delete_routing_rule(&self, position: usize) -> Result<RoutingRule> {
+        let mut rules = self.list_routing_rules()?;
+        if position == 0 || position > rules.len() {
+            return Err(Error::RoutingRuleNotFound { position });
+        }
+        let removed = rules.remove(position - 1);
+        for (index, rule) in rules.iter_mut().enumerate() {
+            rule.position = index + 1;
+        }
+        self.rewrite_routing_rules(&rules)?;
+        Ok(removed)
+    }
+
+    /// Whether any rule targets a tier other than the identity tier. This is
+    /// the trigger for the old-client gate and the detached-run gate.
+    pub fn has_non_identity_routing_rule(&self) -> Result<bool> {
+        let Some((hierarchy, _)) = self.load_hierarchy()? else {
+            return Ok(false);
+        };
+        Ok(self
+            .list_routing_rules()?
+            .iter()
+            .any(|rule| rule.target_tier != *hierarchy.identity_tier()))
+    }
+
+    /// The rules that target `tier`, in evaluation order.
+    pub fn routing_rules_targeting(&self, tier: &TierName) -> Result<Vec<RoutingRule>> {
+        Ok(self
+            .list_routing_rules()?
+            .into_iter()
+            .filter(|rule| rule.target_tier == *tier)
+            .collect())
+    }
+
+    /// Refuses a hierarchy that drops a tier some rule targets.
+    fn ensure_rules_survive_hierarchy(&self, hierarchy: &TierHierarchy) -> Result<()> {
+        let rules = self.list_routing_rules()?;
+        if let Some(rule) = first_rule_targeting_missing_tier(&rules, hierarchy.tiers()) {
+            return Err(Error::TierHierarchyConflict {
+                reason: format!(
+                    "{rule} targets tier `{}`, which the new hierarchy drops. Delete the rule first with \
+                     `elastane route delete {}`",
+                    rule.target_tier, rule.position
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Replaces the whole rule list. The list is small, so a rewrite is the
+    /// simplest way to keep positions contiguous.
+    fn rewrite_routing_rules(&self, rules: &[RoutingRule]) -> Result<()> {
+        let session = self.db.session();
+        session.execute("MATCH (n:_RoutingRule) DELETE n")?;
+        for rule in rules {
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::Int64(rule.position as i64));
+            params.insert("p1".to_owned(), Value::String(rule.pattern.kind().into()));
+            params.insert(
+                "p2".to_owned(),
+                Value::String(rule.pattern.branch_name().unwrap_or_default().into()),
+            );
+            params.insert("p3".to_owned(), Value::String(rule.target_tier.as_str().into()));
+            session.execute_with_params(
+                "INSERT (:_RoutingRule {position: $p0, kind: $p1, branch: $p2, target_tier: $p3})",
+                params,
+            )?;
+        }
+        Ok(())
+    }
+
+    // ── Catch-up state operations ────────────────────────────────
+
+    /// Lists the ingested tips of one repo in one layer, oldest first.
+    pub fn list_ingest_tips(&self, layer_id: &LayerId, repo: &str) -> Result<Vec<IngestTip>> {
+        Ok(self
+            .load_tip_rows(layer_id, repo)?
+            .into_iter()
+            .map(|row| IngestTip {
+                sha: row.sha,
+                known_missing: row.missing,
+            })
+            .collect())
+    }
+
+    /// Adds `sha` to the repo's tip set in a layer and returns the size of the set.
+    ///
+    /// The add is a union, so concurrent runs cannot lose each other's tips and a repeated add changes nothing but the
+    /// tip's age. `rejected` joins the tip's known-missing list. `resolved` leaves every tip's list, since the run
+    /// sent those commits again and they landed. When the set grows past [`MAX_INGEST_TIPS`], the oldest tips go
+    /// first. The newest tip never goes. An evicted tip hands its known-missing commits to the oldest survivor, so
+    /// they are still sent.
+    ///
+    /// The layer must be registered. The caller has already authorized the write.
+    pub fn add_ingest_tip(
+        &self,
+        layer_id: &LayerId,
+        repo: &str,
+        sha: &str,
+        rejected: &[String],
+        resolved: &[String],
+    ) -> Result<usize> {
+        if repo.is_empty() {
+            return Err(Error::InvalidIngestState {
+                reason: "the repo identity is empty".to_string(),
+            });
+        }
+        check_commit_sha(sha)?;
+        for list in [rejected, resolved] {
+            if list.len() > MAX_KNOWN_MISSING {
+                return Err(Error::InvalidIngestState {
+                    reason: format!(
+                        "{} commit SHAs exceed the limit of {MAX_KNOWN_MISSING} per tip",
+                        list.len()
+                    ),
+                });
+            }
+            list.iter().try_for_each(|s| check_commit_sha(s))?;
+        }
+        self.require_registered(layer_id)?;
+
+        let mut rows = self.load_tip_rows(layer_id, repo)?;
+        let next_seq = rows.iter().map(|row| row.seq).max().unwrap_or(0) + 1;
+
+        for row in &mut rows {
+            let before = row.missing.len();
+            row.missing.retain(|missing| !resolved.contains(missing));
+            row.dirty |= row.missing.len() != before;
+            if row.sha == sha {
+                for missing in rejected {
+                    if !row.missing.contains(missing) {
+                        row.missing.push(missing.clone());
+                    }
+                }
+                row.seq = next_seq;
+                row.dirty = true;
+            }
+        }
+        if !rows.iter().any(|row| row.sha == sha) {
+            rows.push(TipRow {
+                sha: sha.to_string(),
+                seq: next_seq,
+                missing: rejected.to_vec(),
+                stored: false,
+                dirty: true,
+            });
+        }
+
+        rows.sort_by_key(|row| row.seq);
+        let mut evicted_shas = Vec::new();
+        while rows.len() > MAX_INGEST_TIPS {
+            let evicted = rows.remove(0);
+            let heir = &mut rows[0];
+            for missing in evicted.missing {
+                if !heir.missing.contains(&missing) {
+                    heir.missing.push(missing);
+                }
+            }
+            heir.dirty = true;
+            evicted_shas.push(evicted.sha);
+        }
+
+        // The heir is written before the evicted tips go, so a failure between the two loses no known-missing commit.
+        for row in rows.iter().filter(|row| row.dirty) {
+            self.write_tip_row(layer_id, repo, row)?;
+        }
+        for sha in &evicted_shas {
+            self.delete_tip_row(layer_id, repo, sha)?;
+        }
+        Ok(rows.len())
+    }
+
+    fn load_tip_rows(&self, layer_id: &LayerId, repo: &str) -> Result<Vec<TipRow>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(repo.into()));
+        let result = session.execute_with_params(
+            "MATCH (n:_IngestTip WHERE n.layer_id = $p0 AND n.repo = $p1) \
+             RETURN n.sha, n.seq, n.missing_json ORDER BY n.seq",
+            params,
+        )?;
+        result
+            .rows()
+            .iter()
+            .map(|row| {
+                let seq = match &row[1] {
+                    Value::Int64(n) => *n,
+                    other => {
+                        return Err(Error::InvalidIngestState {
+                            reason: format!("stored tip has an invalid sequence {other:?}"),
+                        });
+                    }
+                };
+                let missing: Vec<String> =
+                    serde_json::from_str(value_as_str(&row[2]).unwrap_or("[]")).map_err(|e| {
+                        Error::InvalidIngestState {
+                            reason: format!("stored tip has a corrupt known-missing list: {e}"),
+                        }
+                    })?;
+                Ok(TipRow {
+                    sha: value_as_str(&row[0]).unwrap_or_default().to_string(),
+                    seq,
+                    missing,
+                    stored: true,
+                    dirty: false,
+                })
+            })
+            .collect()
+    }
+
+    fn delete_tip_row(&self, layer_id: &LayerId, repo: &str, sha: &str) -> Result<()> {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(repo.into()));
+        params.insert("p2".to_owned(), Value::String(sha.into()));
+        self.db.session().execute_with_params(
+            "MATCH (n:_IngestTip WHERE n.layer_id = $p0 AND n.repo = $p1 AND n.sha = $p2) DELETE n",
+            params,
+        )?;
+        Ok(())
+    }
+
+    /// Inserts a tip row, or updates it in place when the row is stored and changed.
+    fn write_tip_row(&self, layer_id: &LayerId, repo: &str, row: &TipRow) -> Result<()> {
+        let missing_json = serde_json::to_string(&row.missing).expect("Vec<String> serialization cannot fail");
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(repo.into()));
+        params.insert("p2".to_owned(), Value::String(row.sha.as_str().into()));
+        params.insert("p3".to_owned(), Value::Int64(row.seq));
+        params.insert("p4".to_owned(), Value::String(missing_json.into()));
+        let session = self.db.session();
+        if row.stored {
+            session.execute_with_params(
+                "MATCH (n:_IngestTip WHERE n.layer_id = $p0 AND n.repo = $p1 AND n.sha = $p2) \
+                 SET n.seq = $p3, n.missing_json = $p4",
+                params,
+            )?;
+        } else {
+            session.execute_with_params(
+                "INSERT (:_IngestTip {layer_id: $p0, repo: $p1, sha: $p2, seq: $p3, missing_json: $p4})",
+                params,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Returns the doc skip entries of one key in a layer, as `relative path -> content hash`.
+    ///
+    /// The key is the first segment of a doc ID, marker included.
+    pub fn load_doc_skip(&self, layer_id: &LayerId, key: &str) -> Result<BTreeMap<String, String>> {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(key.into()));
+        let result = self.db.session().execute_with_params(
+            "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1) RETURN n.relpath, n.hash",
+            params,
+        )?;
+        Ok(result
+            .rows()
+            .iter()
+            .map(|row| {
+                (
+                    value_as_str(&row[0]).unwrap_or_default().to_string(),
+                    value_as_str(&row[1]).unwrap_or_default().to_string(),
+                )
+            })
+            .collect())
+    }
+
+    /// Records the content hash of files whose chunks all landed, and returns how many entries it wrote.
+    ///
+    /// Each entry is `(key, relative path, hash)`. An entry replaces the earlier one for the same key and path. The
+    /// layer must be registered. The caller has already authorized the write.
+    pub fn store_doc_skip(&self, layer_id: &LayerId, entries: &[(String, String, String)]) -> Result<usize> {
+        self.require_registered(layer_id)?;
+        for (key, relpath, hash) in entries {
+            if key.is_empty() || relpath.is_empty() || hash.is_empty() {
+                return Err(Error::InvalidIngestState {
+                    reason: "a doc skip entry needs a key, a path, and a hash".to_string(),
+                });
+            }
+        }
+        // The registry has no property index, so every MATCH scans the label. Read each key's entries once, then
+        // delete only the rows whose hash changes. A first run over N files deletes nothing, and a repeat run deletes
+        // only the files that changed.
+        let mut held: HashMap<&str, BTreeMap<String, String>> = HashMap::new();
+        let session = self.db.session();
+        for (key, relpath, hash) in entries {
+            if !held.contains_key(key.as_str()) {
+                held.insert(key.as_str(), self.load_doc_skip(layer_id, key)?);
+            }
+            let existing = held.get_mut(key.as_str()).expect("loaded above");
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+            params.insert("p1".to_owned(), Value::String(key.as_str().into()));
+            params.insert("p2".to_owned(), Value::String(relpath.as_str().into()));
+            match existing.get(relpath) {
+                Some(stored) if stored == hash => continue,
+                Some(_) => {
+                    session.execute_with_params(
+                        "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1 AND n.relpath = $p2) DELETE n",
+                        params.clone(),
+                    )?;
+                }
+                None => {}
+            }
+            existing.insert(relpath.clone(), hash.clone());
+            params.insert("p3".to_owned(), Value::String(hash.as_str().into()));
+            session.execute_with_params(
+                "INSERT (:_DocSkip {layer_id: $p0, key: $p1, relpath: $p2, hash: $p3})",
+                params,
+            )?;
+        }
+        Ok(entries.len())
+    }
+
+    /// Removes every tip and doc skip entry of a layer.
+    fn delete_ingest_state(&self, layer_id: &LayerId) -> Result<()> {
+        let session = self.db.session();
+        for label in ["_IngestTip", "_DocSkip"] {
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+            session.execute_with_params(&format!("MATCH (n:{label} WHERE n.layer_id = $p0) DELETE n"), params)?;
+        }
+        Ok(())
+    }
+
+    fn require_registered(&self, layer_id: &LayerId) -> Result<()> {
+        match self.get_layer(layer_id)? {
+            Some(_) => Ok(()),
+            None => Err(Error::InvalidIngestState {
+                reason: format!("layer `{layer_id}` is not registered"),
+            }),
+        }
+    }
+
     // ── Identity mapping operations ──────────────────────────────
 
     /// Stores an identity-to-selector override mapping. Upserts: if an entry
     /// for the same (identity, selector_key) exists, it is replaced.
+    ///
+    /// Refuses an override in the reserved shared-layer namespace. The override
+    /// can become the principal's own layer ID, and no identity may take that
+    /// prefix.
     pub fn store_identity_mapping(&self, identity: &str, selector_key: &str, selector_value: &str) -> Result<()> {
+        if is_shared_layer_id(selector_value) {
+            return Err(Error::InvalidLayerId {
+                id: selector_value.to_string(),
+                reason: format!(
+                    "the `{SHARED_LAYER_ID_PREFIX}` prefix is reserved for shared-tier layers and cannot be an identity override"
+                ),
+            });
+        }
         let session = self.db.session();
 
         // Delete existing entry for this (identity, selector_key) pair.
@@ -2256,6 +2833,9 @@ const ATTRIBUTE_MAP_RETURN_COLUMNS: &str = "n.attribute_name, n.selector_key";
 /// Columns returned by embedding config entry queries, in fixed order.
 const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, n.dimensions, n.digest";
 
+/// Columns returned by routing rule queries, in fixed order.
+const ROUTING_RULE_RETURN_COLUMNS: &str = "n.position, n.kind, n.branch, n.target_tier";
+
 /// Columns returned by tier policy queries, in fixed order.
 const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
 
@@ -2282,6 +2862,35 @@ const ALLOWLIST_RETURN_COLUMNS: &str =
 /// stay in pure-Int64 territory (no NULLs in WHERE clauses).
 const NO_EXPIRY_SENTINEL: i64 = -1;
 
+/// A tip as stored, with its age and whether it needs writing.
+struct TipRow {
+    sha: String,
+    /// Orders tips by age. Higher is newer.
+    seq: i64,
+    missing: Vec<String>,
+    /// True when the row exists in the registry.
+    stored: bool,
+    /// True when the row differs from what is stored.
+    dirty: bool,
+}
+
+/// Whether `sha` is 40 or 64 lowercase hex digits.
+pub fn is_full_commit_sha(sha: &str) -> bool {
+    let hex = sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (sha.len() == 40 || sha.len() == 64) && hex
+}
+
+/// Refuses a commit SHA that is not 40 or 64 lowercase hex digits.
+fn check_commit_sha(sha: &str) -> Result<()> {
+    if is_full_commit_sha(sha) {
+        Ok(())
+    } else {
+        Err(Error::InvalidIngestState {
+            reason: format!("`{sha}` is not a full lowercase commit SHA"),
+        })
+    }
+}
+
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
     format!("{:x}.grafeo", md5::compute(layer_id))
@@ -2305,6 +2914,28 @@ fn value_as_str(v: &Value) -> Option<&str> {
 
 fn selectors_json(selectors: &BTreeMap<String, String>) -> String {
     serde_json::to_string(selectors).expect("BTreeMap<String, String> serialization cannot fail")
+}
+
+/// Reconstructs a [`RoutingRule`] from a query result row.
+///
+/// Expects columns in the order defined by [`ROUTING_RULE_RETURN_COLUMNS`].
+fn routing_rule_from_row(row: &[Value]) -> Result<RoutingRule> {
+    let position = match &row[0] {
+        Value::Int64(n) if *n >= 1 => *n as usize,
+        other => {
+            return Err(Error::InvalidRoutingRule {
+                reason: format!("stored rule has an invalid position {other:?}"),
+            });
+        }
+    };
+    let branch = value_as_str(&row[2]).filter(|name| !name.is_empty());
+    let pattern = RoutePattern::from_parts(value_as_str(&row[1]).unwrap_or_default(), branch)?;
+    let target_tier = TierName::new(value_as_str(&row[3]).unwrap_or_default())?;
+    Ok(RoutingRule {
+        position,
+        pattern,
+        target_tier,
+    })
 }
 
 /// Reconstructs a [`TierPolicy`] from a query result row.
@@ -2962,7 +3593,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_branch_identity_allowed_under_different_parents() {
+    fn same_selectors_under_different_parents_are_refused_as_overlap() {
         let reg = LayerRegistry::in_memory().unwrap();
         let shared = layer_id("shared");
         let ts = layer_id("typescript");
@@ -2999,7 +3630,346 @@ mod tests {
             Some(&go),
             &selectors,
         );
-        assert!(second.is_ok());
+        // Same selectors under another parent still overlap: routing matches selectors and ignores the parent.
+        let second = second.unwrap_err();
+        assert!(matches!(second, Error::LayerInvariantViolation { .. }), "{second:?}");
+    }
+
+    // ── shared-tier layer invariants ───────────────────────────────
+
+    fn sel(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn registry_with_hierarchy(names: &[&str]) -> LayerRegistry {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_hierarchy(&hierarchy(names), &default_configs()).unwrap();
+        reg
+    }
+
+    /// Registers a layer under its derived shared-namespace ID.
+    fn register_shared(reg: &LayerRegistry, t: &str, selectors: &[(&str, &str)]) -> Result<LayerRegistration> {
+        let selectors = sel(selectors);
+        let id = crate::shared_layer_id(&tier(t), &selectors);
+        reg.register_layer(&id, id.as_str(), &tier(t), None, &selectors)
+    }
+
+    #[test]
+    fn overlap_is_refused_within_a_tier() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        register_shared(&reg, "project", &[("project", "api")]).unwrap();
+        register_shared(&reg, "project", &[("project", "web")]).unwrap();
+
+        let err = register_shared(&reg, "project", &[]).unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+        assert!(err.to_string().contains("overlaps"), "{err}");
+
+        // A layer on another key overlaps too: no shared key differs.
+        let err = register_shared(&reg, "project", &[("team", "x")]).unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn empty_selector_layer_refuses_every_later_layer_in_its_tier() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        register_shared(&reg, "project", &[]).unwrap();
+        let err = register_shared(&reg, "project", &[("project", "api")]).unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_shared_layer_may_not_overlap_a_legacy_layer_and_the_reverse() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let project = tier("project");
+        reg.register_layer(
+            &layer_id("legacy"),
+            "legacy",
+            &project,
+            None,
+            &sel(&[("project", "api"), ("team", "x")]),
+        )
+        .unwrap();
+        let err = register_shared(&reg, "project", &[("project", "api")]).unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+        register_shared(&reg, "project", &[("project", "web")]).unwrap();
+        let err = reg
+            .register_layer(
+                &layer_id("legacy2"),
+                "legacy2",
+                &project,
+                None,
+                &sel(&[("project", "web"), ("team", "y")]),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn bare_id_layers_overlap_like_any_other() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let project = tier("project");
+        reg.register_layer(&layer_id("a"), "a", &project, None, &BTreeMap::new())
+            .unwrap();
+        let err = reg
+            .register_layer(&layer_id("b"), "b", &project, None, &sel(&[("project", "x")]))
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_identity_layer_beside_an_empty_selector_layer_is_refused() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let user = tier("user");
+        reg.register_layer(&layer_id("legacy"), "legacy", &user, None, &BTreeMap::new())
+            .unwrap();
+        let err = reg
+            .register_layer(&layer_id("alice"), "alice", &user, None, &sel(&[("user", "alice")]))
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn identity_tier_refuses_the_reserved_shared_prefix() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let err = reg
+            .register_layer(
+                &layer_id("@shared/user/user=x"),
+                "x",
+                &tier("user"),
+                None,
+                &sel(&[("user", "x")]),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+        assert!(err.to_string().contains("@shared/"), "{err}");
+
+        // The same ID is fine in a shared tier.
+        reg.register_layer(
+            &layer_id("@shared/project/project=x"),
+            "x",
+            &tier("project"),
+            None,
+            &sel(&[("project", "x")]),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn identity_layer_cannot_move_out_to_a_shared_tier() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.register_layer(
+            &layer_id("alice"),
+            "alice",
+            &tier("user"),
+            None,
+            &sel(&[("user", "alice")]),
+        )
+        .unwrap();
+        let err = reg
+            .update_layer_registration(&layer_id("alice"), &tier("project"), None)
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+        assert!(err.to_string().contains("identity-tier layer"), "{err}");
+    }
+
+    #[test]
+    fn shared_layer_cannot_move_into_the_identity_tier_under_a_reserved_id() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.register_layer(
+            &layer_id("@shared/project/project=x"),
+            "x",
+            &tier("project"),
+            None,
+            &sel(&[("project", "x")]),
+        )
+        .unwrap();
+        let err = reg
+            .update_layer_registration(&layer_id("@shared/project/project=x"), &tier("user"), None)
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn legacy_bare_id_layers_outside_the_identity_tier_stay_movable() {
+        let reg = registry_with_hierarchy(&["org", "project", "user"]);
+        reg.register_layer(
+            &layer_id("legacy-web"),
+            "web",
+            &tier("org"),
+            None,
+            &sel(&[("project", "web")]),
+        )
+        .unwrap();
+        let moved = reg
+            .update_layer_registration(&layer_id("legacy-web"), &tier("project"), None)
+            .unwrap();
+        assert_eq!(moved.tier, tier("project"));
+    }
+
+    #[test]
+    fn a_move_that_creates_an_overlap_is_refused() {
+        let reg = registry_with_hierarchy(&["org", "project", "user"]);
+        reg.register_layer(&layer_id("a"), "a", &tier("org"), None, &sel(&[("project", "web")]))
+            .unwrap();
+        register_shared(&reg, "project", &[("team", "x")]).unwrap();
+        let err = reg
+            .update_layer_registration(&layer_id("a"), &tier("project"), None)
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn identity_mapping_override_in_the_reserved_namespace_is_refused() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let err = reg
+            .store_identity_mapping("alice", "user", "@shared/project/project=web")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidLayerId { .. }), "{err:?}");
+        reg.store_identity_mapping("alice", "user", "@acme/alice").unwrap();
+    }
+
+    #[test]
+    fn reserved_namespace_collisions_lists_every_kind() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        assert!(reg.reserved_namespace_collisions().unwrap().is_empty());
+        reg.db()
+            .session()
+            .execute(
+                "INSERT (:_IdentityMapEntry {identity: 'bob', selector_key: 'user', \
+                 selector_value: '@shared/x/', created_at: 1})",
+            )
+            .unwrap();
+        let found = reg.reserved_namespace_collisions().unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].contains("bob"), "{found:?}");
+    }
+
+    // ── routing rules ──────────────────────────────────────────────
+
+    #[test]
+    fn rules_start_empty_and_append_in_order() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        assert!(reg.list_routing_rules().unwrap().is_empty());
+        assert!(!reg.has_non_identity_routing_rule().unwrap());
+
+        reg.add_routing_rule(None, RoutePattern::DefaultBranch, &tier("project"))
+            .unwrap();
+        reg.add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap();
+        let rules = reg.list_routing_rules().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].position, 1);
+        assert_eq!(rules[0].pattern, RoutePattern::DefaultBranch);
+        assert_eq!(rules[1].position, 2);
+        assert_eq!(rules[1].target_tier, tier("user"));
+        assert!(reg.has_non_identity_routing_rule().unwrap());
+    }
+
+    #[test]
+    fn insert_at_a_position_shifts_later_rules_down() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap();
+        let added = reg
+            .add_routing_rule(Some(1), RoutePattern::Branch("main".to_string()), &tier("project"))
+            .unwrap();
+        assert_eq!(added.rule.position, 1);
+        let rules = reg.list_routing_rules().unwrap();
+        assert_eq!(rules[0].pattern, RoutePattern::Branch("main".to_string()));
+        assert_eq!(rules[1].pattern, RoutePattern::CatchAll);
+        assert_eq!(rules[1].position, 2);
+    }
+
+    #[test]
+    fn position_out_of_range_is_refused() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        for bad in [0, 2] {
+            let err = reg
+                .add_routing_rule(Some(bad), RoutePattern::CatchAll, &tier("user"))
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidRoutingRule { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn target_tier_outside_the_hierarchy_is_refused_loudly() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let err = reg
+            .add_routing_rule(None, RoutePattern::CatchAll, &tier("nonesuch"))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRoutingRule { .. }), "{err:?}");
+        assert!(err.to_string().contains("project, user"), "{err}");
+        assert!(reg.list_routing_rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rule_without_a_stored_hierarchy_is_refused() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let err = reg
+            .add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRoutingRule { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn delete_closes_the_gap_and_missing_positions_fail() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.add_routing_rule(None, RoutePattern::Branch("main".to_string()), &tier("project"))
+            .unwrap();
+        reg.add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap();
+        let removed = reg.delete_routing_rule(1).unwrap();
+        assert_eq!(removed.pattern, RoutePattern::Branch("main".to_string()));
+        let rules = reg.list_routing_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].position, 1);
+        assert!(matches!(
+            reg.delete_routing_rule(5).unwrap_err(),
+            Error::RoutingRuleNotFound { position: 5 }
+        ));
+    }
+
+    #[test]
+    fn identity_only_rules_do_not_count_as_a_non_identity_rule() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let added = reg
+            .add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap();
+        assert!(added.warnings.is_empty(), "{:?}", added.warnings);
+        assert!(!reg.has_non_identity_routing_rule().unwrap());
+    }
+
+    #[test]
+    fn non_identity_rule_returns_the_set_rule_warnings() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let added = reg
+            .add_routing_rule(None, RoutePattern::DefaultBranch, &tier("project"))
+            .unwrap();
+        let joined = added.warnings.join("\n");
+        assert!(joined.contains("default_branch"), "{joined}");
+        assert!(joined.contains("Pre-routing CLIs"), "{joined}");
+        assert!(joined.contains("--branch"), "{joined}");
+        assert!(joined.contains("has no layers"), "{joined}");
+    }
+
+    #[test]
+    fn replace_hierarchy_refuses_to_drop_a_targeted_tier_naming_the_rule() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.add_routing_rule(None, RoutePattern::Branch("main".to_string()), &tier("project"))
+            .unwrap();
+        let err = reg
+            .replace_hierarchy(&hierarchy(&["user"]), &default_configs())
+            .unwrap_err();
+        assert!(matches!(err, Error::TierHierarchyConflict { .. }), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("rule 1") && text.contains("project"), "{text}");
+        // The refusal leaves the stored hierarchy alone.
+        let (kept, _) = reg.load_hierarchy().unwrap().unwrap();
+        assert_eq!(kept.len(), 2);
+
+        reg.delete_routing_rule(1).unwrap();
+        reg.replace_hierarchy(&hierarchy(&["user"]), &default_configs())
+            .unwrap();
     }
 
     // ── tiers_with_data ────────────────────────────────────────────
@@ -3278,7 +4248,7 @@ mod tests {
             .unwrap();
 
         let shared = layer_id("shared");
-        reg.register_layer(&shared, "Shared", &tier("shared"), None, &BTreeMap::new())
+        reg.register_layer(&shared, "Shared", &tier("shared"), None, &sel(&[("scope", "base")]))
             .unwrap();
 
         let alice = layer_id("alice");
@@ -3329,7 +4299,13 @@ mod tests {
             &selectors,
         )
         .unwrap();
-        reg.register_layer(&layer_id("docs"), "Docs", &tier("project"), None, &selectors)
+        // Registration now refuses the overlap, so seed the legacy layout the update check still guards.
+        reg.db()
+            .session()
+            .execute(
+                "INSERT (:_LayerEntry {layer_id: 'docs', name: 'Docs', tier: 'project', created_at: 1, \
+                 filename: 'docs.grafeo', selectors_json: '{\"project\":\"web-frontend\"}'})",
+            )
             .unwrap();
 
         let err = reg
@@ -3348,6 +4324,219 @@ mod tests {
         let deleted = reg.delete_layer_registration(&alice).unwrap();
         assert_eq!(deleted.layer_id, alice);
         assert!(reg.get_layer(&layer_id("alice")).unwrap().is_none());
+    }
+
+    // ── Catch-up state tests ───────────────────────────────────────
+
+    /// A full SHA built from one digit, so tests can name commits at a glance.
+    fn sha(digit: char) -> String {
+        digit.to_string().repeat(40)
+    }
+
+    fn sha_n(n: usize) -> String {
+        format!("{n:040x}")
+    }
+
+    fn registry_with_layer(name: &str) -> (LayerRegistry, LayerId) {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let id = layer_id(name);
+        reg.register_layer(&id, name, &tier("user"), None, &sel(&[("user", name)]))
+            .unwrap();
+        (reg, id)
+    }
+
+    #[test]
+    fn tips_are_a_union_that_keeps_every_tip() {
+        let (reg, layer) = registry_with_layer("alice");
+        assert!(reg.list_ingest_tips(&layer, "github.com/o/r").unwrap().is_empty());
+
+        reg.add_ingest_tip(&layer, "github.com/o/r", &sha('a'), &[], &[])
+            .unwrap();
+        reg.add_ingest_tip(&layer, "github.com/o/r", &sha('b'), &[], &[])
+            .unwrap();
+        // The same tip twice changes nothing.
+        let size = reg
+            .add_ingest_tip(&layer, "github.com/o/r", &sha('a'), &[], &[])
+            .unwrap();
+        assert_eq!(size, 2);
+
+        let shas: Vec<String> = reg
+            .list_ingest_tips(&layer, "github.com/o/r")
+            .unwrap()
+            .into_iter()
+            .map(|tip| tip.sha)
+            .collect();
+        // Re-adding `a` made it the youngest.
+        assert_eq!(shas, vec![sha('b'), sha('a')]);
+    }
+
+    #[test]
+    fn tips_are_keyed_by_repo_and_by_layer() {
+        let (reg, alice) = registry_with_layer("alice");
+        let bob = layer_id("bob");
+        reg.register_layer(&bob, "bob", &tier("user"), None, &sel(&[("user", "bob")]))
+            .unwrap();
+        reg.add_ingest_tip(&alice, "repo-one", &sha('a'), &[], &[]).unwrap();
+
+        assert!(reg.list_ingest_tips(&alice, "repo-two").unwrap().is_empty());
+        assert!(reg.list_ingest_tips(&bob, "repo-one").unwrap().is_empty());
+    }
+
+    #[test]
+    fn known_missing_commits_round_trip_and_clear_when_resolved() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.add_ingest_tip(&layer, "r", &sha('a'), &[sha('1'), sha('2')], &[])
+            .unwrap();
+        reg.add_ingest_tip(&layer, "r", &sha('b'), &[sha('3')], &[]).unwrap();
+
+        let tips = reg.list_ingest_tips(&layer, "r").unwrap();
+        assert_eq!(tips[0].known_missing, vec![sha('1'), sha('2')]);
+        assert_eq!(tips[1].known_missing, vec![sha('3')]);
+
+        // A later run sent `1` and `3` again and they landed. `2` was rejected again.
+        reg.add_ingest_tip(&layer, "r", &sha('c'), &[], &[sha('1'), sha('3')])
+            .unwrap();
+        let tips = reg.list_ingest_tips(&layer, "r").unwrap();
+        assert_eq!(tips[0].known_missing, vec![sha('2')]);
+        assert!(tips[1].known_missing.is_empty());
+        assert!(tips[2].known_missing.is_empty());
+    }
+
+    #[test]
+    fn the_cap_evicts_oldest_first_and_never_the_newest() {
+        let (reg, layer) = registry_with_layer("alice");
+        for n in 0..MAX_INGEST_TIPS + 5 {
+            reg.add_ingest_tip(&layer, "r", &sha_n(n + 1), &[], &[]).unwrap();
+        }
+
+        let tips = reg.list_ingest_tips(&layer, "r").unwrap();
+        assert_eq!(tips.len(), MAX_INGEST_TIPS);
+        assert_eq!(tips.first().unwrap().sha, sha_n(6), "the five oldest are gone");
+        assert_eq!(
+            tips.last().unwrap().sha,
+            sha_n(MAX_INGEST_TIPS + 5),
+            "the newest tip stays"
+        );
+    }
+
+    #[test]
+    fn an_evicted_tip_hands_its_known_missing_commits_to_the_oldest_survivor() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.add_ingest_tip(&layer, "r", &sha_n(1), &[sha('9')], &[]).unwrap();
+        for n in 1..=MAX_INGEST_TIPS {
+            reg.add_ingest_tip(&layer, "r", &sha_n(n + 1), &[], &[]).unwrap();
+        }
+
+        let tips = reg.list_ingest_tips(&layer, "r").unwrap();
+        assert_eq!(tips.len(), MAX_INGEST_TIPS);
+        assert_eq!(tips[0].sha, sha_n(2));
+        assert_eq!(tips[0].known_missing, vec![sha('9')]);
+    }
+
+    #[test]
+    fn a_tip_add_refuses_bad_input_and_unregistered_layers() {
+        let (reg, layer) = registry_with_layer("alice");
+        for bad in ["abc", &"A".repeat(40), &"g".repeat(40)] {
+            let err = reg.add_ingest_tip(&layer, "r", bad, &[], &[]).unwrap_err();
+            assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+        }
+        let err = reg.add_ingest_tip(&layer, "", &sha('a'), &[], &[]).unwrap_err();
+        assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+        let err = reg
+            .add_ingest_tip(&layer_id("nobody"), "r", &sha('a'), &[], &[])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+
+        let too_many: Vec<String> = (0..=MAX_KNOWN_MISSING).map(sha_n).collect();
+        let err = reg.add_ingest_tip(&layer, "r", &sha('a'), &too_many, &[]).unwrap_err();
+        assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn doc_skip_entries_replace_by_key_and_path() {
+        let (reg, layer) = registry_with_layer("alice");
+        let entry = |key: &str, path: &str, hash: &str| (key.to_string(), path.to_string(), hash.to_string());
+        reg.store_doc_skip(
+            &layer,
+            &[
+                entry("docs", "a.md", "h1"),
+                entry("docs", "b.md", "h2"),
+                entry("other", "a.md", "h9"),
+            ],
+        )
+        .unwrap();
+        reg.store_doc_skip(&layer, &[entry("docs", "a.md", "h3")]).unwrap();
+
+        let docs = reg.load_doc_skip(&layer, "docs").unwrap();
+        assert_eq!(docs.get("a.md").map(String::as_str), Some("h3"));
+        assert_eq!(docs.get("b.md").map(String::as_str), Some("h2"));
+        assert_eq!(reg.load_doc_skip(&layer, "other").unwrap().len(), 1);
+        assert!(reg.load_doc_skip(&layer, "missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_doc_skip_write_refuses_an_unregistered_layer() {
+        let (reg, _) = registry_with_layer("alice");
+        let err = reg
+            .store_doc_skip(
+                &layer_id("nobody"),
+                &[("docs".to_string(), "a.md".to_string(), "h".to_string())],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn deleting_a_layer_deletes_its_catch_up_records() {
+        let (reg, alice) = registry_with_layer("alice");
+        let bob = layer_id("bob");
+        reg.register_layer(&bob, "bob", &tier("user"), None, &sel(&[("user", "bob")]))
+            .unwrap();
+        for layer in [&alice, &bob] {
+            reg.add_ingest_tip(layer, "r", &sha('a'), &[sha('1')], &[]).unwrap();
+            reg.store_doc_skip(layer, &[("docs".to_string(), "a.md".to_string(), "h".to_string())])
+                .unwrap();
+        }
+
+        reg.delete_layer_registration(&alice).unwrap();
+
+        assert!(reg.list_ingest_tips(&alice, "r").unwrap().is_empty());
+        assert!(reg.load_doc_skip(&alice, "docs").unwrap().is_empty());
+        assert_eq!(
+            reg.list_ingest_tips(&bob, "r").unwrap().len(),
+            1,
+            "other layers keep theirs"
+        );
+        assert_eq!(reg.load_doc_skip(&bob, "docs").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_layer_created_again_under_the_same_id_inherits_nothing() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.add_ingest_tip(&layer, "r", &sha('a'), &[sha('1')], &[]).unwrap();
+        reg.store_doc_skip(&layer, &[("docs".to_string(), "a.md".to_string(), "h".to_string())])
+            .unwrap();
+
+        reg.delete_layer_registration(&layer).unwrap();
+        // Same ID, same second: `created_at` cannot tell the two registrations apart.
+        reg.register_layer(&layer, "alice", &tier("user"), None, &sel(&[("user", "alice")]))
+            .unwrap();
+
+        assert!(reg.list_ingest_tips(&layer, "r").unwrap().is_empty());
+        assert!(reg.load_doc_skip(&layer, "docs").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tier_move_keeps_the_catch_up_records() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let layer = layer_id("docs");
+        reg.register_layer(&layer, "docs", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
+        reg.add_ingest_tip(&layer, "r", &sha('a'), &[], &[]).unwrap();
+
+        reg.update_layer_registration(&layer, &tier("project"), None).unwrap();
+
+        assert_eq!(reg.list_ingest_tips(&layer, "r").unwrap().len(), 1);
     }
 
     // ── Embedding config tests ──────────────���─────────────────────

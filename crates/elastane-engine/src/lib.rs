@@ -13,6 +13,7 @@ pub mod fact_reinforcement;
 pub mod fact_review;
 pub mod fact_semantic;
 pub mod fact_verify;
+pub mod form_migration;
 pub mod gc;
 pub mod graph_traversal;
 mod layer_stack;
@@ -29,7 +30,7 @@ pub use backup::{
     BackupRoundReport, ChainManifest, ChainRestoreReport, ChainRound, DbBackupOutcome, RoundKind, read_chain_manifest,
     restore_chain_to_round,
 };
-pub use database_manager::{DatabaseManager, EnsuredLayer, registry_present};
+pub use database_manager::{DatabaseManager, EnsuredLayer, SharedLayerPlan, SharedLayerRemoval, registry_present};
 pub use elastane_protocol::UpsertOutcome;
 pub use entity_dedup::{DEDUP_ACTOR, DedupConfig, DedupLayerResult, dedup_layer};
 pub use entity_fuzzy::{
@@ -63,7 +64,7 @@ pub use graph_traversal::{
 };
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};
-pub use layer_stack::{LayerStack, changes_consensus_compared_property};
+pub use layer_stack::{LayerStack, changes_consensus_compared_property, diff_properties_match};
 pub use provenance::{
     DERIVED_FROM_EDGE_TYPE, facts_derived_from, link_derived_from, source_chunks_of_fact, unlink_derived_from,
 };

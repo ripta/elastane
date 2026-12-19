@@ -77,6 +77,47 @@ name is config; the token is not). It defaults to `ELASTANE_CONNECTOR_TOKEN`.
 Each field has a matching CLI flag that overrides it for a single run. See
 [operations/wiki-connector-setup.md](operations/wiki-connector-setup.md).
 
+#### Ingest settings
+
+The `[ingest]` section holds settings that `ingest-docs` and `ingest-commits` read:
+
+```toml
+[ingest]
+source_system = "wiki"
+default_branch = "main"
+
+[ingest.target]
+project = "web"
+```
+
+`source_system` names the corpus. A flag, `--source-system`, overrides it for one run.
+Set it in the file rather than per invocation. It keys the doc IDs of a directory outside
+git, so a run that sometimes passes the flag and sometimes does not changes those IDs each
+time. See [architecture/ingestion.md](architecture/ingestion.md#documents). A value that
+starts with `@repo/` or `@corpus/` is refused.
+
+`default_branch` names the repo's default branch. It is what a routing rule written with
+`route add --default-branch` matches. A run that reaches such a rule in a repo with no
+`default_branch` fails and names the field. An empty value counts as absent. When the
+upstream default branch is renamed, update this field too. An unedited value stops
+matching, and a default-branch run then writes the principal's own layer with no error.
+
+`[ingest.target]` names the one layer to write inside a shared tier. Each key is a selector
+key and takes a single value. Every pair must also appear under `[project.selectors]`.
+A repo that requests several values for a key, such as `project = ["api", "shared-lib"]`,
+needs this table, because one run writes one layer. Without it, such a run to a shared tier
+fails and names the key. The `user` and `language` keys are refused, as is a list or an
+empty value.
+
+For a git source, the ingest commands read the nearest `.elastane.toml` at or above the
+ingested directory, stopping at the git toplevel. That one file supplies the selectors, the
+instance, `source_system`, `default_branch`, and `[ingest.target]`. A nested file does not
+inherit anything from the root file. A directory with no file of its own inherits the
+nearest ancestor's file inside the repo, instance included. A run outside git reads the file
+in the ingested directory only. The exception is a `--target-tier` run on a directory with
+no file of its own, which walks up for a file to supply selectors. The instance still comes
+from the directory's own file.
+
 ### Instance resolution
 
 The instance URI is resolved in this order:
@@ -216,7 +257,7 @@ can mint the first token (see [architecture/admin-api.md](architecture/admin-api
 Ingest markdown documents into the knowledge base.
 
 ```
-elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--dry-run]
+elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--repo-name NAME] [--branch NAME | --target-tier TIER] [--dry-run]
 ```
 
 | Flag | Description |
@@ -226,6 +267,9 @@ elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--dr
 | `--directory` | Root directory to scan (default: `.`) |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
 | `--source-system` | Origin system tag for the corpus (overrides `[ingest].source_system` in `.elastane.toml`); required when a document's frontmatter supplies a page id |
+| `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for a checkout with no `origin` remote. The value must not contain `:` or start with `@repo/` or `@corpus/`. Refused for a directory outside git |
+| `--branch` | Route as if the checkout were on this branch. Use it where CI checks out a detached commit. Takes a short name: an empty value, `HEAD`, and a remote-tracking name such as `origin/main` are refused. Conflicts with `--target-tier` |
+| `--target-tier` | Write the layer of this tier and skip the routing rules. Name your own tier to write your own layer. Fails against a server that predates routing |
 | `--infer` | After ingesting, extract facts, entities, and relations from the chunks just written (local instances only); equivalent to running `db enrich-docs` over them. See [workflows/semantic-enrichment.md](workflows/semantic-enrichment.md) |
 | `--dry-run` | Process documents without storing |
 
@@ -234,6 +278,22 @@ id (`id`/`page_id`), `url`, and `title`, and any other key is persisted as a
 queryable `frontmatter.<key>` property. See
 [architecture/ingestion.md](architecture/ingestion.md#markdown-frontmatter) for
 the identity and metadata contract.
+
+A file with no page id gets a doc ID that names its source. A file in a git checkout is
+keyed by the repo identity and its path from the git toplevel, as in
+`ingest:doc:@repo/github.com/org/web:docs/guide.md:setup`. The repo identity is the
+normalized `origin` URL, or `--repo-name`. A directory outside git with a corpus name
+(`source_system`) is keyed by that name and its path from `--directory`, as in
+`ingest:doc:@corpus/wiki:guide.md:setup`. A file with a page id keeps the
+`ingest:doc:SOURCE_SYSTEM:PAGE_ID:ANCHOR` form. See
+[architecture/ingestion.md](architecture/ingestion.md#documents).
+
+When `ingest-docs` first writes the new form for a file, it retires that file's old
+`ingest:doc:DIRECTORY:PATH` copy in the same layer. Each new section links to the old one
+with a `SUPERSEDES` edge. A checkout with no `origin` remote that writes its own layer
+keeps the old form. A run that writes a shared tier from such a checkout fails and names
+`--repo-name`. A run on a directory outside git that writes a shared tier fails unless the
+directory has a corpus name.
 
 A `local://` instance writes nodes directly without embeddings. An `http(s)://`
 instance routes through the server's batch endpoint, which generates
@@ -251,22 +311,42 @@ triage flow.
 Ingest git commit history.
 
 ```
-elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--instance URI] [--no-filter] [--dry-run]
+elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--instance URI] [--branch NAME | --target-tier TIER] [--no-filter] [--dry-run]
 ```
 
 | Flag | Description |
 |------|-------------|
 | `--bulk` | Full history from the beginning |
-| `--catch-up` | Only commits since last ingestion |
+| `--catch-up` | Only commits the target layer has not ingested yet. See below |
 | `--repo` | Git repository path (default: `.`) |
-| `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for repos without an `origin` remote |
+| `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for repos without an `origin` remote. Values starting with `@repo/` or `@corpus/` are refused |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
+| `--branch` | Route as if the checkout were on this branch. Use it where CI checks out a detached commit. Takes a short name: an empty value, `HEAD`, and a remote-tracking name such as `origin/main` are refused. Conflicts with `--target-tier` |
+| `--target-tier` | Write the layer of this tier and skip the routing rules. Name your own tier to write your own layer. Fails against a server that predates routing |
 | `--no-filter` | Disable trivial commit filtering |
 | `--dry-run` | Process commits without storing |
 
 The repo identity (origin URL or `--repo-name` override) is the namespace
 segment of every commit's deterministic canonical ID; keep it stable across
 machines so re-ingestion deduplicates correctly.
+
+Both ingest commands resolve the run's target layer before they read anything or write
+anything, and the run summary names that layer and its tier. The `--dry-run` of a remote
+run does this too. See [`elastane route add`](#elastane-route-add) for the rules. Both flags are
+recorded in the run's `argv`.
+
+Catch-up state belongs to the target layer, not to the checkout. The layer's registration holds the
+commit tips it has ingested for each repo, and the content hash of each document file it holds. A
+feature-branch run therefore cannot move a default-branch run past commits the shared layer never
+received. With `--catch-up`, `ingest-commits` walks `HEAD` minus every recorded tip that the clone
+has. A tip the clone lacks is ignored, so the walk only grows. A commit that a secret scan rejected
+is listed in the run's `rejected` output and is sent again on every later run. The records are
+deleted with the layer. A server that predates routing keeps no records, and the CLI falls back to
+its own cache files for those runs.
+
+A walk that reaches the boundary of a shallow clone fails and names the fix: set `fetch-depth: 0`
+on the CI checkout, or run `git fetch --unshallow`. This applies to `--bulk` runs too. A local run that hit a write error records
+nothing, so the next run sends the same commits again.
 
 ### elastane ingest-wiki
 
@@ -276,8 +356,8 @@ the normalized ingest contract for out-of-tree connectors. Supply exactly one
 of the two.
 
 ```
-elastane ingest-wiki mediawiki --bulk|--catch-up [--dry-run] [--source-base-url URL] [--source-collection NAME] [--credential-env ENV_VAR] [--instance URI] [--json]
-elastane ingest-wiki --from-json PATH|- [--instance URI] [--json]
+elastane ingest-wiki mediawiki --bulk|--catch-up [--dry-run] [--source-base-url URL] [--source-collection NAME] [--credential-env ENV_VAR] [--instance URI] [--target-tier TIER] [--json]
+elastane ingest-wiki --from-json PATH|- [--instance URI] [--target-tier TIER] [--json]
 ```
 
 | Flag | Description |
@@ -291,6 +371,7 @@ elastane ingest-wiki --from-json PATH|- [--instance URI] [--json]
 | `--credential-env` | Name of the environment variable holding the source token (overrides `[connector].credential_env`, default `ELASTANE_CONNECTOR_TOKEN`). The name is config; the secret lives in the environment or OS keychain |
 | `--from-json` | Read a normalized ingest envelope from a file, or `-` for stdin; the out-of-tree escape hatch. Do not combine with a connector |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
+| `--target-tier` | Write the layer of this tier and skip the routing rules. A connector has no branch, so without this flag its run goes to your own layer. It reads the selectors that choose a shared tier's layer from `.elastane.toml` in the working directory |
 | `--json` | Emit a structured (unstable) JSON result instead of text |
 
 Connector run settings (source URL, collection, target instance, credential
@@ -791,6 +872,78 @@ Remove a tier-level authorization policy (reverts to defaults).
 
 ```
 elastane policy delete --db-dir PATH TIER
+```
+
+### elastane route add
+
+Add an ingestion routing rule. Rules are checked in order, and the first match wins. A database with no rules sends every run to the principal's own identity layer.
+
+```
+elastane route add [--db-dir PATH] TIER (--branch NAME | --default-branch | --catch-all) [--position N]
+```
+
+| Argument | Description |
+|----------|-------------|
+| `TIER` | Tier that receives matching runs (must exist in the database hierarchy) |
+| `--branch NAME` | Match one literal branch name. Globs and names `git check-ref-format --branch` refuses are rejected |
+| `--default-branch` | Match the default branch each repo names in its `.elastane.toml` |
+| `--catch-all` | Match every named branch. Detached and non-git runs never match |
+| `--position N` | Insert at this 1-based position instead of appending |
+
+The command prints warnings before the rule is relied on. A rule that targets a tier other than the identity tier makes pre-routing CLIs and connectors refuse to ingest, and refuses detached runs. A rule that uses `--default-branch` needs a `default_branch` field in every repo's `.elastane.toml`.
+
+### elastane route list
+
+List the routing rules in evaluation order.
+
+```
+elastane route list [--db-dir PATH]
+```
+
+### elastane route delete
+
+Delete the rule at a 1-based position. Later rules move up by one.
+
+```
+elastane route delete [--db-dir PATH] POSITION
+```
+
+### elastane shared-layer create
+
+Create a layer in a shared (non-identity) tier. Identity-tier layers are created on a principal's first write, so this command refuses the identity tier.
+
+```
+elastane shared-layer create [--db-dir PATH] TIER [--selector KEY=VALUE]... [--parent LAYER] [--dry-run] [--confirm]
+```
+
+| Argument | Description |
+|----------|-------------|
+| `TIER` | Tier of the new layer |
+| `--selector KEY=VALUE` | A selector. Repeat for several. Each key takes one value. With none, the layer matches every repo |
+| `--parent LAYER` | Parent layer ID |
+| `--dry-run` | Validate and report without creating anything |
+| `--confirm` | Required when the layer is the first in the database, which locks the tier hierarchy |
+
+The layer ID is derived, not chosen: `@shared/TIER/KEY=VALUE,KEY=VALUE`, with keys sorted. Every byte outside `A-Za-z0-9._-` is percent-encoded as UTF-8 with uppercase hex. The `@shared/` prefix is reserved. Identity-tier layers, identity-mapping overrides, and `ELASTANE_USER` may not use it.
+
+Two layers in one tier overlap when no selector key they both define has different values. A layer with no selectors overlaps every layer. The registry refuses a layer that overlaps another layer in the tier it enters, for every pair of layers in every tier. The command warns on `user` and `language` selector keys, because a layer that requires them can never be a routing target.
+
+If an existing identity already uses the reserved prefix, the command refuses and lists each one.
+
+### elastane shared-layer list
+
+List the layers outside the identity tier, and any identity that uses the reserved prefix.
+
+```
+elastane shared-layer list [--db-dir PATH]
+```
+
+### elastane shared-layer delete
+
+Delete a shared-tier layer that holds no data. The command refuses a layer that has data or child layers. It warns when it removes the last layer of a tier that a routing rule targets.
+
+```
+elastane shared-layer delete [--db-dir PATH] LAYER [--dry-run]
 ```
 
 ### elastane idp
@@ -1566,12 +1719,19 @@ elastane migrate-tier --db-dir PATH --plan FILE [--apply]
 
 ### elastane install-hook / uninstall-hook
 
-Manage the post-commit git hook for automatic commit ingestion.
+Manage the git hooks for automatic commit ingestion.
 
 ```
 elastane install-hook [--repo PATH]
 elastane uninstall-hook [--repo PATH]
 ```
+
+`install-hook` installs a `post-commit` hook and a `post-merge` hook. Each runs
+`ingest-commits --catch-up` in the background and discards its output. `git merge` runs
+`post-merge` and not `post-commit`, so both are needed. The two hooks are managed
+independently. `install-hook` adds whichever one is missing, and `uninstall-hook` removes
+whichever are present. `git pull --rebase` runs neither hook. See
+[workflows/branches-and-worktrees.md](workflows/branches-and-worktrees.md#hooks).
 
 ### elastane install-cron / uninstall-cron
 

@@ -15,6 +15,7 @@ mod enrich_docs_cmd;
 mod extraction_cmd;
 mod fingerprint_cmd;
 mod gc_cmd;
+mod git_tree;
 mod graph_cmd;
 mod graph_expansion_cmd;
 mod hooks;
@@ -22,7 +23,9 @@ mod identity_cmd;
 mod idp_cmd;
 mod ingest_commits;
 mod ingest_docs;
+mod ingest_route;
 mod ingest_run_cmd;
+mod ingest_state;
 mod init;
 mod instance;
 mod llm_metrics;
@@ -39,12 +42,16 @@ mod oidc;
 mod otlp;
 mod policy_cmd;
 mod project_config;
+mod repo_identity;
 mod restore_cmd;
+mod route_cmd;
+mod routing;
 mod secret_allowlist_cmd;
 mod secret_policy_cmd;
 mod secret_rules_cmd;
 mod secret_scan;
 mod serve;
+mod shared_layer_cmd;
 mod slug;
 mod source_document;
 mod sync_check;
@@ -286,6 +293,22 @@ enum Command {
         #[arg(long)]
         source_system: Option<String>,
 
+        /// Override the origin-derived repo identity that scopes document IDs
+        /// (max 256 bytes). Use when the repository has no `origin` remote.
+        /// Pass the same value to `ingest-commits`.
+        #[arg(long, value_parser = repo_identity::parse_repo_name)]
+        repo_name: Option<String>,
+
+        /// Route as if the checkout were on this branch. Use it where CI checks
+        /// out a detached commit. Takes a short name, not `origin/main`.
+        #[arg(long, value_parser = ingest_route::parse_branch_flag, conflicts_with = "target_tier")]
+        branch: Option<String>,
+
+        /// Write to this tier's layer and skip the routing rules. Name your own
+        /// tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
+
         /// After ingesting, extract facts, entities, and relations from the
         /// chunks just written (local instances only). Equivalent to running
         /// `db enrich-docs` over the new chunks.
@@ -314,7 +337,7 @@ enum Command {
 
         /// Override origin-derived repo identity (max 256 bytes).
         /// Use when the repository has no `origin` remote configured.
-        #[arg(long, value_parser = ingest_commits::parse_repo_name)]
+        #[arg(long, value_parser = repo_identity::parse_repo_name)]
         repo_name: Option<String>,
 
         /// Disable trivial commit filtering.
@@ -328,6 +351,16 @@ enum Command {
         /// Instance URI override (e.g. local://slug, https://host:port).
         #[arg(long)]
         instance: Option<String>,
+
+        /// Route as if the checkout were on this branch. Use it where CI checks
+        /// out a detached commit. Takes a short name, not `origin/main`.
+        #[arg(long, value_parser = ingest_route::parse_branch_flag, conflicts_with = "target_tier")]
+        branch: Option<String>,
+
+        /// Write to this tier's layer and skip the routing rules. Name your own
+        /// tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
 
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
@@ -357,6 +390,11 @@ enum Command {
         /// (e.g. local://slug, https://host:port).
         #[arg(long)]
         instance: Option<String>,
+
+        /// Write to this tier's layer and skip the routing rules, for the
+        /// `--from-json` hatch. Name your own tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
 
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
@@ -400,14 +438,14 @@ enum Command {
         force: bool,
     },
 
-    /// Install a post-commit git hook for automatic commit ingestion.
+    /// Install post-commit and post-merge git hooks for automatic commit ingestion.
     InstallHook {
         /// Path to the git repository (default: current directory).
         #[arg(long, default_value = ".")]
         repo: PathBuf,
     },
 
-    /// Remove the elastane post-commit hook.
+    /// Remove the elastane post-commit and post-merge hooks.
     UninstallHook {
         /// Path to the git repository (default: current directory).
         #[arg(long, default_value = ".")]
@@ -460,6 +498,18 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: policy_cmd::PolicyAction,
+    },
+
+    /// Manage the branch-to-tier routing rules for ingestion.
+    Route {
+        #[command(subcommand)]
+        action: route_cmd::RouteAction,
+    },
+
+    /// Create, list, and delete layers in shared (non-identity) tiers.
+    SharedLayer {
+        #[command(subcommand)]
+        action: shared_layer_cmd::SharedLayerAction,
     },
 
     /// Manage OIDC issuer trust configuration.
@@ -561,6 +611,11 @@ enum WikiConnector {
         #[arg(long)]
         instance: Option<String>,
 
+        /// Write to this tier's layer and skip the routing rules. Name your own
+        /// tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
+
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
         #[arg(long)]
@@ -618,6 +673,11 @@ enum WikiConnector {
         /// Instance URI override (e.g. local://slug, https://host:port).
         #[arg(long)]
         instance: Option<String>,
+
+        /// Write to this tier's layer and skip the routing rules. Name your own
+        /// tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
 
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
@@ -1527,6 +1587,9 @@ fn run(cli: Cli) -> CliResult<()> {
             dry_run,
             instance,
             source_system,
+            repo_name,
+            branch,
+            target_tier,
             infer,
             json,
         } => {
@@ -1535,6 +1598,7 @@ fn run(cli: Cli) -> CliResult<()> {
             } else {
                 ingest_docs::IngestMode::Bulk
             };
+            let route_flags = ingest_route::RouteFlags { branch, target_tier };
             let mut argv: Vec<String> = Vec::new();
             argv.push("--directory".to_string());
             argv.push(directory.display().to_string());
@@ -1549,6 +1613,11 @@ fn run(cli: Cli) -> CliResult<()> {
                 argv.push("--source-system".to_string());
                 argv.push(system.clone());
             }
+            if let Some(name) = &repo_name {
+                argv.push("--repo-name".to_string());
+                argv.push(name.clone());
+            }
+            argv.extend(route_flags.argv());
             if infer {
                 argv.push("--infer".to_string());
             }
@@ -1558,6 +1627,8 @@ fn run(cli: Cli) -> CliResult<()> {
                 dry_run,
                 instance.as_deref(),
                 source_system.as_deref(),
+                repo_name.as_deref(),
+                &route_flags,
                 argv,
                 infer,
                 json,
@@ -1571,6 +1642,8 @@ fn run(cli: Cli) -> CliResult<()> {
             no_filter,
             dry_run,
             instance,
+            branch,
+            target_tier,
             json,
         } => {
             let mode = if catch_up {
@@ -1578,6 +1651,7 @@ fn run(cli: Cli) -> CliResult<()> {
             } else {
                 ingest_commits::IngestMode::Bulk
             };
+            let route_flags = ingest_route::RouteFlags { branch, target_tier };
             let mut argv: Vec<String> = Vec::new();
             if catch_up {
                 argv.push("--catch-up".to_string());
@@ -1586,6 +1660,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 argv.push("--instance".to_string());
                 argv.push(inst.clone());
             }
+            argv.extend(route_flags.argv());
             ingest_commits::run(
                 &repo,
                 mode,
@@ -1593,6 +1668,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 dry_run,
                 repo_name.as_deref(),
                 instance.as_deref(),
+                &route_flags,
                 argv,
                 json,
             )
@@ -1602,12 +1678,14 @@ fn run(cli: Cli) -> CliResult<()> {
             connector,
             from_json,
             instance,
+            target_tier,
             json,
         } => cmd_ingest_wiki(
             #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
             connector,
             from_json,
             instance,
+            target_tier,
             json,
         ),
         Command::Db { action } => match action {
@@ -1737,20 +1815,27 @@ fn run(cli: Cli) -> CliResult<()> {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
                 reason: format!("failed to resolve repo path: {e}"),
             })?;
-            let hook_path = hooks::install_hook(&repo)?;
-            println!("Installed post-commit hook: {}", hook_path.display());
-            Ok(())
+            let mut installed = Vec::new();
+            let result = hooks::install_hook(&repo, &mut installed);
+            // Report the hooks already written before any error, so a partial install is not silent.
+            for hook_path in &installed {
+                println!("Installed hook: {}", hook_path.display());
+            }
+            result
         }
         Command::UninstallHook { repo } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
                 reason: format!("failed to resolve repo path: {e}"),
             })?;
-            if hooks::uninstall_hook(&repo)? {
-                println!("Removed elastane post-commit hook.");
-            } else {
+            let mut removed = Vec::new();
+            let result = hooks::uninstall_hook(&repo, &mut removed);
+            if removed.is_empty() && result.is_ok() {
                 println!("No elastane hook found; nothing to remove.");
             }
-            Ok(())
+            for name in &removed {
+                println!("Removed elastane {name} hook.");
+            }
+            result
         }
         Command::InstallCron { repo, interval } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
@@ -1816,6 +1901,8 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Logout(args) => logout_cmd::run_logout(args),
         Command::Identity { action } => identity_cmd::run_identity(action),
         Command::Policy { action } => policy_cmd::run_policy(action),
+        Command::Route { action } => route_cmd::run_route(action),
+        Command::SharedLayer { action } => shared_layer_cmd::run_shared_layer(action),
         Command::Idp { action } => idp_cmd::run_idp(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
         Command::Graph { action } => graph_cmd::run_graph(action),
@@ -3553,6 +3640,19 @@ fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool)
     let plan = load_migrate_plan(plan_path)?;
     let validated = validate_migrate_plan(&plan, &state, &legacy_tier)?;
 
+    // Dropping the emptied legacy tier is part of the apply. Check it now so a
+    // dry run shows the refusal and no layer moves first.
+    let legacy_emptied = !state
+        .layers
+        .iter()
+        .any(|layer| layer.tier == legacy_tier && !validated.iter().any(|a| a.layer_id == layer.layer_id));
+    if legacy_emptied && state.hierarchy.contains(&legacy_tier) {
+        let kept: Vec<TierName> = state.hierarchy.iter().filter(|t| **t != legacy_tier).cloned().collect();
+        if !kept.is_empty() {
+            ensure_routing_rules_survive(&manager, &TierHierarchy::new(kept)?)?;
+        }
+    }
+
     print_migrate_report(&validated, &state.hierarchy, apply);
     if !apply {
         println!("Dry run only. Re-run with --apply to execute this migration.");
@@ -3767,11 +3867,33 @@ fn print_migrate_report(actions: &[ValidatedMigrateAction], hierarchy: &TierHier
     }
 }
 
+/// Refuses a target hierarchy that drops a tier some routing rule targets,
+/// naming the rule. The registry enforces the same rule when the hierarchy is
+/// replaced, but by then layers have already moved.
+fn ensure_routing_rules_survive(manager: &DatabaseManager, target: &TierHierarchy) -> CliResult<()> {
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+    let rules = registry.list_routing_rules()?;
+    if let Some(rule) = elastane_core::first_rule_targeting_missing_tier(&rules, target.tiers()) {
+        return Err(CliError::Validation {
+            reason: format!(
+                "{rule} targets tier `{}`, which the target hierarchy drops. Delete the rule first with \
+                 `elastane route delete {}`",
+                rule.target_tier, rule.position
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn cmd_migrate_tier(db_dir: &Path, plan_path: &Path, apply: bool) -> CliResult<()> {
     let plan = load_plan(plan_path)?;
     let mut manager = transport::open_existing(db_dir)?;
     let state = registry_state_from_manager(&manager, db_dir)?;
     let validated = validate_migration(&plan, &state)?;
+    // Visible in a dry run, before any layer moves.
+    ensure_routing_rules_survive(&manager, &validated.target_hierarchy)?;
 
     print_migration_report(&validated, apply);
     if !apply {
@@ -3974,6 +4096,7 @@ fn cmd_ingest_wiki(
     #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))] connector: Option<WikiConnector>,
     from_json: Option<String>,
     instance: Option<String>,
+    target_tier: Option<String>,
     json: bool,
 ) -> CliResult<()> {
     #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
@@ -3996,6 +4119,7 @@ fn cmd_ingest_wiki(
                 source_collection,
                 credential_env,
                 instance,
+                target_tier,
                 json,
             } => cmd_ingest_wiki_mediawiki(MediawikiRun {
                 catch_up,
@@ -4005,6 +4129,7 @@ fn cmd_ingest_wiki(
                 source_collection,
                 credential_env,
                 instance,
+                target_tier,
                 json,
             }),
             #[cfg(feature = "connector-confluence")]
@@ -4018,6 +4143,7 @@ fn cmd_ingest_wiki(
                 credential_env,
                 email,
                 instance,
+                target_tier,
                 json,
             } => cmd_ingest_wiki_confluence(ConfluenceRun {
                 catch_up,
@@ -4028,6 +4154,7 @@ fn cmd_ingest_wiki(
                 credential_env,
                 email,
                 instance,
+                target_tier,
                 json,
             }),
         };
@@ -4036,7 +4163,7 @@ fn cmd_ingest_wiki(
     let from_json = from_json.ok_or_else(|| CliError::IngestWiki {
         reason: "provide a connector subcommand (e.g. `mediawiki`) or --from-json".to_string(),
     })?;
-    cmd_ingest_wiki_from_json(&from_json, instance.as_deref(), json)
+    cmd_ingest_wiki_from_json(&from_json, instance.as_deref(), target_tier, json)
 }
 
 /// Resolved arguments for one MediaWiki connector run.
@@ -4049,6 +4176,7 @@ struct MediawikiRun {
     source_collection: Option<String>,
     credential_env: Option<String>,
     instance: Option<String>,
+    target_tier: Option<String>,
     json: bool,
 }
 
@@ -4160,7 +4288,18 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         "mediawiki".to_string(),
         if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
     ];
-    connectors::runner::ingest_documents(&docs, Some(&instance_str), config_path, argv_subset, run.json)?;
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier: run.target_tier,
+    };
+    connectors::runner::ingest_documents(
+        &docs,
+        Some(&instance_str),
+        config_path,
+        &route_flags,
+        argv_subset,
+        run.json,
+    )?;
 
     // Persist sync state only after the ingest succeeded.
     connectors::state::save_connector_state(&state_path, &next_state)
@@ -4177,6 +4316,7 @@ struct ConfluenceRun {
     credential_env: Option<String>,
     email: Option<String>,
     instance: Option<String>,
+    target_tier: Option<String>,
     json: bool,
 }
 
@@ -4307,10 +4447,15 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
         "confluence".to_string(),
         if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
     ];
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier: run.target_tier,
+    };
     connectors::runner::ingest_documents(
         &report.documents,
         Some(&instance_str),
         config_path,
+        &route_flags,
         argv_subset,
         run.json,
     )?;
@@ -4397,7 +4542,12 @@ fn print_json_report(report: &serde_json::Value) -> CliResult<()> {
 /// handed to the connector runner, which resolves the target instance and
 /// persists them — inheriting secret scanning, layer resolution, and the upsert
 /// semantics that make a repeat run idempotent.
-fn cmd_ingest_wiki_from_json(from_json: &str, instance: Option<&str>, json: bool) -> CliResult<()> {
+fn cmd_ingest_wiki_from_json(
+    from_json: &str,
+    instance: Option<&str>,
+    target_tier: Option<String>,
+    json: bool,
+) -> CliResult<()> {
     let raw = if from_json == "-" {
         let mut buf = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| CliError::IngestWiki {
@@ -4420,7 +4570,11 @@ fn cmd_ingest_wiki_from_json(from_json: &str, instance: Option<&str>, json: bool
         "--from-json".to_string(),
         from_json.to_string(),
     ];
-    connectors::runner::ingest_documents(&docs, instance, config_path, argv_subset, json)
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier,
+    };
+    connectors::runner::ingest_documents(&docs, instance, config_path, &route_flags, argv_subset, json)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5576,6 +5730,67 @@ new_parent_layer_id = "shared"
             validated[0].new_parent_layer_id.as_ref().map(|id| id.as_str()),
             Some("shared")
         );
+    }
+
+    #[test]
+    fn migrate_refuses_to_drop_a_tier_a_routing_rule_targets_before_moving_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let source = hierarchy(&["shared", "user", "legacy"]);
+        let mut manager = DatabaseManager::open_with_registry(db_dir, source.clone()).unwrap();
+        let shared = LayerId::new("shared").unwrap();
+        let old_notes = LayerId::new("old-notes").unwrap();
+        manager
+            .create_layer(
+                &shared,
+                "Shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .create_layer(
+                &old_notes,
+                "Old Notes",
+                &TierName::new("legacy").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .registry()
+            .unwrap()
+            .add_routing_rule(
+                None,
+                elastane_core::RoutePattern::CatchAll,
+                &TierName::new("legacy").unwrap(),
+            )
+            .unwrap();
+        drop(manager);
+
+        let plan_path = db_dir.join("migrate.toml");
+        fs::write(
+            &plan_path,
+            r#"
+[[actions]]
+layer_id = "old-notes"
+new_tier = "user"
+new_parent_layer_id = "shared"
+"#,
+        )
+        .unwrap();
+
+        // The refusal shows in a dry run, and no layer has moved.
+        let err = cmd_migrate(db_dir, Some(&plan_path), false, false).unwrap_err();
+        assert!(err.to_string().contains("rule 1"), "{err}");
+        let err = cmd_migrate(db_dir, Some(&plan_path), true, false).unwrap_err();
+        assert!(err.to_string().contains("rule 1"), "{err}");
+
+        let state = load_registry_state(db_dir).unwrap();
+        let layer = state.layers.iter().find(|l| l.layer_id == old_notes).unwrap();
+        assert_eq!(layer.tier, TierName::new("legacy").unwrap());
     }
 
     #[test]

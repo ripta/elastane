@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,12 +10,16 @@ use elastane_core::LayerId;
 use elastane_core::auth::resolve_local_layer_actor;
 use elastane_engine::{DatabaseManager, EnsuredLayer};
 use elastane_protocol::{
-    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
+    CatchUpQuery, IngestTipDto, IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
+    TipAdd, UpsertOutcome,
 };
 use elastane_timeline::Timeline;
 
+use crate::git_tree::run_git;
+use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
 use crate::instance;
-use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
+use crate::repo_identity::{REPO_NAME_BYTE_CAP, find_repo_identity};
+use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -34,14 +38,8 @@ const SKIP_PATTERNS: &[&str] = &[r"(?i)^fix typo", r"(?i)^wip\b", r"(?i)^formatt
 const IGNORE_GLOBS: &[&str] = &["*.lock", ".gitignore"];
 
 // ---------------------------------------------------------------------------
-// Repository identity caps
+// Commit canonical ID caps
 // ---------------------------------------------------------------------------
-
-/// Maximum byte length accepted for `--repo-name`.
-pub(crate) const REPO_NAME_BYTE_CAP: usize = 256;
-
-/// Maximum byte length accepted for an auto-derived normalized origin.
-const NORMALIZED_ORIGIN_BYTE_CAP: usize = 512;
 
 /// Static prefix shared by every commit canonical ID.
 const COMMIT_CANONICAL_ID_PREFIX: &str = "ingest:commit:";
@@ -86,36 +84,95 @@ struct CommitState {
 // Git interaction
 // ---------------------------------------------------------------------------
 
-/// Run a git command in the given repo and return stdout.
-fn run_git(repo_path: &Path, args: &[&str]) -> CliResult<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| CliError::GitCommand {
-            reason: format!("failed to run git: {e}"),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CliError::GitCommand {
-            reason: format!(
-                "git {} failed (exit {}): {}",
-                args.join(" "),
-                output.status.code().unwrap_or(-1),
-                stderr.trim()
-            ),
-        });
+/// The members of `shas` that are commit objects in the clone, from one `git cat-file --batch-check` call.
+///
+/// A blob or a tree is not a commit, and a SHA the clone lacks is not present. Both are left out. A name that is not a
+/// full lowercase SHA is left out without asking git, which would read `HEAD` or a branch name as an object name.
+fn commits_present(repo_path: &Path, shas: &[String]) -> CliResult<HashSet<String>> {
+    let wanted: Vec<&String> = shas
+        .iter()
+        .filter(|sha| elastane_core::is_full_commit_sha(sha))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(HashSet::new());
     }
-
-    String::from_utf8(output.stdout).map_err(|e| CliError::GitCommand {
-        reason: format!("non-UTF-8 git output: {e}"),
-    })
+    let git_error = |reason: String| CliError::GitCommand { reason };
+    let mut child = std::process::Command::new("git")
+        .args(["cat-file", "--batch-check"])
+        .current_dir(repo_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| git_error(format!("failed to run git: {e}")))?;
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let input: String = wanted.iter().map(|sha| format!("{sha}\n")).collect();
+    // A writer thread keeps a long list from filling git's output pipe while this side still writes.
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        stdin.write_all(input.as_bytes())
+    });
+    let output = child
+        .wait_with_output()
+        .map_err(|e| git_error(format!("git cat-file --batch-check failed: {e}")))?;
+    writer
+        .join()
+        .map_err(|_| git_error("git cat-file input thread panicked".to_string()))?
+        .map_err(|e| git_error(format!("failed to write to git cat-file: {e}")))?;
+    if !output.status.success() {
+        return Err(git_error(format!(
+            "git cat-file --batch-check failed (exit {}): {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (name, kind) = (fields.next()?, fields.next()?);
+            (kind == "commit").then(|| name.to_string())
+        })
+        .collect())
 }
 
-/// Check whether a SHA exists in the repository.
-fn sha_exists(repo_path: &Path, sha: &str) -> bool {
-    run_git(repo_path, &["cat-file", "-t", sha]).is_ok()
+/// The commits listed in the clone's shallow file, which are the boundary where its history is cut.
+fn shallow_boundary(repo_path: &Path) -> CliResult<HashSet<String>> {
+    let path = run_git(repo_path, &["rev-parse", "--git-path", "shallow"])?;
+    let path = PathBuf::from(path.trim());
+    let path = if path.is_absolute() { path } else { repo_path.join(path) };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(e) => Err(CliError::GitCommand {
+            reason: format!("failed to read `{}`: {e}", path.display()),
+        }),
+    }
+}
+
+/// Fails when a walk includes a commit at the clone's shallow boundary.
+///
+/// Such a walk stops where the clone's history stops. The commits before it were never read, so catching up from it
+/// would leave a hole and still record the tip. Fetching the full history fixes it.
+fn check_shallow_boundary(repo_path: &Path, commits: &[Commit]) -> CliResult<()> {
+    let boundary = shallow_boundary(repo_path)?;
+    if boundary.is_empty() {
+        return Ok(());
+    }
+    match commits.iter().find(|commit| boundary.contains(&commit.sha)) {
+        None => Ok(()),
+        Some(commit) => Err(CliError::IngestCommits {
+            reason: format!(
+                "the walk reached the shallow-clone boundary at {}, so the commits before it are missing. Fetch the \
+                 full history and run again: set `fetch-depth: 0` on the CI checkout, or run `git fetch --unshallow`",
+                &commit.sha[..7]
+            ),
+        }),
+    }
 }
 
 /// Fetch diffstat for a single commit.
@@ -130,18 +187,18 @@ fn get_diffstat(repo_path: &Path, commit: &Commit) -> CliResult<String> {
 }
 
 /// Parse git log output into Commit structs, fetching diffstat for each.
-fn read_commits(repo_path: &Path, revision_range: Option<&str>) -> CliResult<Vec<Commit>> {
+///
+/// `revision_args` is what follows `git log`'s own flags: a range such as `abc..HEAD`, or `HEAD ^abc`, or
+/// `--no-walk` and the commits to show. Empty means everything reachable from `HEAD`.
+fn read_commits(repo_path: &Path, revision_args: &[String]) -> CliResult<Vec<Commit>> {
     // Use git's %x00 / %x01 hex escapes to embed NUL and SOH bytes in the
     // format string, since std::process::Command rejects literal NUL in args.
     let format_flag = format!(
         "--format={}",
         ["%H", "%an", "%aI", "%P", "%s", "%b"].join("%x00") + "%x01"
     );
-    let mut log_args = vec!["log", "--reverse"];
-    log_args.push(&format_flag);
-    if let Some(range) = revision_range {
-        log_args.push(range);
-    }
+    let mut log_args = vec!["log", "--reverse", format_flag.as_str()];
+    log_args.extend(revision_args.iter().map(String::as_str));
 
     let raw = run_git(repo_path, &log_args)?;
     if raw.trim().is_empty() {
@@ -386,7 +443,9 @@ fn ensure_target_layer(manager: &mut DatabaseManager) -> CliResult<EnsuredLayer>
         })?
         .clone();
 
-    let actor = resolve_local_layer_actor();
+    let actor = resolve_local_layer_actor().map_err(|e| CliError::IngestCommits {
+        reason: format!("invalid actor identity for layer: {e}"),
+    })?;
     let layer_id = LayerId::new(&actor).map_err(|e| CliError::IngestCommits {
         reason: format!("invalid actor identity for layer: {e}"),
     })?;
@@ -404,189 +463,12 @@ fn ensure_target_layer(manager: &mut DatabaseManager) -> CliResult<EnsuredLayer>
 // Repository identity (origin extraction + --repo-name override)
 // ---------------------------------------------------------------------------
 
-/// Clap value parser for `--repo-name`. Enforces the 256-byte cap and rejects empty values.
-pub(crate) fn parse_repo_name(s: &str) -> Result<String, String> {
-    if s.is_empty() {
-        return Err("--repo-name must not be empty".to_string());
-    }
-    if s.len() > REPO_NAME_BYTE_CAP {
-        return Err(format!(
-            "--repo-name is {} bytes, exceeds {}-byte cap",
-            s.len(),
-            REPO_NAME_BYTE_CAP
-        ));
-    }
-    Ok(s.to_string())
-}
-
-/// Normalize a git origin URL to `host/owner/repo` form.
-///
-/// Accepts ssh (scp-style and `ssh://`), git, http(s) URLs. Strips userinfo, port,
-/// query, fragment, trailing slash, and a `.git` suffix on the final path segment.
-/// Lowercases the host; preserves the case of owner/repo segments. Rejects local
-/// filesystem paths (including `file://`) — operators must use `--repo-name` instead.
-fn normalize_origin_url(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Err("empty origin URL".to_string());
-    }
-
-    let (host, raw_path) = if let Some(scheme_end) = s.find("://") {
-        let scheme = s[..scheme_end].to_ascii_lowercase();
-        match scheme.as_str() {
-            "ssh" | "git" | "https" | "http" => {}
-            "file" => {
-                return Err(format!(
-                    "origin appears to be a local filesystem path (`{raw}`); local paths do not provide stable cross-machine identity. Pass --repo-name <value> to set an explicit identity"
-                ));
-            }
-            other => return Err(format!("unsupported origin URL scheme `{other}`")),
-        }
-        let rest = &s[scheme_end + 3..];
-        let (authority, path) = match rest.find('/') {
-            Some(slash) => (&rest[..slash], &rest[slash + 1..]),
-            None => (rest, ""),
-        };
-        let authority = match authority.rsplit_once('@') {
-            Some((_, host_part)) => host_part,
-            None => authority,
-        };
-        let host = match authority.rsplit_once(':') {
-            Some((host_part, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host_part,
-            _ => authority,
-        };
-        if host.is_empty() {
-            return Err("origin URL missing host".to_string());
-        }
-        (host.to_string(), path.to_string())
-    } else if is_scp_form(s) {
-        let colon_pos = s.find(':').expect("scp form has a colon");
-        let authority = &s[..colon_pos];
-        let path = &s[colon_pos + 1..];
-        let host = match authority.rsplit_once('@') {
-            Some((_, h)) => h,
-            None => authority,
-        };
-        if host.is_empty() {
-            return Err("origin URL missing host".to_string());
-        }
-        (host.to_string(), path.to_string())
-    } else {
-        return Err(format!(
-            "origin appears to be a local filesystem path (`{raw}`); local paths do not provide stable cross-machine identity. Pass --repo-name <value> to set an explicit identity"
-        ));
-    };
-
-    let path_no_qf = raw_path.split(['?', '#']).next().unwrap_or("");
-    let path_trimmed = path_no_qf.trim_end_matches('/').trim_start_matches('/');
-    if path_trimmed.is_empty() {
-        return Err("origin URL has no path component".to_string());
-    }
-
-    let mut segments: Vec<&str> = path_trimmed.split('/').filter(|seg| !seg.is_empty()).collect();
-    if segments.is_empty() {
-        return Err("origin URL has no path component".to_string());
-    }
-
-    let last = segments.pop().expect("segments non-empty");
-    let last = last.strip_suffix(".git").unwrap_or(last);
-    if last.is_empty() {
-        return Err("origin URL has empty repo segment".to_string());
-    }
-    segments.push(last);
-
-    if segments.len() < 2 {
-        return Err(format!(
-            "origin URL path must have at least owner/repo, got `{}`",
-            segments.join("/")
-        ));
-    }
-
-    let host_lower = host.to_ascii_lowercase();
-    Ok(format!("{host_lower}/{}", segments.join("/")))
-}
-
-/// Detect scp-style URLs (`user@host:path`). The pattern is: an `@`, then a host
-/// segment with no `/`, then a `:`, then a non-empty path.
-fn is_scp_form(s: &str) -> bool {
-    if s.contains("://") {
-        return false;
-    }
-    let Some(at_pos) = s.find('@') else {
-        return false;
-    };
-    let after_at = &s[at_pos + 1..];
-    let Some(colon_offset) = after_at.find(':') else {
-        return false;
-    };
-    if after_at[..colon_offset].contains('/') {
-        return false;
-    }
-    !after_at[colon_offset + 1..].is_empty()
-}
-
-/// Read and normalize the `origin` remote URL for the given repo.
-///
-/// Returns `Ok(None)` when no `origin` remote is configured (recoverable via
-/// `--repo-name`). Returns `Err` for any other git failure, for an unparseable
-/// origin URL, or when the normalized form exceeds the 512-byte cap.
-fn extract_normalized_origin(repo_path: &Path) -> CliResult<Option<String>> {
-    let output = std::process::Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| CliError::GitCommand {
-            reason: format!("failed to run git: {e}"),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.to_lowercase().contains("no such remote") {
-            return Ok(None);
-        }
-        return Err(CliError::GitCommand {
-            reason: format!(
-                "git remote get-url origin failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                stderr.trim()
-            ),
-        });
-    }
-
-    let raw_stdout = String::from_utf8(output.stdout).map_err(|e| CliError::GitCommand {
-        reason: format!("non-UTF-8 git output: {e}"),
-    })?;
-    let raw = raw_stdout.trim();
-
-    let normalized = normalize_origin_url(raw).map_err(|reason| CliError::IngestCommits {
-        reason: format!("failed to normalize origin URL `{raw}`: {reason}. Pass --repo-name <value> to override"),
-    })?;
-
-    if normalized.len() > NORMALIZED_ORIGIN_BYTE_CAP {
-        return Err(CliError::IngestCommits {
-            reason: format!(
-                "normalized origin `{normalized}` is {} bytes, exceeds {}-byte cap. \
-This indicates an unusual origin URL — investigate `git remote get-url origin` rather than working around it. \
-If the value is intentional, pass --repo-name <value> (max {} bytes) to override",
-                normalized.len(),
-                NORMALIZED_ORIGIN_BYTE_CAP,
-                REPO_NAME_BYTE_CAP
-            ),
-        });
-    }
-
-    Ok(Some(normalized))
-}
-
 /// Resolve the repository identity used for deterministic canonical IDs.
 ///
 /// Precedence: explicit `--repo-name` overrides origin. When neither is
 /// available, fail loudly with both remediations in the error message.
 fn resolve_repo_identity(repo_path: &Path, repo_name_override: Option<&str>) -> CliResult<String> {
-    if let Some(name) = repo_name_override {
-        return Ok(name.to_string());
-    }
-    match extract_normalized_origin(repo_path)? {
+    match find_repo_identity(RunKind::Commits, repo_path, repo_name_override)? {
         Some(identity) => Ok(identity),
         None => Err(CliError::IngestCommits {
             reason: "no `origin` remote configured and no --repo-name provided. Either:\n  \
@@ -648,6 +530,7 @@ pub(crate) fn run(
     dry_run: bool,
     repo_name_override: Option<&str>,
     instance_override: Option<&str>,
+    route_flags: &RouteFlags,
     argv_subset: Vec<String>,
     json: bool,
 ) -> CliResult<()> {
@@ -657,12 +540,14 @@ pub(crate) fn run(
     let repo_identity = resolve_repo_identity(&repo_path, repo_name_override)?;
     let repo_name = repo_name(&repo_path);
 
+    // Detect the branch and find the one `.elastane.toml` that supplies the selectors, instance, and default branch.
+    let setup = ingest_route::plan_run(RunKind::Commits, &repo_path, route_flags)?;
+
     // Resolve the target instance (--instance flag > ELASTANE_INSTANCE >
     // .elastane.toml > local://default).
-    let config_path = repo_path.join(".elastane.toml");
     let instance_str = match instance_override {
         Some(inst) => inst.to_string(),
-        None => transport::resolve_instance(Some(&config_path))?,
+        None => transport::resolve_instance(Some(&setup.instance_config))?,
     };
     let target = transport::resolve_instance_target(&instance_str)?;
 
@@ -676,10 +561,10 @@ pub(crate) fn run(
         argv: argv_subset,
     };
 
-    // Resolve the catch-up state file path once, target-agnostic. Local mode
-    // keeps state in the per-database directory; remote mode keeps it in
-    // `$XDG_CACHE_HOME/elastane/state/{instance-key}/` so two instances stay
-    // isolated.
+    // Resolve the catch-up state file path once, target-agnostic. A run that resolved a route keeps its state in the
+    // registry that holds the target layer, and never reads this file. The file serves a dry run against a database
+    // with no registry, and a server that predates routing. Local mode keeps it in the per-database directory. Remote
+    // mode keeps it in `$XDG_CACHE_HOME/elastane/state/{instance-key}/` so two instances stay isolated.
     let state_path: PathBuf = match &target {
         ResolvedInstance::Local { db_dir } => commit_state_path(db_dir, &repo_name),
         ResolvedInstance::Remote { base_url } => instance::ensure_remote_state_dir(base_url)
@@ -689,80 +574,309 @@ pub(crate) fn run(
             .join(remote_commit_state_filename(&repo_name)),
     };
 
-    let revision_range = match mode {
-        IngestMode::Bulk => None,
-        IngestMode::CatchUp => match load_commit_state(&state_path) {
-            Some(sha) if sha_exists(&repo_path, &sha) => Some(format!("{sha}..HEAD")),
+    // The target layer's registration holds the tips this repo has ingested into it.
+    let catch_up_query = CatchUpQuery {
+        repo: Some(repo_identity.clone()),
+        doc_keys: Vec::new(),
+    };
+
+    match target {
+        ResolvedInstance::Local { db_dir } => {
+            let route = ingest_route::resolve_local(RunKind::Commits, &db_dir, &setup, Some(&catch_up_query))?;
+            let target = route.as_ref().map(|route| &route.target);
+            ingest_route::announce_target(target, json);
+
+            // A resolved local route keeps its tips in the local registry. Only a run that resolved no route, which
+            // cannot write, would fall back to the client file.
+            let source = match &route {
+                Some(route) => CatchUpSource::Held(&route.catch_up.tips),
+                None => CatchUpSource::ClientFile(&state_path),
+            };
+            let selection = SelectionInputs {
+                repo_path: &repo_path,
+                mode,
+                no_filter,
+                source,
+            };
+            let Some(selected) = select_commits(&selection)? else {
+                return report_no_commits(target, json);
+            };
+            if dry_run {
+                return report_dry_run(&selected, target, json);
+            }
+            run_local(
+                &db_dir,
+                &repo_name,
+                &repo_identity,
+                &selected,
+                ingestion_run.source_repo_revision.as_deref().unwrap_or_default(),
+                route.as_ref().and_then(|route| route.routed_layer.as_ref()),
+                target,
+                json,
+            )
+        }
+        ResolvedInstance::Remote { base_url } => {
+            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestCommits {
+                reason: format!("failed to create tokio runtime: {e}"),
+            })?;
+            let (transport, session_id) = runtime.block_on(ingest_route::connect(&setup, &instance_str))?;
+
+            let outcome = (|| {
+                let route = runtime.block_on(ingest_route::resolve_remote(
+                    RunKind::Commits,
+                    &transport,
+                    session_id.as_deref(),
+                    &setup,
+                    Some(&catch_up_query),
+                ))?;
+                ingest_route::announce_target(route.target.as_ref(), json);
+
+                // A server that resolved the route holds the tips. One that predates routing holds none, so the run
+                // keeps its client file and never touches the server's records.
+                let held = route
+                    .catch_up
+                    .as_ref()
+                    .map(|state| state.tips.as_slice())
+                    .unwrap_or(&[]);
+                let source = if route.server_holds_state() {
+                    CatchUpSource::Held(held)
+                } else {
+                    CatchUpSource::ClientFile(&state_path)
+                };
+                let selection = SelectionInputs {
+                    repo_path: &repo_path,
+                    mode,
+                    no_filter,
+                    source,
+                };
+                let Some(selected) = select_commits(&selection)? else {
+                    return report_no_commits(route.target.as_ref(), json);
+                };
+                if dry_run {
+                    return report_dry_run(&selected, route.target.as_ref(), json);
+                }
+                runtime.block_on(run_remote(
+                    &transport,
+                    session_id.as_deref(),
+                    &base_url,
+                    &repo_name,
+                    &repo_identity,
+                    &selected,
+                    &ingestion_run,
+                    &route,
+                    &state_path,
+                    json,
+                ))
+            })();
+
+            if let Some(sid) = session_id.as_deref() {
+                runtime.block_on(destroy_session(&transport, sid));
+            }
+            outcome
+        }
+    }
+}
+
+/// Known-missing commits named on one `git log --no-walk` command line. At 41 bytes each this stays far below the
+/// operating system's argument limit.
+const RESEND_PIECE: usize = 500;
+
+/// Where a catch-up run finds what it already ingested.
+enum CatchUpSource<'a> {
+    /// The run's client state file. A server that predates routing holds no state, so such a run keeps the file.
+    ClientFile(&'a Path),
+    /// The tips that the target layer's registration holds for this repo.
+    Held(&'a [IngestTipDto]),
+}
+
+/// What a run needs to choose its commits.
+struct SelectionInputs<'a> {
+    repo_path: &'a Path,
+    mode: IngestMode,
+    no_filter: bool,
+    source: CatchUpSource<'a>,
+}
+
+/// The commits a run ingests.
+struct SelectedCommits {
+    filtered: Vec<Commit>,
+    skipped: usize,
+    /// The newest commit in the revision range. The client file records it.
+    latest_sha: String,
+    /// Known-missing commits the walk read again. Each is sent unless the filter drops it.
+    resent: HashSet<String>,
+}
+
+/// The revision arguments that walk everything a clone holds and the target does not, and the commits to send again.
+struct Walk {
+    /// Arguments for `git log`. Empty walks everything reachable from `HEAD`.
+    revision_args: Vec<String>,
+    /// Known-missing commits the clone has.
+    resend: Vec<String>,
+}
+
+/// Plans the walk as `HEAD --not <tips the clone has>`, plus the known-missing commits the clone has.
+///
+/// Presence means a commit object, checked for every tip and every known-missing commit in one git call. A tip the
+/// clone lacks, such as a developer's unpushed commit, is left out. That only makes the walk larger.
+fn plan_walk(repo_path: &Path, tips: &[IngestTipDto]) -> CliResult<Walk> {
+    let mut names: Vec<String> = Vec::new();
+    for tip in tips {
+        names.push(tip.sha.clone());
+        names.extend(tip.known_missing.iter().cloned());
+    }
+    names.sort();
+    names.dedup();
+    let present = commits_present(repo_path, &names)?;
+
+    let mut revision_args = Vec::new();
+    let present_tips: Vec<&str> = tips
+        .iter()
+        .map(|tip| tip.sha.as_str())
+        .filter(|sha| present.contains(*sha))
+        .collect();
+    if !present_tips.is_empty() {
+        revision_args.push("HEAD".to_string());
+        revision_args.extend(present_tips.iter().map(|sha| format!("^{sha}")));
+    }
+    let mut resend: Vec<String> = tips
+        .iter()
+        .flat_map(|tip| tip.known_missing.iter().cloned())
+        .filter(|sha| present.contains(sha))
+        .collect();
+    resend.sort();
+    resend.dedup();
+    Ok(Walk { revision_args, resend })
+}
+
+/// Chooses the revision range, reads the commits in it, and filters out the trivial ones.
+///
+/// A bulk run walks everything. A catch-up run walks what the target lacks: from held tips, the commits not reachable
+/// from any tip the clone has, and the known-missing commits again. From a client file, the range after its SHA.
+/// A walk that includes a commit at the clone's shallow boundary fails.
+///
+/// `None` means there is nothing to walk.
+fn select_commits(inputs: &SelectionInputs<'_>) -> CliResult<Option<SelectedCommits>> {
+    let (revision_args, resend) = match (inputs.mode, &inputs.source) {
+        (IngestMode::Bulk, _) => (Vec::new(), Vec::new()),
+        (IngestMode::CatchUp, CatchUpSource::Held(tips)) => {
+            let walk = plan_walk(inputs.repo_path, tips)?;
+            (walk.revision_args, walk.resend)
+        }
+        (IngestMode::CatchUp, CatchUpSource::ClientFile(state_path)) => match load_commit_state(state_path) {
+            Some(sha) if commits_present(inputs.repo_path, std::slice::from_ref(&sha))?.contains(&sha) => {
+                (vec![format!("{sha}..HEAD")], Vec::new())
+            }
             Some(sha) => {
                 warn!(
                     sha_short = &sha[..sha.len().min(7)],
                     "stored SHA not found (rebase?); falling back to bulk",
                 );
-                None
+                (Vec::new(), Vec::new())
             }
-            None => None,
+            None => (Vec::new(), Vec::new()),
         },
     };
 
-    // Read commits.
-    let all_commits = read_commits(&repo_path, revision_range.as_deref())?;
-    if all_commits.is_empty() {
-        if json {
-            emit_run_json_local(0, 0, 0, &[])?;
-        } else {
-            println!("No commits to ingest.");
-        }
-        return Ok(());
+    let in_range = read_commits(inputs.repo_path, &revision_args)?;
+    let latest_sha = in_range.last().map(|commit| commit.sha.clone());
+    // A long list goes to git in pieces, so the command line stays under the OS argument limit.
+    let mut all_commits = Vec::new();
+    for piece in resend.chunks(RESEND_PIECE) {
+        let mut args = vec!["--no-walk".to_string()];
+        args.extend(piece.iter().cloned());
+        all_commits.extend(read_commits(inputs.repo_path, &args)?);
     }
+    // The known-missing commits are older, so they go first. One that the range holds too is sent once.
+    let resent: HashSet<String> = all_commits.iter().map(|commit| commit.sha.clone()).collect();
+    all_commits.extend(in_range.into_iter().filter(|commit| !resent.contains(&commit.sha)));
 
-    let latest_sha = all_commits.last().unwrap().sha.clone();
+    check_shallow_boundary(inputs.repo_path, &all_commits)?;
 
-    // Filter.
-    let (filtered, skipped) = filter_commits(all_commits, no_filter);
-    let total = filtered.len();
+    let Some(latest_sha) = latest_sha.or_else(|| all_commits.last().map(|commit| commit.sha.clone())) else {
+        return Ok(None);
+    };
+    let (filtered, skipped) = filter_commits(all_commits, inputs.no_filter);
+    Ok(Some(SelectedCommits {
+        filtered,
+        skipped,
+        latest_sha,
+        resent,
+    }))
+}
 
-    if dry_run {
-        if json {
-            emit_run_json_local(total, 0, skipped, &[])?;
-        } else {
-            for (idx, commit) in filtered.iter().enumerate() {
-                println!("[{}/{}] {} {}", idx + 1, total, &commit.sha[..7], commit.subject);
-            }
-            println!("\nDry run: {total} commits would be ingested, {skipped} skipped");
-        }
-        return Ok(());
+/// The known-missing commits a run read again that are no longer missing.
+///
+/// A commit leaves the lists when it was read and not rejected again. That includes one the trivial-commit filter
+/// dropped, which the run will never send, so it must not stay known-missing forever. The client names them, and the
+/// server only removes what it is told.
+fn resolved_shas(resent: &HashSet<String>, rejected: &[String]) -> Vec<String> {
+    let mut resolved: Vec<String> = resent.iter().filter(|sha| !rejected.contains(sha)).cloned().collect();
+    resolved.sort();
+    resolved
+}
+
+/// Splits a tip's lists into adds that each fit the server's per-add cap.
+///
+/// Every add names the same tip, and the server unions them, so the pieces together equal one add. There is always
+/// at least one add, since the tip itself must be recorded.
+fn split_tip_lists(rejected: &[String], resolved: &[String]) -> Vec<(Vec<String>, Vec<String>)> {
+    let cap = elastane_core::MAX_KNOWN_MISSING;
+    let pieces = rejected.len().div_ceil(cap).max(resolved.len().div_ceil(cap)).max(1);
+    (0..pieces)
+        .map(|n| {
+            let piece = |list: &[String]| list.iter().skip(n * cap).take(cap).cloned().collect::<Vec<String>>();
+            (piece(rejected), piece(resolved))
+        })
+        .collect()
+}
+
+/// Records a finished local run in the registry, unless the run had write errors.
+///
+/// A commit that failed to write sits behind the tip otherwise, and no later run would send it. Without a record the
+/// next run walks the same commits again. Returns whether a tip was recorded.
+fn record_local_run(
+    registry: &elastane_core::LayerRegistry,
+    layer_id: &LayerId,
+    repo_identity: &str,
+    head_sha: &str,
+    resolved: &[String],
+    errors: &[String],
+) -> CliResult<bool> {
+    if !errors.is_empty() {
+        return Ok(false);
     }
-
-    match target {
-        ResolvedInstance::Local { db_dir } => run_local(
-            &db_dir,
-            &repo_name,
-            &repo_identity,
-            &filtered,
-            &latest_sha,
-            &state_path,
-            skipped,
-            json,
-        ),
-        ResolvedInstance::Remote { base_url } => {
-            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestCommits {
-                reason: format!("failed to create tokio runtime: {e}"),
+    for (rejected_shas, resolved_shas) in split_tip_lists(&[], resolved) {
+        registry
+            .add_ingest_tip(layer_id, repo_identity, head_sha, &rejected_shas, &resolved_shas)
+            .map_err(|e| CliError::IngestCommits {
+                reason: format!("failed to record the ingested tip: {e}"),
             })?;
-            runtime.block_on(run_remote(
-                &instance_str,
-                &base_url,
-                &config_path,
-                &repo_name,
-                &repo_identity,
-                &filtered,
-                &ingestion_run,
-                &state_path,
-                &latest_sha,
-                skipped,
-                json,
-            ))
-        }
     }
+    Ok(true)
+}
+
+fn report_no_commits(target: Option<&TargetReport>, json: bool) -> CliResult<()> {
+    if json {
+        emit_run_json_local(0, 0, 0, &[], target)?;
+    } else {
+        println!("No commits to ingest.");
+    }
+    Ok(())
+}
+
+fn report_dry_run(selected: &SelectedCommits, target: Option<&TargetReport>, json: bool) -> CliResult<()> {
+    let total = selected.filtered.len();
+    let skipped = selected.skipped;
+    if json {
+        emit_run_json_local(total, 0, skipped, &[], target)?;
+    } else {
+        for (idx, commit) in selected.filtered.iter().enumerate() {
+            println!("[{}/{}] {} {}", idx + 1, total, &commit.sha[..7], commit.subject);
+        }
+        println!("\nDry run: {total} commits would be ingested, {skipped} skipped");
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -770,6 +884,8 @@ struct IngestCommitsOutput<'a> {
     processed: usize,
     already_ingested: usize,
     skipped: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a TargetReport>,
     errors: &'a [String],
 }
 
@@ -779,14 +895,26 @@ struct IngestCommitsRemoteOutput<'a> {
     already_ingested: usize,
     skipped: usize,
     sub_batches_sent: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a TargetReport>,
     errors: &'a [String],
+    /// Commits a secret scan rejected. They are sent again on every run.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    rejected: &'a [String],
 }
 
-fn emit_run_json_local(processed: usize, already_ingested: usize, skipped: usize, errors: &[String]) -> CliResult<()> {
+fn emit_run_json_local(
+    processed: usize,
+    already_ingested: usize,
+    skipped: usize,
+    errors: &[String],
+    target: Option<&TargetReport>,
+) -> CliResult<()> {
     let output = IngestCommitsOutput {
         processed,
         already_ingested,
         skipped,
+        target,
         errors,
     };
     println!(
@@ -804,13 +932,17 @@ fn emit_run_json_remote(
     skipped: usize,
     sub_batches_sent: usize,
     errors: &[String],
+    rejected: &[String],
+    target: Option<&TargetReport>,
 ) -> CliResult<()> {
     let output = IngestCommitsRemoteOutput {
         processed,
         already_ingested,
         skipped,
         sub_batches_sent,
+        target,
         errors,
+        rejected,
     };
     println!(
         "{}",
@@ -830,12 +962,14 @@ fn run_local(
     db_dir: &Path,
     repo_name: &str,
     repo_identity: &str,
-    filtered: &[Commit],
-    latest_sha: &str,
-    state_path: &Path,
-    skipped: usize,
+    selected: &SelectedCommits,
+    head_sha: &str,
+    routed_layer: Option<&LayerId>,
+    target: Option<&TargetReport>,
     json: bool,
 ) -> CliResult<()> {
+    let filtered = selected.filtered.as_slice();
+    let skipped = selected.skipped;
     if !json {
         println!(
             "Note: local-mode ingestion does not generate embeddings. \
@@ -844,17 +978,24 @@ fn run_local(
     }
 
     let mut manager = transport::open_existing(db_dir)?;
-    let ensured = ensure_target_layer(&mut manager)?;
-    if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured
-        && !json
-    {
-        println!(
-            "Created writable layer `{}` in tier `{}`.",
-            layer_id.as_str(),
-            tier.as_str()
-        );
-    }
-    let layer_id = ensured.layer_id().clone();
+    // A routed shared layer already exists and is never created here. Only the principal's own layer is
+    // get-or-create.
+    let layer_id = match routed_layer {
+        Some(layer_id) => layer_id.clone(),
+        None => {
+            let ensured = ensure_target_layer(&mut manager)?;
+            if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured
+                && !json
+            {
+                println!(
+                    "Created writable layer `{}` in tier `{}`.",
+                    layer_id.as_str(),
+                    tier.as_str()
+                );
+            }
+            ensured.layer_id().clone()
+        }
+    };
 
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestCommits {
         reason: format!("failed to open timeline: {e}"),
@@ -866,6 +1007,9 @@ fn run_local(
         reason: format!("failed to build layer stack: {e}"),
     })?;
     stack.set_timeline(Arc::new(timeline));
+    if routed_layer.is_some() {
+        ingest_route::declare_routed_layer_indexes(&stack, &layer_id);
+    }
 
     let embedding_config_id = manager
         .registry()
@@ -935,11 +1079,23 @@ fn run_local(
         }
     }
 
-    // Save commit state (both bulk and catch-up).
-    save_commit_state(state_path, latest_sha)?;
+    // Record the run only when every commit landed. A commit that failed to write is behind the tip otherwise, and no
+    // later run would send it. Without a record, the next run walks the same commits again.
+    // Opening the database above needs a registry, so a local write always has one to record into.
+    let registry = manager.registry().ok_or_else(|| CliError::IngestCommits {
+        reason: "registry unavailable after opening database".to_string(),
+    })?;
+    record_local_run(
+        registry,
+        &layer_id,
+        repo_identity,
+        head_sha,
+        &resolved_shas(&selected.resent, &[]),
+        &errors,
+    )?;
 
     if json {
-        emit_run_json_local(processed, already_ingested, skipped, &errors)?;
+        emit_run_json_local(processed, already_ingested, skipped, &errors, target)?;
     } else {
         println!("\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped");
         if !errors.is_empty() {
@@ -947,6 +1103,7 @@ fn run_local(
             for err in &errors {
                 eprintln!("  {err}");
             }
+            eprintln!("The run was not recorded, so the next run sends these commits again.");
         }
     }
 
@@ -959,21 +1116,20 @@ fn run_local(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_remote(
-    instance_str: &str,
+    transport: &Transport,
+    session_id: Option<&str>,
     base_url: &str,
-    config_path: &Path,
     repo_name: &str,
     repo_identity: &str,
-    filtered: &[Commit],
+    selected: &SelectedCommits,
     ingestion_run: &IngestionRunMeta,
+    route: &RemoteRoute,
     state_path: &Path,
-    latest_sha: &str,
-    skipped: usize,
     json: bool,
 ) -> CliResult<()> {
-    let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
-    let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
-
+    let filtered = selected.filtered.as_slice();
+    let latest_sha = selected.latest_sha.as_str();
+    let skipped = selected.skipped;
     let total = filtered.len();
 
     let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(total);
@@ -1013,6 +1169,8 @@ async fn run_remote(
     let mut chunk_count = 0usize;
     let mut already_ingested = 0usize;
     let mut sub_batches_sent = 0usize;
+    // Commits a secret scan rejected. The rejection fails the one commit and not the batch, so the run goes on.
+    let mut rejected: Vec<String> = Vec::new();
 
     if !json {
         info!(
@@ -1023,21 +1181,31 @@ async fn run_remote(
         );
     }
 
-    for batch in items.chunks(REMOTE_BATCH_SIZE) {
+    for (batch_index, batch) in items.chunks(REMOTE_BATCH_SIZE).enumerate() {
         let request = MemoryAddBatchRequest {
             items: batch.to_vec(),
             ingestion_run: Some(ingestion_run.clone()),
             dry_run: false,
             write_revision: None,
+            routing: route.routing.clone(),
+            tip: None,
+            doc_files: Vec::new(),
+            form_migration: None,
         };
-        let bytes = post_json(&transport, "/memory/add-batch", &request, session_id.as_deref())
+        let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
             .await
             .map_err(|m| CliError::Server { reason: m })?;
         let response: MemoryAddBatchResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
             reason: format!("failed to parse /memory/add-batch response: {e}"),
         })?;
 
-        for result in &response.results {
+        for (position, result) in response.results.iter().enumerate() {
+            if result.rejection.is_some() {
+                if let Some(commit) = filtered.get(batch_index * REMOTE_BATCH_SIZE + position) {
+                    rejected.push(commit.sha.clone());
+                }
+                continue;
+            }
             match result.upsert_outcome {
                 Some(UpsertOutcome::Unchanged) => already_ingested += 1,
                 _ => chunk_count += 1,
@@ -1047,20 +1215,58 @@ async fn run_remote(
         sub_batches_sent += 1;
     }
 
-    if let Some(sid) = session_id.as_deref() {
-        destroy_session(&transport, sid).await;
+    // All sub-batches succeeded (any HTTP error would have early-returned via `?`), so the run can be recorded.
+    if route.server_holds_state() {
+        // The tip goes last, in a batch of its own. Only then does the client know every rejected commit, and a
+        // rejected commit left out of the list would never be sent again.
+        let resolved = resolved_shas(&selected.resent, &rejected);
+        // The server caps one add's lists. A long list goes in several adds of the same tip, and each add is a union.
+        for (rejected_shas, resolved_shas) in split_tip_lists(&rejected, &resolved) {
+            let request = MemoryAddBatchRequest {
+                items: Vec::new(),
+                ingestion_run: Some(ingestion_run.clone()),
+                dry_run: false,
+                write_revision: None,
+                routing: route.routing.clone(),
+                tip: Some(TipAdd {
+                    repo: repo_identity.to_string(),
+                    sha: ingestion_run.source_repo_revision.clone().unwrap_or_default(),
+                    rejected_shas,
+                    resolved_shas,
+                }),
+                doc_files: Vec::new(),
+                form_migration: None,
+            };
+            post_json(transport, "/memory/add-batch", &request, session_id)
+                .await
+                .map_err(|m| CliError::Server { reason: m })?;
+        }
+    } else {
+        // A server that predates routing holds no state, so the run keeps its client file.
+        save_commit_state(state_path, latest_sha)?;
     }
 
-    // All sub-batches succeeded (any HTTP error would have early-returned via
-    // `?`), so persisting `latest_sha` reflects the actual server state.
-    save_commit_state(state_path, latest_sha)?;
-
     if json {
-        emit_run_json_remote(chunk_count, already_ingested, skipped, sub_batches_sent, &[])?;
+        emit_run_json_remote(
+            chunk_count,
+            already_ingested,
+            skipped,
+            sub_batches_sent,
+            &[],
+            &rejected,
+            route.target.as_ref(),
+        )?;
     } else {
         println!(
             "\nDone: {chunk_count} commits ingested, {already_ingested} already ingested, {skipped} skipped ({sub_batches_sent} sub-batches)"
         );
+        if !rejected.is_empty() {
+            eprintln!(
+                "{} commit(s) were rejected by the secret scan and not ingested: {}. They are sent again on every run.",
+                rejected.len(),
+                rejected.iter().map(|sha| &sha[..7]).collect::<Vec<_>>().join(", ")
+            );
+        }
     }
 
     Ok(())
@@ -1354,7 +1560,7 @@ mod tests {
             .output()
             .unwrap();
 
-        let commits = read_commits(repo, None).unwrap();
+        let commits = read_commits(repo, &[]).unwrap();
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].subject, "First commit");
         assert_eq!(commits[1].subject, "Second commit");
@@ -1412,7 +1618,7 @@ mod tests {
         assert_eq!(shas.len(), 3);
 
         let range = format!("{}..HEAD", shas[1]);
-        let commits = read_commits(repo, Some(&range)).unwrap();
+        let commits = read_commits(repo, &[range]).unwrap();
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].subject, "Commit 3");
     }
@@ -1457,168 +1663,333 @@ mod tests {
             .unwrap();
         let sha = String::from_utf8(output.stdout).unwrap().trim().to_string();
 
-        assert!(sha_exists(repo, &sha));
-        assert!(!sha_exists(repo, "0000000000000000000000000000000000000000"));
+        let present = commits_present(repo, &[sha.clone(), "0".repeat(40)]).unwrap();
+        assert!(present.contains(&sha));
+        assert_eq!(present.len(), 1, "an absent SHA is not present");
     }
 
-    // ── normalize_origin_url ─────────────────────────────────────────
+    // ── the walk: HEAD --not <tips> ─────────────────────────────────
 
-    #[test]
-    fn normalize_ssh_scp_form() {
-        assert_eq!(
-            normalize_origin_url("git@github.com:foo/bar.git").unwrap(),
-            "github.com/foo/bar"
+    fn git_out(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Writes a file, commits it, and returns the new commit's SHA.
+    fn commit_file(repo: &Path, name: &str) -> String {
+        std::fs::write(repo.join(name), name).unwrap();
+        git_out(repo, &["add", name]);
+        git_out(repo, &["commit", "--quiet", "-m", &format!("add {name}")]);
+        git_out(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn tip(sha: &str, missing: &[&str]) -> IngestTipDto {
+        IngestTipDto {
+            sha: sha.to_string(),
+            known_missing: missing.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn catch_up(repo: &Path, tips: &[IngestTipDto]) -> CliResult<Option<SelectedCommits>> {
+        select_commits(&SelectionInputs {
+            repo_path: repo,
+            mode: IngestMode::CatchUp,
+            no_filter: true,
+            source: CatchUpSource::Held(tips),
+        })
+    }
+
+    fn subjects(selected: &SelectedCommits) -> Vec<&str> {
+        selected.filtered.iter().map(|c| c.subject.as_str()).collect()
     }
 
     #[test]
-    fn normalize_ssh_explicit() {
-        assert_eq!(
-            normalize_origin_url("ssh://git@github.com/foo/bar.git").unwrap(),
-            "github.com/foo/bar"
+    fn a_blob_is_not_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let commit = commit_file(dir.path(), "a.txt");
+        let blob = git_out(dir.path(), &["rev-parse", "HEAD:a.txt"]);
+        let tree = git_out(dir.path(), &["rev-parse", "HEAD^{tree}"]);
+
+        let present = commits_present(dir.path(), &[commit.clone(), blob, tree, "HEAD".to_string()]).unwrap();
+
+        assert_eq!(present, HashSet::from([commit]));
+    }
+
+    #[test]
+    fn the_walk_stops_at_the_tips_the_clone_has() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        commit_file(dir.path(), "one");
+        let two = commit_file(dir.path(), "two");
+        commit_file(dir.path(), "three");
+
+        let selected = catch_up(dir.path(), &[tip(&two, &[])]).unwrap().unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add three"]);
+    }
+
+    #[test]
+    fn a_tip_the_clone_lacks_only_widens_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        commit_file(dir.path(), "one");
+        commit_file(dir.path(), "two");
+        let unpushed = "a".repeat(40);
+
+        let selected = catch_up(dir.path(), &[tip(&unpushed, &[])]).unwrap().unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add one", "add two"]);
+    }
+
+    #[test]
+    fn several_tips_each_cut_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let one = commit_file(dir.path(), "one");
+        commit_file(dir.path(), "two");
+        let three = commit_file(dir.path(), "three");
+        commit_file(dir.path(), "four");
+
+        let selected = catch_up(dir.path(), &[tip(&one, &[]), tip(&three, &[])])
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add four"]);
+    }
+
+    #[test]
+    fn known_missing_commits_are_sent_again_before_the_range() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let one = commit_file(dir.path(), "one");
+        let two = commit_file(dir.path(), "two");
+        commit_file(dir.path(), "three");
+
+        // `one` was rejected on an earlier run whose tip was `two`. It is behind the tip, so only the known-missing
+        // list brings it back.
+        let selected = catch_up(dir.path(), &[tip(&two, &[&one])]).unwrap().unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add one", "add three"]);
+        assert_eq!(selected.resent, HashSet::from([one]));
+    }
+
+    #[test]
+    fn a_known_missing_commit_the_clone_lacks_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let one = commit_file(dir.path(), "one");
+        let gone = "b".repeat(40);
+
+        let selected = catch_up(dir.path(), &[tip(&one, &[&gone])]).unwrap();
+
+        assert!(selected.is_none(), "nothing to walk and nothing to send again");
+    }
+
+    #[test]
+    fn a_head_that_is_already_a_tip_has_nothing_to_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let head = commit_file(dir.path(), "one");
+
+        assert!(catch_up(dir.path(), &[tip(&head, &[])]).unwrap().is_none());
+    }
+
+    #[test]
+    fn merged_feature_commits_reach_a_target_whose_tips_lack_them() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        git_out(dir.path(), &["checkout", "--quiet", "-b", "main"]);
+        let base = commit_file(dir.path(), "base");
+        git_out(dir.path(), &["checkout", "--quiet", "-b", "feature"]);
+        commit_file(dir.path(), "feature-work");
+        git_out(dir.path(), &["checkout", "--quiet", "main"]);
+        commit_file(dir.path(), "main-work");
+        git_out(
+            dir.path(),
+            &["merge", "--quiet", "--no-ff", "-m", "merge feature", "feature"],
         );
-    }
 
-    #[test]
-    fn normalize_https_with_git_suffix() {
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar.git").unwrap(),
-            "github.com/foo/bar"
+        // The main target's only tip is the commit before the feature work. The feature run's tip belongs to a
+        // different target, so it cannot hide the feature commit from this walk.
+        let selected = catch_up(dir.path(), &[tip(&base, &[])]).unwrap().unwrap();
+
+        assert!(
+            subjects(&selected).contains(&"add feature-work"),
+            "{:?}",
+            subjects(&selected)
         );
+        assert!(subjects(&selected).contains(&"add main-work"));
     }
 
     #[test]
-    fn normalize_https_no_suffix() {
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar").unwrap(),
-            "github.com/foo/bar"
+    fn a_known_missing_commit_the_filter_drops_is_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        commit_file(dir.path(), "one");
+        // A commit with a trivial subject. It was rejected once, so it is known-missing, and the filter now drops it.
+        std::fs::write(dir.path().join("w.txt"), "w").unwrap();
+        git_out(dir.path(), &["add", "w.txt"]);
+        git_out(dir.path(), &["commit", "--quiet", "-m", "wip"]);
+        let wip = git_out(dir.path(), &["rev-parse", "HEAD"]);
+        let two = commit_file(dir.path(), "two");
+        commit_file(dir.path(), "three");
+
+        let selected = select_commits(&SelectionInputs {
+            repo_path: dir.path(),
+            mode: IngestMode::CatchUp,
+            no_filter: false,
+            source: CatchUpSource::Held(&[tip(&two, &[&wip])]),
+        })
+        .unwrap()
+        .unwrap();
+
+        assert!(selected.resent.contains(&wip));
+        assert!(!selected.filtered.iter().any(|c| c.sha == wip), "the filter drops it");
+        assert_eq!(resolved_shas(&selected.resent, &[]), vec![wip.clone()]);
+        // One rejected again stays out of the resolved list.
+        assert!(resolved_shas(&selected.resent, &[wip]).is_empty());
+    }
+
+    #[test]
+    fn long_tip_lists_split_into_adds_the_server_accepts() {
+        let cap = elastane_core::MAX_KNOWN_MISSING;
+        let list = |n: usize| (0..n).map(|i| format!("{i:040x}")).collect::<Vec<_>>();
+
+        let one = split_tip_lists(&[], &[]);
+        assert_eq!(one.len(), 1, "the tip itself is always recorded");
+
+        let pieces = split_tip_lists(&list(cap + 5), &list(2 * cap + 1));
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|(r, z)| r.len() <= cap && z.len() <= cap));
+        assert_eq!(pieces.iter().map(|(r, _)| r.len()).sum::<usize>(), cap + 5);
+        assert_eq!(pieces.iter().map(|(_, z)| z.len()).sum::<usize>(), 2 * cap + 1);
+    }
+
+    fn registry_with_layer() -> (elastane_core::LayerRegistry, LayerId) {
+        use elastane_core::{TierConfigMap, TierHierarchy, TierName};
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        let tier = TierName::new("user").unwrap();
+        registry
+            .store_hierarchy(&TierHierarchy::new(vec![tier.clone()]).unwrap(), &TierConfigMap::new())
+            .unwrap();
+        let layer = LayerId::new("alice").unwrap();
+        registry
+            .register_layer(&layer, "alice", &tier, None, &BTreeMap::new())
+            .unwrap();
+        (registry, layer)
+    }
+
+    #[test]
+    fn a_local_run_with_write_errors_records_no_tip() {
+        let (registry, layer) = registry_with_layer();
+        let head = "a".repeat(40);
+        let errors = vec!["abc1234: write failed".to_string()];
+
+        let recorded = record_local_run(&registry, &layer, "fixture/repo", &head, &[], &errors).unwrap();
+
+        assert!(!recorded);
+        assert!(registry.list_ingest_tips(&layer, "fixture/repo").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_clean_local_run_records_its_tip_however_many_commits_it_resolved() {
+        let (registry, layer) = registry_with_layer();
+        let head = "a".repeat(40);
+        // More resolved commits than one add may carry. The run must still record, and not wedge on the cap.
+        let resolved: Vec<String> = (0..elastane_core::MAX_KNOWN_MISSING + 10)
+            .map(|i| format!("{i:040x}"))
+            .collect();
+
+        assert!(record_local_run(&registry, &layer, "fixture/repo", &head, &resolved, &[]).unwrap());
+
+        let tips = registry.list_ingest_tips(&layer, "fixture/repo").unwrap();
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].sha, head);
+    }
+
+    // ── the shallow boundary ────────────────────────────────────────
+
+    fn shallow_clone(source: &Path, depth: u32) -> tempfile::TempDir {
+        let clone = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", source.display());
+        git_out(
+            clone.path(),
+            &["clone", "--quiet", "--depth", &depth.to_string(), &url, "."],
         );
+        git_out(clone.path(), &["config", "user.email", "test@test.com"]);
+        git_out(clone.path(), &["config", "user.name", "Test"]);
+        clone
     }
 
     #[test]
-    fn normalize_https_trailing_slash() {
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar/").unwrap(),
-            "github.com/foo/bar"
-        );
+    fn a_walk_that_reaches_the_shallow_boundary_fails_loudly() {
+        let source = tempfile::tempdir().unwrap();
+        init_test_repo(source.path());
+        commit_file(source.path(), "one");
+        commit_file(source.path(), "two");
+        commit_file(source.path(), "three");
+        let clone = shallow_clone(source.path(), 1);
+
+        let err = catch_up(clone.path(), &[])
+            .err()
+            .expect("a full walk of a depth-1 clone must fail");
+
+        let message = err.to_string();
+        assert!(message.contains("fetch-depth: 0"), "{message}");
+        assert!(message.contains("git fetch --unshallow"), "{message}");
     }
 
     #[test]
-    fn normalize_multilevel_path() {
-        assert_eq!(
-            normalize_origin_url("https://gitlab.com/group/subgroup/project.git").unwrap(),
-            "gitlab.com/group/subgroup/project"
-        );
+    fn a_walk_that_stops_before_the_boundary_passes() {
+        let source = tempfile::tempdir().unwrap();
+        init_test_repo(source.path());
+        commit_file(source.path(), "one");
+        let two = commit_file(source.path(), "two");
+        commit_file(source.path(), "three");
+        // Depth 2 holds `three` and `two`. `two` is the boundary, and a tip at `two` keeps it out of the walk.
+        let clone = shallow_clone(source.path(), 2);
+
+        let selected = catch_up(clone.path(), &[tip(&two, &[])]).unwrap().unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add three"]);
     }
 
     #[test]
-    fn normalize_strips_userinfo() {
-        assert_eq!(
-            normalize_origin_url("https://user:token@github.com/foo/bar.git").unwrap(),
-            "github.com/foo/bar"
-        );
+    fn a_bulk_walk_of_a_shallow_clone_fails_too() {
+        let source = tempfile::tempdir().unwrap();
+        init_test_repo(source.path());
+        commit_file(source.path(), "one");
+        commit_file(source.path(), "two");
+        let clone = shallow_clone(source.path(), 1);
+
+        let result = select_commits(&SelectionInputs {
+            repo_path: clone.path(),
+            mode: IngestMode::Bulk,
+            no_filter: true,
+            source: CatchUpSource::Held(&[]),
+        });
+
+        assert!(result.is_err());
     }
 
     #[test]
-    fn normalize_strips_port() {
-        assert_eq!(
-            normalize_origin_url("https://github.com:443/foo/bar.git").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
+    fn a_full_clone_has_no_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        commit_file(dir.path(), "one");
 
-    #[test]
-    fn normalize_lowercases_host_preserves_path_case() {
-        assert_eq!(
-            normalize_origin_url("https://GitHub.COM/foo/Bar.git").unwrap(),
-            "github.com/foo/Bar"
-        );
-    }
-
-    #[test]
-    fn normalize_ssh_and_https_collapse() {
-        let ssh = normalize_origin_url("git@github.com:foo/bar.git").unwrap();
-        let https = normalize_origin_url("https://github.com/foo/bar.git").unwrap();
-        assert_eq!(ssh, https);
-    }
-
-    #[test]
-    fn normalize_strips_query_and_fragment() {
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar.git?ref=main").unwrap(),
-            "github.com/foo/bar"
-        );
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar.git#frag").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_rejects_empty() {
-        assert!(normalize_origin_url("").is_err());
-        assert!(normalize_origin_url("   ").is_err());
-    }
-
-    #[test]
-    fn normalize_rejects_no_path() {
-        let err = normalize_origin_url("https://github.com").unwrap_err();
-        assert!(err.contains("no path") || err.contains("owner/repo"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_single_segment() {
-        let err = normalize_origin_url("https://github.com/foo").unwrap_err();
-        assert!(err.contains("owner/repo"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_unsupported_scheme() {
-        let err = normalize_origin_url("ftp://example.com/foo/bar").unwrap_err();
-        assert!(err.contains("scheme"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_local_path() {
-        let err = normalize_origin_url("/srv/repos/bar.git").unwrap_err();
-        assert!(err.contains("local") && err.contains("--repo-name"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_file_url() {
-        let err = normalize_origin_url("file:///srv/repos/bar.git").unwrap_err();
-        assert!(err.contains("local") && err.contains("--repo-name"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_dot_git_only_segment() {
-        let err = normalize_origin_url("https://github.com/foo/.git").unwrap_err();
-        assert!(err.contains("empty repo segment"), "got: {err}");
-    }
-
-    // ── parse_repo_name ──────────────────────────────────────────────
-
-    #[test]
-    fn repo_name_accepts_simple() {
-        assert_eq!(parse_repo_name("my-repo").unwrap(), "my-repo");
-    }
-
-    #[test]
-    fn repo_name_rejects_empty() {
-        assert!(parse_repo_name("").is_err());
-    }
-
-    #[test]
-    fn repo_name_accepts_exactly_256_bytes() {
-        let s = "a".repeat(REPO_NAME_BYTE_CAP);
-        assert_eq!(parse_repo_name(&s).unwrap().len(), REPO_NAME_BYTE_CAP);
-    }
-
-    #[test]
-    fn repo_name_rejects_over_cap() {
-        let s = "a".repeat(REPO_NAME_BYTE_CAP + 1);
-        let err = parse_repo_name(&s).unwrap_err();
-        assert!(err.contains("256"), "got: {err}");
+        assert!(shallow_boundary(dir.path()).unwrap().is_empty());
     }
 
     // ── build_commit_canonical_id ───────────────────────────────────
@@ -1668,23 +2039,14 @@ mod tests {
     #[test]
     fn canonical_id_ssh_and_https_collapse() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
-        let ssh_norm = normalize_origin_url("git@github.com:foo/bar.git").unwrap();
-        let https_norm = normalize_origin_url("https://github.com/foo/bar.git").unwrap();
+        let ssh_norm = crate::repo_identity::normalize_origin_url("git@github.com:foo/bar.git").unwrap();
+        let https_norm = crate::repo_identity::normalize_origin_url("https://github.com/foo/bar.git").unwrap();
         let ssh_id = build_commit_canonical_id(&ssh_norm, sha).unwrap();
         let https_id = build_commit_canonical_id(&https_norm, sha).unwrap();
         assert_eq!(ssh_id, https_id);
     }
 
-    #[test]
-    fn repo_name_byte_cap_uses_bytes_not_chars() {
-        // 200 chars of 3-byte UTF-8 = 600 bytes — over the 256-byte cap.
-        let s = "日".repeat(200);
-        assert_eq!(s.chars().count(), 200);
-        assert!(s.len() > REPO_NAME_BYTE_CAP);
-        assert!(parse_repo_name(&s).is_err());
-    }
-
-    // ── integration: extract_normalized_origin and resolve_repo_identity ──
+    // ── integration: resolve_repo_identity ──
 
     fn init_test_repo(repo: &Path) {
         std::process::Command::new("git")
@@ -1710,52 +2072,6 @@ mod tests {
             .current_dir(repo)
             .output()
             .unwrap();
-    }
-
-    #[test]
-    fn extract_origin_from_real_repo_https() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_test_repo(repo);
-        add_origin(repo, "https://github.com/foo/bar.git");
-
-        let result = extract_normalized_origin(repo).unwrap();
-        assert_eq!(result, Some("github.com/foo/bar".to_string()));
-    }
-
-    #[test]
-    fn extract_origin_from_real_repo_ssh() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_test_repo(repo);
-        add_origin(repo, "git@github.com:foo/bar.git");
-
-        let result = extract_normalized_origin(repo).unwrap();
-        assert_eq!(result, Some("github.com/foo/bar".to_string()));
-    }
-
-    #[test]
-    fn extract_origin_missing_returns_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_test_repo(repo);
-
-        let result = extract_normalized_origin(repo).unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn extract_origin_rejects_unparseable() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_test_repo(repo);
-        // A URL that parses as URL-style but has only one path segment.
-        add_origin(repo, "https://github.com/foo");
-
-        let err = extract_normalized_origin(repo).unwrap_err();
-        let reason = format!("{err}");
-        assert!(reason.contains("owner/repo"), "got: {reason}");
-        assert!(reason.contains("--repo-name"), "got: {reason}");
     }
 
     #[test]
