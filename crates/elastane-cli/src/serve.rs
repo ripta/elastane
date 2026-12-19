@@ -45,36 +45,37 @@ use elastane_protocol::{
     AdminIdpRevokeRequest, AdminIdpRevokeResponse, AdminIdpSetRequest, AdminIdpSetResponse,
     AdminMaterializeConfigGetResponse, AdminMaterializeConfigSetRequest, AdminMaterializeConfigSetResponse,
     AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse,
-    AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminRouteAddRequest,
-    AdminRouteAddResponse, AdminRouteDeleteRequest, AdminRouteDeleteResponse, AdminRouteListResponse,
-    AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
-    AdminSharedLayerCreateRequest, AdminSharedLayerCreateResponse, AdminSharedLayerDeleteRequest,
-    AdminSharedLayerDeleteResponse, AdminSharedLayerListResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
-    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
-    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CertifyRequest, CertifyResponse,
-    ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse, DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer,
-    GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto,
-    GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto,
-    IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport,
-    IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
-    LayerExistsResponse, LayerGrantDto, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
-    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
-    ListTiersResponse, LoginHintDto, LoginHintsResponse, MaterializeTierConfigDto, MemoryAddBatchRequest,
-    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
-    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
-    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
-    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
-    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PageBacklinkDto,
-    PageBacklinkEntryDto, PageBacklinksRequest, PageBacklinksResponse, PageCandidateDto, PageChunkDto, PageCitationDto,
-    PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto,
-    PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse,
-    PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PageSummaryDto,
-    PageUndecidableDto, PathEdgeDto, PresenceCandidateDto, PresenceRefusalDto, RankedHitDto, RemovedNodeResponse,
-    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
-    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminRetireRequest,
+    AdminRetireResponse, AdminRetireTarget, AdminRouteAddRequest, AdminRouteAddResponse, AdminRouteDeleteRequest,
+    AdminRouteDeleteResponse, AdminRouteListResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest,
+    AdminSecretPolicySetResponse, AdminSharedLayerCreateRequest, AdminSharedLayerCreateResponse,
+    AdminSharedLayerDeleteRequest, AdminSharedLayerDeleteResponse, AdminSharedLayerListResponse,
+    AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest,
+    AdminTokenRevokeResponse, AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto, AnchorKindDto,
+    AttributeMappingDto, CertifyRequest, CertifyResponse, ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse,
+    DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
+    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
+    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IdpIssuerDto, IdpRevocationDto,
+    IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport, IngestionRunSummary, InsertEdgeRequest,
+    InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerGrantDto, LayerInfoDto,
+    LayerNodeRequest, LayerRequest, LayerStatsDto, LineageCandidateDto, LineageEmbeddingCandidateDto,
+    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, LoginHintDto, LoginHintsResponse,
+    MaterializeTierConfigDto, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
+    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
+    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
+    MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
+    MemoryUpdateRequest, MemoryUpdateResponse, NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse,
+    OrphanCandidateDto, PageBacklinkDto, PageBacklinkEntryDto, PageBacklinksRequest, PageBacklinksResponse,
+    PageCandidateDto, PageChunkDto, PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest,
+    PageGetResponse, PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest,
+    PagePublishResponse, PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest,
+    PageRestoreResponse, PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, PresenceCandidateDto,
+    PresenceRefusalDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse,
+    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto,
+    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
+    VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -2567,6 +2568,7 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
         .route("/admin/gc/listings/list", post(admin_gc_listings_list))
         .route("/admin/gc/listings/drop", post(admin_gc_listings_drop))
+        .route("/admin/retire", post(admin_retire))
         .route("/admin/backup/full", post(admin_backup_full))
         .route("/admin/backup/incremental", post(admin_backup_incremental))
         .route("/admin/backup/chain", post(admin_backup_chain))
@@ -4261,6 +4263,61 @@ async fn admin_gc_listings_drop(
     let response =
         crate::ingest_listing::admin_drop(registry, &req.layer_id, &req.run_uuid).map_err(map_ingest_error)?;
     Ok(Json(response))
+}
+
+/// Retires ingested nodes for a remote operator holding the admin token, so an operator with no shell access has a
+/// removal path now that the memory tools refuse ingested IDs.
+///
+/// This is a destructive write on the token's surface. That departs from keeping bulk mutations local-only, and two
+/// bounds make it acceptable. One call acts on one page or on a list of IDs, and marks at most
+/// [`ADMIN_RETIRE_NODE_CAP`](crate::retire_service::ADMIN_RETIRE_NODE_CAP) nodes, so the manager lock is held for a
+/// bounded time. A retire only soft-marks, so `db gc revive` on the database's host undoes it. A whole source is bulk
+/// and is not a target here: it runs locally only.
+///
+/// The call previews unless `confirm` is set. The audit actor is `retire:{identity}`, built from the verified token
+/// identity. A timeline is attached so the actor is recorded.
+async fn admin_retire(
+    State(state): State<AppState>,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(req): Json<AdminRetireRequest>,
+) -> ApiResult<AdminRetireResponse> {
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let actor = crate::retire_service::retire_actor(&resolve_operator_identity(auth).identity);
+
+    let mut manager = lock_manager(&state)?;
+    let mut stack = manager.build_layer_stack().map_err(map_error)?;
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    stack.set_timeline(Arc::new(timeline));
+
+    let target = match &req.target {
+        AdminRetireTarget::Page { page_key } => crate::retire_service::RetireTarget::Page(page_key),
+        AdminRetireTarget::Ids { ids } => crate::retire_service::RetireTarget::Ids(ids),
+    };
+    let options = crate::retire_service::RetireOptions {
+        apply: req.confirm,
+        node_cap: Some(crate::retire_service::ADMIN_RETIRE_NODE_CAP),
+        force: false,
+    };
+    let report = crate::retire_service::retire(&stack, &req.layer_id, target, &actor, &options).map_err(|e| {
+        use crate::retire_service::RetireError;
+        let status = match &e {
+            RetireError::Refused(_) | RetireError::OverCap(_) => StatusCode::BAD_REQUEST,
+            RetireError::NothingToRetire(_) => StatusCode::NOT_FOUND,
+            RetireError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, e.to_string())
+    })?;
+
+    Ok(Json(AdminRetireResponse {
+        layer_id: report.layer_id,
+        applied: report.applied,
+        matched_ids: report.matched_ids,
+        retired_count: report.retired as usize,
+        already_retired_count: report.already_retired as usize,
+        actor,
+        undo: crate::retire_service::UNDO_HINT.to_owned(),
+    }))
 }
 
 async fn admin_gc_lineage_revert(
@@ -7017,7 +7074,7 @@ async fn memory_delete(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryDeleteRequest>,
 ) -> ApiResult<MemoryDeleteResponse> {
-    crate::memory_write::refuse_wiki_page_section(&request.canonical_id, "memory_delete").map_err(map_ingest_error)?;
+    crate::memory_write::refuse_pipeline_owned_id(&request.canonical_id, "memory_delete").map_err(map_ingest_error)?;
     let mut manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
@@ -7107,38 +7164,122 @@ async fn memory_delete_all(
     stack.set_timeline(Arc::new(timeline));
     stack.set_write_provenance(write_provenance);
 
-    let layer = stack
-        .get_layer(&target_layer_id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("layer not found: {target_layer_id}")))?;
+    delete_all_in_layer(&stack, &target_layer_id, &actor, request.dry_run).map(Json)
+}
 
-    // Collect Memory node canonical IDs, then delete each.
-    let all_ids = layer.list_canonical_ids().map_err(map_core_error)?;
+/// The most IDs a delete-all dry run lists. It is the bound on one `/memory/list` page, by construction.
+const MEMORY_LIST_BOUND: usize = crate::memory_list::HARD_MAX;
+
+/// Deletes every eligible memory of `layer_id`, or reports what it would delete when `dry_run` is set.
+///
+/// The preview and the apply both call [`partition_layer_memories`], so they cannot disagree about the set. The caller
+/// has already authorized the write and attached the timeline to `stack`.
+fn delete_all_in_layer(
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    actor: &str,
+    dry_run: bool,
+) -> Result<MemoryDeleteAllResponse, (StatusCode, String)> {
+    let layer = stack
+        .get_layer(layer_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("layer not found: {layer_id}")))?;
+
+    let LayerMemories {
+        eligible,
+        excluded_by_prefix,
+    } = partition_layer_memories(layer)?;
+
+    if dry_run {
+        let would_delete_count = eligible.len();
+        return Ok(MemoryDeleteAllResponse {
+            deleted_count: 0,
+            excluded_by_prefix,
+            dry_run: true,
+            layer_id: Some(elastane_core::LayerId::new(layer_id).map_err(map_core_error)?),
+            would_delete_count,
+            would_delete_ids: eligible
+                .into_iter()
+                .take(MEMORY_LIST_BOUND)
+                .map(|m| m.canonical_id)
+                .collect(),
+            would_delete_truncated: would_delete_count > MEMORY_LIST_BOUND,
+        });
+    }
+
     let mut deleted_count = 0usize;
-    let mut excluded_by_prefix = BTreeMap::new();
-    for cid in &all_ids {
-        // Only delete nodes with label "Memory".
-        if let Some(_qr) = layer.node_by_canonical_id(cid).map_err(map_core_error)? {
-            let subgraph = layer.export_subgraph(cid).map_err(map_core_error)?;
-            if subgraph.label != "Memory" {
-                continue;
-            }
-            // A page changes only through the page tools. The count tells the caller what was left.
-            if cid.starts_with(elastane_core::WIKI_PAGE_ID_PREFIX) {
-                *excluded_by_prefix
-                    .entry(elastane_core::WIKI_PAGE_ID_PREFIX.to_owned())
-                    .or_insert(0usize) += 1;
-                continue;
-            }
-            if stack.remove_node(&target_layer_id, cid, &actor).map_err(map_error)? {
-                deleted_count += 1;
-            }
+    for memory in &eligible {
+        if stack
+            .remove_node(layer_id, &memory.canonical_id, actor)
+            .map_err(map_error)?
+        {
+            deleted_count += 1;
         }
     }
 
-    Ok(Json(MemoryDeleteAllResponse {
+    Ok(MemoryDeleteAllResponse {
         deleted_count,
         excluded_by_prefix,
-    }))
+        dry_run: false,
+        layer_id: None,
+        would_delete_count: 0,
+        would_delete_ids: Vec::new(),
+        would_delete_truncated: false,
+    })
+}
+
+/// One memory a layer-wide call may act on.
+struct EligibleMemory {
+    canonical_id: String,
+    body: String,
+    /// The live copy's properties as the read saw them. Summarize compares them again before it writes.
+    properties: HashMap<String, grafeo::Value>,
+}
+
+/// A layer's memories, split into what a layer-wide call may act on and what it leaves alone.
+struct LayerMemories {
+    eligible: Vec<EligibleMemory>,
+    /// Memories under a prefix the memory write tools refuse, counted by namespace. The count tells the caller what
+    /// was left alone.
+    excluded_by_prefix: BTreeMap<String, usize>,
+}
+
+/// Splits a layer's `Memory` nodes for `memory_delete_all` and `memory_summarize`.
+///
+/// Both tools take no ID, so they apply the refusal the per-ID tools apply. A node that a pipeline owns is counted
+/// under its namespace and never listed as eligible. Delete-all's preview and apply, and summarize, all call this, so
+/// they cannot disagree about the set.
+fn partition_layer_memories(layer: &dyn elastane_core::Layer) -> Result<LayerMemories, (StatusCode, String)> {
+    let mut eligible: Vec<EligibleMemory> = Vec::new();
+    let mut excluded_by_prefix = BTreeMap::new();
+    for cid in layer.list_canonical_ids().map_err(map_core_error)? {
+        if layer.node_by_canonical_id(&cid).map_err(map_core_error)?.is_none() {
+            continue;
+        }
+        let subgraph = layer.export_subgraph(&cid).map_err(map_core_error)?;
+        if subgraph.label != "Memory" {
+            continue;
+        }
+        if elastane_core::is_memory_tool_refused_id(&cid) {
+            *excluded_by_prefix
+                .entry(elastane_core::id_namespace(&cid).to_owned())
+                .or_insert(0usize) += 1;
+            continue;
+        }
+        let body = match subgraph.properties.get("body") {
+            Some(grafeo::Value::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        eligible.push(EligibleMemory {
+            canonical_id: cid,
+            body,
+            properties: subgraph.properties,
+        });
+    }
+    eligible.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+    Ok(LayerMemories {
+        eligible,
+        excluded_by_prefix,
+    })
 }
 
 async fn memory_list(
@@ -9161,13 +9302,14 @@ async fn memory_summarize(
         )
     })?;
 
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+
     // Step 1: Read existing memories (under lock), then release lock.
-    let (layer_id, memory_entries, excluded_by_prefix, allowlist_records) = {
+    let (layer_id, originals, excluded_by_prefix, excluded_decreed, allowlist_records, write_provenance, fence) = {
         let mut manager = lock_manager(&state)?;
-        let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
         let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id, auth, true)?;
 
-        check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
+        let write_provenance = check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
 
         let allowlist_records = match manager.registry() {
             Some(registry) => registry.load_active_allowlist(now_epoch_ms()).unwrap_or_default(),
@@ -9182,50 +9324,47 @@ async fn memory_summarize(
             )
         })?;
 
-        let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
-        let mut entries: Vec<(String, String)> = Vec::new();
-        let mut excluded_by_prefix = BTreeMap::new();
-        for cid in canonical_ids {
-            if let Some(_qr) = layer.node_by_canonical_id(&cid).map_err(map_core_error)? {
-                let subgraph = layer.export_subgraph(&cid).map_err(map_core_error)?;
-                if subgraph.label != "Memory" {
-                    continue;
-                }
-                // A page's text is neither summarized nor retired. The count tells the caller what was left.
-                if cid.starts_with(elastane_core::WIKI_PAGE_ID_PREFIX) {
-                    *excluded_by_prefix
-                        .entry(elastane_core::WIKI_PAGE_ID_PREFIX.to_owned())
-                        .or_insert(0usize) += 1;
-                    continue;
-                }
-                let body = subgraph
-                    .properties
-                    .get("body")
-                    .and_then(|v| match v {
-                        grafeo::Value::String(s) => Some(s.to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                entries.push((cid, body));
-            }
-        }
-        (layer_id, entries, excluded_by_prefix, allowlist_records)
+        // A call with nothing to consolidate writes nothing, so a fence refuses only after the early return below.
+        let fence = check_layer_not_fenced(layer, layer_id.as_str());
+
+        // Ingested and page text is neither summarized nor retired. The counts tell the caller what was left.
+        let LayerMemories {
+            eligible,
+            excluded_by_prefix,
+        } = partition_layer_memories(layer)?;
+
+        // A decree is binding and only `clear-decree` retires one with a record. A strength the server cannot read
+        // is left alone too, since it cannot be told from a decree.
+        let (originals, decreed): (Vec<EligibleMemory>, Vec<EligibleMemory>) = eligible
+            .into_iter()
+            .partition(|m| matches!(elastane_core::decree_strength_from(&m.properties), Ok(None)));
+        (
+            layer_id,
+            originals,
+            excluded_by_prefix,
+            decreed.len(),
+            allowlist_records,
+            write_provenance,
+            fence,
+        )
     };
 
-    let original_count = memory_entries.len();
+    let original_count = originals.len();
     if original_count <= 1 {
         return Ok(Json(MemorySummarizeResponse {
             original_count,
             summarized_count: original_count,
             layer_id,
             excluded_by_prefix,
+            excluded_decreed,
         }));
     }
+    fence?;
 
     // Step 2: Extract consolidated facts (no lock held).
-    let combined_text = memory_entries
+    let combined_text = originals
         .iter()
-        .map(|(_, body)| body.as_str())
+        .map(|m| m.body.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
     let context = ExtractionContext::new(MemoryType::Semantic);
@@ -9255,6 +9394,14 @@ async fn memory_summarize(
     }
     let scan_property_pair = crate::secret_scan::persisted_scan_properties(&memory_persisted_hits, policy);
 
+    // Retiring every original for nothing would lose them all.
+    if result.facts.is_empty() {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "summarization extraction produced no facts, so nothing was changed".to_string(),
+        ));
+    }
+
     // Embed the new facts.
     let fact_texts: Vec<&str> = result.facts.iter().map(|f| f.text.as_str()).collect();
     let embeddings = if let Some(provider) = &state.embedding_provider {
@@ -9266,22 +9413,36 @@ async fn memory_summarize(
         Vec::new()
     };
 
-    // Step 3: Delete originals and insert summarized (under lock).
+    // Step 3: Retire the originals and insert the summary in one layer transaction (under lock).
     let mut manager = lock_manager(&state)?;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
+    // The audit actor is always server-derived from the verified identity.
+    let actor = resolve_operator_identity(auth).identity;
     let mut stack = build_stack_for_request(&headers, &state, &manager)?;
     stack.set_timeline(Arc::new(timeline));
+    stack.set_write_provenance(write_provenance);
 
-    // Delete original memories.
-    for (cid, _) in &memory_entries {
-        stack
-            .remove_node(layer_id.as_str(), cid, "summarize")
+    let write_time = {
+        let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {}", layer_id.as_str()),
+            )
+        })?;
+        check_layer_not_fenced(layer, layer_id.as_str())?;
+        verify_originals_unchanged(layer, &originals)?;
+        layer.next_layer_write_time().map_err(map_core_error)?
+    };
+
+    let transaction = stack.begin_write(layer_id.as_str(), write_time).map_err(map_error)?;
+    for original in &originals {
+        transaction
+            .remove_node_at(layer_id.as_str(), &original.canonical_id, &actor, Some(write_time))
             .map_err(map_error)?;
     }
 
-    // Insert summarized facts.
     let summarized_count = result.facts.len();
     let mut fact_canonical_ids: Vec<String> = Vec::with_capacity(result.facts.len());
     for (i, fact) in result.facts.iter().enumerate() {
@@ -9311,26 +9472,138 @@ async fn memory_summarize(
             );
         }
 
-        stack
-            .insert_node(layer_id.as_str(), "Memory", properties, "summarize")
+        transaction
+            .insert_node_at(layer_id.as_str(), "Memory", properties, &actor, Some(write_time))
             .map_err(map_error)?;
     }
 
+    // The entity, mention and relation writes go through the same layer session, so the commit covers them.
     persist_entities_relations_and_mentions(
-        &stack,
+        &transaction,
         layer_id.as_str(),
         &result.entities,
         &result.relations,
         &fact_canonical_ids,
-        "summarize",
+        &actor,
     )?;
+
+    let committed = transaction.commit();
+    finish_summarize_write(&stack, layer_id.as_str(), committed)?;
 
     Ok(Json(MemorySummarizeResponse {
         original_count,
         summarized_count,
         layer_id,
         excluded_by_prefix,
+        excluded_decreed,
     }))
+}
+
+/// Refuses the summary when an original is no longer exactly as the read saw it.
+///
+/// The extraction and embedding calls run without the manager lock. A memory can be edited or retired in that window.
+/// Summarizing the old text and retiring the new one would lose the edit with no record.
+///
+/// Every property is compared, not only the `inserted_at` stamp. An update rewrites the copy with a new stamp. Some
+/// writers set properties in place and leave the stamp alone. The re-embed job sets the vector and its config. The
+/// certification rule rewrites the stored fingerprint when the rule changes.
+///
+/// The vector and its config are left out of the comparison. A re-embed changes them with no change to the text.
+fn verify_originals_unchanged(
+    layer: &dyn elastane_core::Layer,
+    originals: &[EligibleMemory],
+) -> Result<(), (StatusCode, String)> {
+    const RE_EMBEDDED: [&str; 2] = ["embedding", "embedding_config_id"];
+    let content = |properties: &HashMap<String, grafeo::Value>| -> HashMap<String, grafeo::Value> {
+        properties
+            .iter()
+            .filter(|(key, _)| !RE_EMBEDDED.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+
+    for original in originals {
+        let unchanged = match layer
+            .node_by_canonical_id(&original.canonical_id)
+            .map_err(map_core_error)?
+        {
+            None => false,
+            Some(_) => {
+                let current = layer.export_subgraph(&original.canonical_id).map_err(map_core_error)?;
+                current.label == "Memory" && content(&current.properties) == content(&original.properties)
+            }
+        };
+        if !unchanged {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "memory {} changed during summarization. Nothing was changed. Retry the summarize",
+                    original.canonical_id
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a write to a layer whose database is fenced. The fence lifts only when the server restarts.
+///
+/// Summarize calls it before the extraction, so a fenced layer does not cost an extraction and an embedding call.
+fn check_layer_not_fenced(layer: &dyn elastane_core::Layer, layer_id: &str) -> Result<(), (StatusCode, String)> {
+    if let Some(cause) = layer.fence_cause() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "database is fenced: {cause}. Stop the server and start it again to resume writes. Layer: {layer_id}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Makes a committed summarize durable and copies its audit events to the timeline.
+///
+/// A summarize is not idempotent, so every message says whether a retry is safe.
+fn finish_summarize_write(
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    committed: elastane_engine::Result<()>,
+) -> Result<(), (StatusCode, String)> {
+    let fail = |message: String| (StatusCode::INTERNAL_SERVER_ERROR, message);
+
+    if let Err(error) = committed {
+        if matches!(&error, elastane_engine::Error::Core(elastane_core::Error::Grafeo(error))
+            if error.error_code() == grafeo_common::utils::error::ErrorCode::CommitOutcomeUnknown)
+        {
+            return Err(fail(format!(
+                "the summary may not be durable: it becomes live at the next server start unless power loss dropped it. Check the layer before retrying: {error}"
+            )));
+        }
+        return Err(fail(format!("nothing was written. Retry the summarize: {error}")));
+    }
+    if let Err(error) = stack.sync_layer(layer_id) {
+        return Err(fail(format!(
+            "the summary is live now but may not survive power loss. Do not retry the summarize: {error}"
+        )));
+    }
+    if let Err(error) = stack.drain_page_outbox(layer_id) {
+        tracing::error!(layer = layer_id, error = %error, "summarize is durable; audit outbox remains pending");
+        // A fence stops every copy, so only a restart moves the entries. Otherwise the next page write or summarize
+        // to the layer, or the next server start, copies them.
+        let when = if stack
+            .get_layer(layer_id)
+            .and_then(elastane_core::Layer::fence_cause)
+            .is_some()
+        {
+            "Stop the server and start it again to copy them"
+        } else {
+            "They are copied at the next server start, or page write or summarize to this layer"
+        };
+        return Err(fail(format!(
+            "the summary was written and is durable, but its audit entries remain pending. {when}. Do not retry the summarize: {error}"
+        )));
+    }
+    Ok(())
 }
 
 async fn memory_export(
@@ -11380,6 +11653,7 @@ mod tests {
             .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
             .route("/admin/gc/listings/list", post(admin_gc_listings_list))
             .route("/admin/gc/listings/drop", post(admin_gc_listings_drop))
+            .route("/admin/retire", post(admin_retire))
             .route("/admin/backup/full", post(admin_backup_full))
             .route("/admin/backup/incremental", post(admin_backup_incremental))
             .route("/admin/backup/chain", post(admin_backup_chain))
@@ -13029,9 +13303,16 @@ mod tests {
     }
 
     #[test]
-    fn a_memory_update_or_delete_of_a_wiki_page_section_is_refused_and_a_decree_clear_is_not() {
+    fn a_memory_update_or_delete_of_a_pipeline_owned_node_is_refused_and_a_decree_clear_is_not() {
         let dir = tempfile::tempdir().unwrap();
         init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "Ingested text.");
+            insert_page_chunk(layer, "ingest:commit:repo:abc123", 0, "Commit text.");
+            insert_page_chunk(layer, "page:x", 0, "Page node text.");
+            insert_page_chunk(layer, "fact:alice:one", 0, "A fact.");
+            insert_page_chunk(layer, "plain-note", 0, "A note.");
+        });
         let token = store_token_for_identity(dir.path(), "alice@test.com");
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
@@ -13091,22 +13372,92 @@ mod tests {
         assert_eq!(status, 200, "{text}");
         assert!(text.contains("Setup text."), "{text}");
 
-        // Clearing a decree stays allowed: on a section without one it is the usual conflict, not the page refusal.
+        // Every other pipeline-owned prefix is refused the same way, and the refusal names the owning path.
+        for (id, owning_path) in [
+            ("ingest:doc:docs:guide.md:intro", "elastane retire page"),
+            ("ingest:commit:repo:abc123", "elastane retire ids"),
+            ("page:x", "nothing writes"),
+        ] {
+            for (path, body, tool) in [
+                (
+                    "/memory/update",
+                    serde_json::json!({ "canonical_id": id, "actor": "a", "content": "x" }),
+                    "memory_update",
+                ),
+                (
+                    "/memory/update",
+                    serde_json::json!({ "canonical_id": id, "actor": "a", "decree_strength": "binding" }),
+                    "memory_update",
+                ),
+                (
+                    "/memory/delete",
+                    serde_json::json!({ "canonical_id": id, "actor": "a" }),
+                    "memory_delete",
+                ),
+                (
+                    "/memory/delete",
+                    serde_json::json!({ "canonical_id": id, "actor": "a", "layer_id": "alice" }),
+                    "memory_delete",
+                ),
+            ] {
+                let (status, text) = post(path, body);
+                assert_eq!(status, 400, "{path} {id}: {text}");
+                assert!(
+                    text.contains(id) && text.contains(tool) && text.contains(owning_path),
+                    "{path} {id}: {text}"
+                );
+            }
+            let (status, text) = post(
+                "/memory/list",
+                serde_json::json!({ "layer_id": "alice", "limit": 1000 }),
+            );
+            assert_eq!(status, 200, "{text}");
+            assert!(text.contains(id), "a refused call must leave {id} live: {text}");
+        }
+
+        // A fact and a plain memory keep their update and delete behavior.
         let (status, text) = post(
-            "/memory/clear-decree",
-            serde_json::json!({ "canonical_id": page_key_section, "actor": "a" }),
+            "/memory/update",
+            serde_json::json!({ "canonical_id": "fact:alice:one", "actor": "a", "content": "A better fact." }),
         );
-        assert_eq!(status, 409, "{text}");
-        assert!(!text.contains("page_put"), "{text}");
+        assert_eq!(status, 200, "{text}");
+        let (status, text) = post(
+            "/memory/delete",
+            serde_json::json!({ "canonical_id": "plain-note", "actor": "a" }),
+        );
+        assert_eq!(status, 200, "{text}");
+
+        // Clearing a decree stays allowed on every one of them: on a section without one it is the usual conflict,
+        // not the refusal.
+        for id in [
+            page_key_section,
+            "ingest:doc:docs:guide.md:intro",
+            "ingest:commit:repo:abc123",
+            "page:x",
+        ] {
+            let (status, text) = post(
+                "/memory/clear-decree",
+                serde_json::json!({ "canonical_id": id, "actor": "a" }),
+            );
+            assert_eq!(status, 409, "{id}: {text}");
+            assert!(
+                !text.contains("page_put") && !text.contains("elastane retire"),
+                "{id}: {text}"
+            );
+        }
     }
 
     #[test]
-    fn layer_wide_tools_leave_wiki_pages_alone_and_count_them() {
+    fn layer_wide_tools_leave_pipeline_owned_nodes_alone_and_count_them() {
         let dir = tempfile::tempdir().unwrap();
         init_two_user_db(dir.path());
         with_layer(dir.path(), "alice", |layer| {
             insert_page_chunk(layer, "note-1", 0, "Plain one.");
             insert_page_chunk(layer, "note-2", 0, "Plain two.");
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "Ingested one.");
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:usage", 1, "Ingested two.");
+            insert_page_chunk(layer, "ingest:commit:repo:abc123", 0, "Commit.");
+            insert_page_chunk(layer, "page:x", 0, "Page node.");
         });
         let token = store_token_for_identity(dir.path(), "alice@test.com");
         let provider = Arc::new(StubExtractionProvider {
@@ -13138,39 +13489,779 @@ mod tests {
         let (status, put) = post("/page/put", page_put_body("notes", NOTES, "absent"));
         assert_eq!(status, 200, "{put}");
 
-        // Summarize reads only the plain memories, and the page keeps both sections.
+        let excluded = |value: &serde_json::Value| value["excluded_by_prefix"].clone();
+        let expected_excluded = serde_json::json!({
+            "ingest:doc:": 2,
+            "ingest:commit:": 1,
+            "wiki:page:": 2,
+            "page:": 1,
+        });
+
+        // The preview lists what the apply would delete and counts what it leaves, and changes nothing.
+        let (status, preview) = post(
+            "/memory/delete-all",
+            serde_json::json!({ "actor": "a", "layer_id": "alice", "dry_run": true }),
+        );
+        assert_eq!(status, 200, "{preview}");
+        assert_eq!(preview["dry_run"], true, "{preview}");
+        assert_eq!(preview["deleted_count"], 0, "{preview}");
+        assert_eq!(preview["would_delete_count"], 2, "{preview}");
+        assert_eq!(
+            preview["would_delete_ids"],
+            serde_json::json!(["note-1", "note-2"]),
+            "{preview}"
+        );
+        assert_eq!(preview["layer_id"], "alice", "{preview}");
+        assert_eq!(excluded(&preview), expected_excluded, "{preview}");
+        let (status, listed) = post(
+            "/memory/list",
+            serde_json::json!({ "layer_id": "alice", "limit": 1000 }),
+        );
+        assert_eq!(status, 200, "{listed}");
+        assert!(
+            listed.to_string().contains("note-1"),
+            "a preview deletes nothing: {listed}"
+        );
+
+        // Summarize reads only the plain memories. Every pipeline-owned node keeps its place.
         let (status, summary) = post("/memory/summarize", serde_json::json!({ "layer_id": "alice" }));
         assert_eq!(status, 200, "{summary}");
         assert_eq!(summary["original_count"], 2, "{summary}");
-        assert_eq!(summary["excluded_by_prefix"]["wiki:page:"], 2, "{summary}");
+        assert_eq!(excluded(&summary), expected_excluded, "{summary}");
         let (status, page) = post("/page/get", serde_json::json!({ "target": "wiki:page:notes" }));
         assert_eq!(status, 200, "{page}");
         assert!(page.to_string().contains("Setup text."), "{page}");
+        let (status, ingested) = post("/page/get", serde_json::json!({ "target": "ingest:doc:docs:guide.md" }));
+        assert_eq!(status, 200, "{ingested}");
+        assert!(ingested.to_string().contains("Ingested two."), "{ingested}");
 
-        // Delete-all retires the summarized fact and leaves the page, and says how many it left.
+        // The preview after the summary lists exactly what the apply then deletes: the summarized fact.
+        let (status, preview) = post(
+            "/memory/delete-all",
+            serde_json::json!({ "actor": "a", "layer_id": "alice", "dry_run": true }),
+        );
+        assert_eq!(status, 200, "{preview}");
+        assert_eq!(preview["would_delete_count"], 1, "{preview}");
         let (status, deleted) = post(
             "/memory/delete-all",
             serde_json::json!({ "actor": "a", "layer_id": "alice" }),
         );
         assert_eq!(status, 200, "{deleted}");
         assert_eq!(deleted["deleted_count"], 1, "{deleted}");
-        assert_eq!(deleted["excluded_by_prefix"]["wiki:page:"], 2, "{deleted}");
+        assert_eq!(excluded(&deleted), expected_excluded, "{deleted}");
+        assert!(deleted.get("dry_run").is_none(), "{deleted}");
         let (status, page) = post("/page/get", serde_json::json!({ "target": "wiki:page:notes" }));
         assert_eq!(status, 200, "{page}");
         assert!(page.to_string().contains("Setup text."), "{page}");
+        let (status, ingested) = post("/page/get", serde_json::json!({ "target": "ingest:doc:docs:guide.md" }));
+        assert_eq!(status, 200, "{ingested}");
+        assert!(ingested.to_string().contains("Ingested one."), "{ingested}");
 
-        // Once the page is deleted, a call excludes nothing.
+        // Once the wiki page is deleted, the call counts only what remains.
         let (status, text) = post(
             "/page/delete",
             serde_json::json!({ "slug": "notes", "expected_version": put["version"] }),
         );
         assert_eq!(status, 200, "{text}");
-        let (status, empty) = post(
+        let (status, remaining) = post(
             "/memory/delete-all",
             serde_json::json!({ "actor": "a", "layer_id": "alice" }),
         );
-        assert_eq!(status, 200, "{empty}");
-        assert!(empty.get("excluded_by_prefix").is_none(), "{empty}");
+        assert_eq!(status, 200, "{remaining}");
+        assert_eq!(
+            excluded(&remaining),
+            serde_json::json!({ "ingest:doc:": 2, "ingest:commit:": 1, "page:": 1 }),
+            "{remaining}"
+        );
+    }
+
+    /// An extraction provider that sends one request while the extraction call is in flight. Summarize holds no
+    /// lock then, so the request lands in the window between its read and its write.
+    struct MidExtractionProvider {
+        response: elastane_inference::ExtractionResult,
+        /// The `(url, token, session, body)` of the request to send. It is taken by the first extraction.
+        during: std::sync::Mutex<Option<(String, String, String, serde_json::Value)>>,
+        /// A direct write to the layer, for a change no endpoint makes in place. It runs before the request.
+        hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl MidExtractionProvider {
+        fn new(response: elastane_inference::ExtractionResult) -> Self {
+            Self {
+                response,
+                during: std::sync::Mutex::new(None),
+                hook: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExtractionProvider for MidExtractionProvider {
+        async fn extract(
+            &self,
+            _text: &str,
+            _context: &ExtractionContext,
+        ) -> elastane_inference::Result<elastane_inference::ExtractionResult> {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            let request = self.during.lock().unwrap().take();
+            if let Some((url, token, session, body)) = request {
+                let reply = reqwest::Client::new()
+                    .post(url)
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("x-elastane-session", session)
+                    .json(&body)
+                    .send()
+                    .await
+                    .expect("the mid-extraction request is sent");
+                let status = reply.status();
+                let text = reply.text().await.unwrap_or_default();
+                assert!(status.is_success(), "the mid-extraction request failed: {text}");
+            }
+            Ok(self.response.clone())
+        }
+    }
+
+    fn consolidated_fact() -> elastane_inference::ExtractionResult {
+        elastane_inference::ExtractionResult {
+            facts: vec![elastane_inference::Fact {
+                text: "Consolidated.".to_owned(),
+            }],
+            ..elastane_inference::ExtractionResult::default()
+        }
+    }
+
+    fn post_in_session(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        (token, session): (&str, &str),
+        path: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let resp = client
+            .post(url_of(server, path))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("x-elastane-session", session)
+            .json(&body)
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        (
+            status,
+            serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    }
+
+    /// The IDs and bodies of the live memories of `layer`, sorted by ID.
+    fn live_memories(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        auth: (&str, &str),
+        layer: &str,
+    ) -> Vec<(String, String)> {
+        let (status, listed) = post_in_session(
+            server,
+            client,
+            auth,
+            "/memory/list",
+            serde_json::json!({ "layer_id": layer, "limit": 1000 }),
+        );
+        assert_eq!(status, 200, "{listed}");
+        let mut memories: Vec<(String, String)> = listed["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["canonical_id"].as_str().unwrap().to_owned(),
+                    m["content"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        memories.sort();
+        memories
+    }
+
+    fn insert_decreed_note(layer: &dyn Layer, canonical_id: &str, strength: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert(
+            "body".to_owned(),
+            Value::String(format!("Decreed {canonical_id}.").into()),
+        );
+        props.insert("_decree_strength".to_owned(), Value::String(strength.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    /// Pins the lock gap: a memory edited after summarize read it and before it wrote must survive, and the
+    /// summary that never saw the edit must not be written. A summarize that retired the edited memory anyway
+    /// would lose the edit with no record.
+    #[test]
+    fn a_memory_edited_while_summarize_extracts_refuses_the_summary_and_every_original_stays_live() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_page_chunk(layer, "note-2", 0, "Plain two.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(MidExtractionProvider::new(consolidated_fact()));
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider.clone());
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+        *provider.during.lock().unwrap() = Some((
+            url_of(&server, "/memory/update"),
+            token.clone(),
+            session.clone(),
+            serde_json::json!({ "canonical_id": "note-2", "actor": "a", "content": "Edited during the summary." }),
+        ));
+
+        let (status, refused) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 409, "{refused}");
+        let message = refused.to_string();
+        assert!(
+            message.contains("changed during summarization") && message.contains("Retry"),
+            "{message}"
+        );
+        assert_eq!(
+            live_memories(&server, &client, auth, "alice"),
+            vec![
+                ("note-1".to_owned(), "Plain one.".to_owned()),
+                ("note-2".to_owned(), "Edited during the summary.".to_owned()),
+            ]
+        );
+    }
+
+    /// A retired original is a change too: summarize must not write over a memory that was deleted after it read.
+    #[test]
+    fn a_memory_deleted_while_summarize_extracts_refuses_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_page_chunk(layer, "note-2", 0, "Plain two.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(MidExtractionProvider::new(consolidated_fact()));
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider.clone());
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+        *provider.during.lock().unwrap() = Some((
+            url_of(&server, "/memory/delete"),
+            token.clone(),
+            session.clone(),
+            serde_json::json!({ "canonical_id": "note-2", "actor": "a" }),
+        ));
+
+        let (status, refused) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(
+            live_memories(&server, &client, auth, "alice"),
+            vec![("note-1".to_owned(), "Plain one.".to_owned())]
+        );
+    }
+
+    /// A memory added during the window is not an original, so it needs no check and survives the summary.
+    #[test]
+    fn a_memory_added_while_summarize_extracts_stays_live_beside_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_page_chunk(layer, "note-2", 0, "Plain two.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(MidExtractionProvider::new(consolidated_fact()));
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider.clone());
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+        *provider.during.lock().unwrap() = Some((
+            url_of(&server, "/memory/add"),
+            token.clone(),
+            session.clone(),
+            serde_json::json!({ "content": "Added during the summary.", "actor": "a", "layer_id": "alice" }),
+        ));
+
+        let (status, summary) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 200, "{summary}");
+        assert_eq!(summary["original_count"], 2, "{summary}");
+        let bodies: Vec<String> = live_memories(&server, &client, auth, "alice")
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(bodies.contains(&"Consolidated.".to_owned()), "{bodies:?}");
+        assert!(bodies.contains(&"Added during the summary.".to_owned()), "{bodies:?}");
+    }
+
+    fn history_entries(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        auth: (&str, &str),
+        canonical_id: &str,
+    ) -> Vec<serde_json::Value> {
+        let (status, history) = post_in_session(
+            server,
+            client,
+            auth,
+            "/memory/history",
+            serde_json::json!({ "canonical_id": canonical_id }),
+        );
+        assert_eq!(status, 200, "{history}");
+        history["entries"].as_array().unwrap().clone()
+    }
+
+    /// Summarizes a layer of two plain memories after `assignments` were set in place on `note-2` during the
+    /// extraction. The write goes straight to the layer, so it leaves `inserted_at` as it was.
+    fn summarize_after_in_place_write(assignments: &str) -> (u16, serde_json::Value, Vec<(String, String)>) {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_page_chunk(layer, "note-2", 0, "Plain two.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(MidExtractionProvider::new(consolidated_fact()));
+        let layer_db: Arc<Mutex<Option<Arc<GrafeoDB>>>> = Arc::new(Mutex::new(None));
+        let stash = Arc::clone(&layer_db);
+        let server = spawn_server_with_extraction_and_setup(
+            dir.path().to_path_buf(),
+            Some(provider.clone() as Arc<dyn ExtractionProvider>),
+            move |manager| {
+                *stash.lock().unwrap() = manager.get_layer(&LayerId::new("alice").unwrap());
+            },
+        );
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+        let db = layer_db.lock().unwrap().clone().expect("the server stashed the layer");
+        let write = format!("MATCH (n {{canonical_id: 'note-2'}}) SET {assignments}");
+        *provider.hook.lock().unwrap() = Some(Box::new(move || {
+            db.execute(&write).unwrap();
+        }));
+
+        let (status, reply) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+        let live = live_memories(&server, &client, auth, "alice");
+        (status, reply, live)
+    }
+
+    /// A re-embed sets the vector and its config in place and leaves the text alone. It must not read as an edit.
+    #[test]
+    fn a_re_embed_while_summarize_extracts_does_not_refuse_the_summary() {
+        let (status, reply, live) =
+            summarize_after_in_place_write("n.embedding_config_id = 7, n.embedding = [0.5, 0.25]");
+
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(
+            live.into_iter().map(|(_, body)| body).collect::<Vec<_>>(),
+            vec!["Consolidated.".to_owned()]
+        );
+    }
+
+    /// A property set in place leaves `inserted_at` as it was, so only a comparison of the properties sees it.
+    #[test]
+    fn a_property_set_in_place_while_summarize_extracts_refuses_the_summary() {
+        let (status, reply, live) = summarize_after_in_place_write("n.title = 'Changed in place'");
+
+        assert_eq!(status, 409, "{reply}");
+        assert_eq!(
+            live,
+            vec![
+                ("note-1".to_owned(), "Plain one.".to_owned()),
+                ("note-2".to_owned(), "Plain two.".to_owned()),
+            ]
+        );
+    }
+
+    /// Pins the silent loss when an extraction returns no facts: every original was retired and nothing replaced it.
+    #[test]
+    fn an_extraction_with_no_facts_refuses_the_summary_and_every_original_stays_live() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_page_chunk(layer, "note-2", 0, "Plain two.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult::default(),
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+
+        let (status, refused) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 500, "{refused}");
+        let message = refused.to_string();
+        assert!(
+            message.contains("extraction produced no facts") && message.contains("nothing was changed"),
+            "{message}"
+        );
+        assert_eq!(
+            live_memories(&server, &client, auth, "alice"),
+            vec![
+                ("note-1".to_owned(), "Plain one.".to_owned()),
+                ("note-2".to_owned(), "Plain two.".to_owned()),
+            ]
+        );
+    }
+
+    /// A fenced layer takes no write, so summarize says so before it pays for the extraction.
+    #[test]
+    fn summarize_refuses_a_fenced_layer_before_it_extracts() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_page_chunk(layer, "note-2", 0, "Plain two.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(MidExtractionProvider::new(consolidated_fact()));
+        let server = spawn_server_with_extraction_and_setup(
+            dir.path().to_path_buf(),
+            Some(provider.clone() as Arc<dyn ExtractionProvider>),
+            |manager| {
+                manager
+                    .get_layer(&LayerId::new("alice").unwrap())
+                    .unwrap()
+                    .fence("injected log failure");
+            },
+        );
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+        *provider.during.lock().unwrap() = Some((
+            url_of(&server, "/memory/add"),
+            token.clone(),
+            session.clone(),
+            serde_json::json!({ "content": "Never sent.", "actor": "a", "layer_id": "alice" }),
+        ));
+
+        let (status, refused) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 503, "{refused}");
+        let message = refused.to_string();
+        assert!(
+            message.contains("fenced") && message.contains("Stop the server and start it again"),
+            "{message}"
+        );
+        assert!(
+            provider.during.lock().unwrap().is_some(),
+            "the extraction ran although the layer is fenced"
+        );
+    }
+
+    /// A summarize with nothing to consolidate writes nothing, so a fence does not refuse it.
+    #[test]
+    fn summarize_of_a_fenced_layer_with_one_memory_answers_with_the_counts_and_extracts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(MidExtractionProvider::new(consolidated_fact()));
+        let server = spawn_server_with_extraction_and_setup(
+            dir.path().to_path_buf(),
+            Some(provider.clone() as Arc<dyn ExtractionProvider>),
+            |manager| {
+                manager
+                    .get_layer(&LayerId::new("alice").unwrap())
+                    .unwrap()
+                    .fence("injected log failure");
+            },
+        );
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+        *provider.during.lock().unwrap() = Some((
+            url_of(&server, "/memory/add"),
+            token.clone(),
+            session.clone(),
+            serde_json::json!({ "content": "Never sent.", "actor": "a", "layer_id": "alice" }),
+        ));
+
+        let (status, summary) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 200, "{summary}");
+        assert_eq!(summary["original_count"], 1, "{summary}");
+        assert_eq!(summary["summarized_count"], 1, "{summary}");
+        assert!(provider.during.lock().unwrap().is_some(), "the extraction ran");
+    }
+
+    /// Pins the write-time rule: a layer holding a stamp ahead of the clock gets a summary stamped after it. A write
+    /// time at or below the stamp would retire a memory before it was inserted, and could key an audit event like an
+    /// earlier one, so the timeline copy would skip it.
+    #[test]
+    fn a_layer_stamped_by_a_faster_clock_still_gets_a_later_summarize_write_time() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let future = now_epoch_ms() + 3_600_000;
+        with_layer(dir.path(), "alice", |layer| {
+            for (id, body, stamp) in [("note-1", "Plain one.", Some(future)), ("note-2", "Plain two.", None)] {
+                let mut props = HashMap::new();
+                props.insert("canonical_id".to_owned(), Value::String(id.into()));
+                props.insert("body".to_owned(), Value::String(body.into()));
+                layer.insert_node_at("Memory", props, stamp).unwrap();
+            }
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(StubExtractionProvider {
+            response: consolidated_fact(),
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+
+        let (status, summary) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 200, "{summary}");
+        let live = live_memories(&server, &client, auth, "alice");
+        assert_eq!(live.len(), 1, "{live:?}");
+        let fact = history_entries(&server, &client, auth, &live[0].0);
+        assert_eq!(fact.len(), 1, "the summary's insert reached the timeline: {fact:?}");
+        let inserted_at = fact[0]["after"]["inserted_at"]["Int64"].as_i64().unwrap();
+        assert!(inserted_at > future, "{inserted_at} is not after {future}");
+        for original in ["note-1", "note-2"] {
+            let entries = history_entries(&server, &client, auth, original);
+            assert_eq!(entries.len(), 1, "{original}: {entries:?}");
+            assert_eq!(entries[0]["action"], "Delete", "{original}: {entries:?}");
+        }
+    }
+
+    /// Pins the decree drop: a decreed memory must survive a summarize with its decree, and the call must say how
+    /// many it left. Retiring one would replace it with an undecreed fact and write no `ClearDecree` record.
+    #[test]
+    fn summarize_leaves_decreed_memories_live_and_counts_them() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_page_chunk(layer, "note-2", 0, "Plain two.");
+            insert_decreed_note(layer, "decreed-binding", "binding");
+            insert_decreed_note(layer, "decreed-advisory", "advisory");
+            insert_decreed_note(layer, "decreed-garbled", "no-such-strength");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(StubExtractionProvider {
+            response: consolidated_fact(),
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+
+        let (status, summary) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 200, "{summary}");
+        assert_eq!(summary["original_count"], 2, "{summary}");
+        assert_eq!(summary["summarized_count"], 1, "{summary}");
+        assert_eq!(summary["excluded_decreed"], 3, "{summary}");
+        let ids: Vec<String> = live_memories(&server, &client, auth, "alice")
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for decreed in ["decreed-advisory", "decreed-binding", "decreed-garbled"] {
+            assert!(ids.contains(&decreed.to_owned()), "{decreed} must stay live: {ids:?}");
+        }
+        assert!(
+            !ids.contains(&"note-1".to_owned()) && !ids.contains(&"note-2".to_owned()),
+            "{ids:?}"
+        );
+        assert_eq!(ids.len(), 4, "three decreed memories and the summary: {ids:?}");
+        let (status, history) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/history",
+            serde_json::json!({ "canonical_id": "decreed-binding" }),
+        );
+        assert_eq!(status, 200, "{history}");
+        assert!(
+            history["entries"].as_array().unwrap().is_empty(),
+            "a decreed memory is not written: {history}"
+        );
+    }
+
+    /// With one plain memory left after the decree skip there is nothing to consolidate, so nothing changes.
+    #[test]
+    fn summarize_counts_decrees_before_the_single_memory_early_return() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_decreed_note(layer, "decreed-binding", "binding");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(StubExtractionProvider {
+            response: consolidated_fact(),
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let auth = (token.as_str(), session.as_str());
+
+        let (status, summary) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "alice" }),
+        );
+
+        assert_eq!(status, 200, "{summary}");
+        assert_eq!(summary["original_count"], 1, "{summary}");
+        assert_eq!(summary["summarized_count"], 1, "{summary}");
+        assert_eq!(summary["excluded_decreed"], 1, "{summary}");
+        assert_eq!(
+            live_memories(&server, &client, auth, "alice"),
+            vec![
+                ("decreed-binding".to_owned(), "Decreed decreed-binding.".to_owned()),
+                ("note-1".to_owned(), "Plain one.".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_delete_all_preview_covers_only_the_writable_layer_and_ids_cut_at_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "shared-note", 0, "Shared.");
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            for n in 0..(MEMORY_LIST_BOUND + 5) {
+                insert_page_chunk(layer, &format!("note-{n:05}"), 0, "Plain.");
+            }
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+
+        let resp = client
+            .post(url_of(&server, "/memory/delete-all"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("x-elastane-session", &session)
+            .json(&serde_json::json!({ "actor": "a", "dry_run": true }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let preview: serde_json::Value = resp.json().unwrap();
+
+        assert_eq!(preview["layer_id"], "alice", "{preview}");
+        assert_eq!(
+            preview["would_delete_count"],
+            MEMORY_LIST_BOUND + 5,
+            "the count is never cut"
+        );
+        assert_eq!(preview["would_delete_ids"].as_array().unwrap().len(), MEMORY_LIST_BOUND);
+        assert_eq!(preview["would_delete_truncated"], true);
+        assert!(
+            !preview.to_string().contains("shared-note"),
+            "a shared layer is not touched"
+        );
+    }
+
+    #[test]
+    fn a_delete_all_preview_needs_the_authority_the_apply_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "shared-secret-note", 0, "Not alice's to list.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let post = |body: serde_json::Value| {
+            let resp = client
+                .post(url_of(&server, "/memory/delete-all"))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("x-elastane-session", &session)
+                .json(&body)
+                .send()
+                .unwrap();
+            (resp.status().as_u16(), resp.text().unwrap_or_default())
+        };
+
+        let (preview_status, preview_body) =
+            post(serde_json::json!({ "actor": "a", "layer_id": "shared", "dry_run": true }));
+        let (apply_status, apply_body) = post(serde_json::json!({ "actor": "a", "layer_id": "shared" }));
+
+        assert_eq!(apply_status, 403, "{apply_body}");
+        assert_eq!(preview_status, 403, "{preview_body}");
+        assert_eq!(preview_body, apply_body, "the preview refuses with the apply's message");
+        assert!(
+            !preview_body.contains("shared-secret-note") && !preview_body.contains("would_delete_ids"),
+            "a refused preview lists no IDs: {preview_body}"
+        );
     }
 
     #[test]
@@ -14222,7 +15313,7 @@ mod tests {
             let (status, text) = import(id, Some("binding"));
             assert_eq!(status, 400, "{id}: {text}");
             assert!(
-                text.contains("binding decree") && text.contains("memory_clear_decree"),
+                text.contains("binding decree") && text.contains("elastane memory clear-decree"),
                 "{id}: {text}"
             );
             assert!(export_subgraph_node(&server, &client, "alice", id).is_none());
@@ -18549,17 +19640,15 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        // Pin a stable canonical_id via the metadata pass-through so the
-        // history lookup has something to query against.
-        let cid = "ingest:doc:memory-update-timeline-cid";
+        // Pin a stable canonical_id so the history lookup has something to query against. An ingested ID would do,
+        // but the memory tools no longer update one.
+        let cid = "notes:memory-update-timeline-cid";
         let add_resp = client
-            .post(format!("{}/memory/add-batch", server.base_url))
+            .post(format!("{}/memory/add", server.base_url))
             .json(&serde_json::json!({
-                "items": [{
-                    "content": "original body",
-                    "actor": "alice",
-                    "metadata": { "canonical_id": cid }
-                }]
+                "content": "original body",
+                "actor": "alice",
+                "canonical_id": cid
             }))
             .send()
             .unwrap();
@@ -19220,25 +20309,22 @@ mod tests {
     fn add_batch_reupsert_keeps_a_decree() {
         let dir = tempfile::tempdir().unwrap();
         init_search_db(dir.path());
+        // A batch can only reach an ingest: ID, and the memory tools no longer decree one. A decree on an ingested
+        // section is a leftover from before that rule, so seed one directly, then re-upsert it through the batch.
+        let batch_cid = "ingest:doc:decreed";
+        with_layer(dir.path(), "alice", |layer| {
+            insert_raw_chunk(
+                layer,
+                &[
+                    ("canonical_id", batch_cid),
+                    ("body", "v1"),
+                    ("_decree_strength", "binding"),
+                    ("_decree_by", "curator"),
+                ],
+            );
+        });
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
-        // A batch can only reach an ingest: ID. Seed one, decree it by update,
-        // then re-upsert it through the batch.
-        let batch_cid = "ingest:doc:decreed";
-        let (status, _) = post_status_and_text(
-            &client,
-            format!("{}/memory/add-batch", server.base_url),
-            serde_json::json!({ "items": [{
-                "content": "v1", "actor": "a", "metadata": { "canonical_id": batch_cid } }] }),
-        );
-        assert_eq!(status, 200);
-        let (status, text) = post_status_and_text(
-            &client,
-            format!("{}/memory/update", server.base_url),
-            serde_json::json!({
-                "canonical_id": batch_cid, "content": "v1", "actor": "a", "decree_strength": "binding" }),
-        );
-        assert_eq!(status, 200, "{text}");
         let (status, text) = post_status_and_text(
             &client,
             format!("{}/memory/add-batch", server.base_url),
@@ -19628,9 +20714,15 @@ mod tests {
     }
 
     #[test]
-    fn update_refuses_metadata_changes_on_a_reserved_prefix_id() {
+    fn update_refuses_an_ingested_id_outright_and_metadata_changes_on_other_reserved_ids() {
         let dir = tempfile::tempdir().unwrap();
         init_search_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_raw_chunk(
+                layer,
+                &[("canonical_id", "fact:alice:one"), ("body", "A fact."), ("title", "T")],
+            );
+        });
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
         let (status, _) = post_status_and_text(
@@ -19641,7 +20733,9 @@ mod tests {
         );
         assert_eq!(status, 200);
 
+        // An ingested ID is refused whatever the update changes, and the error names the owning path.
         for extra in [
+            serde_json::json!({}),
             serde_json::json!({ "metadata": { "k": 1 } }),
             serde_json::json!({ "remove_metadata": ["title"] }),
         ] {
@@ -19649,16 +20743,29 @@ mod tests {
             body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             let (status, text) = post_status_and_text(&client, url_of(&server, "/memory/update"), body);
             assert_eq!(status, 400, "{text}");
+            assert!(text.contains("elastane retire"), "{text}");
+        }
+        let props = extract_properties(&server, &client, "ingest:doc:r");
+        assert_eq!(property_string(&props, "title"), Some("T"));
+
+        // A fact keeps the narrower rule: metadata changes are refused, and a content update is allowed.
+        for extra in [
+            serde_json::json!({ "metadata": { "k": 1 } }),
+            serde_json::json!({ "remove_metadata": ["title"] }),
+        ] {
+            let mut body = serde_json::json!({ "canonical_id": "fact:alice:one", "actor": "a", "content": "edit" });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (status, text) = post_status_and_text(&client, url_of(&server, "/memory/update"), body);
+            assert_eq!(status, 400, "{text}");
             assert!(text.contains("reserved prefix"), "{text}");
         }
-        // A content-only update is still allowed, and keeps the ingestion keys.
         let (status, text) = post_status_and_text(
             &client,
             url_of(&server, "/memory/update"),
-            serde_json::json!({ "canonical_id": "ingest:doc:r", "actor": "a", "content": "edit" }),
+            serde_json::json!({ "canonical_id": "fact:alice:one", "actor": "a", "content": "A better fact." }),
         );
         assert_eq!(status, 200, "{text}");
-        let props = extract_properties(&server, &client, "ingest:doc:r");
+        let props = extract_properties(&server, &client, "fact:alice:one");
         assert_eq!(property_string(&props, "title"), Some("T"));
     }
 
@@ -22086,6 +23193,228 @@ mod tests {
         raw_token
     }
 
+    fn post_admin_retire(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let resp = client
+            .post(format!("{}/admin/retire", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    }
+
+    #[test]
+    fn admin_retire_previews_by_default_then_retires_under_the_admin_identity() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "One.");
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:usage", 1, "Two.");
+            insert_page_chunk(layer, "ingest:doc:docs:other.md:intro", 0, "Other.");
+        });
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let target = serde_json::json!({ "kind": "page", "page_key": "ingest:doc:docs:guide.md" });
+
+        // Leaving out `confirm` never retires.
+        for _ in 0..2 {
+            let (status, preview) = post_admin_retire(
+                &server,
+                &client,
+                &admin_token,
+                serde_json::json!({ "layer_id": "alice", "target": target }),
+            );
+            assert_eq!(status, 200, "{preview}");
+            assert_eq!(preview["applied"], false, "{preview}");
+            assert_eq!(
+                preview["matched_ids"],
+                serde_json::json!(["ingest:doc:docs:guide.md:intro", "ingest:doc:docs:guide.md:usage"])
+            );
+            assert_eq!(preview["retired_count"], 0, "{preview}");
+        }
+
+        let (status, applied) = post_admin_retire(
+            &server,
+            &client,
+            &admin_token,
+            serde_json::json!({ "layer_id": "alice", "target": target, "confirm": true }),
+        );
+        assert_eq!(status, 200, "{applied}");
+        assert_eq!(applied["applied"], true, "{applied}");
+        assert_eq!(applied["retired_count"], 2, "{applied}");
+        assert_eq!(applied["actor"], "retire:ops@test.com", "{applied}");
+        assert!(applied["undo"].as_str().unwrap().contains("db gc revive"), "{applied}");
+
+        // The page is gone and the other page is untouched.
+        let (status, again) = post_admin_retire(
+            &server,
+            &client,
+            &admin_token,
+            serde_json::json!({ "layer_id": "alice", "target": target }),
+        );
+        assert_eq!(status, 404, "{again}");
+        let (status, other) = post_admin_retire(
+            &server,
+            &client,
+            &admin_token,
+            serde_json::json!({
+                "layer_id": "alice",
+                "target": { "kind": "page", "page_key": "ingest:doc:docs:other.md" }
+            }),
+        );
+        assert_eq!(status, 200, "{other}");
+        drop(server);
+
+        // The timeline records the verified identity under the retire actor, not a GC actor.
+        let mut manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+        let entries = timeline.query_entity("ingest:doc:docs:guide.md:intro").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].actor, "retire:ops@test.com");
+    }
+
+    #[test]
+    fn admin_retire_acts_on_ingested_ids_and_refuses_everything_else() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "ingest:commit:repo:abc123", 0, "Commit.");
+            insert_page_chunk(layer, "wiki:page:notes:intro", 0, "Wiki.");
+            insert_page_chunk(layer, "notes:plain", 0, "Plain.");
+        });
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        for (id, needle) in [
+            ("wiki:page:notes:intro", "page_restore"),
+            ("page:x", "nothing to retire"),
+            ("notes:plain", "memory delete"),
+        ] {
+            let (status, refused) = post_admin_retire(
+                &server,
+                &client,
+                &admin_token,
+                serde_json::json!({
+                    "layer_id": "alice", "confirm": true, "target": { "kind": "ids", "ids": [id] }
+                }),
+            );
+            assert_eq!(status, 400, "{id}: {refused}");
+            assert!(refused.as_str().unwrap().contains(needle), "{id}: {refused}");
+        }
+
+        let (status, commit) = post_admin_retire(
+            &server,
+            &client,
+            &admin_token,
+            serde_json::json!({
+                "layer_id": "alice",
+                "confirm": true,
+                "target": { "kind": "ids", "ids": ["ingest:commit:repo:abc123"] }
+            }),
+        );
+        assert_eq!(status, 200, "{commit}");
+        assert_eq!(commit["retired_count"], 1, "{commit}");
+
+        // A whole source is bulk, so the endpoint has no such target.
+        let (status, source) = post_admin_retire(
+            &server,
+            &client,
+            &admin_token,
+            serde_json::json!({
+                "layer_id": "alice",
+                "confirm": true,
+                "target": { "kind": "source", "source": "@repo/github.com/org/web" }
+            }),
+        );
+        assert_eq!(status, 422, "{source}");
+        assert!(source.as_str().unwrap().contains("source"), "{source}");
+
+        // A repeat of the retire finds no live copy, and says so.
+        let (status, text) = post_admin_retire(
+            &server,
+            &client,
+            &admin_token,
+            serde_json::json!({
+                "layer_id": "alice", "target": { "kind": "ids", "ids": ["ingest:commit:repo:abc123"] }
+            }),
+        );
+        assert_eq!(status, 404, "the commit is already retired: {text}");
+    }
+
+    #[test]
+    fn admin_retire_refuses_a_call_over_the_node_cap_and_changes_nothing() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let count = crate::retire_service::ADMIN_RETIRE_NODE_CAP + 1;
+        with_layer(dir.path(), "alice", |layer| {
+            for n in 0..count {
+                insert_page_chunk(layer, &format!("ingest:doc:docs:big.md:s{n:05}"), 0, "Section.");
+            }
+        });
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let (status, refused) = post_admin_retire(
+            &server,
+            &client,
+            &admin_token,
+            serde_json::json!({
+                "layer_id": "alice",
+                "confirm": true,
+                "target": { "kind": "page", "page_key": "ingest:doc:docs:big.md" }
+            }),
+        );
+
+        assert_eq!(status, 400, "{refused}");
+        assert!(
+            refused.as_str().unwrap().contains(&format!("{count} live nodes")),
+            "{refused}"
+        );
+        let ids: Vec<String> = (0..count).map(|n| format!("ingest:doc:docs:big.md:s{n:05}")).collect();
+        let (status, still_there) = post_admin_retire(
+            &server,
+            &client,
+            &admin_token,
+            serde_json::json!({ "layer_id": "alice", "target": { "kind": "ids", "ids": ids } }),
+        );
+        assert_eq!(status, 400, "the same cap holds for IDs: {still_there}");
+    }
+
+    #[test]
+    fn admin_retire_needs_the_admin_token() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/retire", server.base_url))
+            .json(&serde_json::json!({
+                "layer_id": "alice", "target": { "kind": "ids", "ids": ["ingest:doc:a:b:c"] }, "confirm": true
+            }))
+            .send()
+            .unwrap();
+
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
     #[test]
     fn admin_missing_auth_returns_401() {
         let _guard = BootstrapEnvGuard::set(None);
@@ -24443,6 +25772,94 @@ mod tests {
             prov["grant_id"].as_str().is_some_and(|s| !s.is_empty()),
             "grant_id must be a stable non-empty id: {prov}"
         );
+    }
+
+    /// Pins the missing write provenance: every timeline entry a summarize writes names the verified caller, and a
+    /// grant-authorized one snapshots the grant. A fixed `summarize` actor cannot say who retired a layer.
+    #[test]
+    fn ac_summarize_records_the_verified_actor_and_grant_on_every_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "Consolidated.".to_owned(),
+                }],
+                entities: vec![elastane_inference::Entity {
+                    name: "OpenTofu".to_owned(),
+                    entity_type: "tool".to_owned(),
+                }],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+        let auth = (alice_token.as_str(), session_id.as_str());
+
+        let mut originals = Vec::new();
+        for content in [
+            "OpenTofu manages infrastructure.",
+            "Infrastructure is declared in code.",
+        ] {
+            let (status, added) = post_in_session(
+                &server,
+                &client,
+                auth,
+                "/memory/add",
+                serde_json::json!({ "content": content, "actor": "a", "layer_id": "infra-policy" }),
+            );
+            assert_eq!(status, 200, "{added}");
+            originals.push(added["canonical_id"].as_str().unwrap().to_owned());
+        }
+        let entries_before: Vec<usize> = originals
+            .iter()
+            .map(|id| history_entries(&server, &client, auth, id).len())
+            .collect();
+
+        let (status, summary) = post_in_session(
+            &server,
+            &client,
+            auth,
+            "/memory/summarize",
+            serde_json::json!({ "layer_id": "infra-policy" }),
+        );
+        assert_eq!(status, 200, "{summary}");
+        assert_eq!(summary["original_count"], 2, "{summary}");
+
+        let live = live_memories(&server, &client, auth, "infra-policy");
+        let fact = live
+            .iter()
+            .find(|(_, body)| body == "Consolidated.")
+            .expect("the summary is live");
+        let mut touched: Vec<(&str, &str, usize)> = originals
+            .iter()
+            .zip(&entries_before)
+            .map(|(id, before)| (id.as_str(), "Delete", before + 1))
+            .collect();
+        touched.push((fact.0.as_str(), "Create", 1));
+        for (id, action, expected_entries) in touched {
+            let entries = history_entries(&server, &client, auth, id);
+            assert_eq!(
+                entries.len(),
+                expected_entries,
+                "{id} gains exactly the summarize's event: {entries:?}"
+            );
+            let entry = entries.last().unwrap();
+            assert_eq!(entry["action"], action, "{id}: {entries:?}");
+            assert_eq!(entry["actor"], "alice@test.com", "{id}: {entries:?}");
+            assert_eq!(
+                entry["provenance"]["grantee_value"], "alice@test.com",
+                "{id}: {entries:?}"
+            );
+            assert!(
+                entry["provenance"]["grant_id"].as_str().is_some_and(|s| !s.is_empty()),
+                "{id}: {entries:?}"
+            );
+        }
     }
 
     #[test]
