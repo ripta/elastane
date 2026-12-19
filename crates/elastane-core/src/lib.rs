@@ -9,9 +9,11 @@ pub mod auth;
 mod context;
 mod database_open;
 mod error;
+mod id_prefix;
 mod json_value;
 mod layer;
 mod metadata_filter;
+mod page_key;
 mod policy;
 mod registry;
 mod routing;
@@ -30,9 +32,17 @@ pub use auth::{
 pub use context::{ContextPath, ContextTree};
 pub use database_open::{open_database, open_database_read_only, spill_dir_for};
 pub use error::{Error, NODE_ALREADY_EXISTS_MESSAGE, Result};
+pub use id_prefix::{
+    PAGE_ID_PREFIX, PAGE_OWNED_ID_PREFIXES, RESERVED_CANONICAL_ID_PREFIXES, has_reserved_id_prefix, is_page_owned_id,
+};
 pub use json_value::json_to_grafeo;
 pub use layer::{ContentSynthesizer, Layer, NodeMatch};
 pub use metadata_filter::{FilterCondition, MetadataFilter};
+pub use page_key::{
+    DOC_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_PREFIX, PageKeyError, PageNamespace, ROOT_SECTION_ANCHOR,
+    SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, assemble_doc_canonical_id, page_key_of, parse_section_id,
+    strip_sub_chunk_suffix, sub_chunk_hash,
+};
 pub use policy::{
     ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, resolve_effective_policy,

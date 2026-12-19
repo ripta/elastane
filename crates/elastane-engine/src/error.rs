@@ -172,6 +172,18 @@ pub enum Error {
     #[error("LLM synthesis strategy requires a ContentSynthesizer but none was provided")]
     SynthesizerRequired,
 
+    /// Consensus was asked to promote an ID that belongs to a page. Pages move between layers as a unit, never one
+    /// section at a time, so no consensus path accepts these IDs.
+    #[error("`{canonical_id}` is a page-owned ID and is never promoted by consensus: {guidance}")]
+    PageOwnedId {
+        canonical_id: String,
+        guidance: &'static str,
+    },
+
+    /// The page filter could not decide which layer's version of a page the reader sees.
+    #[error("page version lookup failed: {0}")]
+    PageVersion(String),
+
     /// Diversity reranking was requested without a vector query.
     #[error("diversity reranking requires a vector query")]
     DiversityRequiresVector,

@@ -67,19 +67,23 @@ use elastane_protocol::{
     MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
     MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
     MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
-    PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse,
-    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto,
-    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
-    VectorQueryDto,
+    PageChunkDto, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto, PageListRequest,
+    PageListResponse, PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto,
+    RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest,
+    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
 use tracing::{debug, error, info, warn};
 
-use crate::copy_policy::{CopyFacts, CopyRefusal, CopyTarget, choose_copy};
+use crate::copy_policy::{CopyFacts, CopyRefusal, CopyTarget, choose_copy, require_visible_layer};
 use crate::oidc::{
     HttpJwksFetcher, HttpTokenIntrospector, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator,
     TokenIntrospector,
+};
+use crate::page_service::{
+    Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection, PageVersionFilter, PageView,
 };
 use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
@@ -90,6 +94,9 @@ type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
 
 const SESSION_HEADER: &str = "x-elastane-session";
+
+/// Response header on `/search`: how many hits were dropped for coming from a page version the reader cannot see.
+const SHADOWED_HITS_HEADER: &str = "x-elastane-shadowed-hits";
 
 struct SessionState {
     active_layer_ids: Vec<LayerId>,
@@ -408,6 +415,8 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/certify",
     "/memory/revoke-certification",
     "/memory/list",
+    "/page/list",
+    "/page/get",
     "/memory/history",
     "/memory/config",
     "/memory/stats",
@@ -1148,6 +1157,8 @@ pub(crate) async fn router(
         .route("/memory/certify", post(memory_certify))
         .route("/memory/revoke-certification", post(memory_revoke_certification))
         .route("/memory/list", post(memory_list))
+        .route("/page/list", post(page_list))
+        .route("/page/get", post(page_get))
         .route("/memory/history", post(memory_history))
         .route("/ingest/runs/list", post(ingestion_run_list))
         .route("/memory/config", post(memory_config))
@@ -5197,6 +5208,12 @@ async fn import_subgraph(
         let hits = crate::secret_scan::scan_subgraph_properties(&request.subgraph.properties, &allowlist)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        // Redaction moves a chunk's raw content, so its `body_offset` follows the spans removed from the body.
+        let body_spans: Vec<elastane_secret_scanner::Hit> = hits
+            .iter()
+            .filter(|h| h.property_key == "body")
+            .map(|h| h.hit.clone())
+            .collect();
         let outcome = crate::secret_scan::enforce_subgraph_scan(
             &mut request.subgraph.properties,
             hits,
@@ -5215,6 +5232,9 @@ async fn import_subgraph(
             }
             crate::secret_scan::SubgraphScanOutcome::Redact { .. }
             | crate::secret_scan::SubgraphScanOutcome::Flag { .. } => {
+                if matches!(state.secret_scan_policy, SecretScanPolicy::Redact) {
+                    crate::secret_scan::adjust_body_offset_property(&mut request.subgraph.properties, &body_spans);
+                }
                 // Properties were either mutated (Redact) or left intact
                 // (Flag); in both cases the audit JSON rides along on the
                 // imported node so downstream queries see the marker.
@@ -5497,18 +5517,34 @@ async fn memory_search(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<MemorySearchRequest>,
-) -> ApiResult<MemorySearchResponse> {
-    let hits = run_search(&state, &headers, request).await?;
-    Ok(Json(MemorySearchResponse { hits }))
+) -> HandlerResult<(HeaderMap, Json<MemorySearchResponse>)> {
+    let (hits, shadowed) = run_search_counted(&state, &headers, request).await?;
+    // The count rides in a header, not the body. The body is unchanged, so old clients read it as before. The header
+    // is always set, so a client can tell "none shadowed" from a server that predates it.
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(SHADOWED_HITS_HEADER, axum::http::HeaderValue::from(shadowed));
+    Ok((response_headers, Json(MemorySearchResponse { hits })))
 }
 
-/// Shared search core, called by the JSON handler and the operator UI's search
-/// page so a rendered search cannot diverge from the equivalent JSON search.
+/// The operator UI's search entry. It drops the shadowed-hit count.
+#[cfg(feature = "ui")]
 pub(crate) async fn run_search(
     state: &AppState,
     headers: &HeaderMap,
-    mut request: MemorySearchRequest,
+    request: MemorySearchRequest,
 ) -> HandlerResult<Vec<RankedHitDto>> {
+    Ok(run_search_counted(state, headers, request).await?.0)
+}
+
+/// Shared search core, called by the JSON handler and the operator UI's search page so a rendered search cannot
+/// diverge from the equivalent JSON search.
+///
+/// Also returns the number of hits dropped because they came from a page version the reader cannot see.
+async fn run_search_counted(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut request: MemorySearchRequest,
+) -> HandlerResult<(Vec<RankedHitDto>, usize)> {
     // Auto-embed query text for hybrid search when an embedding provider is
     // available and no explicit vector was supplied.
     if let (Some(provider), Some(text), None) = (&state.embedding_provider, &request.text, &request.vector) {
@@ -5538,20 +5574,27 @@ pub(crate) async fn run_search(
     let engine_request = request.into_engine_request().map_err(map_core_error)?;
     let manager = lock_manager(state)?;
 
-    let mut stack = if let Some(sid) = extract_session_id(headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?
-    } else {
-        manager.build_layer_stack().map_err(map_error)?
+    let build_stack = || -> HandlerResult<elastane_engine::LayerStack> {
+        if let Some(sid) = extract_session_id(headers) {
+            let sessions = state
+                .sessions
+                .read()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+            let session = lookup_session(&sessions, &sid)?;
+            manager
+                .build_active_layer_stack(&session.activation, &session.project)
+                .map_err(map_error)
+        } else {
+            manager.build_layer_stack().map_err(map_error)
+        }
     };
+    let mut stack = build_stack()?;
 
+    // A tier-narrowed search covers fewer layers, but each page's version is still chosen among every layer the
+    // reader can see, as a page read chooses it. The filter gets the full stack, and the fan-out gets the narrowed one.
+    let mut visible_stack_for_pages = None;
     if let Some(names) = tier_names {
+        visible_stack_for_pages = Some(build_stack()?);
         let tiers: HashSet<TierName> = names.into_iter().filter_map(|n| TierName::new(&n).ok()).collect();
         stack.retain_tiers(&tiers);
     }
@@ -5582,24 +5625,32 @@ pub(crate) async fn run_search(
         min_score.is_none_or(|threshold| score >= threshold) && (!certified_only || certified_current)
     };
 
-    let dto_hits: Vec<RankedHitDto> = if explain {
-        let hits = stack
-            .search_with_expansion_explained(&engine_request, expansion.as_ref())
+    // A page that differs between layers is read from one layer. Each layer drops the hits of the versions the reader
+    // does not see inside its own fetch, so the cut to `k` never leaves a layer short.
+    let page_filter = PageVersionFilter::new(visible_stack_for_pages.as_ref().unwrap_or(&stack));
+
+    let (dto_hits, shadowed): (Vec<RankedHitDto>, usize) = if explain {
+        let (hits, shadowed) = stack
+            .search_with_expansion_explained_page_filtered(&engine_request, expansion.as_ref(), Some(&page_filter))
             .map_err(map_error)?;
-        hits.into_iter()
+        let hits = hits
+            .into_iter()
             .filter(|(hit, _)| keeps(hit.score, hit.certification_is_current().unwrap_or(false)))
             .map(|(hit, explain)| RankedHitDto::from_explained(hit, explain))
-            .collect()
+            .collect();
+        (hits, shadowed)
     } else {
-        let hits = stack
-            .search_with_expansion(&engine_request, expansion.as_ref())
+        let (hits, shadowed) = stack
+            .search_with_expansion_page_filtered(&engine_request, expansion.as_ref(), Some(&page_filter))
             .map_err(map_error)?;
-        hits.into_iter()
+        let hits = hits
+            .into_iter()
             .filter(|h| keeps(h.score, h.certification_is_current().unwrap_or(false)))
             .map(RankedHitDto::from)
-            .collect()
+            .collect();
+        (hits, shadowed)
     };
-    Ok(dto_hits)
+    Ok((dto_hits, shadowed))
 }
 
 /// One-hop graph pivot: from an anchor (a fact's `canonical_id` the agent
@@ -6753,12 +6804,7 @@ async fn memory_list(
     // An explicit layer narrows the listing, and must be visible to the request.
     let layer_ids = match request.layer_id {
         Some(ref explicit) => {
-            if !visible.iter().any(|id| id == explicit.as_str()) {
-                return Err((
-                    StatusCode::NOT_FOUND,
-                    format!("layer `{}` is not a visible layer", explicit.as_str()),
-                ));
-            }
+            require_visible_layer(&visible, explicit.as_str()).map_err(|r| (StatusCode::NOT_FOUND, r.message()))?;
             vec![explicit.as_str().to_owned()]
         }
         None => visible,
@@ -6817,6 +6863,206 @@ async fn memory_list(
         total_count: page.total_count,
         has_more: page.has_more,
     }))
+}
+
+fn map_page_error(error: PageError) -> (StatusCode, String) {
+    let status = match &error {
+        PageError::Refused(_) | PageError::NotFound(_) => StatusCode::NOT_FOUND,
+        PageError::InvalidTarget(_) => StatusCode::BAD_REQUEST,
+        PageError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, error.message())
+}
+
+fn page_layer_id(layer: &str) -> HandlerResult<LayerId> {
+    LayerId::new(layer).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))
+}
+
+fn page_holders_dto(holders: Vec<Holder>) -> HandlerResult<Vec<PageHolderDto>> {
+    holders
+        .into_iter()
+        .map(|h| {
+            Ok(PageHolderDto {
+                layer: page_layer_id(&h.layer)?,
+                live_sections: h.live_sections,
+            })
+        })
+        .collect()
+}
+
+fn page_section_dto(section: PageSection) -> PageSectionDto {
+    PageSectionDto {
+        anchor: section.anchor,
+        heading_path: section.heading_path,
+        text: section.text,
+        order_unknown: section.order_unknown,
+        probably_stale: section.probably_stale,
+        unstripped: section.unstripped.iter().map(|u| u.as_str().to_owned()).collect(),
+        non_contiguous: section.non_contiguous,
+        heading_path_ambiguous: section.heading_path_ambiguous,
+        chunks: section
+            .chunks
+            .into_iter()
+            .map(|c| PageChunkDto {
+                canonical_id: c.canonical_id,
+                index_known: c.index_known,
+            })
+            .collect(),
+    }
+}
+
+fn page_get_dto(view: PageView) -> HandlerResult<PageGetResponse> {
+    let hidden_decrees = view
+        .hidden_decrees
+        .into_iter()
+        .map(|d| {
+            Ok(PageHiddenDecreeDto {
+                layer: page_layer_id(&d.layer)?,
+                strength: d.strength.as_str().to_owned(),
+                canonical_id: d.canonical_id,
+            })
+        })
+        .collect::<HandlerResult<Vec<_>>>()?;
+    Ok(PageGetResponse {
+        chosen_layer: page_layer_id(&view.chosen_layer)?,
+        chosen_by: view.chosen_by.as_str().to_owned(),
+        holders: page_holders_dto(view.holders)?,
+        sections: view.sections.into_iter().map(page_section_dto).collect(),
+        page_key: view.page_key,
+        title: view.title,
+        source_url: view.source_url,
+        section_count: view.section_count,
+        probably_stale_count: view.probably_stale_count,
+        hidden_decrees,
+        unparseable_ids: view.unparseable_ids,
+    })
+}
+
+fn page_list_dto(listing: PageListing) -> HandlerResult<PageListResponse> {
+    let pages = listing
+        .pages
+        .into_iter()
+        .map(|p| {
+            Ok(PageSummaryDto {
+                chosen_layer: page_layer_id(&p.chosen_layer)?,
+                chosen_by: p.chosen_by.as_str().to_owned(),
+                holders: page_holders_dto(p.holders)?,
+                page_key: p.page_key,
+                title: p.title,
+                source_url: p.source_url,
+                section_count: p.section_count,
+                probably_stale_count: p.probably_stale_count,
+                hidden_decree_count: p.hidden_decree_count,
+            })
+        })
+        .collect::<HandlerResult<Vec<_>>>()?;
+    let undecidable = listing
+        .undecidable
+        .into_iter()
+        .map(|u| PageUndecidableDto {
+            page_key: u.page_key,
+            reason: u.reason,
+        })
+        .collect();
+    Ok(PageListResponse {
+        pages,
+        next_after: listing.next_after,
+        unparseable_ids: listing.unparseable_ids,
+        undecidable,
+    })
+}
+
+/// Lists pages, one row per page. A thin adapter over the page service.
+async fn page_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PageListRequest>,
+) -> ApiResult<PageListResponse> {
+    let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let actor = resolve_operator_identity(auth).identity;
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+    };
+    let listing = crate::page_service::page_list(
+        &ctx,
+        request.layer_id.as_ref().map(LayerId::as_str),
+        request.after.as_deref(),
+        request.limit,
+    )
+    .map_err(map_page_error)?;
+    Ok(Json(page_list_dto(listing)?))
+}
+
+/// Reads a whole page, or one section of it. A thin adapter over the page service.
+///
+/// A whole-page response over [`PAGE_GET_MAX_BYTES`] is refused with 413. A read by anchor, or by section ID, is
+/// never refused for size.
+async fn page_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PageGetRequest>,
+) -> ApiResult<PageGetResponse> {
+    let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let actor = resolve_operator_identity(auth).identity;
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+    };
+    let view = crate::page_service::page_get(
+        &ctx,
+        &request.target,
+        request.anchor.as_deref(),
+        request.layer_id.as_ref().map(LayerId::as_str),
+    )
+    .map_err(map_page_error)?;
+    let anchors: Vec<String> = view.sections.iter().map(|s| s.anchor.clone()).collect();
+    let whole_page = view.whole_page;
+    let response = page_get_dto(view)?;
+
+    // The limit is on the size of the response on the wire, which only this adapter knows. The service reads any size.
+    if whole_page {
+        let size = serde_json::to_vec(&response)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("page could not be serialized: {e}"),
+                )
+            })?
+            .len();
+        if size > PAGE_GET_MAX_BYTES {
+            const LISTED_ANCHORS: usize = 50;
+            let listed = anchors
+                .iter()
+                .take(LISTED_ANCHORS)
+                .map(|a| format!("`{a}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = anchors.len().saturating_sub(LISTED_ANCHORS);
+            let tail = if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            };
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "page {} is {size} bytes, over the {PAGE_GET_MAX_BYTES} byte limit. \
+                     Read one section at a time by passing `anchor`. Its sections: {listed}{tail}",
+                    response.page_key
+                ),
+            ));
+        }
+    }
+    Ok(Json(response))
 }
 
 /// Reads a string property off a node's exported properties, if present.
@@ -8076,15 +8322,8 @@ fn resolve_copy(
     target: CopyTarget,
 ) -> HandlerResult<ResolvedCopy> {
     // Order the visible layers by authority, then by layer ID.
-    let mut ordered: Vec<(i32, String)> = Vec::with_capacity(visible.len());
-    for id in visible {
-        let layer = stack
-            .get_layer(id)
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {id}")))?;
-        ordered.push((layer.priority().value(), id.clone()));
-    }
-    ordered.sort();
-    let ordered: Vec<String> = ordered.into_iter().map(|(_, id)| id).collect();
+    let ordered = crate::page_service::order_visible_layers(stack, visible)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
 
     let mut holders: Vec<String> = Vec::new();
     for id in &ordered {
@@ -9951,6 +10190,8 @@ mod tests {
                     .route("/memory/certify", post(memory_certify))
                     .route("/memory/revoke-certification", post(memory_revoke_certification))
                     .route("/memory/list", post(memory_list))
+                    .route("/page/list", post(page_list))
+                    .route("/page/get", post(page_get))
                     .route("/memory/history", post(memory_history))
                     .route("/ingest/runs/list", post(ingestion_run_list))
                     .route("/memory/config", post(memory_config))
@@ -10370,6 +10611,506 @@ mod tests {
         assert!(first.get("source_priority").is_some());
         assert!(first.get("score").is_some());
         assert!(first.get("label").is_some());
+    }
+
+    #[test]
+    fn memory_search_reads_one_version_of_a_page_and_counts_the_shadowed_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Two layers hold different versions of one page. Shared outranks alice.
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:intro", "fox in the shared version");
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:intro", "fox in alice's version");
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:extra", "fox only alice wrote");
+            insert_searchable_node(layer, "plain-note", "fox in a plain note");
+        });
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+
+        let client = reqwest::blocking::Client::new();
+        let search = |query: &str| {
+            client
+                .post(format!("{}/search", server.base_url))
+                .json(&serde_json::json!({
+                    "label": "Memory",
+                    "text": { "property": "body", "query_text": query },
+                    "k": 10
+                }))
+                .send()
+                .unwrap()
+        };
+
+        let resp = search("fox");
+        assert_eq!(resp.status(), 200);
+        let shadowed = resp.headers().get("x-elastane-shadowed-hits").cloned();
+        let body: serde_json::Value = resp.json().unwrap();
+        let mut ids: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["canonical_id"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["ingest:doc:docs:guide.md:intro", "plain-note"],
+            "alice's version of the page is dropped, and a plain note is untouched"
+        );
+        assert_eq!(body["hits"].as_array().unwrap().len(), 2);
+        // Alice's two sections are the dropped hits.
+        assert_eq!(shadowed.unwrap(), "2");
+
+        // The count is always present. A search that meets no page reports none.
+        let resp = search("plain");
+        assert_eq!(resp.headers().get("x-elastane-shadowed-hits").unwrap(), "0");
+    }
+
+    #[test]
+    fn a_tier_narrowed_search_still_chooses_the_page_version_among_all_visible_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // The winning version sits in the shared tier, which the search leaves out.
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:intro", "fox in the shared version");
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:intro", "fox in alice's version");
+            insert_searchable_node(layer, "plain-note", "fox in a plain note");
+        });
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "fox" },
+                "tier_names": ["user"],
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("x-elastane-shadowed-hits").unwrap(), "1");
+        let body: serde_json::Value = resp.json().unwrap();
+        let ids: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["canonical_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["plain-note"],
+            "alice's page section loses to the shared version"
+        );
+    }
+
+    // ── page routes ─────────────────────────────────────────────────
+
+    /// Inserts one unsplit section chunk of a page, with the keys ingest writes for it.
+    fn insert_page_chunk(layer: &dyn Layer, canonical_id: &str, ordinal: u32, text: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(text.into()));
+        props.insert("ordinal".to_owned(), Value::String(ordinal.to_string().into()));
+        props.insert("sub_chunk_index".to_owned(), Value::String("0".into()));
+        props.insert("body_offset".to_owned(), Value::String("0".into()));
+        props.insert("heading_path".to_owned(), Value::String("Guide".into()));
+        props.insert("title".to_owned(), Value::String("The Guide".into()));
+        props.insert(
+            "source_url".to_owned(),
+            Value::String("https://wiki.example/guide".into()),
+        );
+        props.insert("last_ingested_at".to_owned(), Value::Int64(100));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    /// Inserts a chunk with exactly the string properties given.
+    fn insert_raw_chunk(layer: &dyn Layer, props: &[(&str, &str)]) {
+        let props = props
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), Value::String((*v).into())))
+            .collect();
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    fn post_page(server: &TestServer, route: &str, body: serde_json::Value) -> reqwest::blocking::Response {
+        reqwest::blocking::Client::new()
+            .post(format!("{}{route}", server.base_url))
+            .json(&body)
+            .send()
+            .unwrap()
+    }
+
+    #[test]
+    fn page_list_sorts_by_key_pages_by_cursor_and_names_every_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            for page in ["a.md", "b.md", "c.md"] {
+                insert_page_chunk(layer, &format!("ingest:doc:docs:{page}:intro"), 0, "shared text");
+            }
+            insert_page_chunk(layer, "ingest:doc:docs:b.md:usage", 1, "more shared text");
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:b.md:intro", 0, "alice text");
+            insert_page_chunk(layer, "ingest:doc:docs:z.md:intro", 0, "alice only");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "limit": 2 }));
+        assert_eq!(resp.status(), 200);
+        let first: PageListResponse = resp.json().unwrap();
+        let keys: Vec<&str> = first.pages.iter().map(|p| p.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:a.md", "ingest:doc:docs:b.md"]);
+        assert_eq!(first.next_after.as_deref(), Some("ingest:doc:docs:b.md"));
+        let b = &first.pages[1];
+        assert_eq!(b.chosen_layer.as_str(), "shared");
+        assert_eq!(b.chosen_by, "priority");
+        assert_eq!(b.title.as_deref(), Some("The Guide"));
+        assert_eq!(b.source_url.as_deref(), Some("https://wiki.example/guide"));
+        assert_eq!(b.section_count, 2);
+        let holders: Vec<(&str, usize)> = b.holders.iter().map(|h| (h.layer.as_str(), h.live_sections)).collect();
+        assert_eq!(holders, vec![("shared", 2), ("alice", 1)]);
+
+        let resp = post_page(
+            &server,
+            "/page/list",
+            serde_json::json!({ "limit": 2, "after": first.next_after }),
+        );
+        let second: PageListResponse = resp.json().unwrap();
+        let keys: Vec<&str> = second.pages.iter().map(|p| p.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:c.md", "ingest:doc:docs:z.md"]);
+        assert_eq!(second.next_after, None);
+
+        // A named layer lists the pages it holds, each read from it.
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "layer_id": "alice" }));
+        let alice: PageListResponse = resp.json().unwrap();
+        let rows: Vec<(&str, &str, &str)> = alice
+            .pages
+            .iter()
+            .map(|p| (p.page_key.as_str(), p.chosen_layer.as_str(), p.chosen_by.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("ingest:doc:docs:b.md", "alice", "explicit"),
+                ("ingest:doc:docs:z.md", "alice", "explicit"),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_routes_report_hidden_decrees_the_reason_for_the_choice_and_stale_legacy_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:g.md:intro", 0, "Intro text.");
+            // A legacy chunk: no stored offset or index, a body without the document header, and an older write.
+            insert_raw_chunk(
+                layer,
+                &[
+                    ("canonical_id", "ingest:doc:docs:g.md:old"),
+                    ("body", "Old text."),
+                    ("source_file", "g.md"),
+                    ("ordinal", "1"),
+                    ("last_ingested_at", "50"),
+                ],
+            );
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_raw_chunk(
+                layer,
+                &[
+                    ("canonical_id", "ingest:doc:docs:g.md:intro"),
+                    ("body", "Alice decree."),
+                    ("_decree_strength", "binding"),
+                ],
+            );
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        // The decree version wins, and it hides nothing.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:g.md" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let page: PageGetResponse = resp.json().unwrap();
+        assert_eq!(page.chosen_layer.as_str(), "alice");
+        assert_eq!(page.chosen_by, "decree");
+        assert!(page.hidden_decrees.is_empty());
+        assert_eq!(page.holders.len(), 2);
+
+        // Naming the layer reads the plain version. The decree it hides is named.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:g.md", "layer_id": "shared" }),
+        );
+        let page: PageGetResponse = resp.json().unwrap();
+        assert_eq!(page.chosen_layer.as_str(), "shared");
+        assert_eq!(page.chosen_by, "explicit");
+        assert_eq!(page.hidden_decrees.len(), 1);
+        let hidden = &page.hidden_decrees[0];
+        assert_eq!(hidden.layer.as_str(), "alice");
+        assert_eq!(hidden.strength, "binding");
+        assert_eq!(hidden.canonical_id, "ingest:doc:docs:g.md:intro");
+        assert_eq!(page.probably_stale_count, 1);
+        let old = page.sections.iter().find(|s| s.anchor == "old").unwrap();
+        assert!(old.probably_stale);
+        assert_eq!(old.unstripped, vec!["legacy_mismatch".to_owned()]);
+        assert_eq!(old.text, "Old text.");
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({}));
+        let listing: PageListResponse = resp.json().unwrap();
+        assert_eq!(listing.pages.len(), 1);
+        assert_eq!(listing.pages[0].chosen_by, "decree");
+        assert_eq!(listing.pages[0].hidden_decree_count, 0);
+        assert_eq!(listing.pages[0].holders.len(), 2);
+        assert!(listing.undecidable.is_empty());
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "layer_id": "shared" }));
+        let listing: PageListResponse = resp.json().unwrap();
+        assert_eq!(listing.pages[0].chosen_by, "explicit");
+        assert_eq!(listing.pages[0].hidden_decree_count, 1);
+        assert_eq!(listing.pages[0].probably_stale_count, 1);
+        let holders: Vec<(&str, usize)> = listing.pages[0]
+            .holders
+            .iter()
+            .map(|h| (h.layer.as_str(), h.live_sections))
+            .collect();
+        assert_eq!(holders, vec![("shared", 2), ("alice", 1)]);
+    }
+
+    #[test]
+    fn page_list_names_an_undecidable_page_and_still_lists_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:a.md:intro", 0, "A.");
+            insert_raw_chunk(
+                layer,
+                &[
+                    ("canonical_id", "ingest:doc:docs:b.md:intro"),
+                    ("body", "Bad."),
+                    ("_decree_strength", "mandatory"),
+                ],
+            );
+            insert_page_chunk(layer, "ingest:doc:docs:c.md:intro", 0, "C.");
+            insert_page_chunk(layer, "ingest:doc:docs:d.md:intro", 0, "D.");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let keys =
+            |listing: &PageListResponse| -> Vec<String> { listing.pages.iter().map(|p| p.page_key.clone()).collect() };
+
+        // The bad page sits right after the limit. It is named, and the cursor moves past it.
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "limit": 1 }));
+        assert_eq!(resp.status(), 200);
+        let first: PageListResponse = resp.json().unwrap();
+        assert_eq!(keys(&first), vec!["ingest:doc:docs:a.md"]);
+        assert_eq!(first.undecidable.len(), 1);
+        assert_eq!(first.undecidable[0].page_key, "ingest:doc:docs:b.md");
+        assert!(first.undecidable[0].reason.contains("mandatory"));
+        assert_eq!(first.next_after.as_deref(), Some("ingest:doc:docs:b.md"));
+
+        // The next page does not name it again.
+        let resp = post_page(
+            &server,
+            "/page/list",
+            serde_json::json!({ "limit": 1, "after": first.next_after }),
+        );
+        assert_eq!(resp.status(), 200);
+        let second: PageListResponse = resp.json().unwrap();
+        assert_eq!(keys(&second), vec!["ingest:doc:docs:c.md"]);
+        assert!(second.undecidable.is_empty());
+        assert_eq!(second.next_after.as_deref(), Some("ingest:doc:docs:c.md"));
+
+        // The bad page sits inside the range.
+        let resp = post_page(&server, "/page/list", serde_json::json!({}));
+        let all: PageListResponse = resp.json().unwrap();
+        assert_eq!(
+            keys(&all),
+            vec!["ingest:doc:docs:a.md", "ingest:doc:docs:c.md", "ingest:doc:docs:d.md"]
+        );
+        assert_eq!(all.undecidable.len(), 1);
+
+        // A read of the bad page still fails.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:b.md" }),
+        );
+        assert_eq!(resp.status(), 500);
+    }
+
+    #[test]
+    fn page_routes_refuse_an_unknown_layer_and_an_unknown_request_field() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:a.md:intro", 0, "text");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "layer_id": "nowhere" }));
+        assert_eq!(resp.status(), 404);
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:a.md", "layer_id": "nowhere" }),
+        );
+        assert_eq!(resp.status(), 404);
+        // A visible layer that does not hold the page is a miss, not a refusal.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:a.md", "layer_id": "alice" }),
+        );
+        assert_eq!(resp.status(), 404);
+        assert!(resp.text().unwrap().contains("shared"));
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "future": 1 }));
+        assert!(resp.status().is_client_error());
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:a.md", "future": 1 }),
+        );
+        assert!(resp.status().is_client_error());
+    }
+
+    #[test]
+    fn page_get_takes_a_page_key_or_a_section_id_and_reads_by_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "Intro text.");
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:usage", 1, "Usage text.");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let page: PageGetResponse = resp.json().unwrap();
+        assert_eq!(page.page_key, "ingest:doc:docs:guide.md");
+        assert_eq!(page.chosen_layer.as_str(), "shared");
+        let anchors: Vec<&str> = page.sections.iter().map(|s| s.anchor.as_str()).collect();
+        assert_eq!(anchors, vec!["intro", "usage"]);
+        assert_eq!(page.sections[0].text, "Intro text.");
+        assert_eq!(page.sections[0].heading_path, vec!["Guide".to_owned()]);
+        assert_eq!(
+            page.sections[0].chunks[0].canonical_id,
+            "ingest:doc:docs:guide.md:intro"
+        );
+        assert!(page.sections[0].chunks[0].index_known);
+        assert_eq!(page.section_count, 2);
+
+        // A section ID reads that section, with the page's holders and counts.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md:usage" }),
+        );
+        let section: PageGetResponse = resp.json().unwrap();
+        assert_eq!(section.sections.len(), 1);
+        assert_eq!(section.sections[0].anchor, "usage");
+        assert_eq!(section.section_count, 2);
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md", "anchor": "intro" }),
+        );
+        let section: PageGetResponse = resp.json().unwrap();
+        assert_eq!(section.sections.len(), 1);
+        assert_eq!(section.sections[0].text, "Intro text.");
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md", "anchor": "missing" }),
+        );
+        assert_eq!(resp.status(), 404);
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:nope.md" }),
+        );
+        assert_eq!(resp.status(), 404);
+        // Neither a page key nor a section ID.
+        let resp = post_page(&server, "/page/get", serde_json::json!({ "target": "notes:plain" }));
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[test]
+    fn page_get_refuses_a_whole_page_over_the_size_limit_and_points_to_the_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let big = "x".repeat(PAGE_GET_MAX_BYTES + 1024);
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:big.md:intro", 0, &big);
+            insert_page_chunk(layer, "ingest:doc:docs:big.md:usage", 1, "small");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:big.md" }),
+        );
+        assert_eq!(resp.status(), 413);
+        let message = resp.text().unwrap();
+        assert!(message.contains("anchor"), "{message}");
+        assert!(message.contains("`intro`") && message.contains("`usage`"), "{message}");
+
+        // Reads by anchor, or by section ID, are never refused for size.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:big.md", "anchor": "intro" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let section: PageGetResponse = resp.json().unwrap();
+        assert_eq!(section.sections[0].text.len(), big.len());
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:big.md:intro" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:big.md", "anchor": "usage" }),
+        );
+        assert_eq!(resp.status(), 200);
     }
 
     #[test]
@@ -13098,14 +13839,18 @@ mod tests {
     /// Imports the same fact into both `alice` and `bob` over the sync-import
     /// path, driving the on-write materialization trigger after the second one.
     fn import_shared_fact(server: &TestServer, client: &reqwest::blocking::Client) {
+        import_shared_fact_as(server, client, "cfact");
+    }
+
+    fn import_shared_fact_as(server: &TestServer, client: &reqwest::blocking::Client, cid: &str) {
         for layer in ["alice", "bob"] {
             let payload = serde_json::json!({
                 "layer_id": layer,
                 "subgraph": {
-                    "canonical_id": "cfact",
+                    "canonical_id": cid,
                     "label": "Memory",
                     "properties": {
-                        "canonical_id": { "String": "cfact" },
+                        "canonical_id": { "String": cid },
                         "body": { "String": "shared truth" }
                     },
                     "edges": []
@@ -13153,6 +13898,59 @@ mod tests {
             export_subgraph_node(&server, &client, "shared", "cfact").is_none(),
             "auto off: nothing should be promoted into the shared tier"
         );
+    }
+
+    #[test]
+    fn import_subgraph_of_page_owned_ids_succeeds_but_never_materializes() {
+        let dir = tempfile::tempdir().unwrap();
+        init_consensus_db(dir.path(), true);
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // The sync import path is what an incremental sync pushes through, including a materialized node.
+        let cid = "ingest:doc:docs:guide.md:intro";
+        import_shared_fact_as(&server, &client, cid);
+
+        assert!(export_subgraph_node(&server, &client, "alice", cid).is_some());
+        assert!(export_subgraph_node(&server, &client, "bob", cid).is_some());
+        assert!(export_subgraph_node(&server, &client, "shared", cid).is_none());
+    }
+
+    #[test]
+    fn add_batch_of_document_ids_writes_but_never_materializes() {
+        let dir = tempfile::tempdir().unwrap();
+        init_consensus_db(dir.path(), true);
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // One batch writes the same section ID into both siblings, with the same content and timestamp.
+        // This reaches quorum for any other ID.
+        let cid = "ingest:doc:docs:guide.md:intro";
+        let item = |layer: &str| {
+            serde_json::json!({
+                "content": "section body",
+                "actor": "alice",
+                "layer_id": layer,
+                "metadata": { "canonical_id": cid }
+            })
+        };
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({ "items": [item("alice"), item("bob")] }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+
+        assert!(export_subgraph_node(&server, &client, "alice", cid).is_some());
+        assert!(export_subgraph_node(&server, &client, "bob", cid).is_some());
+        assert!(
+            export_subgraph_node(&server, &client, "shared", cid).is_none(),
+            "a page-owned ID is never promoted, even with auto materialization on"
+        );
+
+        // The trigger itself is live: an ordinary fact still promotes in the same database.
+        import_shared_fact(&server, &client);
+        assert!(export_subgraph_node(&server, &client, "shared", "cfact").is_some());
     }
 
     #[test]
@@ -13242,6 +14040,41 @@ mod tests {
         assert!(hits_json.contains("rule_id"));
         assert!(hits_json.contains("\"source\":\"subgraph\""));
         assert_no_match_bytes(hits_json, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn import_subgraph_moves_body_offset_with_the_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                let registry = manager.registry().unwrap();
+                registry.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
+                registry.store_sync_scan_enabled(true).unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        // The secret sits in the prefix, so the raw content moves when it is redacted.
+        let prefix = format!("[Document: {SYNTHETIC_AKIA_KEY}.md]\n\n");
+        let mut payload = import_subgraph_payload("imported-offset", &format!("{prefix}raw"));
+        payload["subgraph"]["properties"]["body_offset"] = serde_json::json!({ "String": prefix.len().to_string() });
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+
+        let stored = export_subgraph_node(&server, &client, "alice", "imported-offset")
+            .expect("imported node should be present");
+        let stored_body = stored["properties"]["body"]["String"].as_str().unwrap();
+        let offset: usize = stored["properties"]["body_offset"]["String"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!stored_body.contains(SYNTHETIC_AKIA_KEY));
+        assert_eq!(&stored_body[offset..], "raw");
     }
 
     #[test]
@@ -18516,11 +19349,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 7, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 27, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 29, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            34,
-            "total data-plane endpoint count drifted from audited surface (34)"
+            36,
+            "total data-plane endpoint count drifted from audited surface (36)"
         );
     }
 
