@@ -121,6 +121,7 @@ the data it operates on:
 | `db layers` | Local-or-remote |
 | `db embedding` | Local-only |
 | `db migrate-metadata` | Local-only |
+| `db revert-fingerprints` | Local-only |
 | `db reembed` | Local-only |
 | `db materialize` | Local-only |
 | `token create` | Local-or-remote |
@@ -463,14 +464,36 @@ elastane db migrate-metadata [NAME] [--dry-run]
 | `NAME` | Database slug (default: `default`) |
 | `--dry-run` | Report what would change without modifying nodes |
 
+### elastane db revert-fingerprints
+
+Restore the certification fingerprints that releases before the current rule
+write. Use it once, ahead of a downgrade. Those releases read a converted
+fingerprint as stale, so without this a downgrade shows every certification
+as stale.
+
+The current release converts fingerprints when it opens a database. So any
+later command from the current binary, including `serve`, converts them
+again. Make this the last command you run before the downgrade. It runs cold,
+with no server attached. It restores a fingerprint only when the certification
+is current. A stale certification stays stale. It also clears each layer's
+conversion marker.
+
+```
+elastane db revert-fingerprints [NAME]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+
 ### elastane db reembed
 
 Rewrite stored embeddings under the currently configured model. Used after
 `db embedding --force` to make existing memories searchable under the new
-model. It selects nodes with no stamp and nodes stamped with another
-configuration id. For the `ollama` provider, it verifies the model artifact
-digest against the Ollama server before embedding, including on `--dry-run`.
-It fails on a mismatch.
+model. It selects nodes with no stamp, nodes stamped with another
+configuration id, and nodes that hold no embedding. For the `ollama` provider,
+it verifies the model artifact digest against the Ollama server before
+embedding, including on `--dry-run`. It fails on a mismatch.
 
 It also clears stale vectors on retired nodes. A retired node is not
 reembedded. If it holds a vector from another configuration, reembed removes
@@ -499,6 +522,13 @@ embedding models without dropping the database.
 `elastane serve` refuses to start when a layer's stored Memory vectors have
 mixed widths. The error names the layer and tells you to run
 `db reembed --all-layers`.
+
+Every database opens with its vector store pinned to RAM, so embeddings stay
+in the `.grafeo` file. A command refuses to open a database whose spill
+directory (`<file>.spill`) holds leftover `vectors_*.bin` files. To recover,
+move the spill directory aside and reopen. Count the live `Memory` nodes that
+hold no embedding. If there are none, delete the moved directory. Otherwise run
+`db reembed`.
 
 ### elastane db crossref
 
@@ -1028,22 +1058,80 @@ Read and write memories against the resolved instance. All actions accept
 Paginated list of memories.
 
 ```
-elastane memory list [--limit N] [--after CURSOR] [--layer ID]
+elastane memory list [--limit N] [--after CURSOR [--after-layer ID]] [--layer ID] \
+    [--filter K=V]... [--filter-json JSON]
 ```
 
 | Flag | Description |
 |------|-------------|
 | `--limit` | Page size (default: 50) |
 | `--after` | Cursor: canonical ID of the last item on the previous page |
+| `--after-layer` | Cursor: layer of the last item on the previous page. Without it, the page restarts at the first copy of the `--after` ID and runs past `--limit` until it has passed every copy |
 | `--layer` | Restrict to a specific layer |
+| `--filter K=V` | Repeatable. Keep only memories whose property `K` matches `V`. See [Metadata filters](#metadata-filters) |
+| `--filter-json` | A JSON object of filters, merged over `--filter` (key conflicts: `--filter-json` wins) |
+
+The filter applies before the page is cut. `total_count`, `has_more` and the
+cursor count only the memories that match.
+
+#### Metadata filters
+
+`memory list` and `memory search` take a property filter. The same grammar
+applies over HTTP (`filter` on `/memory/list` and `/search`), over MCP (the
+`filter` argument) and on the CLI (`--filter`).
+
+- A filter is an object of property name to value. A memory must match every
+  entry.
+- A value is a string, a number or a boolean, which tests equality. A list of
+  those tests membership, so `{"tag": ["a", "b"]}` matches `a` or `b`.
+- Types compare exactly. The value `5` matches a stored integer 5. It does not
+  match the float 5.0 or the string `"5"`. Values go through the same JSON
+  conversion as writes.
+- A map, a null and an empty list are refused with a 400 that names the key.
+  Grafeo's `$` operators are not part of the grammar, and a stored map with `$`
+  keys is plain data.
+- Keys are always the stored property names, as a read returns them. A key an
+  MCP agent wrote as `priority` is `meta.priority`. Document frontmatter is
+  `frontmatter.<key>`. A key written from the CLI is bare, so `--metadata
+  source=docs` is filtered with `--filter source=docs`.
+- Document ingestion stores its source coordinates as strings, `ordinal`
+  included. Filter on `"3"`, not `3`.
+- Only live memories match. A node an upsert replaced keeps its old values but
+  never matches.
+
+A filtered search scores only the memories that match, on both the text and the
+vector leg, and fuses the two legs per layer. A filtered text search takes every
+text match, keeps the ones that match the filter, and then cuts to the result
+size. So a selective filter still finds its matches when they would not rank in
+the unfiltered top results. A filter that matches nothing returns no hits.
+
+The vector leg scores a small set of matches exactly. For a large set it walks
+the vector index, and when the walk comes back with fewer hits than it should, it
+scores the whole set exactly instead. A filtered search therefore does not return
+short while matches exist. A query vector whose width differs from the index's is refused
+with a 400.
+
+The `vector.filters` field on `/search` is removed. It passed a raw Grafeo
+property map to the vector leg only, dropped plain JSON values, and was ignored
+by hybrid search. A request that still sends it is rejected with an error that
+names `filters`. Use the top-level `filter` field instead.
 
 #### memory get
 
 Read a single memory by canonical ID.
 
 ```
-elastane memory get ID
+elastane memory get ID [--layer ID]
 ```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | Read this layer's copy. Without it, the copy in the most authoritative visible layer is read. Sibling layers in one tier break the tie by layer ID |
+
+An ID can live in several layers. The table output lists every visible layer
+that holds it. It also names your writable layer when that layer holds a copy
+other than the one shown, since `memory update` with no `--layer` writes there.
+An unknown `--layer` is a 404 that names it.
 
 #### memory search
 
@@ -1065,6 +1153,8 @@ elastane memory search QUERY [flags]
 | `--include-derivations` | Include materialized memories |
 | `--certified-only` | Return only hits with a current certification; stale and uncertified hits are dropped. See [Certification](architecture/access-control.md#certification) |
 | `--ranking S` | Cross-layer ranking: `rrf`, `priority-weighted`, `relevance-only` |
+| `--filter K=V` | Repeatable. Score only memories whose property `K` matches `V`. See [Metadata filters](#metadata-filters) |
+| `--filter-json` | A JSON object of filters, merged over `--filter` (key conflicts: `--filter-json` wins) |
 | `--explain` | Emit a per-hit scoring breakdown (text/vector scores, per-layer and cross-layer fusion method+contributions, graph-expansion anchor/decay/discount, `direct`/`derived`/`expanded` classification), captured during the actual scoring pass. Table mode prints it to stderr; `--output json` threads it into the response. See [workflows/operator-inspection.md](workflows/operator-inspection.md#explaining-why-a-result-ranked-where-it-did) |
 
 The table output includes a `CERT` column showing each hit's certification status:
@@ -1101,33 +1191,93 @@ elastane memory config
 Create a new memory.
 
 ```
-elastane memory add CONTENT [--layer ID] [--type TYPE] [--actor NAME] \
+elastane memory add CONTENT [--id ID] [--layer ID] [--type TYPE] [--actor NAME] \
     [--metadata K=V]... [--metadata-json JSON] [--infer] \
     [--decree advisory|binding]
 ```
 
 | Flag | Description |
 |------|-------------|
+| `--id` | Name the new memory. Without it, the server mints a UUID. Not combinable with `--infer` |
 | `--layer` | Target layer (defaults to the session's writable layer) |
 | `--type` | Memory type (e.g. `note`, `fact`) |
 | `--actor` | Actor recorded on the timeline entry (defaults to system username) |
-| `--metadata K=V` | Repeatable key=value pairs; values parsed as JSON, falling back to string |
-| `--metadata-json` | Full JSON object merged with `--metadata` (key conflicts: `--metadata-json` wins) |
-| `--infer` | Run LLM fact extraction on the content and store the derived facts |
+| `--metadata K=V` | Repeatable key=value pairs; values parsed as JSON, falling back to string. Not combinable with `--infer` |
+| `--metadata-json` | Full JSON object merged with `--metadata` (key conflicts: `--metadata-json` wins). Not combinable with `--infer` |
+| `--infer` | Run LLM fact extraction on the content and store the derived facts. Not combinable with `--id`, `--metadata` or `--metadata-json`, since extraction names its facts by content |
 | `--decree` | Author the fact as a decree of the given strength (`advisory` or `binding`). See [Decrees](architecture/access-control.md#decrees). Not combinable with `--infer` — a decree is a single directly-authored fact |
+
+An ID that is already taken is refused with a 409. The message says
+`node already exists` and names the ID. Add is a strict insert, so to change that
+memory run `memory update`. The server refuses an `--id` that is empty, has
+leading or trailing whitespace or control characters, or is over 256 bytes. It
+also refuses the reserved prefixes `ingest:`, `fact:`, `entity:`, `ref:`,
+`wiki:page:` and `page:`, which belong to the pipelines that write those nodes.
+Prefer a namespaced ID such as `notes:project-x:decision-1`. The same ID in two
+layers can make consensus fire across them, where a tier opts in to automatic
+materialization.
+
+Metadata values keep their JSON types. The server refuses keys it writes
+itself, with a 400 that names the key: any key starting with `_` or
+`secret_scan_`, and `canonical_id`, `body`, `memory_type`, `embedding`,
+`embedding_config_id`, `created_at`, `updated_at`, `last_ingested_at`,
+`retired_at`, `extraction_group` and `summarized`. The server scans metadata
+strings for secrets, including strings nested in lists and maps, under the same
+policy as the content. CLI keys stay bare. An MCP agent's keys live under
+`meta.`, so a note written from the CLI and one written over MCP keep their
+keys in different namespaces.
 
 #### memory update
 
-Replace content and metadata of an existing memory.
+Change an existing memory. Update merges: it changes only what the request
+names.
 
 ```
-elastane memory update ID CONTENT [--type TYPE] [--actor NAME] \
-    [--metadata K=V]... [--metadata-json JSON] [--decree advisory|binding]
+elastane memory update ID [CONTENT] [--layer ID] [--type TYPE] [--actor NAME] \
+    [--metadata K=V]... [--metadata-json JSON] [--remove-metadata KEY]... \
+    [--decree advisory|binding]
 ```
 
 | Flag | Description |
 |------|-------------|
+| `CONTENT` | New content. Optional. Without it the body, its embedding and the embedding's config ID are kept together, and nothing is re-embedded |
+| `--layer` | The layer whose copy to update. Without it, the update goes to your writable layer when that layer holds the ID, else to the only visible holder. If several other layers hold it, the update is refused with a 409 that names them |
+| `--metadata`, `--metadata-json` | Keys to set or overwrite. Every other stored key is kept. A map value is replaced whole |
+| `--remove-metadata KEY` | Repeatable. Remove a key. A key may not also be set in the same request |
 | `--decree` | Change the decree strength of the revised node, including `advisory`↔`binding`. When omitted, an existing decree is preserved, so a plain revise never silently demotes one |
+
+A request that changes nothing is a 400, and writes no version and no timeline
+entry. An empty `--metadata-json '{}'` counts as absent. Metadata keys, and
+`--remove-metadata` keys, go through the same server-written key check as an
+add. They are refused on an ID that starts with a reserved prefix (`ingest:`,
+`fact:`, `entity:`, `ref:`, `wiki:page:`, `page:`), because the pipeline that
+owns those nodes writes their metadata.
+
+An update scans its content and the final metadata for secrets, as an add does.
+When content is omitted, the stored body keeps its recorded hits only while the
+stored scan action matches the current policy. Otherwise the stored body is
+rescanned. A redaction there changes the body and re-embeds it. A rejection
+refuses the update and asks for corrected content. Every metadata value, carried
+ones included, is rescanned. A stored value that now matches is refused under
+the reject policy until `--remove-metadata` drops it, and redacted under the
+redact policy.
+
+The server carries the keys it writes (`created_at`, `memory_type` when omitted,
+decree, certification and origin provenance) onto the revised node. The response
+lists every visible layer that holds the ID, and names any copy that a read
+prefers over the one written.
+
+Every update sends a `write_revision` field. A server that does not know it
+rejects the request with a 400 that names the field, instead of replacing the
+metadata the way older servers did. Before this contract, `--metadata` on update
+replaced all metadata. If you rely on that, pass `--remove-metadata` for the keys
+you want gone.
+
+Responses from this release list the layers that hold an ID (`holder_layers`, and
+`shadowed_by` on update). Clients from this release on ignore response fields they
+do not know, so a later server can add more. A client from before this release
+rejects a response that carries them, so upgrade the CLI and the MCP bridge along
+with the server.
 
 #### memory clear-decree
 
@@ -1137,8 +1287,12 @@ longer wins the decree pre-pass or blocks contradicting writes. Records a
 `ClearDecree` timeline action. See [Decrees](architecture/access-control.md#decrees).
 
 ```
-elastane memory clear-decree ID [--actor NAME]
+elastane memory clear-decree ID [--layer ID] [--actor NAME]
 ```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | The layer whose copy to clear. Without it, the target is your writable layer's copy. If your writable layer does not hold the ID, the command is refused with a 409 that names the holders |
 
 #### memory certify
 
@@ -1175,8 +1329,12 @@ elastane memory revoke-certification ID --layer ID
 Delete a single memory.
 
 ```
-elastane memory delete ID [--actor NAME]
+elastane memory delete ID [--layer ID] [--actor NAME]
 ```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | The layer whose copy to delete. Without it, the target is your writable layer's copy. If your writable layer does not hold the ID, the delete is refused with a 409 that names every visible holder. A delete never falls back to another holder, so a retry after your own copy is gone cannot retire a shared copy |
 
 #### memory delete-all
 
@@ -1220,8 +1378,10 @@ Export a memory's subgraph (the memory plus linked nodes and edges) as JSON.
 Output defaults to JSON.
 
 ```
-elastane memory export ID
+elastane memory export ID [--layer ID]
 ```
+
+Without `--layer`, the copy in the most authoritative visible layer is exported.
 
 #### memory import
 

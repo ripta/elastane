@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
     ActivationContext, CrossLayerFusionExplain, DiversityPolicy, ExpansionExplain, ExpansionRequest, HitClassification,
-    HitExplain, ImportMetadata, LayerId, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
-    OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion, PerLayerFusionExplain, ProjectActivationConfig,
-    RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery, VectorQuery,
+    HitExplain, ImportMetadata, LayerId, MetadataFilter, OidcAttributeClaimRecord, OidcIssuerRecord,
+    OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion, PerLayerFusionExplain,
+    ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
+    VectorQuery,
 };
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
@@ -46,37 +47,31 @@ pub struct InsertEdgeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LayerExistsResponse {
     pub exists: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CanonicalIdsResponse {
     pub canonical_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OptionalSubgraphResponse {
     pub subgraph: Option<Subgraph>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LatestEntryResponse {
     pub latest_entry_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TimelineEntriesResponse {
     pub entries: Vec<ChangelogEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RemovedNodeResponse {
     pub removed: bool,
 }
@@ -91,7 +86,6 @@ pub struct SyncCursorLookupRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SyncCursorResponse {
     pub cursor: Option<SyncCursor>,
 }
@@ -107,7 +101,6 @@ pub struct InternalizeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct InternalizeResponse {
     pub canonical_id: String,
     pub edges_imported: usize,
@@ -115,7 +108,6 @@ pub struct InternalizeResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AckResponse {
     pub ok: bool,
 }
@@ -124,15 +116,28 @@ pub struct AckResponse {
 // Memory add / extract protocol DTOs
 // ---------------------------------------------------------------------------
 
+/// The revision of the write contract this build speaks.
+///
+/// Clients send it as `write_revision`. An old server rejects the unknown field, so a client that
+/// expects merge-on-update fails loudly instead of getting a silent overwrite. A server accepts a
+/// request without it and refuses one that names a higher revision than this.
+pub const WRITE_REVISION: u32 = 1;
+
 /// Single-item ingest request.
 ///
-/// Property names beginning with `secret_scan_` are reserved for scanner-
-/// authored metadata; caller-supplied entries with that prefix are
-/// overwritten by the scanner's writes when persistence happens.
+/// The server refuses metadata keys it writes itself. That covers every key starting with `_` or
+/// `secret_scan_`, and bare keys such as `body`, `created_at` and `retired_at`. Only add-batch
+/// accepts a metadata `canonical_id`, and only with an `ingest:` prefix.
+///
+/// `canonical_id` names the new memory. The server refuses reserved prefixes, and refuses the field
+/// together with `infer` or a metadata `canonical_id`. A batch item may carry `canonical_id` too. It
+/// may not carry `write_revision`, which belongs to the batch request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddRequest {
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_id: Option<LayerId>,
     pub actor: String,
@@ -147,10 +152,12 @@ pub struct MemoryAddRequest {
     /// an unknown strength. Not combinable with `infer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decree_strength: Option<String>,
+    /// The write contract revision the client expects. See [`WRITE_REVISION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_revision: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryAddResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
@@ -175,7 +182,6 @@ pub struct MemoryAddResponse {
 /// (matched span replaced by `[...]`) and is the only surrounding-text
 /// disclosure permitted on a diagnostic surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryAddRejection {
     pub rule_id: String,
     /// Index of the offending item within the batch's `items` array, when
@@ -204,15 +210,25 @@ pub struct MemoryAddRejection {
 #[serde(deny_unknown_fields)]
 pub struct MemoryExtractRequest {
     pub canonical_id: String,
+    /// Read this layer's copy. Without it, the copy in the most authoritative visible layer is
+    /// read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryExtractResponse {
     pub canonical_id: String,
     pub content: String,
     pub source_layer: LayerId,
     pub properties: HashMap<String, serde_json::Value>,
+    /// Every visible layer that holds the ID, most authoritative first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holder_layers: Vec<LayerId>,
+    /// The caller's writable layer, when it holds a copy other than the one read. An update with no
+    /// layer writes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable_layer: Option<LayerId>,
 }
 
 // ---------------------------------------------------------------------------
@@ -223,12 +239,29 @@ pub struct MemoryExtractResponse {
 #[serde(deny_unknown_fields)]
 pub struct MemoryUpdateRequest {
     pub canonical_id: String,
-    pub content: String,
+    /// New content. When absent, the body, its embedding and the embedding's config ID are kept
+    /// together and nothing is re-embedded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
     pub actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_type: Option<String>,
+    /// Keys to set or overwrite. Other metadata keys are kept. A map value is replaced whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<HashMap<String, serde_json::Value>>,
+    /// Keys to remove. A key may not appear here and in `metadata`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_metadata: Option<Vec<String>>,
+    /// The layer whose copy to update. Without it, the caller's writable layer if it holds the ID,
+    /// else the only visible holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    /// The write contract revision the client expects.
+    ///
+    /// It is always serialized, so no client can leave it out. [`MemoryUpdateRequest::new`] sets it
+    /// to [`WRITE_REVISION`]. A request from an older client has none and reads as 0.
+    #[serde(default)]
+    pub write_revision: u32,
     /// When set, changes the decree strength of the revised node (`"advisory"`
     /// or `"binding"`). When absent, an existing decree is preserved across the
     /// revision; clearing a decree is the separate clear-decree operation.
@@ -236,11 +269,36 @@ pub struct MemoryUpdateRequest {
     pub decree_strength: Option<String>,
 }
 
+impl MemoryUpdateRequest {
+    /// An update that names only the ID and the actor, carrying the current write revision.
+    ///
+    /// Every client builds an update from this, so the revision is never forgotten. Callers fill
+    /// the fields they change with struct update syntax.
+    pub fn new(canonical_id: impl Into<String>, actor: impl Into<String>) -> Self {
+        Self {
+            canonical_id: canonical_id.into(),
+            content: None,
+            actor: actor.into(),
+            memory_type: None,
+            metadata: None,
+            remove_metadata: None,
+            layer_id: None,
+            write_revision: WRITE_REVISION,
+            decree_strength: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryUpdateResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
+    /// Every visible layer that holds the ID, most authoritative first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holder_layers: Vec<LayerId>,
+    /// Layers whose copy a read prefers over the one written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed_by: Vec<LayerId>,
 }
 
 /// Clears the decree on a node, demoting it to an ordinary authority-layer fact.
@@ -250,15 +308,21 @@ pub struct MemoryUpdateResponse {
 pub struct ClearDecreeRequest {
     pub canonical_id: String,
     pub actor: String,
+    /// The layer whose copy to clear. Required when the caller's writable layer does not hold the
+    /// ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClearDecreeResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
     /// The decree strength that was cleared (`"advisory"` or `"binding"`).
     pub previous_strength: String,
+    /// Every visible layer that held the ID, most authoritative first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holder_layers: Vec<LayerId>,
 }
 
 /// Certifies a fact in a named layer: stamps or replaces the reviewed-and-
@@ -275,7 +339,6 @@ pub struct CertifyRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CertifyResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
@@ -298,7 +361,6 @@ pub struct RevokeCertificationRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RevokeCertificationResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
@@ -309,12 +371,18 @@ pub struct RevokeCertificationResponse {
 pub struct MemoryDeleteRequest {
     pub canonical_id: String,
     pub actor: String,
+    /// The layer whose copy to delete. Required when the caller's writable layer does not hold the
+    /// ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryDeleteResponse {
     pub deleted: bool,
+    /// Every visible layer that held the ID before the delete, most authoritative first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holder_layers: Vec<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,7 +394,6 @@ pub struct MemoryDeleteAllRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryDeleteAllResponse {
     pub deleted_count: usize,
 }
@@ -339,12 +406,21 @@ pub struct MemoryListRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// Cursor: canonical_id of the last item on the previous page.
+    ///
+    /// Pair it with `after_layer`. An `after` alone resumes before every copy
+    /// of that ID, and the page runs past `limit` until it has passed them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// Cursor: layer of the last item on the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_layer: Option<LayerId>,
+    /// Property filter, in the grammar `MemorySearchRequest::filter` uses. It applies before
+    /// the page is cut, so the cursor stays correct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryListItem {
     pub canonical_id: String,
     pub content: String,
@@ -355,7 +431,6 @@ pub struct MemoryListItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryListResponse {
     pub memories: Vec<MemoryListItem>,
     pub total_count: usize,
@@ -448,7 +523,6 @@ pub const MAX_RUN_REPORT_EXCEPTIONS: usize = 256;
 /// window is the elided form (matched span replaced by `[...]`) and the no-leak
 /// disclosure contract is inherited verbatim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IngestionRunException {
     /// The outcome class. Currently always `"secret_rejected"`.
     pub kind: String,
@@ -546,10 +620,14 @@ pub struct MemoryAddBatchRequest {
     /// generating embeddings, or recording timeline entries.
     #[serde(default)]
     pub dry_run: bool,
+    /// The write contract revision the client expects. Set when any item carries agent metadata or
+    /// a `canonical_id` field. Ingestion leaves it unset, so a new CLI keeps ingesting into an old
+    /// server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_revision: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryAddBatchResponse {
     pub results: Vec<MemoryAddResponse>,
 }
@@ -580,7 +658,6 @@ pub struct IngestionRunListRequest {
 /// One persisted ingestion run, its invocation provenance, and its compact
 /// outcome report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IngestionRunSummary {
     pub run_uuid: String,
     pub canonical_id: String,
@@ -595,7 +672,6 @@ pub struct IngestionRunSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IngestionRunListResponse {
     pub runs: Vec<IngestionRunSummary>,
     pub has_more: bool,
@@ -608,7 +684,6 @@ pub struct MemoryHistoryRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryHistoryResponse {
     pub entries: Vec<ChangelogEntry>,
 }
@@ -618,14 +693,12 @@ pub struct MemoryHistoryResponse {
 pub struct MemoryStatsRequest {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryStatsResponse {
     pub total_memories: u64,
     pub per_layer: Vec<LayerStatsDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LayerStatsDto {
     pub layer_id: LayerId,
     pub count: u64,
@@ -640,7 +713,6 @@ pub struct LayerStatsDto {
 pub struct MemoryConfigRequest {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryConfigResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_path: Option<String>,
@@ -667,7 +739,6 @@ pub struct MemorySummarizeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemorySummarizeResponse {
     pub original_count: usize,
     pub summarized_count: usize,
@@ -682,12 +753,18 @@ pub struct MemorySummarizeResponse {
 #[serde(deny_unknown_fields)]
 pub struct MemoryExportRequest {
     pub canonical_id: String,
+    /// Export this layer's copy. Without it, the copy in the most authoritative visible layer is
+    /// exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryExportResponse {
     pub subgraph: Subgraph,
+    /// Every visible layer that holds the ID, most authoritative first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holder_layers: Vec<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -700,7 +777,6 @@ pub struct MemoryImportRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryImportResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
@@ -715,7 +791,6 @@ pub struct MemoryImportResponse {
 pub struct ListTiersRequest {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TierInfoDto {
     pub name: String,
     pub priority: u32,
@@ -728,7 +803,6 @@ pub struct TierInfoDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ListTiersResponse {
     pub tiers: Vec<TierInfoDto>,
 }
@@ -738,7 +812,6 @@ pub struct ListTiersResponse {
 pub struct ListLayersRequest {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LayerInfoDto {
     pub layer_id: LayerId,
     pub name: String,
@@ -751,7 +824,6 @@ pub struct LayerInfoDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ListLayersResponse {
     pub layers: Vec<LayerInfoDto>,
 }
@@ -767,8 +839,6 @@ pub struct VectorQueryDto {
     pub query_vector: Vec<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ef: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filters: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -802,7 +872,6 @@ pub enum PerLayerFusionDto {
 /// A layer's contribution to a hit's fused score in a search-explain
 /// breakdown, listed only for layers that actually carried the hit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LayerContributionDto {
     pub layer_id: LayerId,
     pub contribution: f64,
@@ -832,7 +901,7 @@ pub enum CertificationStatusDto {
 /// Stage-1 (within-layer) fusion breakdown for a search-explain hit. See
 /// [`PerLayerFusionExplain`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, tag = "type")]
+#[serde(tag = "type")]
 pub enum PerLayerFusionExplainDto {
     Rrf {
         k: usize,
@@ -854,7 +923,7 @@ pub enum PerLayerFusionExplainDto {
 /// Stage-2 (cross-layer) fusion breakdown for a search-explain hit. See
 /// [`CrossLayerFusionExplain`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, tag = "type")]
+#[serde(tag = "type")]
 pub enum CrossLayerFusionExplainDto {
     Rrf {
         k: usize,
@@ -874,7 +943,6 @@ pub enum CrossLayerFusionExplainDto {
 
 /// Graph-expansion provenance for a search-explain hit. See [`ExpansionExplain`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExpansionExplainDto {
     pub anchor_canonical_id: String,
     pub decay: f64,
@@ -885,7 +953,6 @@ pub struct ExpansionExplainDto {
 /// [`RankedHitDto`] only when [`MemorySearchRequest::explain`] was set. See
 /// [`HitExplain`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HitExplainDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_score: Option<f64>,
@@ -955,10 +1022,14 @@ pub struct MemorySearchRequest {
     /// into the engine query.
     #[serde(default)]
     pub certified_only: bool,
+    /// Property filter. Keys are fully qualified, such as `meta.priority` or
+    /// `frontmatter.author`. A value is a scalar (equality) or a list of scalars
+    /// (membership). Both the text and the vector leg score only matching nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RankedHitDto {
     pub canonical_id: Option<String>,
     pub node_id: u64,
@@ -977,7 +1048,6 @@ pub struct RankedHitDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemorySearchResponse {
     pub hits: Vec<RankedHitDto>,
 }
@@ -1006,7 +1076,6 @@ pub struct MemoryRelatedRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryRelatedResponse {
     pub hits: Vec<RankedHitDto>,
 }
@@ -1017,7 +1086,6 @@ pub struct MemoryRelatedResponse {
 
 /// A node surfaced by a structural graph query.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GraphNodeDto {
     pub canonical_id: String,
     pub label: String,
@@ -1026,7 +1094,6 @@ pub struct GraphNodeDto {
 
 /// One edge in a path or a neighbor's discovery edge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PathEdgeDto {
     pub edge_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1036,7 +1103,6 @@ pub struct PathEdgeDto {
 /// A node reached by a `graph neighbors` walk, with the BFS depth it was
 /// discovered at, the node it was reached from, and the edge that reached it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NeighborNodeDto {
     pub node: GraphNodeDto,
     pub depth: usize,
@@ -1048,7 +1114,6 @@ pub struct NeighborNodeDto {
 /// A connecting path: `nodes[0]` is the source, `nodes[len-1]` the target;
 /// `edges[i]` connects `nodes[i]` to `nodes[i+1]`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GraphPathDto {
     pub nodes: Vec<GraphNodeDto>,
     pub edges: Vec<PathEdgeDto>,
@@ -1069,7 +1134,6 @@ pub struct GraphNeighborsRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GraphNeighborsResponse {
     pub neighbors: Vec<NeighborNodeDto>,
 }
@@ -1085,7 +1149,6 @@ pub struct GraphPathRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GraphPathResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<GraphPathDto>,
@@ -1101,7 +1164,6 @@ pub struct GraphOrphansRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GraphOrphansResponse {
     pub orphans: Vec<GraphNodeDto>,
 }
@@ -1132,14 +1194,12 @@ pub struct GraphAggregateRequest {
 
 /// One ranked row: a node and the number of matching edges counted toward it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AggregateEntryDto {
     pub node: GraphNodeDto,
     pub count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct GraphAggregateResponse {
     pub entries: Vec<AggregateEntryDto>,
 }
@@ -1183,7 +1243,6 @@ pub struct FilteredLayer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionCreateResponse {
     pub session_id: String,
     pub active_layer_ids: Vec<LayerId>,
@@ -1257,18 +1316,18 @@ impl SessionCreateRequest {
 // ---------------------------------------------------------------------------
 
 impl MemorySearchRequest {
-    pub fn into_engine_request(self) -> SearchRequest {
-        SearchRequest {
+    /// Converts the request, refusing a filter that cannot be applied as written.
+    pub fn into_engine_request(self) -> Result<SearchRequest, elastane_core::Error> {
+        let filter = match self.filter {
+            Some(map) => MetadataFilter::from_json(map)?,
+            None => None,
+        };
+        Ok(SearchRequest {
             label: self.label,
             vector: self.vector.map(|v| VectorQuery {
                 property: v.property,
                 query_vector: v.query_vector,
                 ef: v.ef,
-                filters: v.filters.map(|f| {
-                    f.into_iter()
-                        .filter_map(|(k, v)| serde_json::from_value(v).ok().map(|gv| (k, gv)))
-                        .collect()
-                }),
             }),
             text: self.text.map(|t| TextQuery {
                 property: t.property,
@@ -1300,7 +1359,8 @@ impl MemorySearchRequest {
                 decay: e.decay,
                 max_per_anchor: e.max_per_anchor,
             }),
-        }
+            filter,
+        })
     }
 }
 
@@ -1450,7 +1510,6 @@ pub struct AdminTokenCreateRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminTokenCreateResponse {
     pub raw_token: String,
     pub token_hash: String,
@@ -1461,7 +1520,6 @@ pub struct AdminTokenCreateResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TokenInfoDto {
     pub token_hash: String,
     pub label: String,
@@ -1472,7 +1530,6 @@ pub struct TokenInfoDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminTokenListResponse {
     pub tokens: Vec<TokenInfoDto>,
 }
@@ -1484,7 +1541,6 @@ pub struct AdminTokenRevokeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminTokenRevokeResponse {
     pub revoked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1504,7 +1560,6 @@ pub struct AdminIdentityMapRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdentityMapResponse {
     pub identity: String,
     pub selector_key: String,
@@ -1519,14 +1574,12 @@ pub struct AdminIdentityMapAttributeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdentityMapAttributeResponse {
     pub attribute_name: String,
     pub selector_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IdentityMappingDto {
     pub identity: String,
     pub selector_key: String,
@@ -1534,14 +1587,12 @@ pub struct IdentityMappingDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AttributeMappingDto {
     pub attribute_name: String,
     pub selector_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdentityListResponse {
     pub identity_mappings: Vec<IdentityMappingDto>,
     pub attribute_mappings: Vec<AttributeMappingDto>,
@@ -1555,7 +1606,6 @@ pub struct AdminIdentityDeleteMapRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdentityDeleteMapResponse {
     pub deleted: bool,
 }
@@ -1567,7 +1617,6 @@ pub struct AdminIdentityDeleteAttributeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdentityDeleteAttributeResponse {
     pub deleted: bool,
 }
@@ -1598,7 +1647,6 @@ pub struct AdminPolicySetRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminPolicySetResponse {
     pub policy: TierPolicyDto,
 }
@@ -1610,7 +1658,6 @@ pub struct AdminPolicyGetRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminPolicyGetResponse {
     pub tier: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1619,7 +1666,6 @@ pub struct AdminPolicyGetResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminPolicyListEntry {
     pub tier: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1628,7 +1674,6 @@ pub struct AdminPolicyListEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminPolicyListResponse {
     pub policies: Vec<AdminPolicyListEntry>,
 }
@@ -1640,7 +1685,6 @@ pub struct AdminPolicyDeleteRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminPolicyDeleteResponse {
     pub deleted: bool,
 }
@@ -1654,7 +1698,6 @@ pub struct AdminPolicyDeleteResponse {
 /// `grantee_value` is the identity string. For an attribute grant, `grantee_key`
 /// is the attribute key (e.g. `groups`) and `grantee_value` is the value to match.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LayerGrantDto {
     pub grant_id: String,
     pub layer_id: String,
@@ -1687,7 +1730,6 @@ pub struct AdminGrantAddRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGrantAddResponse {
     pub grant: LayerGrantDto,
 }
@@ -1699,7 +1741,6 @@ pub struct AdminGrantListRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGrantListResponse {
     pub grants: Vec<LayerGrantDto>,
 }
@@ -1717,7 +1758,6 @@ pub struct AdminGrantRevokeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGrantRevokeResponse {
     pub revoked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1813,7 +1853,6 @@ pub struct IdpIssuerDto {
 /// can run with no local flags; it never includes a client secret or its env-var
 /// name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LoginHintDto {
     /// The OIDC issuer URL. Its discovery document yields the authorize/token
     /// endpoints.
@@ -1833,7 +1872,6 @@ pub struct LoginHintDto {
 /// Response of the unauthenticated `GET /login/hints` endpoint: the login-capable
 /// issuers a server advertises. Empty when the server configures none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LoginHintsResponse {
     pub issuers: Vec<LoginHintDto>,
 }
@@ -1858,7 +1896,6 @@ pub struct AdminIdpSetRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdpSetResponse {
     pub issuer: IdpIssuerDto,
 }
@@ -1870,13 +1907,11 @@ pub struct AdminIdpGetRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdpGetResponse {
     pub issuer: IdpIssuerDto,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdpListResponse {
     pub issuers: Vec<IdpIssuerDto>,
 }
@@ -1888,7 +1923,6 @@ pub struct AdminIdpDeleteRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdpDeleteResponse {
     pub deleted: bool,
 }
@@ -1994,7 +2028,6 @@ pub struct AdminIdpRevokeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdpRevokeResponse {
     pub issuer: String,
     pub jti: String,
@@ -2003,7 +2036,6 @@ pub struct AdminIdpRevokeResponse {
 
 /// Wire shape for one active revocation-denylist entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IdpRevocationDto {
     pub issuer: String,
     pub jti: String,
@@ -2013,7 +2045,6 @@ pub struct IdpRevocationDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminIdpRevocationsResponse {
     pub revocations: Vec<IdpRevocationDto>,
 }
@@ -2039,7 +2070,6 @@ impl From<OidcJtiRevocationRecord> for IdpRevocationDto {
 /// `instance` / `layer:<id>` / `canonical_id:<id>` form, both round-tripped by
 /// the elastane-secret-scanner / elastane-core types.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AllowlistEntryDto {
     pub entry_id: String,
     pub rule_id: String,
@@ -2065,7 +2095,6 @@ pub struct AdminAllowlistAddRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminAllowlistAddResponse {
     pub entry: AllowlistEntryDto,
 }
@@ -2077,13 +2106,11 @@ pub struct AdminAllowlistRemoveRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminAllowlistRemoveResponse {
     pub deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminAllowlistListResponse {
     pub entries: Vec<AllowlistEntryDto>,
 }
@@ -2112,7 +2139,6 @@ pub struct AdminAllowlistImportRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminAllowlistImportResponse {
     pub imported: usize,
     pub replaced: bool,
@@ -2124,7 +2150,6 @@ pub struct AdminAllowlistImportResponse {
 /// load; in-flight server processes cache these at startup and require a
 /// restart to pick up changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminSecretPolicyGetResponse {
     pub policy: String,
     pub scan_on_sync: bool,
@@ -2150,7 +2175,6 @@ pub struct AdminSecretPolicySetRequest {
 /// [`AdminSecretPolicyGetResponse`] so callers can confirm the persisted
 /// state without a follow-up `get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminSecretPolicySetResponse {
     pub policy: String,
     pub scan_on_sync: bool,
@@ -2161,7 +2185,6 @@ pub struct AdminSecretPolicySetResponse {
 /// config is state-preserving, a running server hot-reloads these values on
 /// mutation, so the snapshot reflects the live behavior, not a pending restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGraphExpansionGetResponse {
     pub enabled: bool,
     pub decay: f64,
@@ -2186,7 +2209,6 @@ pub struct AdminGraphExpansionSetRequest {
 /// [`AdminGraphExpansionGetResponse`] so callers can confirm the persisted
 /// state without a follow-up `get`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGraphExpansionSetResponse {
     pub enabled: bool,
     pub decay: f64,
@@ -2207,7 +2229,6 @@ pub struct MaterializeTierConfigDto {
 /// control is state-preserving, a running server hot-reloads the value on
 /// mutation, so this reflects live behavior, not a pending restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminMaterializeConfigGetResponse {
     pub tiers: Vec<MaterializeTierConfigDto>,
 }
@@ -2224,7 +2245,6 @@ pub struct AdminMaterializeConfigSetRequest {
 /// Effective setting after the update lands. Mirrors the request so callers can
 /// confirm the persisted value without a follow-up `get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminMaterializeConfigSetResponse {
     pub tier: String,
     pub auto_materialize: bool,
@@ -2247,7 +2267,6 @@ pub struct AdminExtractionSetRequest {
 /// Effective extraction configuration after the replacement lands, echoed back
 /// so callers can confirm the persisted state without a follow-up read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminExtractionSetResponse {
     pub provider: String,
     pub model: String,
@@ -2258,7 +2277,6 @@ pub struct AdminExtractionSetResponse {
 /// `elastane_engine::gc::OrphanCandidate` so the admin endpoint can echo
 /// the firing-heuristic inputs without binding clients to the engine crate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OrphanCandidateDto {
     pub canonical_id: String,
     pub namespace_source_dir: String,
@@ -2287,7 +2305,6 @@ pub struct AdminGcScanRequest {
 /// second round-trip; `marked` / `already_retired` are zero unless the
 /// server actually applied the soft-mark (`applied == true`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGcScanResponse {
     pub layer_id: LayerId,
     pub total_live_nodes: u64,
@@ -2310,7 +2327,6 @@ pub struct AdminBackupRequest {}
 
 /// One database's outcome within a backup round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DbBackupOutcomeDto {
     pub db_name: String,
     /// `"full"` or `"incremental"` — what was actually written this round.
@@ -2323,7 +2339,6 @@ pub struct DbBackupOutcomeDto {
 
 /// Result of one backup round across every database in the slug.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminBackupResponse {
     pub round: u64,
     /// `"full"` or `"incremental"` — the round as requested.
@@ -2339,7 +2354,6 @@ pub struct AdminBackupChainRequest {}
 
 /// One round summarized for the chain listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ChainRoundDto {
     pub round: u64,
     /// `"full"` or `"incremental"`.
@@ -2351,7 +2365,6 @@ pub struct ChainRoundDto {
 
 /// The slug's backup chain as a list of rounds, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminBackupChainResponse {
     pub source_slug: String,
     pub rounds: Vec<ChainRoundDto>,
@@ -2362,7 +2375,6 @@ pub struct AdminBackupChainResponse {
 /// `LineageHeuristicInputs` to top-level fields so clients consume one DTO
 /// per candidate without nested re-typing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LineageCandidateDto {
     pub orphan_canonical_id: String,
     pub namespace_source_dir: String,
@@ -2402,7 +2414,6 @@ pub struct AdminGcLineageRequest {
 /// successor already carried a `SUPERSEDES` edge to the orphan. Carried in
 /// apply responses so dry-run operators can see exactly what was skipped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SkippedLineageDto {
     pub successor_canonical_id: String,
     pub orphan_canonical_id: String,
@@ -2414,7 +2425,6 @@ pub struct SkippedLineageDto {
 /// `orphans_already_linked` / `orphans_no_match` are zero unless the
 /// server actually applied the edge-insertion pass (`applied == true`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGcLineageResponse {
     pub layer_id: LayerId,
     pub total_orphans: u64,
@@ -2453,7 +2463,6 @@ pub struct AdminGcLineageEmbeddingRequest {
 
 /// One embedding-pass candidate carried over the wire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LineageEmbeddingCandidateDto {
     pub orphan_canonical_id: String,
     pub namespace_source_dir: String,
@@ -2470,7 +2479,6 @@ pub struct LineageEmbeddingCandidateDto {
 
 /// Result of one embedding-lineage invocation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGcLineageEmbeddingResponse {
     pub layer_id: LayerId,
     pub no_match_orphans_considered: u64,
@@ -2503,7 +2511,6 @@ pub struct AdminGcLineageRevertRequest {
 
 /// One edge dropped by an [`AdminGcLineageRevertRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DroppedLineageEdgeDto {
     pub from_canonical_id: String,
     pub to_canonical_id: String,
@@ -2511,7 +2518,6 @@ pub struct DroppedLineageEdgeDto {
 
 /// Result of a lineage-revert invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AdminGcLineageRevertResponse {
     pub layer_id: LayerId,
     pub edges_dropped: u64,
@@ -2801,5 +2807,90 @@ mod tests {
         assert!(json.contains("\"login_bearer_type\":\"id\""), "got {json}");
         let round_trip: IdpIssuerDto = serde_json::from_str(&json).unwrap();
         assert_eq!(round_trip, dto);
+    }
+
+    #[test]
+    fn update_request_without_content_or_revision_still_parses() {
+        // An older client sends content and no revision, and a metadata-only update sends neither
+        // content nor a removal list.
+        let old: MemoryUpdateRequest =
+            serde_json::from_str(r#"{"canonical_id":"a","content":"x","actor":"me"}"#).unwrap();
+        assert_eq!(old.content.as_deref(), Some("x"));
+        assert_eq!(old.write_revision, 0);
+        let meta_only: MemoryUpdateRequest =
+            serde_json::from_str(r#"{"canonical_id":"a","actor":"me","metadata":{"k":1}}"#).unwrap();
+        assert_eq!(meta_only.content, None);
+        assert_eq!(meta_only.remove_metadata, None);
+    }
+
+    #[test]
+    fn new_request_fields_are_omitted_when_unset_and_sent_when_set() {
+        let mut request = MemoryUpdateRequest::new("a", "me");
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["write_revision"], serde_json::json!(WRITE_REVISION));
+        for absent in ["content", "remove_metadata", "layer_id", "metadata"] {
+            assert!(json.get(absent).is_none(), "{absent}");
+        }
+        request.remove_metadata = Some(vec!["k".to_owned()]);
+        request.layer_id = Some(LayerId::new("shared").unwrap());
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["remove_metadata"], serde_json::json!(["k"]));
+        assert_eq!(json["layer_id"], serde_json::json!("shared"));
+    }
+
+    #[test]
+    fn a_serialized_update_always_carries_the_write_revision() {
+        // Built the way every client builds one, with or without other fields.
+        let bare = serde_json::to_value(MemoryUpdateRequest::new("a", "me")).unwrap();
+        assert_eq!(bare["write_revision"], serde_json::json!(WRITE_REVISION));
+        let filled = serde_json::to_value(MemoryUpdateRequest {
+            content: Some("x".to_owned()),
+            remove_metadata: Some(vec!["k".to_owned()]),
+            ..MemoryUpdateRequest::new("a", "me")
+        })
+        .unwrap();
+        assert_eq!(filled["write_revision"], serde_json::json!(WRITE_REVISION));
+        const { assert!(WRITE_REVISION > 0, "a zero revision would read as an old client") };
+    }
+
+    #[test]
+    fn responses_ignore_fields_they_do_not_know() {
+        // A newer server may add response fields. Clients from this release on ignore them instead
+        // of failing the whole call.
+        let update: MemoryUpdateResponse =
+            serde_json::from_str(r#"{"canonical_id":"a","layer_id":"shared","holder_layers":["shared"],"future":1}"#)
+                .unwrap();
+        assert_eq!(update.canonical_id, "a");
+        let delete: MemoryDeleteResponse = serde_json::from_str(r#"{"deleted":true,"future":{"x":1}}"#).unwrap();
+        assert!(delete.deleted);
+        let extract: MemoryExtractResponse = serde_json::from_str(
+            r#"{"canonical_id":"a","content":"c","source_layer":"s","properties":{},"future":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(extract.content, "c");
+        let clear: ClearDecreeResponse =
+            serde_json::from_str(r#"{"canonical_id":"a","layer_id":"s","previous_strength":"binding","future":0}"#)
+                .unwrap();
+        assert_eq!(clear.previous_strength, "binding");
+        // Requests still refuse them.
+        assert!(
+            serde_json::from_str::<MemoryUpdateRequest>(r#"{"canonical_id":"a","actor":"me","future":1}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn add_and_batch_requests_carry_the_id_field_and_the_revision() {
+        let add: MemoryAddRequest =
+            serde_json::from_str(r#"{"content":"x","actor":"me","canonical_id":"notes:a","write_revision":1}"#)
+                .unwrap();
+        assert_eq!(add.canonical_id.as_deref(), Some("notes:a"));
+        assert_eq!(add.write_revision, Some(1));
+        let batch: MemoryAddBatchRequest = serde_json::from_str(r#"{"items":[],"write_revision":1}"#).unwrap();
+        assert_eq!(batch.write_revision, Some(1));
+        // Ingestion leaves both unset, and they stay off the wire.
+        let plain: MemoryAddBatchRequest = serde_json::from_str(r#"{"items":[]}"#).unwrap();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("write_revision"));
+        // Unknown fields still fail loudly.
+        assert!(serde_json::from_str::<MemoryAddRequest>(r#"{"content":"x","actor":"me","bogus":1}"#).is_err());
     }
 }

@@ -18,6 +18,13 @@ pub enum Error {
     #[error("invalid canonical ID: {0}")]
     InvalidCanonicalId(String),
 
+    /// A strict insert found a node already stored under the canonical ID.
+    ///
+    /// The message is a server-to-bridge contract. Clients match
+    /// [`NODE_ALREADY_EXISTS_MESSAGE`], so changing it breaks them.
+    #[error("{}: {canonical_id}", NODE_ALREADY_EXISTS_MESSAGE)]
+    NodeAlreadyExists { canonical_id: String },
+
     /// A tier name failed validation.
     #[error("invalid tier name `{name}`: {reason}")]
     InvalidTierName { name: String, reason: String },
@@ -122,10 +129,45 @@ pub enum Error {
     #[error("invalid certification: {reason}")]
     InvalidCertification { reason: String },
 
+    /// The spill directory beside a database holds vector spill files.
+    ///
+    /// Opening would restore them without a write-ahead record. The open is
+    /// refused so the operator can recover the embeddings deliberately.
+    #[error(
+        "refusing to open `{db_path}`: the spill directory `{spill_dir}` holds {count} leftover vector spill file(s). \
+         Recover: move the spill directory aside and reopen. Count live `Memory` nodes with no embedding. \
+         If there are none, delete the moved directory. Otherwise run `db reembed`. \
+         Nodes written without an embedding provider count too, and reembed covers them"
+    )]
+    VectorSpillLeftover {
+        db_path: String,
+        spill_dir: String,
+        count: usize,
+    },
+
+    /// A metadata filter could not be applied as written.
+    #[error("invalid filter: {0}")]
+    InvalidFilter(String),
+
+    /// A query vector's width differs from the vector index's.
+    #[error("query vector has {actual} dimensions, but the index on `{label}.{property}` holds {expected}")]
+    VectorDimensionMismatch {
+        label: String,
+        property: String,
+        expected: usize,
+        actual: usize,
+    },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
 }
+
+/// The text a strict-insert collision carries.
+///
+/// Defined once. The MCP bridge matches it to tell a collision from a binding
+/// decree, which also returns 409. A test pins it.
+pub const NODE_ALREADY_EXISTS_MESSAGE: &str = "node already exists";
 
 #[cfg(test)]
 mod tests {
@@ -152,6 +194,15 @@ mod tests {
     fn invalid_canonical_id_display() {
         let err = Error::InvalidCanonicalId("bad-id".to_string());
         assert_eq!(err.to_string(), "invalid canonical ID: bad-id");
+    }
+
+    #[test]
+    fn node_already_exists_keeps_its_wire_message() {
+        assert_eq!(NODE_ALREADY_EXISTS_MESSAGE, "node already exists");
+        let err = Error::NodeAlreadyExists {
+            canonical_id: "note:a".to_string(),
+        };
+        assert_eq!(err.to_string(), "node already exists: note:a");
     }
 
     #[test]

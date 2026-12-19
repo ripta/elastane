@@ -66,12 +66,33 @@ pub(crate) enum MemoryAction {
         limit: usize,
 
         /// Cursor: canonical ID of the last item on the previous page.
+        ///
+        /// An ID can repeat across layers. Pair it with `--after-layer`. Without
+        /// it, the page restarts at the first copy of this ID and runs past
+        /// `--limit` until it has passed every copy.
         #[arg(long)]
         after: Option<String>,
+
+        /// Cursor: layer of the last item on the previous page.
+        #[arg(long, requires = "after")]
+        after_layer: Option<String>,
 
         /// Restrict to a specific layer.
         #[arg(long)]
         layer: Option<String>,
+
+        /// Keep only memories whose property equals a value: key=value.
+        ///
+        /// Repeat the flag to require several properties. The key is the stored property
+        /// name, so a key written with `--metadata source=x` is `source`. A value parses as
+        /// JSON when it can, so `count=5` matches the number 5. A JSON list such as
+        /// `tag=["a","b"]` matches any of its values.
+        #[arg(long)]
+        filter: Vec<String>,
+
+        /// A JSON object of filters, merged over `--filter`.
+        #[arg(long)]
+        filter_json: Option<String>,
 
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
@@ -90,6 +111,10 @@ pub(crate) enum MemoryAction {
     Get {
         /// Canonical ID of the memory.
         id: String,
+
+        /// Read this layer's copy. Without it, the most authoritative copy is read.
+        #[arg(long)]
+        layer: Option<String>,
 
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
@@ -150,6 +175,16 @@ pub(crate) enum MemoryAction {
         /// anchor/decay/discount. Captured during the actual scoring pass.
         #[arg(long)]
         explain: bool,
+
+        /// Score only memories whose property equals a value: key=value.
+        ///
+        /// Repeat the flag to require several properties. See `memory list --filter`.
+        #[arg(long)]
+        filter: Vec<String>,
+
+        /// A JSON object of filters, merged over `--filter`.
+        #[arg(long)]
+        filter_json: Option<String>,
 
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
@@ -217,6 +252,12 @@ pub(crate) enum MemoryAction {
         /// Memory content text.
         content: String,
 
+        /// Name the new memory. Strict insert: an ID that is already taken is refused with a 409.
+        /// Not combinable with --infer, which names its facts by content. Reserved prefixes
+        /// (`ingest:`, `fact:`, `entity:`, `ref:`, `wiki:page:`, `page:`) are refused.
+        #[arg(long = "id", conflicts_with = "infer")]
+        canonical_id: Option<String>,
+
         /// Actor performing the write (defaults to system username).
         #[arg(long)]
         actor: Option<String>,
@@ -230,11 +271,13 @@ pub(crate) enum MemoryAction {
         layer: Option<String>,
 
         /// Metadata key=value pairs (repeatable). Values are parsed as JSON, falling back to string.
-        #[arg(long)]
+        /// Not combinable with --infer.
+        #[arg(long, conflicts_with = "infer")]
         metadata: Vec<String>,
 
         /// Full JSON object merged with --metadata (wins on key conflict).
-        #[arg(long)]
+        /// Not combinable with --infer.
+        #[arg(long, conflicts_with = "infer")]
         metadata_json: Option<String>,
 
         /// Run fact extraction on the content.
@@ -259,13 +302,18 @@ pub(crate) enum MemoryAction {
         instance: Option<String>,
     },
 
-    /// Update an existing memory's content and metadata.
+    /// Update an existing memory. Metadata keys merge: only the keys named change.
     Update {
         /// Canonical ID of the memory to update.
         id: String,
 
-        /// New memory content text.
-        content: String,
+        /// New memory content text. When omitted, the body and its embedding are kept.
+        content: Option<String>,
+
+        /// The layer whose copy to update. Without it, your writable layer's copy if it holds the
+        /// ID, else the only visible holder.
+        #[arg(long)]
+        layer: Option<String>,
 
         /// Actor performing the write (defaults to system username).
         #[arg(long)]
@@ -282,6 +330,10 @@ pub(crate) enum MemoryAction {
         /// Full JSON object merged with --metadata (wins on key conflict).
         #[arg(long)]
         metadata_json: Option<String>,
+
+        /// Metadata key to remove (repeatable). A key may not also be set.
+        #[arg(long = "remove-metadata")]
+        remove_metadata: Vec<String>,
 
         /// Change the decree strength of the revised node. When omitted, an
         /// existing decree is preserved.
@@ -305,6 +357,10 @@ pub(crate) enum MemoryAction {
     ClearDecree {
         /// Canonical ID of the decree to clear.
         id: String,
+
+        /// The layer whose copy to clear. Required when your writable layer does not hold the ID.
+        #[arg(long)]
+        layer: Option<String>,
 
         /// Actor performing the clear (defaults to system username).
         #[arg(long)]
@@ -377,6 +433,10 @@ pub(crate) enum MemoryAction {
     Delete {
         /// Canonical ID of the memory to delete.
         id: String,
+
+        /// The layer whose copy to delete. Required when your writable layer does not hold the ID.
+        #[arg(long)]
+        layer: Option<String>,
 
         /// Actor performing the delete (defaults to system username).
         #[arg(long)]
@@ -507,6 +567,10 @@ pub(crate) enum MemoryAction {
         /// Canonical ID of the memory to export.
         id: String,
 
+        /// Export this layer's copy. Without it, the most authoritative copy is exported.
+        #[arg(long)]
+        layer: Option<String>,
+
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Json)]
         output: OutputFormat,
@@ -567,11 +631,28 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
         MemoryAction::List {
             limit,
             after,
+            after_layer,
             layer,
+            filter,
+            filter_json,
             output,
             ..
-        } => cmd_list(&transport, session_id.as_deref(), limit, after, layer, output).await,
-        MemoryAction::Get { id, output, .. } => cmd_get(&transport, session_id.as_deref(), &id, output).await,
+        } => {
+            cmd_list(
+                &transport,
+                session_id.as_deref(),
+                limit,
+                after,
+                after_layer,
+                layer,
+                parse_filter(&filter, filter_json.as_deref())?,
+                output,
+            )
+            .await
+        }
+        MemoryAction::Get { id, layer, output, .. } => {
+            cmd_get(&transport, session_id.as_deref(), &id, layer, output).await
+        }
         MemoryAction::Search {
             query,
             k,
@@ -584,6 +665,8 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
             certified_only,
             ranking,
             explain,
+            filter,
+            filter_json,
             output,
             ..
         } => {
@@ -601,6 +684,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 certified_only,
                 ranking.as_deref(),
                 explain,
+                parse_filter(&filter, filter_json.as_deref())?,
                 output,
             )
             .await
@@ -610,6 +694,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
         MemoryAction::Config { output, .. } => cmd_config(&transport, session_id.as_deref(), output).await,
         MemoryAction::Add {
             content,
+            canonical_id,
             actor,
             memory_type,
             layer,
@@ -624,6 +709,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 &transport,
                 session_id.as_deref(),
                 content,
+                canonical_id,
                 actor,
                 memory_type,
                 layer,
@@ -638,10 +724,12 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
         MemoryAction::Update {
             id,
             content,
+            layer,
             actor,
             memory_type,
             metadata,
             metadata_json,
+            remove_metadata,
             decree,
             output,
             ..
@@ -651,18 +739,24 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 session_id.as_deref(),
                 &id,
                 content,
+                layer,
                 actor,
                 memory_type,
                 &metadata,
                 metadata_json.as_deref(),
+                remove_metadata,
                 decree,
                 output,
             )
             .await
         }
-        MemoryAction::ClearDecree { id, actor, output, .. } => {
-            cmd_clear_decree(&transport, session_id.as_deref(), &id, actor, output).await
-        }
+        MemoryAction::ClearDecree {
+            id,
+            layer,
+            actor,
+            output,
+            ..
+        } => cmd_clear_decree(&transport, session_id.as_deref(), &id, layer, actor, output).await,
         MemoryAction::Certify {
             id,
             layer,
@@ -673,9 +767,13 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
         MemoryAction::RevokeCertification { id, layer, output, .. } => {
             cmd_revoke_certification(&transport, session_id.as_deref(), &id, &layer, output).await
         }
-        MemoryAction::Delete { id, actor, output, .. } => {
-            cmd_delete(&transport, session_id.as_deref(), &id, actor, output).await
-        }
+        MemoryAction::Delete {
+            id,
+            layer,
+            actor,
+            output,
+            ..
+        } => cmd_delete(&transport, session_id.as_deref(), &id, layer, actor, output).await,
         MemoryAction::DeleteAll {
             actor,
             layer,
@@ -714,7 +812,9 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
         MemoryAction::Summarize { layer, output, .. } => {
             cmd_summarize(&transport, session_id.as_deref(), layer, output).await
         }
-        MemoryAction::Export { id, output, .. } => cmd_export(&transport, session_id.as_deref(), &id, output).await,
+        MemoryAction::Export { id, layer, output, .. } => {
+            cmd_export(&transport, session_id.as_deref(), &id, layer, output).await
+        }
         MemoryAction::Import {
             actor,
             layer,
@@ -759,18 +859,30 @@ fn extract_common(action: &MemoryAction) -> (Option<&Path>, Option<&str>) {
 // Handlers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_list(
     transport: &Transport,
     session_id: Option<&str>,
     limit: usize,
     after: Option<String>,
+    after_layer: Option<String>,
     layer: Option<String>,
+    filter: Option<HashMap<String, serde_json::Value>>,
     output: OutputFormat,
 ) -> CliResult<()> {
+    let after_layer = after_layer
+        .map(|s| {
+            LayerId::new(&s).map_err(|e| CliError::Validation {
+                reason: format!("invalid --after-layer: {e}"),
+            })
+        })
+        .transpose()?;
     let request = MemoryListRequest {
-        layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
+        layer_id: parse_layer(layer, "--layer")?,
         limit: Some(limit),
         after,
+        after_layer,
+        filter,
     };
     let bytes = post_json(transport, "/memory/list", &request, session_id)
         .await
@@ -810,9 +922,16 @@ async fn cmd_list(
     Ok(())
 }
 
-async fn cmd_get(transport: &Transport, session_id: Option<&str>, id: &str, output: OutputFormat) -> CliResult<()> {
+async fn cmd_get(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    layer: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
     let request = MemoryExtractRequest {
         canonical_id: id.to_string(),
+        layer_id: parse_layer(layer, "--layer")?,
     };
     let bytes = post_json(transport, "/memory/extract", &request, session_id)
         .await
@@ -824,6 +943,12 @@ async fn cmd_get(transport: &Transport, session_id: Option<&str>, id: &str, outp
         OutputFormat::Table => {
             println!("ID:      {}", response.canonical_id);
             println!("Layer:   {}", response.source_layer.as_str());
+            if response.holder_layers.len() > 1 {
+                println!("Held by: {}", layer_list(&response.holder_layers));
+            }
+            if let Some(writable) = &response.writable_layer {
+                println!("Your writable copy: {}", writable.as_str());
+            }
             println!("Content: {}", response.content);
             if !response.properties.is_empty() {
                 println!("Properties:");
@@ -851,6 +976,7 @@ async fn cmd_search(
     certified_only: bool,
     ranking: Option<&str>,
     explain: bool,
+    filter: Option<HashMap<String, serde_json::Value>>,
     output: OutputFormat,
 ) -> CliResult<()> {
     let ranking_dto = match ranking {
@@ -920,6 +1046,7 @@ async fn cmd_search(
         min_score,
         explain,
         certified_only,
+        filter,
     };
 
     let bytes = post_json(transport, "/search", &request, session_id)
@@ -1102,27 +1229,62 @@ fn resolve_actor(actor: Option<String>) -> CliResult<String> {
         })
 }
 
+/// Parses an optional layer argument. A bad layer ID is a loud error, not a panic.
+fn parse_layer(layer: Option<String>, flag: &str) -> CliResult<Option<LayerId>> {
+    layer
+        .map(|s| {
+            LayerId::new(&s).map_err(|e| CliError::Validation {
+                reason: format!("invalid {flag}: {e}"),
+            })
+        })
+        .transpose()
+}
+
+fn layer_list(layers: &[LayerId]) -> String {
+    layers.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Parses `--metadata` and `--metadata-json` into one map.
+///
+/// An empty map becomes `None`. On update that is harmless, since the server treats an empty map as
+/// absent too.
 fn parse_metadata(
     metadata: &[String],
     metadata_json: Option<&str>,
 ) -> CliResult<Option<HashMap<String, serde_json::Value>>> {
+    parse_key_values(metadata, metadata_json, "--metadata", "--metadata-json")
+}
+
+/// Parses `--filter` and `--filter-json` into one map, in the same shape as `--metadata`.
+///
+/// The server checks the grammar, so a map value or an empty list is refused there by key.
+fn parse_filter(filter: &[String], filter_json: Option<&str>) -> CliResult<Option<HashMap<String, serde_json::Value>>> {
+    parse_key_values(filter, filter_json, "--filter", "--filter-json")
+}
+
+fn parse_key_values(
+    entries: &[String],
+    json: Option<&str>,
+    flag: &str,
+    json_flag: &str,
+) -> CliResult<Option<HashMap<String, serde_json::Value>>> {
     let mut map = HashMap::new();
 
-    for entry in metadata {
+    for entry in entries {
         let (key, value) = entry.split_once('=').ok_or_else(|| CliError::Validation {
-            reason: format!("invalid --metadata format `{entry}`: expected key=value"),
+            reason: format!("invalid {flag} format `{entry}`: expected key=value"),
         })?;
         let parsed: serde_json::Value =
             serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
         map.insert(key.to_string(), parsed);
     }
 
-    if let Some(json_str) = metadata_json {
+    if let Some(json_str) = json {
         let obj: HashMap<String, serde_json::Value> =
             serde_json::from_str(json_str).map_err(|e| CliError::Validation {
-                reason: format!("invalid --metadata-json: {e}"),
+                reason: format!("invalid {json_flag}: {e}"),
             })?;
-        // --metadata-json wins on key conflict.
+        // The JSON flag wins on key conflict.
         map.extend(obj);
     }
 
@@ -1138,6 +1300,7 @@ async fn cmd_add(
     transport: &Transport,
     session_id: Option<&str>,
     content: String,
+    canonical_id: Option<String>,
     actor: Option<String>,
     memory_type: Option<String>,
     layer: Option<String>,
@@ -1152,12 +1315,14 @@ async fn cmd_add(
 
     let request = MemoryAddRequest {
         content,
-        layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
+        canonical_id,
+        layer_id: parse_layer(layer, "--layer")?,
         actor,
         memory_type,
         metadata,
         infer: if infer { Some(true) } else { None },
         decree_strength: decree.map(|d| d.as_str().to_owned()),
+        write_revision: Some(elastane_protocol::WRITE_REVISION),
     };
     let bytes = post_json(transport, "/memory/add", &request, session_id)
         .await
@@ -1187,11 +1352,13 @@ async fn cmd_update(
     transport: &Transport,
     session_id: Option<&str>,
     id: &str,
-    content: String,
+    content: Option<String>,
+    layer: Option<String>,
     actor: Option<String>,
     memory_type: Option<String>,
     metadata: &[String],
     metadata_json: Option<&str>,
+    remove_metadata: Vec<String>,
     decree: Option<DecreeStrengthArg>,
     output: OutputFormat,
 ) -> CliResult<()> {
@@ -1199,12 +1366,17 @@ async fn cmd_update(
     let metadata = parse_metadata(metadata, metadata_json)?;
 
     let request = MemoryUpdateRequest {
-        canonical_id: id.to_string(),
         content,
-        actor,
         memory_type,
         metadata,
+        remove_metadata: if remove_metadata.is_empty() {
+            None
+        } else {
+            Some(remove_metadata)
+        },
+        layer_id: parse_layer(layer, "--layer")?,
         decree_strength: decree.map(|d| d.as_str().to_owned()),
+        ..MemoryUpdateRequest::new(id, actor)
     };
     let bytes = post_json(transport, "/memory/update", &request, session_id)
         .await
@@ -1216,6 +1388,12 @@ async fn cmd_update(
         OutputFormat::Table => {
             println!("ID:    {}", response.canonical_id);
             println!("Layer: {}", response.layer_id.as_str());
+            if !response.shadowed_by.is_empty() {
+                println!(
+                    "Note:  a read prefers the copy in {}, not this one",
+                    layer_list(&response.shadowed_by)
+                );
+            }
         }
     }
     Ok(())
@@ -1225,6 +1403,7 @@ async fn cmd_clear_decree(
     transport: &Transport,
     session_id: Option<&str>,
     id: &str,
+    layer: Option<String>,
     actor: Option<String>,
     output: OutputFormat,
 ) -> CliResult<()> {
@@ -1233,6 +1412,7 @@ async fn cmd_clear_decree(
     let request = ClearDecreeRequest {
         canonical_id: id.to_string(),
         actor,
+        layer_id: parse_layer(layer, "--layer")?,
     };
     let bytes = post_json(transport, "/memory/clear-decree", &request, session_id)
         .await
@@ -1317,6 +1497,7 @@ async fn cmd_delete(
     transport: &Transport,
     session_id: Option<&str>,
     id: &str,
+    layer: Option<String>,
     actor: Option<String>,
     output: OutputFormat,
 ) -> CliResult<()> {
@@ -1325,6 +1506,7 @@ async fn cmd_delete(
     let request = MemoryDeleteRequest {
         canonical_id: id.to_string(),
         actor,
+        layer_id: parse_layer(layer, "--layer")?,
     };
     let bytes = post_json(transport, "/memory/delete", &request, session_id)
         .await
@@ -1352,7 +1534,7 @@ async fn cmd_delete_all(
     confirm: bool,
     output: OutputFormat,
 ) -> CliResult<()> {
-    let layer_id = layer.map(|s| LayerId::new(&s).unwrap());
+    let layer_id = parse_layer(layer, "--layer")?;
 
     if !confirm {
         // Dry-run: show what would be deleted via memory list.
@@ -1360,6 +1542,8 @@ async fn cmd_delete_all(
             layer_id: layer_id.clone(),
             limit: Some(1000),
             after: None,
+            after_layer: None,
+            filter: None,
         };
         let bytes = post_json(transport, "/memory/list", &request, session_id)
             .await
@@ -1429,8 +1613,12 @@ async fn cmd_internalize(
 
     let request = InternalizeRequest {
         canonical_id: id.to_string(),
-        source_layer_id: LayerId::new(source_layer).unwrap(),
-        target_layer_id: LayerId::new(target_layer).unwrap(),
+        source_layer_id: LayerId::new(source_layer).map_err(|e| CliError::Validation {
+            reason: format!("invalid --source-layer: {e}"),
+        })?,
+        target_layer_id: LayerId::new(target_layer).map_err(|e| CliError::Validation {
+            reason: format!("invalid --target-layer: {e}"),
+        })?,
         actor,
         text_override,
     };
@@ -1468,7 +1656,7 @@ async fn cmd_add_batch(
     output: OutputFormat,
 ) -> CliResult<()> {
     let default_actor = resolve_actor(actor)?;
-    let layer_id = layer.map(|s| LayerId::new(&s).unwrap());
+    let layer_id = parse_layer(layer, "--layer")?;
 
     let mut stdin_buf = String::new();
     std::io::stdin()
@@ -1516,7 +1704,12 @@ async fn cmd_add_batch(
             let item_layer = val
                 .get("layer_id")
                 .and_then(|v| v.as_str())
-                .map(|s| LayerId::new(s).unwrap())
+                .map(|s| {
+                    LayerId::new(s).map_err(|e| CliError::Validation {
+                        reason: format!("invalid item layer_id: {e}"),
+                    })
+                })
+                .transpose()?
                 .or_else(|| layer_id.clone());
             let item_type = val
                 .get("memory_type")
@@ -1530,12 +1723,14 @@ async fn cmd_add_batch(
 
             Ok(MemoryAddRequest {
                 content,
+                canonical_id: None,
                 layer_id: item_layer,
                 actor: item_actor,
                 memory_type: item_type,
                 metadata: item_metadata,
                 infer: item_infer,
                 decree_strength: None,
+                write_revision: None,
             })
         })
         .collect::<CliResult<Vec<_>>>()?;
@@ -1544,6 +1739,7 @@ async fn cmd_add_batch(
         items,
         ingestion_run: None,
         dry_run: false,
+        write_revision: None,
     };
     let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
         .await
@@ -1578,7 +1774,7 @@ async fn cmd_summarize(
     output: OutputFormat,
 ) -> CliResult<()> {
     let request = MemorySummarizeRequest {
-        layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
+        layer_id: parse_layer(layer, "--layer")?,
     };
     let bytes = post_json(transport, "/memory/summarize", &request, session_id)
         .await
@@ -1596,9 +1792,16 @@ async fn cmd_summarize(
     Ok(())
 }
 
-async fn cmd_export(transport: &Transport, session_id: Option<&str>, id: &str, output: OutputFormat) -> CliResult<()> {
+async fn cmd_export(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    layer: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
     let request = MemoryExportRequest {
         canonical_id: id.to_string(),
+        layer_id: parse_layer(layer, "--layer")?,
     };
     let bytes = post_json(transport, "/memory/export", &request, session_id)
         .await
@@ -1610,6 +1813,9 @@ async fn cmd_export(transport: &Transport, session_id: Option<&str>, id: &str, o
         OutputFormat::Table => {
             let sg = &response.subgraph;
             println!("ID:         {}", sg.canonical_id);
+            if response.holder_layers.len() > 1 {
+                println!("Held by:    {}", layer_list(&response.holder_layers));
+            }
             println!("Label:      {}", sg.label);
             println!("Properties: {}", sg.properties.len());
             println!("Edges:      {}", sg.edges.len());
@@ -1648,7 +1854,7 @@ async fn cmd_import(
 
     let request = MemoryImportRequest {
         subgraph,
-        layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
+        layer_id: parse_layer(layer, "--layer")?,
         actor,
     };
     let bytes = post_json(transport, "/memory/import", &request, session_id)
@@ -1735,5 +1941,140 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
             print!("{cell:<width$}", width = widths[i]);
         }
         println!();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+    use crate::{Cli, Command};
+
+    fn memory_action(args: &[&str]) -> MemoryAction {
+        let mut argv = vec!["elastane", "memory"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).expect("arguments parse").command {
+            Command::Memory { action } => action,
+            _ => panic!("expected a memory command"),
+        }
+    }
+
+    fn refused(args: &[&str]) -> bool {
+        let mut argv = vec!["elastane", "memory"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv).is_err()
+    }
+
+    #[test]
+    fn add_takes_an_id_flag() {
+        match memory_action(&["add", "text", "--id", "notes:a"]) {
+            MemoryAction::Add { canonical_id, .. } => assert_eq!(canonical_id.as_deref(), Some("notes:a")),
+            other => panic!("expected add, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn infer_conflicts_with_the_id_and_metadata_flags() {
+        assert!(refused(&["add", "text", "--infer", "--id", "notes:a"]));
+        assert!(refused(&["add", "text", "--infer", "--metadata", "k=v"]));
+        assert!(refused(&["add", "text", "--infer", "--metadata-json", "{}"]));
+        // Each flag alone with infer is fine, and so are the others without it.
+        memory_action(&["add", "text", "--infer"]);
+        memory_action(&["add", "text", "--id", "notes:a", "--metadata", "k=v"]);
+    }
+
+    #[test]
+    fn update_content_is_optional_and_removal_repeats() {
+        match memory_action(&["update", "notes:a", "--remove-metadata", "x", "--remove-metadata", "y"]) {
+            MemoryAction::Update {
+                content,
+                remove_metadata,
+                ..
+            } => {
+                assert_eq!(content, None);
+                assert_eq!(remove_metadata, vec!["x".to_owned(), "y".to_owned()]);
+            }
+            other => panic!("expected update, got {other:?}"),
+        }
+        match memory_action(&["update", "notes:a", "new text", "--layer", "shared"]) {
+            MemoryAction::Update { content, layer, .. } => {
+                assert_eq!(content.as_deref(), Some("new text"));
+                assert_eq!(layer.as_deref(), Some("shared"));
+            }
+            other => panic!("expected update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn delete_clear_decree_get_and_export_take_a_layer() {
+        for args in [
+            &["delete", "notes:a", "--layer", "shared"][..],
+            &["clear-decree", "notes:a", "--layer", "shared"][..],
+            &["get", "notes:a", "--layer", "shared"][..],
+            &["export", "notes:a", "--layer", "shared"][..],
+        ] {
+            let layer = match memory_action(args) {
+                MemoryAction::Delete { layer, .. }
+                | MemoryAction::ClearDecree { layer, .. }
+                | MemoryAction::Get { layer, .. }
+                | MemoryAction::Export { layer, .. } => layer,
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(layer.as_deref(), Some("shared"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_layer_is_a_validation_error_not_a_panic() {
+        let err = parse_layer(Some(String::new()), "--layer").unwrap_err();
+        assert!(matches!(err, CliError::Validation { .. }));
+        assert!(err.to_string().contains("--layer"));
+        assert!(parse_layer(None, "--layer").unwrap().is_none());
+        assert_eq!(
+            parse_layer(Some("a".to_owned()), "--layer").unwrap().unwrap().as_str(),
+            "a"
+        );
+    }
+
+    #[test]
+    fn an_empty_metadata_map_parses_to_none() {
+        // The server treats an empty map as absent too, so this never changes what an update does.
+        assert_eq!(parse_metadata(&[], Some("{}")).unwrap(), None);
+        assert_eq!(parse_metadata(&[], None).unwrap(), None);
+        let parsed = parse_metadata(&["count=5".to_owned()], None).unwrap().unwrap();
+        assert_eq!(parsed["count"], serde_json::json!(5));
+    }
+
+    #[test]
+    fn filter_flags_parse_like_metadata_with_bare_stored_keys() {
+        assert_eq!(parse_filter(&[], None).unwrap(), None);
+        assert_eq!(parse_filter(&[], Some("{}")).unwrap(), None);
+        let parsed = parse_filter(
+            &[
+                "count=5".to_owned(),
+                "tag=[\"a\",\"b\"]".to_owned(),
+                "source=docs".to_owned(),
+            ],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed["count"], serde_json::json!(5));
+        assert_eq!(parsed["tag"], serde_json::json!(["a", "b"]));
+        assert_eq!(parsed["source"], serde_json::json!("docs"));
+        // The JSON flag wins on a conflict.
+        let parsed = parse_filter(&["count=5".to_owned()], Some("{\"count\": 6}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed["count"], serde_json::json!(6));
+    }
+
+    #[test]
+    fn a_bad_filter_flag_names_the_flag() {
+        let err = parse_filter(&["no-equals".to_owned()], None).unwrap_err().to_string();
+        assert!(err.contains("--filter"), "{err}");
+        let err = parse_filter(&[], Some("[1]")).unwrap_err().to_string();
+        assert!(err.contains("--filter-json"), "{err}");
     }
 }

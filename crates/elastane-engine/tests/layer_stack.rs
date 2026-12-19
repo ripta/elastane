@@ -57,6 +57,35 @@ fn assert_layer_ids(actual: &[LayerId], expected: &[&str]) {
     assert_eq!(actual, expected);
 }
 
+// ── Strict insert collision ────────────────────────────────────
+
+#[test]
+fn insert_node_collision_is_its_own_error_that_names_the_id() {
+    let stack = build_stack();
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String("note:taken".into()));
+    props.insert("body".to_owned(), Value::String("first".into()));
+    stack.insert_node("private", "Memory", props.clone(), "tester").unwrap();
+
+    let err = stack.insert_node("private", "Memory", props, "tester").unwrap_err();
+    match &err {
+        elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { canonical_id }) => {
+            assert_eq!(canonical_id, "note:taken");
+        }
+        other => panic!("expected NodeAlreadyExists, got {other:?}"),
+    }
+    assert!(err.to_string().contains(elastane_core::NODE_ALREADY_EXISTS_MESSAGE));
+
+    // A missing ID is still a different error.
+    let mut no_id = HashMap::new();
+    no_id.insert("body".to_owned(), Value::String("x".into()));
+    let missing = stack.insert_node("private", "Memory", no_id, "tester").unwrap_err();
+    assert!(!matches!(
+        missing,
+        elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. })
+    ));
+}
+
 // ── Consensus scan tests ───────────────────────────────────────
 
 #[test]
@@ -2332,7 +2361,6 @@ fn decree_search_request(ranking: RankingPolicy) -> SearchRequest {
             property: "embedding".to_owned(),
             query_vector: vec![1.0, 0.0, 0.0],
             ef: None,
-            filters: None,
         }),
         text: Some(TextQuery {
             property: "body".to_owned(),
@@ -2344,6 +2372,7 @@ fn decree_search_request(ranking: RankingPolicy) -> SearchRequest {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     }
 }
 
@@ -2730,7 +2759,6 @@ fn search_rrf_boosts_cross_layer_hits() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -2742,6 +2770,7 @@ fn search_rrf_boosts_cross_layer_hits() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -2779,7 +2808,6 @@ fn search_rrf_deduplicates_by_canonical_id() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -2791,6 +2819,7 @@ fn search_rrf_deduplicates_by_canonical_id() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -2823,7 +2852,6 @@ fn search_rrf_vector_only() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: None,
             k: 10,
@@ -2832,6 +2860,7 @@ fn search_rrf_vector_only() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -2877,6 +2906,7 @@ fn search_rrf_text_only() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -2911,7 +2941,6 @@ fn search_rrf_hybrid() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -2923,6 +2952,7 @@ fn search_rrf_hybrid() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -2964,7 +2994,6 @@ fn search_relevance_only_ignores_layer_priority() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -2976,6 +3005,7 @@ fn search_relevance_only_ignores_layer_priority() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3001,7 +3031,6 @@ fn search_relevance_only_ignores_layer_priority() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3013,6 +3042,7 @@ fn search_relevance_only_ignores_layer_priority() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3057,7 +3087,6 @@ fn search_relevance_only_deduplicates_by_canonical_id() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3069,6 +3098,7 @@ fn search_relevance_only_deduplicates_by_canonical_id() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3124,7 +3154,6 @@ fn search_priority_weighted_favors_higher_priority() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3136,6 +3165,7 @@ fn search_priority_weighted_favors_higher_priority() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3196,7 +3226,6 @@ fn search_priority_weighted_high_relevance_overcomes_low_priority() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3208,6 +3237,7 @@ fn search_priority_weighted_high_relevance_overcomes_low_priority() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3251,7 +3281,6 @@ fn search_priority_weighted_deduplicates_by_canonical_id() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3263,6 +3292,7 @@ fn search_priority_weighted_deduplicates_by_canonical_id() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3306,7 +3336,6 @@ fn search_priority_weighted_hybrid() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3318,6 +3347,7 @@ fn search_priority_weighted_hybrid() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3357,6 +3387,7 @@ fn search_empty_request_returns_empty() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3386,7 +3417,6 @@ fn search_respects_k_limit() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3398,6 +3428,7 @@ fn search_respects_k_limit() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3433,7 +3464,6 @@ fn search_conflict_policy_higher_priority_wins_dedup() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3445,6 +3475,7 @@ fn search_conflict_policy_higher_priority_wins_dedup() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3486,7 +3517,6 @@ fn search_conflict_policy_return_all() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3498,6 +3528,7 @@ fn search_conflict_policy_return_all() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3538,7 +3569,6 @@ fn search_conflict_policy_most_recent_wins() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3550,6 +3580,7 @@ fn search_conflict_policy_most_recent_wins() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3833,7 +3864,6 @@ fn search_conflict_policy_no_cid_never_deduped() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3845,6 +3875,7 @@ fn search_conflict_policy_no_cid_never_deduped() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3888,7 +3919,6 @@ fn search_conflict_policy_results_sorted_by_score() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -3900,6 +3930,7 @@ fn search_conflict_policy_results_sorted_by_score() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -3988,7 +4019,6 @@ fn integration_request(ranking: RankingPolicy) -> SearchRequest {
             property: "embedding".to_owned(),
             query_vector: vec![1.0, 0.0, 0.0],
             ef: None,
-            filters: None,
         }),
         text: Some(TextQuery {
             property: "body".to_owned(),
@@ -4000,6 +4030,7 @@ fn integration_request(ranking: RankingPolicy) -> SearchRequest {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     }
 }
 
@@ -4166,7 +4197,6 @@ fn integration_rrf_cross_layer_boost() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4178,6 +4208,7 @@ fn integration_rrf_cross_layer_boost() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4261,7 +4292,6 @@ fn integration_priority_weighted_vs_relevance_only_ordering() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4273,6 +4303,7 @@ fn integration_priority_weighted_vs_relevance_only_ordering() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4297,7 +4328,6 @@ fn integration_priority_weighted_vs_relevance_only_ordering() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4309,6 +4339,7 @@ fn integration_priority_weighted_vs_relevance_only_ordering() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4378,7 +4409,6 @@ fn integration_soft_delete_filtered_before_fusion() {
                     property: "embedding".to_owned(),
                     query_vector: vec![1.0, 0.0, 0.0],
                     ef: None,
-                    filters: None,
                 }),
                 text: Some(TextQuery {
                     property: "body".to_owned(),
@@ -4390,6 +4420,7 @@ fn integration_soft_delete_filtered_before_fusion() {
                 include_derivations: false,
                 diversity: None,
                 expansion: None,
+                filter: None,
             })
             .unwrap();
 
@@ -4457,7 +4488,6 @@ fn integration_no_canonical_id_never_deduped() {
                     property: "embedding".to_owned(),
                     query_vector: vec![1.0, 0.0, 0.0],
                     ef: None,
-                    filters: None,
                 }),
                 text: Some(TextQuery {
                     property: "body".to_owned(),
@@ -4469,6 +4499,7 @@ fn integration_no_canonical_id_never_deduped() {
                 include_derivations: false,
                 diversity: None,
                 expansion: None,
+                filter: None,
             })
             .unwrap();
 
@@ -4558,7 +4589,6 @@ fn search_per_layer_fusion_rrf_custom_k() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4570,6 +4600,7 @@ fn search_per_layer_fusion_rrf_custom_k() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4609,7 +4640,6 @@ fn search_per_layer_fusion_weighted() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4624,6 +4654,7 @@ fn search_per_layer_fusion_weighted() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4667,7 +4698,6 @@ fn search_per_layer_fusion_none_uses_default() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4679,6 +4709,7 @@ fn search_per_layer_fusion_none_uses_default() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4712,7 +4743,6 @@ fn search_per_layer_fusion_ignored_for_vector_only() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: None,
             k: 10,
@@ -4721,6 +4751,7 @@ fn search_per_layer_fusion_ignored_for_vector_only() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4760,6 +4791,7 @@ fn search_per_layer_fusion_ignored_for_text_only() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4797,7 +4829,6 @@ fn search_per_layer_fusion_rrf_across_layers() {
                 property: "embedding".to_owned(),
                 query_vector: vec![0.7, 0.7, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4809,6 +4840,7 @@ fn search_per_layer_fusion_rrf_across_layers() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4852,7 +4884,6 @@ fn search_per_layer_fusion_weighted_across_layers() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4867,6 +4898,7 @@ fn search_per_layer_fusion_weighted_across_layers() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4919,7 +4951,6 @@ fn search_per_layer_fusion_with_cross_layer_dedup() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4931,6 +4962,7 @@ fn search_per_layer_fusion_with_cross_layer_dedup() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 
@@ -4972,7 +5004,6 @@ fn search_per_layer_fusion_weighted_with_priority_weighted_ranking() {
                 property: "embedding".to_owned(),
                 query_vector: vec![1.0, 0.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "body".to_owned(),
@@ -4987,6 +5018,7 @@ fn search_per_layer_fusion_weighted_with_priority_weighted_ranking() {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         })
         .unwrap();
 

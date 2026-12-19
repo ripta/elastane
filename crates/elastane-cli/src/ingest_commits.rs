@@ -910,8 +910,10 @@ fn run_local(
                 ""
             }
             Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("node already exists") {
+                if matches!(
+                    e,
+                    elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. })
+                ) {
                     already_ingested += 1;
                     " (skipped — already ingested)"
                 } else {
@@ -997,12 +999,14 @@ async fn run_remote(
 
         items.push(MemoryAddRequest {
             content: enriched,
+            canonical_id: None,
             layer_id: None,
             actor: "ingest-commits".to_string(),
             memory_type: Some("episodic".to_string()),
             metadata: Some(metadata),
             infer: Some(false),
             decree_strength: None,
+            write_revision: None,
         });
     }
 
@@ -1024,6 +1028,7 @@ async fn run_remote(
             items: batch.to_vec(),
             ingestion_run: Some(ingestion_run.clone()),
             dry_run: false,
+            write_revision: None,
         };
         let bytes = post_json(&transport, "/memory/add-batch", &request, session_id.as_deref())
             .await

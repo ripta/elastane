@@ -7,10 +7,14 @@
 mod activation;
 pub mod auth;
 mod context;
+mod database_open;
 mod error;
+mod json_value;
 mod layer;
+mod metadata_filter;
 mod policy;
 mod registry;
+mod server_keys;
 mod templates;
 mod types;
 
@@ -23,8 +27,11 @@ pub use auth::{
     resolve_local_layer_actor, resolve_operator_identity,
 };
 pub use context::{ContextPath, ContextTree};
-pub use error::{Error, Result};
-pub use layer::{ContentSynthesizer, Layer};
+pub use database_open::{open_database, open_database_read_only, spill_dir_for};
+pub use error::{Error, NODE_ALREADY_EXISTS_MESSAGE, Result};
+pub use json_value::json_to_grafeo;
+pub use layer::{ContentSynthesizer, Layer, NodeMatch};
+pub use metadata_filter::{FilterCondition, MetadataFilter};
 pub use policy::{
     ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, resolve_effective_policy,
@@ -35,15 +42,22 @@ pub use registry::{
     OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, allowlist_scope_applies,
     compile_in_scope_allowlist,
 };
+pub use server_keys::{
+    BODY_DERIVED_KEYS, IDENTITY_KEYS, INGESTION_STAMP_KEYS, NEVER_CARRIED_KEYS, OTHER_SERVER_KEYS,
+    RECOMPUTED_KEY_PREFIXES, RECOMPUTED_KEYS, RESERVED_KEY_PREFIX, SECRET_SCAN_KEY_PREFIX, ServerKeyClass,
+    is_recomputed_key, is_server_written_key, server_key_class,
+};
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, CERTIFICATION_CERTIFIED_AT, CERTIFICATION_CERTIFIED_BY, CERTIFICATION_FINGERPRINT,
-    CERTIFICATION_REF, CERTIFICATION_SOURCE_INSTANCE, CascadeMaterializationResult, Certification, ConflictPolicy,
-    ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig, ConsensusDecision, CrossLayerFusionExplain,
-    DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, ExpansionRequest, GraphExpansionConfig,
-    HitClassification, HitExplain, ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity,
-    LayeredQueryResult, MaterializationStrategy, PerLayerFusion, PerLayerFusionExplain, Priority, Provenance,
-    RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor,
-    SyncMetadata, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery, certification_from,
-    content_fingerprint, decompose_fusion_contributions, decree_strength_from,
+    CERTIFICATION_RECOVERY_ACTOR, CERTIFICATION_REF, CERTIFICATION_SOURCE_INSTANCE, CascadeMaterializationResult,
+    Certification, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
+    ConsensusDecision, CrossLayerFusionExplain, DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy,
+    ExpansionRequest, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, GraphExpansionConfig, HitClassification,
+    HitExplain, ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
+    MaterializationStrategy, PerLayerFusion, PerLayerFusionExplain, Priority, Provenance, RankedHit, RankingPolicy,
+    RematerializationOutcome, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery,
+    TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery, certification_from, content_fingerprint,
+    convert_subgraph_fingerprint, converted_fingerprint, decompose_fusion_contributions, decree_strength_from,
+    legacy_content_fingerprint, recovered_fingerprint, reverted_fingerprint,
 };

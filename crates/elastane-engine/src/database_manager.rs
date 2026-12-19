@@ -8,8 +8,9 @@ use fs2::FileExt;
 use grafeo::{GrafeoDB, Value};
 
 use elastane_core::{
-    ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, ResolvedActivation, SyncCursor, TierConfig,
-    TierConfigMap, TierHierarchy, TierName, resolve_activation,
+    ActivationContext, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, LayerId, LayerRegistry,
+    ProjectActivationConfig, ResolvedActivation, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName,
+    resolve_activation,
 };
 use elastane_layer::SeparateDbLayer;
 
@@ -42,7 +43,7 @@ pub(crate) const REGISTRY_FILENAME: &str = "_registry.grafeo";
 pub(crate) const LEGACY_REGISTRY_FILENAME: &str = "_registry.db";
 
 /// The label used for sentinel metadata nodes inside each layer database.
-const SENTINEL_LABEL: &str = "_ElastaneMeta";
+pub(crate) const SENTINEL_LABEL: &str = "_ElastaneMeta";
 
 #[derive(Debug)]
 pub(crate) struct ProjectLock {
@@ -172,7 +173,7 @@ impl DatabaseManager {
 
         let databases = Self::open_registered_layers(&base_dir, &registry)?;
 
-        Ok(Self {
+        let mut manager = Self {
             base_dir,
             _lock_file: lock_file,
             databases,
@@ -180,7 +181,9 @@ impl DatabaseManager {
             registry: Some(registry),
             hierarchy: Some(hierarchy),
             tier_configs,
-        })
+        };
+        manager.bring_layers_to_current_fingerprint_rule()?;
+        Ok(manager)
     }
 
     /// Opens an already-initialised project database directory.
@@ -196,7 +199,22 @@ impl DatabaseManager {
     /// This is the canonical entry point for CLI commands operating on an
     /// existing database: a single advisory-lock acquisition that covers
     /// both the registry read and any subsequent registry/per-layer write.
+    ///
+    /// Each layer whose marker does not record the current certification
+    /// fingerprint rule is converted before this returns. Layer databases are
+    /// only ever opened read-write, so there is no read-only open to spare.
     pub fn open_existing(base_dir: &Path) -> Result<Self> {
+        let mut manager = Self::open_existing_unconverted(base_dir)?;
+        manager.bring_layers_to_current_fingerprint_rule()?;
+        Ok(manager)
+    }
+
+    /// Opens like [`open_existing`](Self::open_existing) but leaves
+    /// certification fingerprints as they are.
+    ///
+    /// Only the command that restores the earlier fingerprint rule calls this.
+    /// Any other caller would find its work undone by the next ordinary open.
+    pub fn open_existing_unconverted(base_dir: &Path) -> Result<Self> {
         let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
 
         let registry = Self::open_registry(&base_dir)?;
@@ -216,6 +234,42 @@ impl DatabaseManager {
             hierarchy: Some(hierarchy),
             tier_configs,
         })
+    }
+
+    /// Converts each open layer to the current certification fingerprint rule.
+    ///
+    /// Runs once per layer, recorded by a marker on the layer's sentinel. The
+    /// step is idempotent, so a crash between the work and the marker only
+    /// costs a repeat. The timeline is opened only for a layer that holds a
+    /// certification that conversion cannot fix, and only when one exists.
+    fn bring_layers_to_current_fingerprint_rule(&mut self) -> Result<()> {
+        let mut layer_ids: Vec<String> = self.databases.keys().cloned().collect();
+        layer_ids.sort();
+        for id in layer_ids {
+            let layer_id = LayerId::new(&id)?;
+            let db = Arc::clone(&self.databases[&id]);
+            let report = crate::certification_rule::bring_layer_current(&db, &layer_id, || {
+                let exists = self.timeline_db.is_some()
+                    || self.base_dir.join(TIMELINE_FILENAME).exists()
+                    || self.base_dir.join(LEGACY_TIMELINE_FILENAME).exists();
+                if !exists {
+                    return Ok(None);
+                }
+                let timeline_db = self.open_timeline()?;
+                Ok(Some(elastane_timeline::Timeline::from_db(timeline_db)?))
+            })?;
+            if report.left_stale > 0 || report.recovery_failed {
+                tracing::warn!(
+                    layer = %layer_id,
+                    converted = report.converted,
+                    recovered = report.recovered,
+                    left_stale = report.left_stale,
+                    recovery_failed = report.recovery_failed,
+                    "certifications were left stale, re-certify them after review",
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Acquires the project advisory lock and opens the registry for a
@@ -255,10 +309,12 @@ impl DatabaseManager {
         ensure_openable_storage_format(base_dir)?;
 
         let registry_path = resolve_db_path(base_dir, REGISTRY_FILENAME, LEGACY_REGISTRY_FILENAME);
-        let db = Arc::new(GrafeoDB::open(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
-            path: registry_path.display().to_string(),
-            reason: e.to_string(),
-        })?);
+        let db = Arc::new(
+            elastane_core::open_database(&registry_path).map_err(|e| Error::DatabaseOpenFailed {
+                path: registry_path.display().to_string(),
+                reason: e.to_string(),
+            })?,
+        );
         Ok(LayerRegistry::from_db(db))
     }
 
@@ -270,10 +326,12 @@ impl DatabaseManager {
         for reg in registry.list_layers()? {
             let db_path = base_dir.join(&reg.filename);
             Self::validate_path_containment(base_dir, &db_path)?;
-            let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
-                path: db_path.display().to_string(),
-                reason: e.to_string(),
-            })?);
+            let db = Arc::new(
+                elastane_core::open_database(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+                    path: db_path.display().to_string(),
+                    reason: e.to_string(),
+                })?,
+            );
             databases.insert(reg.layer_id.as_str().to_owned(), db);
         }
         Ok(databases)
@@ -312,10 +370,12 @@ impl DatabaseManager {
         Self::validate_path_containment(&self.base_dir, &db_path)?;
 
         // Open database.
-        let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
-            path: db_path.display().to_string(),
-            reason: e.to_string(),
-        })?);
+        let db = Arc::new(
+            elastane_core::open_database(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+                path: db_path.display().to_string(),
+                reason: e.to_string(),
+            })?,
+        );
 
         // Sentinel node.
         Self::create_sentinel_node(&db, layer_id, name, registration.created_at)?;
@@ -702,7 +762,7 @@ impl DatabaseManager {
     }
 
     fn open_db_at(&self, db_path: &Path) -> Result<Arc<GrafeoDB>> {
-        let db = GrafeoDB::open(db_path).map_err(|e| Error::DatabaseOpenFailed {
+        let db = elastane_core::open_database(db_path).map_err(|e| Error::DatabaseOpenFailed {
             path: db_path.display().to_string(),
             reason: e.to_string(),
         })?;
@@ -744,10 +804,15 @@ impl DatabaseManager {
         params.insert("lid".to_owned(), Value::String(layer_id.as_str().into()));
         params.insert("lname".to_owned(), Value::String(layer_name.into()));
         params.insert("cat".to_owned(), Value::Int64(created_at));
+        // A new layer holds no fingerprints from the earlier rule.
+        params.insert("rule".to_owned(), Value::Int64(FINGERPRINT_RULE_VERSION));
 
         session
             .execute_with_params(
-                &format!("INSERT (:{SENTINEL_LABEL} {{layer_id: $lid, layer_name: $lname, created_at: $cat}})"),
+                &format!(
+                    "INSERT (:{SENTINEL_LABEL} {{layer_id: $lid, layer_name: $lname, created_at: $cat, \
+                     {FINGERPRINT_RULE_MARKER}: $rule}})"
+                ),
                 params,
             )
             .map_err(|e| Error::DatabaseOpenFailed {
