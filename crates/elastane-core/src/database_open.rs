@@ -26,6 +26,15 @@ pub fn spill_dir_for(db_path: &Path) -> PathBuf {
 }
 
 /// Opens a persistent database read-write with the vector store pinned to RAM.
+///
+/// A sidecar write-ahead log beside the file means the last process did not
+/// close cleanly, or that a backup chain still needs the log. Grafeo replays the
+/// log on open, then truncates a torn tail and fsyncs the cut. Records an unclean
+/// exit left uncommitted therefore stay uncommitted after a second one.
+///
+/// The caller must hold the project's advisory lock.
+///
+/// This does not cover an unclean exit while the returned handle is open.
 pub fn open_database(db_path: &Path) -> Result<GrafeoDB> {
     open_with(db_path, Config::persistent(db_path))
 }
@@ -82,7 +91,8 @@ mod tests {
         assert!(db.buffer_manager().is_force_ram("section:VectorStore"));
 
         let embedding = vec![0.1_f32, 0.2, 0.3];
-        db.create_node_with_props(&["Memory"], [("embedding", grafeo::Value::from(embedding.as_slice()))]);
+        db.create_node_with_props(&["Memory"], [("embedding", grafeo::Value::from(embedding.as_slice()))])
+            .unwrap();
         drop(db);
 
         let spill = spill_dir_for(&path);
