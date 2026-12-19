@@ -66,7 +66,8 @@ use elastane_protocol::{
     MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
     MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
     MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PageChunkDto, PageCitationDto,
+    NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PageBacklinkDto,
+    PageBacklinkEntryDto, PageBacklinksRequest, PageBacklinksResponse, PageCandidateDto, PageChunkDto, PageCitationDto,
     PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto,
     PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse,
     PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PageSummaryDto,
@@ -85,7 +86,7 @@ use crate::oidc::{
     TokenIntrospector,
 };
 use crate::page_service::{
-    Citation, CitationStatus, Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection,
+    Backlinks, Citation, CitationStatus, Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection,
     PageVersionFilter, PageView, whole_page_refusal,
 };
 use crate::page_write_service::{
@@ -429,6 +430,7 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/list",
     "/page/list",
     "/page/get",
+    "/page/backlinks",
     "/page/put",
     "/page/rename",
     "/page/restore",
@@ -612,6 +614,18 @@ fn install_metrics_listener(
             crate::llm_metrics::LLM_CALL_DURATION_BUCKETS,
         )
         .map_err(|e| format!("failed to configure LLM duration histogram buckets: {e}"))?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(crate::page_metrics::PAGE_GET_DURATION_SECONDS.to_string()),
+            crate::page_metrics::PAGE_GET_DURATION_BUCKETS,
+        )
+        .map_err(|e| format!("failed to configure page_get duration histogram buckets: {e}"))?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(
+                crate::page_metrics::PAGE_BACKLINKS_DURATION_SECONDS.to_string(),
+            ),
+            crate::page_metrics::PAGE_BACKLINKS_DURATION_BUCKETS,
+        )
+        .map_err(|e| format!("failed to configure page_backlinks duration histogram buckets: {e}"))?
         .install()
         .map_err(|e| format!("failed to install metrics exporter on `{addr}`: {e}"))?;
     info!(bind = %addr, "metrics exporter listening on /metrics");
@@ -1203,6 +1217,7 @@ pub(crate) async fn router(
         .route("/memory/list", post(memory_list))
         .route("/page/list", post(page_list))
         .route("/page/get", post(page_get))
+        .route("/page/backlinks", post(page_backlinks))
         .route("/page/put", post(page_put))
         .route("/page/rename", post(page_rename))
         .route("/page/restore", post(page_restore))
@@ -7120,7 +7135,7 @@ async fn memory_list(
 fn map_page_error(error: PageError) -> (StatusCode, String) {
     let status = match &error {
         PageError::Refused(_) | PageError::NotFound(_) => StatusCode::NOT_FOUND,
-        PageError::InvalidTarget(_) => StatusCode::BAD_REQUEST,
+        PageError::InvalidTarget(_) | PageError::InvalidFilter(_) => StatusCode::BAD_REQUEST,
         PageError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         PageError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
     };
@@ -7145,8 +7160,19 @@ fn page_holders_dto(holders: Vec<Holder>) -> HandlerResult<Vec<PageHolderDto>> {
         .collect()
 }
 
-/// Maps a citation. It cannot fail the read: a layer ID that does not parse leaves the citation unchecked.
+/// Maps a citation or link. It cannot fail the read: a layer ID that does not parse leaves the entry unchecked.
 fn page_citation_dto(c: Citation) -> PageCitationDto {
+    let candidates: Vec<PageCandidateDto> = c
+        .candidates
+        .iter()
+        .filter_map(|candidate| {
+            let layers: Result<Vec<LayerId>, _> = candidate.layers.iter().map(LayerId::new).collect();
+            layers.ok().map(|layers| PageCandidateDto {
+                page_key: candidate.page_key.clone(),
+                layers,
+            })
+        })
+        .collect();
     let (layer, status, note) = match c.layer.as_deref().map(LayerId::new) {
         Some(Err(e)) => (
             None,
@@ -7160,10 +7186,17 @@ fn page_citation_dto(c: Citation) -> PageCitationDto {
         None => (None, c.status, c.note),
     };
     PageCitationDto {
+        kind: c.kind.as_str().to_owned(),
+        syntax: c.syntax.map(|s| s.as_str().to_owned()),
         target: c.target,
         fragment: c.fragment,
         raw: c.raw,
+        redacted: c.redacted,
         status: status.as_str().to_owned(),
+        match_kind: c.match_kind.map(|m| m.as_str().to_owned()),
+        page: c.page,
+        section: c.section,
+        candidates,
         layer,
         probably_stale: c.probably_stale,
         successor: c.successor,
@@ -7218,6 +7251,7 @@ fn page_get_dto(view: PageView) -> HandlerResult<PageGetResponse> {
         source_url: view.source_url,
         section_count: view.section_count,
         probably_stale_count: view.probably_stale_count,
+        sections_without_cites: view.sections_without_cites,
         hidden_decrees,
         unparseable_ids: view.unparseable_ids,
     })
@@ -7239,6 +7273,14 @@ fn page_list_dto(listing: PageListing) -> HandlerResult<PageListResponse> {
                 section_count: p.section_count,
                 probably_stale_count: p.probably_stale_count,
                 hidden_decree_count: p.hidden_decree_count,
+                summary_source: if p.summary_unreadable {
+                    "unreadable"
+                } else {
+                    p.summary.as_ref().map_or("none", |s| s.source.as_str())
+                }
+                .to_owned(),
+                summary: p.summary.map(|s| s.text),
+                sections_without_cites: p.sections_without_cites,
             })
         })
         .collect::<HandlerResult<Vec<_>>>()?;
@@ -7279,6 +7321,7 @@ async fn page_list(
     let listing = crate::page_service::page_list(
         &ctx,
         request.layer_id.as_ref().map(LayerId::as_str),
+        request.namespace.as_deref(),
         request.after.as_deref(),
         request.limit,
     )
@@ -7307,13 +7350,15 @@ async fn page_get(
         visible: &visible,
         writable_layer: writable_layer.as_deref(),
     };
-    let view = crate::page_service::page_get(
+    let started = std::time::Instant::now();
+    let read = crate::page_service::page_get(
         &ctx,
         &request.target,
         request.anchor.as_deref(),
         request.layer_id.as_ref().map(LayerId::as_str),
-    )
-    .map_err(map_page_error)?;
+    );
+    crate::page_metrics::record_page_get(started, read.is_ok());
+    let view = read.map_err(map_page_error)?;
     let anchors: Vec<String> = view.sections.iter().map(|s| s.anchor.clone()).collect();
     let whole_page = view.whole_page;
     let response = page_get_dto(view)?;
@@ -7341,6 +7386,92 @@ async fn page_get(
         }
     }
     Ok(Json(response))
+}
+
+fn page_backlinks_dto(found: Backlinks) -> HandlerResult<PageBacklinksResponse> {
+    let rows = found
+        .rows
+        .into_iter()
+        .map(|row| {
+            Ok(PageBacklinkDto {
+                page_key: row.page_key,
+                title: row.title,
+                layer: page_layer_id(&row.layer)?,
+                holders: page_holders_dto(row.holders)?,
+                entries: row
+                    .entries
+                    .into_iter()
+                    .map(|e| PageBacklinkEntryDto {
+                        section: e.section,
+                        kind: e.kind.as_str().to_owned(),
+                        syntax: e.syntax.map(|s| s.as_str().to_owned()),
+                        match_kind: e.match_kind.map(|m| m.as_str().to_owned()),
+                        fragment: e.fragment,
+                        raw: e.raw,
+                        status: e.status.as_str().to_owned(),
+                        page: e.page,
+                        target_section: e.target_section,
+                        successor: e.successor,
+                        note: e.note,
+                        probably_stale: e.probably_stale,
+                    })
+                    .collect(),
+            })
+        })
+        .collect::<HandlerResult<Vec<_>>>()?;
+    let target_layer = found.target_layer.as_deref().map(page_layer_id).transpose()?;
+    Ok(PageBacklinksResponse {
+        page_key: found.page_key,
+        section: found.section,
+        target_live: found.target_live,
+        target_layer,
+        target_holders: page_holders_dto(found.target_holders)?,
+        predecessors: found.predecessors,
+        predecessors_truncated: found.predecessors_truncated,
+        entries_withheld: found.entries_withheld,
+        rows,
+        next_after: found.next_after,
+        sections_without_cites: found.sections_without_cites,
+        undecidable: found
+            .undecidable
+            .into_iter()
+            .map(|u| PageUndecidableDto {
+                page_key: u.page_key,
+                reason: u.reason,
+            })
+            .collect(),
+    })
+}
+
+/// Lists the pages that link to a page or a section. A thin adapter over the page service.
+async fn page_backlinks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PageBacklinksRequest>,
+) -> ApiResult<PageBacklinksResponse> {
+    let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let actor = resolve_operator_identity(auth).identity;
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let writable_layer = principal_writable_layer(&state, &headers, &manager, auth)?.filter(|w| visible.contains(w));
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+        writable_layer: writable_layer.as_deref(),
+    };
+    let started = std::time::Instant::now();
+    let read = crate::page_service::page_backlinks(
+        &ctx,
+        &request.target,
+        request.layer_id.as_ref().map(LayerId::as_str),
+        request.after.as_deref(),
+        request.limit,
+    );
+    crate::page_metrics::record_page_backlinks(started, read.is_ok());
+    let found = read.map_err(map_page_error)?;
+    Ok(Json(page_backlinks_dto(found)?))
 }
 
 fn map_page_write_error(error: PageWriteError) -> (StatusCode, String) {
@@ -8411,8 +8542,14 @@ async fn route_resolve(
         // A registry failure here is internal. `map_core_error` can answer 404, which a client reads as a server that
         // predates routing.
         response.catch_up = Some(
-            crate::ingest_state::load_catch_up(registry, &route.layer_id, query)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            crate::ingest_state::load_catch_up(registry, &route.layer_id, query, || {
+                let stack = manager.build_layer_stack()?;
+                Ok(elastane_engine::form_migration::live_doc_files(
+                    &stack,
+                    route.layer_id.as_str(),
+                )?)
+            })
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
         );
     }
     Ok(Json(response))
@@ -8666,13 +8803,18 @@ async fn memory_add_batch(
         .map_err(map_ingest_error)?;
     }
 
-    // Retire each file's legacy page once the file's own page is live. The request is routed, so the layer is the
-    // routed one, and the batch was authorized above. A dry run reports the targets and retires nothing.
+    // Retire the pages of a file's other forms once the file's own page is live. The request is routed, so the layer is
+    // the routed one, and the batch was authorized above. A dry run reports the targets and retires nothing.
     let form_migration = match (request.form_migration.as_ref(), routed.as_ref()) {
-        (Some(migration), Some(_)) => Some(
-            crate::ingest_state::migrate_forms(&stack, &default_layer_id, migration, dry_run)
-                .map_err(map_ingest_error)?,
-        ),
+        (Some(migration), Some(_)) => {
+            let registry = manager
+                .registry()
+                .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+            Some(
+                crate::ingest_state::migrate_forms(&stack, registry, &default_layer_id, migration, dry_run)
+                    .map_err(map_ingest_error)?,
+            )
+        }
         _ => None,
     };
 
@@ -11243,6 +11385,7 @@ mod tests {
                     .route("/memory/list", post(memory_list))
                     .route("/page/list", post(page_list))
                     .route("/page/get", post(page_get))
+                    .route("/page/backlinks", post(page_backlinks))
                     .route("/page/put", post(page_put))
                     .route("/page/rename", post(page_rename))
                     .route("/page/restore", post(page_restore))
@@ -12256,6 +12399,66 @@ mod tests {
         // Neither a page key nor a section ID.
         let resp = post_page(&server, "/page/get", serde_json::json!({ "target": "notes:plain" }));
         assert_eq!(resp.status(), 400);
+    }
+
+    #[test]
+    fn page_backlinks_lists_citing_pages_and_refuses_what_page_get_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "Intro text.");
+            insert_page_chunk(layer, "ingest:doc:docs:b.md:one", 0, "No links.");
+            let link = serde_json::json!([{
+                "kind": "link", "syntax": "md", "target": "ingest:doc:docs:guide.md",
+                "raw": "[g](guide.md)", "fragment": null,
+            }]);
+            let mut props = HashMap::new();
+            props.insert(
+                "canonical_id".to_owned(),
+                Value::String("ingest:doc:docs:a.md:one".into()),
+            );
+            props.insert("body".to_owned(), Value::String("Links.".into()));
+            props.insert("cites".to_owned(), elastane_core::json_to_grafeo(link));
+            layer.insert_node("Memory", props).unwrap();
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(
+            &server,
+            "/page/backlinks",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let found: PageBacklinksResponse = resp.json().unwrap();
+        assert!(found.target_live);
+        let keys: Vec<&str> = found.rows.iter().map(|r| r.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:a.md"]);
+        let entry = &found.rows[0].entries[0];
+        assert_eq!(
+            (entry.status.as_str(), entry.match_kind.as_deref()),
+            ("resolved", Some("exact"))
+        );
+        // The sections of the target and of `b.md` have no `cites` list.
+        assert_eq!(found.sections_without_cites, 2);
+
+        let resp = post_page(
+            &server,
+            "/page/backlinks",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md", "layer_id": "nowhere" }),
+        );
+        assert_eq!(resp.status(), 404);
+        let resp = post_page(
+            &server,
+            "/page/backlinks",
+            serde_json::json!({ "target": "notes:plain" }),
+        );
+        assert_eq!(resp.status(), 400);
+        let resp = post_page(
+            &server,
+            "/page/backlinks",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md", "future": 1 }),
+        );
+        assert!(resp.status().is_client_error());
     }
 
     #[test]
@@ -22400,11 +22603,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 9, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 32, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 33, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            41,
-            "total data-plane endpoint count drifted from audited surface (41)"
+            42,
+            "total data-plane endpoint count drifted from audited surface (42)"
         );
     }
 
@@ -24481,6 +24684,10 @@ mod tests {
             body["scans_cites"], true,
             "the answer says the server scans link entries: {body}"
         );
+        assert_eq!(
+            body["retires_identity_forms"], true,
+            "the answer says the server runs the widened migration: {body}"
+        );
     }
 
     /// A setup hook that stores the `main -> shared` rule and lets a session request any value of the `shared` selector.
@@ -25433,6 +25640,105 @@ mod tests {
         );
         // A key the run did not write is empty, and a key nobody asked for is absent.
         assert_eq!(held["doc_skip"]["other"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_widened_form_migration_retires_the_path_page_and_clears_its_skip_entry() {
+        const REPO_KEY: &str = "@repo/github.com/o/r";
+        let (_dir, server, client, token, session_id) = granted_shared_server();
+        let call = |body: serde_json::Value| add_batch_call(&server, &client, &token, &session_id, body);
+        let held = |keys: &[&str]| {
+            let resp = resolve_route_call(
+                &server,
+                &client,
+                &token,
+                Some(&session_id),
+                serde_json::json!({
+                    "source": { "kind": "branch", "name": "main" },
+                    "catch_up": { "doc_keys": keys }
+                }),
+            );
+            assert_eq!(resp.status().as_u16(), 200);
+            resp.json::<serde_json::Value>().unwrap()["catch_up"].clone()
+        };
+        let chunk = |id: &str, metadata: serde_json::Value| {
+            let mut metadata = metadata;
+            metadata["canonical_id"] = serde_json::json!(id);
+            metadata["source_file"] = serde_json::json!("docs/a.md");
+            serde_json::json!({ "content": format!("body of {id}"), "actor": "alice", "metadata": metadata })
+        };
+
+        // The file was written under its path-form page, and then under a page ID, which carries the path alias.
+        let alias = format!("ingest:doc:{REPO_KEY}:docs/a.md");
+        let resp = call(serde_json::json!({
+            "items": [chunk(&format!("{alias}:intro"), serde_json::json!({}))],
+            "ingestion_run": run_at(&sha('a')),
+            "routing": routed_to_shared(),
+            "doc_files": [{ "key": REPO_KEY, "relative_path": "docs/a.md", "content_hash": "h1",
+                            "first_item": 0, "item_count": 1 }]
+        }));
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        let resp = call(serde_json::json!({
+            "items": [chunk("ingest:doc:wiki:P-1:intro", serde_json::json!({ "path_alias": alias }))],
+            "ingestion_run": run_at(&sha('a')),
+            "routing": routed_to_shared(),
+            "doc_files": [{ "key": "wiki", "relative_path": "docs/a.md", "content_hash": "h2",
+                            "first_item": 0, "item_count": 1, "alias_form": REPO_KEY }]
+        }));
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+
+        let before = held(&[REPO_KEY, "wiki"]);
+        assert_eq!(before["doc_skip"][REPO_KEY]["docs/a.md"], "h1");
+        assert_eq!(before["doc_skip"]["wiki"]["docs/a.md"], "h2");
+        assert_eq!(before["doc_skip_forms"]["wiki"]["docs/a.md"], REPO_KEY, "{before}");
+        assert!(before["doc_skip_forms"].get(REPO_KEY).is_none(), "{before}");
+
+        let migrate = |dry_run: bool| {
+            let resp = call(serde_json::json!({
+                "items": [],
+                "ingestion_run": run_at(&sha('a')),
+                "routing": routed_to_shared(),
+                "dry_run": dry_run,
+                "form_migration": {
+                    "files": [{
+                        "own": { "namespace": "wiki", "name": "P-1" },
+                        "path": { "namespace": REPO_KEY, "name": "docs/a.md" },
+                    }],
+                    "claimed": [{ "namespace": "wiki", "name": "P-1" }],
+                    "source_system": "wiki",
+                },
+            }));
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+            resp.json::<serde_json::Value>().unwrap()["form_migration"].clone()
+        };
+        let dry = migrate(true);
+        assert_eq!(
+            (dry["targets"].as_u64(), dry["retired_nodes"].as_u64()),
+            (Some(1), Some(0)),
+            "{dry}"
+        );
+        assert_eq!(
+            held(&[REPO_KEY])["doc_skip"][REPO_KEY]["docs/a.md"],
+            "h1",
+            "a dry run clears nothing"
+        );
+
+        let real = migrate(false);
+        assert_eq!(
+            (real["retired_nodes"].as_u64(), real["edges"].as_u64()),
+            (Some(1), Some(1)),
+            "{real}"
+        );
+        let after = held(&[REPO_KEY, "wiki"]);
+        assert_eq!(
+            after["doc_skip"][REPO_KEY],
+            serde_json::json!({}),
+            "the retired page's entry is gone: {after}"
+        );
+        assert_eq!(
+            after["doc_skip"]["wiki"]["docs/a.md"], "h2",
+            "the live page keeps its entry"
+        );
     }
 
     #[test]

@@ -659,10 +659,21 @@ hold no embedding. If there are none, delete the moved directory. Otherwise run
 ### elastane db crossref
 
 Seed deterministic cross-reference (`REFERENCES`) edges from ingested document
-chunks — to the proposals and decision records they cite (stable-reference
-tokens like `FOO-123`), and to the wiki pages they link (markdown
-`[text](other.md)` and `[[page]]` wiki-links). No LLM is involved, so the edges
-are reliable on day one.
+chunks to the proposals and decision records they cite (stable-reference
+tokens like `FOO-123`). No LLM is involved, so the edges are reliable on day
+one.
+
+Crossref no longer seeds edges for the wiki pages a document links. Ingest
+records those links on each section, and `elastane page backlinks TARGET` lists
+the pages that link to a page. The graph tools do not show page links.
+
+Each run first removes the page-link edges that older runs wrote. It acts only
+on live chunks that already carry `cites`, which a full re-ingest adds. Chunks
+without `cites` keep their link edges until then. It then seeds tokens. Last, it
+retires every link placeholder that no live node points at, including ones left
+by a re-ingest or an interrupted run. A layer with no `cites` chunk is left
+alone. Rerunning changes nothing more. `--dry-run` reports the counts and writes
+nothing.
 
 ```
 elastane db crossref [NAME] (--layer ID | --all-layers) [--no-links] [--dry-run]
@@ -673,7 +684,7 @@ elastane db crossref [NAME] (--layer ID | --all-layers) [--no-links] [--dry-run]
 | `NAME` | Database slug (default: `default`) |
 | `--layer` | Process a single layer by ID (mutually exclusive with `--all-layers`) |
 | `--all-layers` | Process every registered layer in sequence |
-| `--no-links` | Seed only stable-reference tokens; skip inter-page link resolution |
+| `--no-links` | Deprecated. Accepted with a warning and ignored, since crossref seeds tokens only |
 | `--dry-run` | Preview what would change without writing nodes or edges |
 
 See [workflows/graph-queries.md](workflows/graph-queries.md) for querying the
@@ -1675,6 +1686,47 @@ under `memory internalize`: the root ID starts with `ingest:doc:`, `wiki:page:` 
 `page:`. The error names the remedy for that prefix. Only the root decides, so an
 exported fact that points at chunks still imports, and so does an `ingest:commit:`
 node.
+
+### elastane page
+
+Read queries over pages and the links between them. It is a **data-plane read**,
+reachable both locally and remotely, and it runs the same page service as the
+`page_*` MCP tools.
+
+Common flags:
+
+| Flag | Description |
+|------|-------------|
+| `--output table\|json\|jsonl` | Output format (default: `table`) |
+| `--project PATH` | Instance resolution: project directory |
+| `--instance URI` | Instance resolution: explicit instance URI |
+
+#### page backlinks
+
+List the pages that link to a page or to one of its sections.
+
+```
+elastane page backlinks TARGET [--layer ID] [--after KEY] [--limit N]
+```
+
+`TARGET` is a page key, such as `ingest:doc:docs:guide.md`, or the ID of one of
+its sections. A section ID keeps only the links that resolve to that section.
+
+| Flag | Description |
+|------|-------------|
+| `--layer ID` | Read the citing pages from this layer only. A draft that a more authoritative layer hides counts only with it |
+| `--after KEY` | Cursor: the `next_after` of the previous page |
+| `--limit N` | Citing pages per call (default 50, at most 200) |
+
+The table has one line for each link, with the citing page, the citing section,
+the kind of link, how the target was found, the status and the link as written.
+`json` prints the whole response, and `jsonl` prints one citing page per line.
+The footer, on stderr, gives the cursor and the count of sections with no `cites`
+list, whose links are unknown until a full re-ingest.
+
+A target that no layer holds live still answers with the links that name its key.
+See [`page_backlinks`](architecture/mcp-tools.md#page_backlinks) for the statuses,
+the walk over renamed pages, and the cost of the scan.
 
 ### elastane graph
 

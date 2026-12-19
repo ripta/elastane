@@ -10,16 +10,16 @@ use elastane_protocol::{
     MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
     MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageCitationDto, PageDeleteRequest,
-    PageDeleteResponse, PageGetRequest, PageGetResponse, PageHolderDto, PageListRequest, PageListResponse,
-    PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse,
-    PageRestoreRequest, PageRestoreResponse, PageSectionDto, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest,
-    TextQueryDto, WRITE_REVISION,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageBacklinkEntryDto, PageBacklinksRequest,
+    PageBacklinksResponse, PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse,
+    PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest,
+    PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto,
+    PerLayerFusionDto, RankedHitDto, SessionDestroyRequest, TextQueryDto, WRITE_REVISION,
 };
 
 #[cfg(test)]
 use crate::transport::build_unix_client;
-use crate::transport::{Transport, connect_transport, post_json};
+use crate::transport::{BACKLINKS_UNSUPPORTED, Transport, connect_transport, post_json, post_json_status};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -321,13 +321,17 @@ fn memory_list_tool_definition() -> serde_json::Value {
 fn page_list_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_list",
-        "description": "List pages, one row per page, sorted by page key. Pages come from ingested documents and from agents that wrote them with page_put. Each row shows the page key, title, source URL, the layer the page is read from, its section count, and every layer that holds it with its version. A holder marked as your writable layer is your own copy: it can be a draft that a more authoritative layer's copy hides from a default read, so list it with `layer`. Pass the `next_after` value back as `after` for the next page. Use page_get to read a page.",
+        "description": "List pages, one line per page, sorted by page key: the page key, the title, and a one-line summary. Pages come from ingested documents and from agents that wrote them with page_put. The summary is the page's frontmatter `summary`, else its `description`, else its first prose paragraph, cut to 200 characters. This is the catalog of the corpus. Pass `namespace` to list one corpus: `wiki:page:` lists the agent-written pages. A page that your own writable layer holds can be a draft that a more authoritative layer's copy hides from a default read, so list it with `layer`. Pass the `next_after` value back as `after` for the next page. Use page_get to read a page, and to see the layers that hold it and its version.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "layer": {
                     "type": "string",
                     "description": "Optional layer ID. Lists the pages that layer holds, each read from that layer. Your own writable layer is the `Writable layer:` line of the `memory://config` resource."
+                },
+                "namespace": {
+                    "type": "string",
+                    "description": "Optional key prefix. It must end in `:` or `/`, so it matches whole segments. Examples: `wiki:page:`, `ingest:doc:@repo/github.com/org/web:`."
                 },
                 "after": {
                     "type": "string",
@@ -345,7 +349,7 @@ fn page_list_tool_definition() -> serde_json::Value {
 fn page_get_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_get",
-        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A section that cites other sections with `elastane:` links also shows one `Citation` line each: resolved, with the layer that answers, retired, with the live successor when one is found, missing, or unchecked. A page over 1000 chunks or 1 MiB is refused, whoever wrote it. Read it one section at a time with `anchor`. A page that an agent wrote with page_put also shows its `Version` per layer and its frontmatter block. Pass the version of the copy you act on as `expected_version` to page_put, page_delete, page_rename or page_restore. page_publish takes the version of the copy it writes as `expected_version` and the version of the copy it reads from as `expected_source_version`. Your own copy is the least authoritative one, so once a more authoritative layer holds the same page, a read without `layer` returns that layer's copy and not your draft. Read your draft with `layer` set to the `Writable layer:` line of the `memory://config` resource. The holder list marks your writable layer.",
+        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A section that cites other sections with `elastane:` links shows one `Citation` line each. A section that links to other pages with `.md` links or `[[wiki-links]]` shows one `Link` line each. A line says resolved, with the page and the layer that answers, ambiguous, with every page the link could name, retired, with the live successor when one is found, missing, or unchecked. A link also says how its target was found: exact, filename, slug or alias. Titles are never matched. Sections with no `cites` list are counted, since their links are unknown until a full re-ingest. A page over 1000 chunks or 1 MiB is refused, whoever wrote it. Read it one section at a time with `anchor`. A page that an agent wrote with page_put also shows its `Version` per layer and its frontmatter block. Pass the version of the copy you act on as `expected_version` to page_put, page_delete, page_rename or page_restore. page_publish takes the version of the copy it writes as `expected_version` and the version of the copy it reads from as `expected_source_version`. Your own copy is the least authoritative one, so once a more authoritative layer holds the same page, a read without `layer` returns that layer's copy and not your draft. Read your draft with `layer` set to the `Writable layer:` line of the `memory://config` resource. The holder list marks your writable layer.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -360,6 +364,35 @@ fn page_get_tool_definition() -> serde_json::Value {
                 "layer": {
                     "type": "string",
                     "description": "Read this layer's version of the page. Your own writable layer is the `Writable layer:` line of the `memory://config` resource."
+                }
+            },
+            "required": ["target"]
+        }
+    })
+}
+
+fn page_backlinks_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "page_backlinks",
+        "description": "List the pages that link to a page or to one of its sections, one entry per link, grouped by the citing page and sorted by page key. Use it to see what depends on a page before you change, rename or delete it. A link is an `elastane:` citation, a `.md` link, or a `[[wiki-link]]`. Each entry names the citing section, the kind of link, how the target was found (exact, filename, slug or alias), and the status: resolved, ambiguous with the target among the pages the link could name, retired when the link names a page or section that the target replaced, or missing. A target that no layer holds live still answers with the links that name its key, as retired or missing, so a deleted page shows who still links to it. A page is read from the version that page_get would read, so a draft that a more authoritative layer hides counts only when you pass `layer`. A page's links to itself are left out. Sections with no `cites` list are counted, since their links are unknown until a full re-ingest. Pass the `next_after` value back as `after` for the next page. The call reads every layer's links, so it costs more than page_list. Use page_get to read a citing page.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "A page key such as `ingest:doc:wiki:123`, or the ID of one of its sections. A section ID returns only the links that resolve to that section."
+                },
+                "layer": {
+                    "type": "string",
+                    "description": "Read the citing pages from this layer only. Your own writable layer is the `Writable layer:` line of the `memory://config` resource."
+                },
+                "after": {
+                    "type": "string",
+                    "description": "The `next_after` cursor from the previous page."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Citing pages per call. Defaults to 50. At most 200."
                 }
             },
             "required": ["target"]
@@ -420,7 +453,7 @@ fn page_delete_tool_definition() -> serde_json::Value {
 fn page_rename_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_rename",
-        "description": "Rename a page in your own writable layer, or in the layer named in `layer`. Every live section moves to the same heading under the new slug, with its text unchanged, and the old sections are retired, not erased. Each new section is linked to the old section it replaces. Without `layer` the tool acts on your own layer and never renames another layer's copy: a shared layer that holds the old slug keeps it. To rename the shared copy, name that layer. Another layer needs a write grant on it or a `page_publish` grant, which an operator gives you with `elastane policy grant --capability page_publish`. `expected_version` is required: the `Version` that page_get or page_list shows for the OLD slug in the layer you act on. A stale version is refused with the current one. The rename is refused when that layer holds no live section of the old slug, when it already holds the new slug, and when either slug is not normalized. A repeat of a rename that already landed reports it as already applied. To change the text as well, rename first and then page_put the new slug with the version this tool returns. The reply gives the new slug's page key and version, the layer written, the layer that a read of the new slug chooses now, and every layer that holds the new slug.",
+        "description": "Rename a page in your own writable layer, or in the layer named in `layer`. Every live section moves to the same heading under the new slug, with its text unchanged, and the old sections are retired, not erased. Each new section is linked to the old section it replaces. Without `layer` the tool acts on your own layer and never renames another layer's copy: a shared layer that holds the old slug keeps it. To rename the shared copy, name that layer. Another layer needs a write grant on it or a `page_publish` grant, which an operator gives you with `elastane policy grant --capability page_publish`. `expected_version` is required: the `Version` that page_get shows for the OLD slug in the layer you act on. A stale version is refused with the current one. The rename is refused when that layer holds no live section of the old slug, when it already holds the new slug, and when either slug is not normalized. A repeat of a rename that already landed reports it as already applied. To change the text as well, rename first and then page_put the new slug with the version this tool returns. The reply gives the new slug's page key and version, the layer written, the layer that a read of the new slug chooses now, and every layer that holds the new slug.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -449,7 +482,7 @@ fn page_rename_tool_definition() -> serde_json::Value {
 fn page_restore_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_restore",
-        "description": "Write a past version of a page in your own writable layer, or in the layer named in `layer`, again. Use it to undo a bad edit or a delete. `to_version` is the `Version` of the version to bring back: a version that page_get, page_list or an earlier page_put, page_rename, page_publish or page_restore returned for that layer's copy. `expected_version` is the version that layer holds now, or `absent` after a page_delete. The past version is written as one new version, as a page_put of that text would be: sections it lacks are retired, nothing retired is revived, and the text, keys and vectors are the ones that version held. A `to_version` that layer never held is refused, and the refusal lists the latest versions it did hold. Without `layer` the tool acts on your own layer. Another layer needs a write grant on it or a `page_publish` grant, which an operator gives you with `elastane policy grant --capability page_publish`. A stale `expected_version` is refused with the current one. A repeat of a restore that already landed reports it as already applied. The reply gives the new version, the layer written, the layer that a read of the page chooses now, and every layer that holds the page. It cannot restore the page to `absent`: use page_delete for that.",
+        "description": "Write a past version of a page in your own writable layer, or in the layer named in `layer`, again. Use it to undo a bad edit or a delete. `to_version` is the `Version` of the version to bring back: a version that page_get or an earlier page_put, page_rename, page_publish or page_restore returned for that layer's copy. `expected_version` is the version that layer holds now, or `absent` after a page_delete. The past version is written as one new version, as a page_put of that text would be: sections it lacks are retired, nothing retired is revived, and the text, keys and vectors are the ones that version held. A `to_version` that layer never held is refused, and the refusal lists the latest versions it did hold. Without `layer` the tool acts on your own layer. Another layer needs a write grant on it or a `page_publish` grant, which an operator gives you with `elastane policy grant --capability page_publish`. A stale `expected_version` is refused with the current one. A repeat of a restore that already landed reports it as already applied. The reply gives the new version, the layer written, the layer that a read of the page chooses now, and every layer that holds the page. It cannot restore the page to `absent`: use page_delete for that.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1355,18 +1388,47 @@ fn page_flags_text(section: &PageSectionDto) -> Vec<String> {
     flags
 }
 
-/// One citation and how it resolved, on one line.
+/// The label of a section's citation line: `Citation` for an `elastane:` address, `Link` for any other entry.
+fn page_citation_label(citation: &PageCitationDto) -> &'static str {
+    if citation.kind == "link" { "Link" } else { "Citation" }
+}
+
+/// One citation or link and how it resolved, on one line.
 fn page_citation_text(citation: &PageCitationDto) -> String {
+    let is_link = citation.kind == "link";
     let address = match (&citation.target, &citation.fragment) {
-        (Some(target), Some(fragment)) => format!("{target}:{fragment}"),
+        (Some(target), Some(fragment)) if !is_link => format!("{target}:{fragment}"),
+        _ if citation.redacted => "a redacted entry".to_owned(),
         _ => citation.raw.clone(),
     };
     let mut text = format!("{address} is {}", citation.status);
+    if is_link {
+        if let Some(page) = &citation.page {
+            text.push_str(&format!(" for page {page}"));
+        }
+        if let Some(section) = &citation.section {
+            text.push_str(&format!(", section {section}"));
+        }
+        if let Some(how) = &citation.match_kind {
+            text.push_str(&format!(", matched by {how}"));
+        }
+    }
     if let Some(layer) = &citation.layer {
         text.push_str(&format!(" in layer {}", layer.as_str()));
     }
     if citation.probably_stale {
         text.push_str(", probably stale");
+    }
+    if !citation.candidates.is_empty() {
+        let named: Vec<String> = citation
+            .candidates
+            .iter()
+            .map(|c| {
+                let layers: Vec<&str> = c.layers.iter().map(|l| l.as_str()).collect();
+                format!("{} (held by {})", c.page_key, layers.join(", "))
+            })
+            .collect();
+        text.push_str(&format!(": {}", named.join("; ")));
     }
     match (&citation.successor, citation.status.as_str()) {
         (Some(successor), _) => text.push_str(&format!(", superseded by {successor}")),
@@ -1409,6 +1471,12 @@ fn format_page_get(response: &PageGetResponse) -> String {
             frontmatter.trim_end()
         ));
     }
+    if response.sections_without_cites > 0 {
+        text.push_str(&format!(
+            "\n{} returned sections carry no `cites` list, so their links are unknown. A full re-ingest adds it",
+            response.sections_without_cites
+        ));
+    }
     if response.unparseable_ids > 0 {
         text.push_str(&format!(
             "\n{} ingested IDs form no page and are left out",
@@ -1443,46 +1511,46 @@ fn format_page_get(response: &PageGetResponse) -> String {
             .collect();
         text.push_str(&format!("\nChunks: {}", chunks.join(", ")));
         for citation in &section.citations {
-            text.push_str(&format!("\nCitation, {}", page_citation_text(citation)));
+            text.push_str(&format!(
+                "\n{}, {}",
+                page_citation_label(citation),
+                page_citation_text(citation)
+            ));
         }
         text.push_str(&format!("\n\n{}", section.text));
     }
     text
 }
 
-/// Renders a page listing, one block per page, then the cursor.
+/// Renders a page listing, one line per page, then the footer and the cursor.
+///
+/// A line holds the page key, the title and the summary. The layers that hold a page and its version are in `page_get`.
 fn format_page_list(response: &PageListResponse) -> String {
     if response.pages.is_empty() && response.undecidable.is_empty() {
         return "No pages found".to_owned();
     }
-    let mut blocks: Vec<String> = response
+    let mut lines: Vec<String> = response
         .pages
         .iter()
         .map(|p| {
-            let mut text = format!("[{}]", p.page_key);
+            let mut line = format!("[{}]", p.page_key);
             if let Some(title) = &p.title {
-                text.push_str(&format!(" {title}"));
+                line.push_str(&format!(" {title}"));
             }
-            if let Some(url) = &p.source_url {
-                text.push_str(&format!("\n  Source: {url}"));
+            if let Some(summary) = &p.summary {
+                line.push_str(&format!(" - {summary}"));
             }
-            text.push_str(&format!(
-                "\n  Read from layer {} (chosen by {}). Held by: {}",
-                p.chosen_layer.as_str(),
-                p.chosen_by,
-                page_holders_text(&p.holders)
-            ));
-            if let Some(version) = &p.version {
-                text.push_str(&format!("\n  Version: {version}"));
-            }
-            text.push_str(&format!(
-                "\n  Sections: {} live, {} probably stale. Hidden decrees: {}",
-                p.section_count, p.probably_stale_count, p.hidden_decree_count
-            ));
-            text
+            line
         })
         .collect();
     let mut footer = Vec::new();
+    let without_cites: usize = response.pages.iter().map(|p| p.sections_without_cites).sum();
+    if without_cites > 0 {
+        footer.push(format!(
+            "{without_cites} sections on these pages carry no `cites` list, so their links are unknown. \
+             A full re-ingest adds it"
+        ));
+    }
     if response.unparseable_ids > 0 {
         footer.push(format!(
             "{} ingested IDs form no page and are not listed",
@@ -1499,8 +1567,159 @@ fn format_page_list(response: &PageListResponse) -> String {
         Some(cursor) => footer.push(format!("More pages. Pass `after`: {cursor}")),
         None => footer.push("End of the list".to_owned()),
     }
-    blocks.push(footer.join("\n"));
-    blocks.join("\n\n")
+    lines.extend(footer);
+    lines.join("\n")
+}
+
+/// Renders one entry of a backlinks row: the citing section, the link, and how it resolved.
+fn backlink_entry_text(entry: &PageBacklinkEntryDto) -> String {
+    let mut text = format!("  in section `{}`: {}", entry.section, entry.kind);
+    if let Some(syntax) = &entry.syntax {
+        text.push_str(&format!(" ({syntax})"));
+    }
+    if !entry.raw.is_empty() {
+        text.push_str(&format!(" {}", entry.raw));
+    }
+    text.push_str(&format!(" is {}", entry.status));
+    if let Some(how) = &entry.match_kind {
+        text.push_str(&format!(", matched by {how}"));
+    }
+    if let Some(section) = &entry.target_section {
+        text.push_str(&format!(", section {section}"));
+    } else if let Some(fragment) = &entry.fragment {
+        text.push_str(&format!(", fragment {fragment}"));
+    }
+    if let Some(page) = &entry.page {
+        text.push_str(&format!(", for page {page}"));
+    }
+    match (&entry.successor, entry.status.as_str()) {
+        (Some(successor), _) => text.push_str(&format!(", superseded by {successor}")),
+        (None, "retired") => text.push_str(", no live successor found"),
+        _ => {}
+    }
+    if let Some(note) = &entry.note {
+        text.push_str(&format!(" ({note})"));
+    }
+    if entry.probably_stale {
+        text.push_str(". The citing section is probably stale");
+    }
+    text
+}
+
+/// Renders the pages that link to a target, one block per citing page, then the footer and the cursor.
+fn format_page_backlinks(response: &PageBacklinksResponse) -> String {
+    let mut text = format!("Links to {}", response.page_key);
+    if let Some(section) = &response.section {
+        text.push_str(&format!(", section {section}"));
+    }
+    if !response.target_live {
+        text.push_str(
+            "\nNo visible layer holds this page live. The rows are the links that name its key, as retired or missing",
+        );
+    } else if let Some(layer) = &response.target_layer {
+        text.push_str(&format!(
+            "\nThe page is read from layer {}. Held by: {}",
+            layer.as_str(),
+            page_holders_text(&response.target_holders)
+        ));
+    }
+    if !response.predecessors.is_empty() {
+        text.push_str(&format!(
+            "\nPages it replaced, whose links read retired: {}",
+            response.predecessors.join(", ")
+        ));
+    }
+    if response.predecessors_truncated {
+        text.push_str(
+            "\nThe walk over replaced pages hit its bound, so a link to an older name of this page may be missing",
+        );
+    }
+    if response.rows.is_empty() {
+        text.push_str("\nNo page links to it");
+    }
+    for row in &response.rows {
+        text.push_str(&format!("\n\n[{}]", row.page_key));
+        if let Some(title) = &row.title {
+            text.push_str(&format!(" {title}"));
+        }
+        text.push_str(&format!(
+            " (read from layer {}. Held by: {})",
+            row.layer.as_str(),
+            page_holders_text(&row.holders)
+        ));
+        for entry in &row.entries {
+            text.push_str(&format!("\n{}", backlink_entry_text(entry)));
+        }
+    }
+    let mut footer = Vec::new();
+    if response.sections_without_cites > 0 {
+        footer.push(format!(
+            "{} sections carry no `cites` list, so their links are unknown. A full re-ingest adds it",
+            response.sections_without_cites
+        ));
+    }
+    if response.entries_withheld > 0 {
+        footer.push(format!(
+            "{} links could name this page but could not be resolved, so they are not listed. Read the citing page with \
+             page_get to see why",
+            response.entries_withheld
+        ));
+    }
+    for page in &response.undecidable {
+        footer.push(format!(
+            "Not searched, cannot be read: {} ({})",
+            page.page_key, page.reason
+        ));
+    }
+    match &response.next_after {
+        Some(cursor) => footer.push(format!("More pages. Pass `after`: {cursor}")),
+        None => footer.push("End of the list".to_owned()),
+    }
+    text.push_str(&format!("\n\n{}", footer.join("\n")));
+    text
+}
+
+/// Reads the optional `limit` argument.
+fn optional_limit(arguments: &serde_json::Value) -> Result<Option<usize>, JsonRpcError> {
+    match arguments.get("limit") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            Ok(Some(value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(
+                || invalid_params("`limit` must be a non-negative integer".to_owned()),
+            )?))
+        }
+    }
+}
+
+async fn handle_page_backlinks(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let target = optional_string(arguments, "target")?
+        .ok_or_else(|| invalid_params("missing required parameter `target`".to_owned()))?;
+    let request = PageBacklinksRequest {
+        target,
+        layer_id: optional_layer(arguments)?,
+        after: optional_string(arguments, "after")?,
+        limit: optional_limit(arguments)?,
+    };
+
+    let response_bytes = post_json_status(transport, "/page/backlinks", &request, session_id)
+        .await
+        .map_err(|failure| {
+            internal_error(if failure.route_missing {
+                BACKLINKS_UNSUPPORTED.to_owned()
+            } else {
+                failure.message
+            })
+        })?;
+    let response: PageBacklinksResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| internal_error(format!("failed to parse page backlinks response: {e}")))?;
+
+    Ok(serde_json::json!({
+        "content": [{ "type": "text", "text": format_page_backlinks(&response) }]
+    }))
 }
 
 async fn handle_page_list(
@@ -1508,19 +1727,11 @@ async fn handle_page_list(
     session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
-    let limit = match arguments.get("limit") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| invalid_params("`limit` must be a non-negative integer".to_owned()))?,
-        ),
-    };
     let request = PageListRequest {
         layer_id: optional_layer(arguments)?,
         after: optional_string(arguments, "after")?,
-        limit,
+        limit: optional_limit(arguments)?,
+        namespace: optional_string(arguments, "namespace")?,
     };
 
     let response_bytes = post_json(transport, "/page/list", &request, session_id)
@@ -2368,6 +2579,7 @@ async fn handle_tools_call(
         "memory_list" => handle_memory_list(transport, session_id, arguments).await,
         "page_list" => handle_page_list(transport, session_id, arguments).await,
         "page_get" => handle_page_get(transport, session_id, arguments).await,
+        "page_backlinks" => handle_page_backlinks(transport, session_id, arguments).await,
         "page_put" => handle_page_put(transport, session_id, arguments).await,
         "page_delete" => handle_page_delete(transport, session_id, arguments).await,
         "page_rename" => handle_page_rename(transport, session_id, arguments).await,
@@ -2579,6 +2791,7 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
                     memory_list_tool_definition(),
                     page_list_tool_definition(),
                     page_get_tool_definition(),
+                    page_backlinks_tool_definition(),
                     page_put_tool_definition(),
                     page_delete_tool_definition(),
                     page_rename_tool_definition(),
@@ -2752,7 +2965,7 @@ mod tests {
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_related"));
@@ -2765,6 +2978,7 @@ mod tests {
         assert!(names.contains(&"memory_list"));
         assert!(names.contains(&"page_list"));
         assert!(names.contains(&"page_get"));
+        assert!(names.contains(&"page_backlinks"));
         assert!(names.contains(&"page_put"));
         assert!(names.contains(&"page_delete"));
         assert!(names.contains(&"page_rename"));
@@ -3291,6 +3505,130 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn page_backlinks_answers_through_the_server_and_refuses_bad_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::transport::ensure_database_exists(dir.path()).unwrap();
+        seed_page(dir.path());
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = Transport::remote_static(server.base_url.clone(), None);
+
+        let text = tool_text(
+            &handle_page_backlinks(
+                &transport,
+                None,
+                &serde_json::json!({ "target": "ingest:doc:docs:guide.md" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(text.starts_with("Links to ingest:doc:docs:guide.md\n"), "{text}");
+        assert!(text.contains("No page links to it"), "{text}");
+        assert!(text.contains("2 sections carry no `cites` list"), "{text}");
+        assert!(text.contains("End of the list"), "{text}");
+
+        let err = handle_page_backlinks(&transport, None, &serde_json::json!({ "target": "notes:plain" }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("neither a page key nor a section ID"),
+            "{}",
+            err.message
+        );
+        let err = handle_page_backlinks(&transport, None, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("`target`"), "{}", err.message);
+        let err = handle_page_backlinks(
+            &transport,
+            None,
+            &serde_json::json!({ "target": "ingest:doc:docs:guide.md", "limit": "ten" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("`limit`"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_backlinks_listing_shows_each_entry_the_footer_and_the_cursor() {
+        let layer = |name: &str| elastane_core::LayerId::new(name).unwrap();
+        let entry = |section: &str, status: &str| PageBacklinkEntryDto {
+            section: section.to_owned(),
+            kind: "link".to_owned(),
+            syntax: Some("wiki".to_owned()),
+            match_kind: Some("filename".to_owned()),
+            fragment: None,
+            raw: "[[guide]]".to_owned(),
+            status: status.to_owned(),
+            page: None,
+            target_section: None,
+            successor: None,
+            note: None,
+            probably_stale: false,
+        };
+        let mut stale = entry("two", "retired");
+        stale.successor = Some("ingest:doc:docs:new.md:intro".to_owned());
+        stale.probably_stale = true;
+        let text = format_page_backlinks(&PageBacklinksResponse {
+            page_key: "ingest:doc:docs:new.md".to_owned(),
+            section: None,
+            target_live: true,
+            target_layer: Some(layer("shared")),
+            target_holders: vec![holder("shared", 1, None, false)],
+            predecessors: vec!["ingest:doc:docs:old.md".to_owned()],
+            predecessors_truncated: true,
+            entries_withheld: 2,
+            rows: vec![elastane_protocol::PageBacklinkDto {
+                page_key: "ingest:doc:docs:a.md".to_owned(),
+                title: Some("A".to_owned()),
+                layer: layer("shared"),
+                holders: vec![holder("shared", 2, None, false)],
+                entries: vec![entry("one", "resolved"), stale],
+            }],
+            next_after: Some("ingest:doc:docs:a.md".to_owned()),
+            sections_without_cites: 4,
+            undecidable: Vec::new(),
+        });
+        for line in [
+            "Pages it replaced, whose links read retired: ingest:doc:docs:old.md",
+            "[ingest:doc:docs:a.md] A (read from layer shared. Held by: shared (2 sections))\n",
+            "  in section `one`: link (wiki) [[guide]] is resolved, matched by filename\n",
+            "is retired, matched by filename, superseded by ingest:doc:docs:new.md:intro. The citing section is probably stale",
+            "4 sections carry no `cites` list",
+            "hit its bound, so a link to an older name",
+            "2 links could name this page but could not be resolved",
+            "(read from layer shared. Held by: ",
+            "More pages. Pass `after`: ingest:doc:docs:a.md",
+        ] {
+            assert!(text.contains(line), "missing {line}: {text}");
+        }
+        let gone = format_page_backlinks(&PageBacklinksResponse {
+            page_key: "ingest:doc:docs:gone.md".to_owned(),
+            section: Some("intro".to_owned()),
+            target_live: false,
+            target_layer: None,
+            target_holders: Vec::new(),
+            predecessors: Vec::new(),
+            predecessors_truncated: false,
+            entries_withheld: 0,
+            rows: Vec::new(),
+            next_after: None,
+            sections_without_cites: 0,
+            undecidable: Vec::new(),
+        });
+        assert!(gone.contains("section intro"), "{gone}");
+        assert!(gone.contains("No visible layer holds this page live"), "{gone}");
+    }
+
+    #[test]
+    fn the_backlinks_tool_schema_declares_its_arguments() {
+        let definition = page_backlinks_tool_definition();
+        assert_eq!(definition["inputSchema"]["required"], serde_json::json!(["target"]));
+        for name in ["target", "layer", "after", "limit"] {
+            assert!(definition["inputSchema"]["properties"][name].is_object(), "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn page_tools_list_and_read_a_page_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         crate::transport::ensure_database_exists(dir.path()).unwrap();
@@ -3303,10 +3641,36 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(listed.contains("[ingest:doc:docs:guide.md] The Guide"), "{listed}");
-        assert!(listed.contains("Source: https://wiki.example/guide"), "{listed}");
-        assert!(listed.contains("Sections: 2 live, 0 probably stale"), "{listed}");
+        assert!(
+            listed.starts_with("[ingest:doc:docs:guide.md] The Guide - Intro text.\n"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("2 sections on these pages carry no `cites` list"),
+            "{listed}"
+        );
         assert!(listed.contains("End of the list"), "{listed}");
+
+        let wiki_only = tool_text(
+            &handle_page_list(&transport, None, &serde_json::json!({ "namespace": "wiki:page:" }))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(wiki_only, "No pages found");
+        let docs_only = tool_text(
+            &handle_page_list(
+                &transport,
+                None,
+                &serde_json::json!({ "namespace": "ingest:doc:docs:" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(docs_only.starts_with("[ingest:doc:docs:guide.md]"), "{docs_only}");
+        let err = handle_page_list(&transport, None, &serde_json::json!({ "namespace": "ingest:doc:docs" }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("must end in `:` or `/`"), "{}", err.message);
 
         let page = tool_text(
             &handle_page_get(
@@ -3995,6 +4359,7 @@ mod tests {
             section_count: sections.len(),
             sections,
             probably_stale_count: 1,
+            sections_without_cites: 0,
             hidden_decrees: vec![elastane_protocol::PageHiddenDecreeDto {
                 layer: elastane_core::LayerId::new("shared").unwrap(),
                 strength: "binding".to_owned(),
@@ -4047,10 +4412,17 @@ mod tests {
     #[test]
     fn a_page_shows_how_each_citation_resolved() {
         let cite = |status: &str| elastane_protocol::PageCitationDto {
+            kind: "cite".to_owned(),
+            syntax: Some("md".to_owned()),
             target: Some("wiki:page:other".to_owned()),
             fragment: Some("intro".to_owned()),
             raw: "[x](elastane:wiki:page:other:intro)".to_owned(),
+            redacted: false,
             status: status.to_owned(),
+            match_kind: Some("exact".to_owned()),
+            page: None,
+            section: None,
+            candidates: Vec::new(),
             layer: Some(elastane_core::LayerId::new("shared").unwrap()),
             probably_stale: false,
             successor: None,
@@ -4079,6 +4451,62 @@ mod tests {
     }
 
     #[test]
+    fn a_page_shows_each_link_with_its_status_and_match_kind() {
+        let link = |status: &str| elastane_protocol::PageCitationDto {
+            kind: "link".to_owned(),
+            syntax: Some("wiki".to_owned()),
+            target: Some("Setup".to_owned()),
+            fragment: None,
+            raw: "[[Setup]]".to_owned(),
+            redacted: false,
+            status: status.to_owned(),
+            match_kind: None,
+            page: None,
+            section: None,
+            candidates: Vec::new(),
+            layer: None,
+            probably_stale: false,
+            successor: None,
+            note: None,
+        };
+        let layer = |name: &str| elastane_core::LayerId::new(name).unwrap();
+        let mut resolved = link("resolved");
+        resolved.match_kind = Some("filename".to_owned());
+        resolved.page = Some("ingest:doc:docs:notes/setup.md".to_owned());
+        resolved.section = Some("install".to_owned());
+        resolved.layer = Some(layer("shared"));
+        let mut ambiguous = link("ambiguous");
+        ambiguous.match_kind = Some("exact".to_owned());
+        ambiguous.candidates = vec![
+            elastane_protocol::PageCandidateDto {
+                page_key: "ingest:doc:docs:setup.md".to_owned(),
+                layers: vec![layer("shared"), layer("team")],
+            },
+            elastane_protocol::PageCandidateDto {
+                page_key: "ingest:doc:wiki:12".to_owned(),
+                layers: vec![layer("shared")],
+            },
+        ];
+        let mut redacted = link("unchecked");
+        redacted.redacted = true;
+        redacted.raw = String::new();
+        let mut section = page_section_dto("intro");
+        section.citations = vec![resolved, ambiguous, link("missing"), redacted];
+        let mut response = page_get_response(vec![section]);
+        response.sections_without_cites = 3;
+        let text = format_page_get(&response);
+        for line in [
+            "Link, [[Setup]] is resolved for page ingest:doc:docs:notes/setup.md, section install, matched by filename in layer shared\n",
+            "Link, [[Setup]] is ambiguous, matched by exact: ingest:doc:docs:setup.md (held by shared, team); ingest:doc:wiki:12 (held by shared)\n",
+            "Link, [[Setup]] is missing\n",
+            "Link, a redacted entry is unchecked",
+            "3 returned sections carry no `cites` list",
+        ] {
+            assert!(text.contains(line), "missing {line}: {text}");
+        }
+    }
+
+    #[test]
     fn a_page_listing_shows_the_cursor_or_the_end() {
         let row = |key: &str| elastane_protocol::PageSummaryDto {
             page_key: key.to_owned(),
@@ -4091,6 +4519,9 @@ mod tests {
             section_count: 3,
             probably_stale_count: 1,
             hidden_decree_count: 2,
+            summary: Some("What it covers.".to_owned()),
+            summary_source: "first_paragraph".to_owned(),
+            sections_without_cites: 2,
         };
         let more = format_page_list(&PageListResponse {
             pages: vec![row("ingest:doc:wiki:1")],
@@ -4098,9 +4529,9 @@ mod tests {
             unparseable_ids: 2,
             undecidable: Vec::new(),
         });
-        assert!(more.contains("[ingest:doc:wiki:1] T"), "{more}");
+        assert!(more.starts_with("[ingest:doc:wiki:1] T - What it covers.\n"), "{more}");
         assert!(
-            more.contains("Sections: 3 live, 1 probably stale. Hidden decrees: 2"),
+            more.contains("2 sections on these pages carry no `cites` list"),
             "{more}"
         );
         assert!(more.contains("More pages. Pass `after`: ingest:doc:wiki:1"), "{more}");
@@ -4146,7 +4577,7 @@ mod tests {
             assert!(get["inputSchema"]["properties"][name].is_object(), "{name}");
         }
         let list = page_list_tool_definition();
-        for name in ["layer", "after", "limit"] {
+        for name in ["layer", "after", "limit", "namespace"] {
             assert!(list["inputSchema"]["properties"][name].is_object(), "{name}");
         }
         let put = page_put_tool_definition();

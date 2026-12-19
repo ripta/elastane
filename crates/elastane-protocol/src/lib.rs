@@ -347,28 +347,60 @@ pub struct PageChunkDto {
     pub index_known: bool,
 }
 
-/// One citation of a section, resolved through the page rule at read time.
+/// A page that a link could name, and the layers that hold it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageCandidateDto {
+    pub page_key: String,
+    /// Every visible layer with a live section of the page, most authoritative first.
+    pub layers: Vec<LayerId>,
+}
+
+/// One citation or link of a section, resolved through the page rule at read time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageCitationDto {
-    /// The cited page key. Absent when the stored address names no page.
+    /// `cite` for an `elastane:` address, `link` for a `.md` link or a wiki-link.
+    #[serde(default = "default_citation_kind")]
+    pub kind: String,
+    /// `md` or `wiki`. Absent on the summary entry of a section's overflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<String>,
+    /// The cited page key for a `cite` and a path-form link. The name as written for a wiki-link. Absent when the stored
+    /// entry names no page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    /// The cited section anchor.
+    /// The cited section anchor for a `cite`. The heading fragment as written for a link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fragment: Option<String>,
-    /// The link as written in the section. Empty on the summary entry of a section's overflow.
+    /// The link as written in the section. Empty on the summary entry of a section's overflow, and on a redacted entry.
     #[serde(default)]
     pub raw: String,
-    /// `resolved`, `retired`, `missing` or `unchecked`. `unchecked` is a citation the read did not resolve: the page's
-    /// version cannot be decided, the layers could not be read, or the section or call hit its bound. The note says
-    /// which. A section's overflow is one `unchecked` entry with no address, and the note gives the count.
+    /// The server's secret scan redacted the entry, so its target is not stored. Its status is `unchecked`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted: bool,
+    /// `resolved`, `ambiguous`, `retired`, `missing` or `unchecked`. `ambiguous` is a link that more than one page
+    /// answers, named in `candidates`. `unchecked` is an entry the read did not resolve: the page's version cannot be
+    /// decided, the layers could not be read, the entry was redacted, or the section or call hit its bound. The note
+    /// says which. A section's overflow is one `unchecked` entry with no address, and the note gives the count.
     #[serde(default)]
     pub status: String,
+    /// How the target was found: `exact`, `filename`, `slug` or `alias`. Absent when nothing matched.
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub match_kind: Option<String>,
+    /// For `resolved`, the page the entry names. For `retired`, the retired page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// For a link whose fragment names exactly one section of the page, that section's anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// For `ambiguous`, every page the link could name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<PageCandidateDto>,
     /// For `resolved`, the layer whose copy of the page a read picks. For `retired`, the layer that holds the retired
     /// section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<LayerId>,
-    /// The cited section sits among older chunks. Set for `resolved` only.
+    /// The target section sits among older chunks. Set for `resolved` only. It is not the flag of the citing section,
+    /// which the section carries.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probably_stale: bool,
     /// For `retired`, the canonical ID of the live node that supersedes the section, when the lineage walk finds one.
@@ -377,6 +409,10 @@ pub struct PageCitationDto {
     /// Why the status is what it is, when the status alone does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+fn default_citation_kind() -> String {
+    "cite".to_owned()
 }
 
 /// One section of a page.
@@ -402,7 +438,7 @@ pub struct PageSectionDto {
     /// The heading path came from splitting a joined string, and the split may be wrong.
     #[serde(default)]
     pub heading_path_ambiguous: bool,
-    /// The section's `elastane:` citations, each resolved through the page rule. Links of any other kind are not here.
+    /// The section's `elastane:` citations and its `.md` and wiki-links, each resolved through the page rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<PageCitationDto>,
     pub chunks: Vec<PageChunkDto>,
@@ -420,6 +456,9 @@ pub struct PageListRequest {
     /// Rows per page. Defaults to 50 and is capped at 200.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// List only the pages whose key starts with this prefix. It must end in `:` or `/`, so it matches whole segments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 /// One row of a page listing.
@@ -443,6 +482,16 @@ pub struct PageSummaryDto {
     pub probably_stale_count: usize,
     #[serde(default)]
     pub hidden_decree_count: usize,
+    /// The one-line summary of the chosen version, cut to a fixed length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Where the summary came from: `frontmatter.summary`, `frontmatter.description`, `first_paragraph` or `none`.
+    /// `unreadable` means the page's text could not be read, so the row has no summary. `page_get` fails for it.
+    #[serde(default)]
+    pub summary_source: String,
+    /// Live sections of the chosen version that carry no `cites` list. A full re-ingest adds it.
+    #[serde(default)]
+    pub sections_without_cites: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -505,11 +554,126 @@ pub struct PageGetResponse {
     pub section_count: usize,
     #[serde(default)]
     pub probably_stale_count: usize,
+    /// Returned sections that carry no `cites` list, so their links are unknown. A full re-ingest adds it.
+    #[serde(default)]
+    pub sections_without_cites: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_decrees: Vec<PageHiddenDecreeDto>,
     /// Live `ingest:doc:` IDs in the visible layers that form no page.
     #[serde(default)]
     pub unparseable_ids: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageBacklinksRequest {
+    /// A page key or a section `canonical_id`.
+    pub target: String,
+    /// Read the citing pages from this layer only. A shadowed draft counts only with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    /// Cursor: the `next_after` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Rows per page. Defaults to 50 and is capped at 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// One entry of a citing section that names the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageBacklinkEntryDto {
+    /// The anchor of the citing section.
+    pub section: String,
+    /// `cite` for an `elastane:` address, `link` for a `.md` link or a wiki-link.
+    pub kind: String,
+    /// `md` or `wiki`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<String>,
+    /// How the target was found: `exact`, `filename`, `slug` or `alias`.
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub match_kind: Option<String>,
+    /// The cited anchor for a `cite`. The heading fragment as written for a link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<String>,
+    /// The link as written in the citing section.
+    #[serde(default)]
+    pub raw: String,
+    /// `resolved`, `ambiguous`, `retired` or `missing`. `ambiguous` is a link that more than one page answers, the target
+    /// among them. `retired` is a link to a page or section that the target superseded, or to a target that is gone.
+    #[serde(default)]
+    pub status: String,
+    /// The page the entry names: the target, or a page it superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// For a link whose fragment names exactly one section of the target, that section's anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_section: Option<String>,
+    /// For `retired`, the canonical ID of the live node that supersedes what the entry named, when the walk finds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
+    /// Why the status is what it is, when the status alone does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The citing section is probably stale. It is not the flag of the section that the entry names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probably_stale: bool,
+}
+
+/// One citing page and the entries of its sections that name the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageBacklinkDto {
+    pub page_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The layer whose version of the citing page was read.
+    pub layer: LayerId,
+    /// Every visible layer with a live section of the citing page, most authoritative first. No version token.
+    #[serde(default)]
+    pub holders: Vec<PageHolderDto>,
+    pub entries: Vec<PageBacklinkEntryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageBacklinksResponse {
+    /// The target page.
+    pub page_key: String,
+    /// The target section, when the request named a section address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// A visible layer holds a live section of the target page. When false, rows are the entries that name its key.
+    #[serde(default)]
+    pub target_live: bool,
+    /// The layer whose version of the target a default read picks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<LayerId>,
+    /// Every visible layer with a live section of the target page, most authoritative first. No version token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_holders: Vec<PageHolderDto>,
+    /// Pages the target's sections superseded. A link to one reads `retired`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub predecessors: Vec<String>,
+    /// The walk for `predecessors` hit its step or node bound with more to follow, so a link to an older name may be
+    /// missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub predecessors_truncated: bool,
+    /// Entries that could name the target and did not resolve, so they are in no row. A redacted entry holds no target
+    /// and is not counted.
+    #[serde(default)]
+    pub entries_withheld: usize,
+    /// One row per citing page, sorted by page key.
+    pub rows: Vec<PageBacklinkDto>,
+    /// Pass as `after` for the next page. Absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
+    /// Live sections with no `cites` list in the chosen version of every decidable page the scan holds, so their links
+    /// are unknown. The target's page and the pages before the cursor count, so it is the same on every cursor page. A
+    /// full re-ingest adds it.
+    #[serde(default)]
+    pub sections_without_cites: usize,
+    /// Pages the call passed over because their version cannot be decided. `page_get` fails for each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecidable: Vec<PageUndecidableDto>,
 }
 
 /// Writes a whole page into the caller's own writable layer.
@@ -1200,6 +1364,12 @@ pub struct CatchUpState {
     /// For each requested doc key, the content hash of every file whose chunks all landed, by relative path.
     #[serde(default)]
     pub doc_skip: BTreeMap<String, BTreeMap<String, String>>,
+    /// For each requested doc key, the alias form of the files that were chunked with a `path_alias`, by relative path.
+    ///
+    /// It is the first segment of the alias. A file with no entry here was chunked without one. A client that does not
+    /// read it ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub doc_skip_forms: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// The answer to a route resolution. Later fields are additive, and unknown fields are ignored.
@@ -1230,6 +1400,13 @@ pub struct RouteResolveResponse {
     /// writes no `cites` for the run.
     #[serde(default)]
     pub scans_cites: bool,
+    /// Whether the server runs the form-migration step in its widened shape.
+    ///
+    /// The widened shape retires the other pages that name a file, whatever the file's identity form was. A client sends
+    /// it, and sends the alias form with each skip entry, only when this is true. A response without the field reads as
+    /// `false`, so the client sends the narrower shape or none.
+    #[serde(default)]
+    pub retires_identity_forms: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -1264,6 +1441,10 @@ pub struct DocFileDone {
     pub content_hash: String,
     pub first_item: usize,
     pub item_count: usize,
+    /// The first segment of the `path_alias` the file was chunked with. Set only for a page-ID file, and only against a
+    /// server that retires identity forms. The server records it beside the hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_form: Option<String>,
 }
 
 /// Why the write to the routed layer is allowed.
@@ -1302,28 +1483,42 @@ pub struct DocPageKey {
     pub name: String,
 }
 
-/// One file of a run's listing, with the page it writes and the page its legacy form would have used.
+/// One file of a run's listing, with the page it writes and the other forms the server may find for it.
 ///
-/// The client names both and the server computes what to retire. A later identity switch adds its own keys here.
+/// The client names the keys and the server computes what to retire. A file's own page is never retired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigratedFile {
     /// The page the file's own chunks are written under. It is never retired.
     pub own: DocPageKey,
-    /// The legacy-form page of the same file: this run's `--directory` basename and the path relative to it.
-    pub legacy: DocPageKey,
+    /// The legacy-form page of the same file: this run's `--directory` basename and the path relative to it. Set only
+    /// when the run mints a repo or corpus form, since only then is the legacy page another form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<DocPageKey>,
+    /// The path-form page this run mints for the file. A page-ID file's own page differs from it. A page-ID page whose
+    /// `path_alias` names this key is another form of the file too. Absent in the narrower shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<DocPageKey>,
 }
 
 /// The form-migration step of an ingest run.
 ///
-/// It rides on the run's last request, which carries no items. For each file the server retires the legacy page, but
-/// only when the file's own page has live chunks in the layer. It then links each new section to the legacy section
-/// with the same anchor. The request needs the batch's routing input. With `dry_run` on the batch, the server reports
-/// the targets and retires nothing.
+/// It rides on the run's last request, which carries no items. For each file the server retires the other live pages
+/// that name it, but only when the file's own page has live chunks in the layer. It then links each new section to the
+/// old section with the same anchor. The request needs the batch's routing input. With `dry_run` on the batch, the
+/// server reports the targets and retires nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormMigrationRequest {
     pub files: Vec<MigratedFile>,
+    /// Every page ID the whole run claims, not only the ones in `files`. A long listing goes in several requests, and
+    /// each carries the whole set, so a page that another request's file owns is never retired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed: Vec<DocPageKey>,
+    /// The run's corpus `source_system`. Only page-ID pages in it can match a legacy-form alias, since a basename
+    /// key is not unique across sources. A request with none matches no page-ID page by a legacy-form alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_system: Option<String>,
 }
 
 /// What a form-migration step found and did.
@@ -1332,13 +1527,14 @@ pub struct FormMigrationReport {
     /// The files in the request.
     #[serde(default)]
     pub files: usize,
-    /// The legacy pages that were live beside a live page of the file's own. On a dry run these are the targets.
+    /// The pages of another form that were live beside a live page of the file's own. On a dry run these are the
+    /// targets.
     #[serde(default)]
     pub targets: usize,
     /// Files whose own page has no live chunk in the layer, so nothing was retired for them.
     #[serde(default)]
     pub own_not_live: usize,
-    /// The legacy nodes retired. Zero on a dry run.
+    /// The nodes of other forms retired. Zero on a dry run.
     #[serde(default)]
     pub retired_nodes: usize,
     /// The `SUPERSEDES` edges written. Zero on a dry run.
@@ -3807,8 +4003,11 @@ mod tests {
             form_migration: Some(FormMigrationRequest {
                 files: vec![MigratedFile {
                     own: page("@repo/github.com/o/r", "docs/a.md"),
-                    legacy: page("docs", "a.md"),
+                    legacy: Some(page("docs", "a.md")),
+                    path: None,
                 }],
+                claimed: vec![],
+                source_system: None,
             }),
         };
         let json = serde_json::to_value(&request).unwrap();
@@ -3821,6 +4020,53 @@ mod tests {
     }
 
     #[test]
+    fn the_narrow_form_migration_shape_serializes_as_it_always_did() {
+        // A server without the widened shape refuses unknown fields, so the narrow shape must carry none of them.
+        let page = |namespace: &str, name: &str| DocPageKey {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        };
+        let request = FormMigrationRequest {
+            files: vec![MigratedFile {
+                own: page("@repo/r", "a.md"),
+                legacy: Some(page("docs", "a.md")),
+                path: None,
+            }],
+            claimed: vec![],
+            source_system: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "files": [{
+                    "own": { "namespace": "@repo/r", "name": "a.md" },
+                    "legacy": { "namespace": "docs", "name": "a.md" },
+                }],
+            })
+        );
+        let wide = FormMigrationRequest {
+            files: vec![MigratedFile {
+                own: page("wiki", "P-1"),
+                legacy: None,
+                path: Some(page("docs", "a.md")),
+            }],
+            claimed: vec![page("wiki", "P-1")],
+            source_system: Some("wiki".to_owned()),
+        };
+        let json = serde_json::to_value(&wide).unwrap();
+        assert!(json["files"][0].get("legacy").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<FormMigrationRequest>(json).unwrap(), wide);
+        // A narrow request from an older client reads with the new fields defaulted.
+        let old = serde_json::json!({
+            "files": [{
+                "own": { "namespace": "@repo/r", "name": "a.md" },
+                "legacy": { "namespace": "docs", "name": "a.md" },
+            }],
+        });
+        assert_eq!(serde_json::from_value::<FormMigrationRequest>(old).unwrap(), request);
+    }
+
+    #[test]
     fn the_resolve_response_reads_a_missing_capability_as_false() {
         let response = serde_json::json!({
             "layer_id": "alice",
@@ -3830,16 +4076,19 @@ mod tests {
         let parsed: RouteResolveResponse = serde_json::from_value(response).unwrap();
         assert!(!parsed.repo_scoped_doc_ids);
         assert!(!parsed.scans_cites);
+        assert!(!parsed.retires_identity_forms);
         let with: RouteResolveResponse = serde_json::from_value(serde_json::json!({
             "layer_id": "alice",
             "tier": "user",
             "authorization": { "basis": "own-layer" },
             "repo_scoped_doc_ids": true,
             "scans_cites": true,
+            "retires_identity_forms": true,
         }))
         .unwrap();
         assert!(with.repo_scoped_doc_ids);
         assert!(with.scans_cites);
+        assert!(with.retires_identity_forms);
     }
 
     #[test]
@@ -3917,6 +4166,13 @@ mod tests {
         .unwrap();
         assert!(state.tips[0].known_missing.is_empty());
         assert_eq!(state.doc_skip["docs"]["a.md"], "h");
+        assert!(state.doc_skip_forms.is_empty(), "an older server sends no forms");
+        let formed: CatchUpState = serde_json::from_value(serde_json::json!({
+            "doc_skip": { "wiki": { "a.md": "h" } },
+            "doc_skip_forms": { "wiki": { "a.md": "@repo/github.com/o/r" } },
+        }))
+        .unwrap();
+        assert_eq!(formed.doc_skip_forms["wiki"]["a.md"], "@repo/github.com/o/r");
         let tip = serde_json::to_value(&state.tips[0]).unwrap();
         assert!(tip.get("known_missing").is_none(), "{tip}");
     }
@@ -4163,16 +4419,45 @@ mod tests {
                 unstripped: vec!["prefix_shape".to_owned()],
                 non_contiguous: true,
                 heading_path_ambiguous: true,
-                citations: vec![PageCitationDto {
-                    target: Some("wiki:page:other".to_owned()),
-                    fragment: Some("intro".to_owned()),
-                    raw: "[x](elastane:wiki:page:other:intro)".to_owned(),
-                    status: "retired".to_owned(),
-                    layer: Some(LayerId::new("shared").unwrap()),
-                    probably_stale: false,
-                    successor: Some("wiki:page:other:intro-2".to_owned()),
-                    note: None,
-                }],
+                citations: vec![
+                    PageCitationDto {
+                        kind: "cite".to_owned(),
+                        syntax: Some("md".to_owned()),
+                        target: Some("wiki:page:other".to_owned()),
+                        fragment: Some("intro".to_owned()),
+                        raw: "[x](elastane:wiki:page:other:intro)".to_owned(),
+                        redacted: false,
+                        status: "retired".to_owned(),
+                        match_kind: Some("exact".to_owned()),
+                        page: Some("wiki:page:other".to_owned()),
+                        section: Some("intro".to_owned()),
+                        candidates: Vec::new(),
+                        layer: Some(LayerId::new("shared").unwrap()),
+                        probably_stale: false,
+                        successor: Some("wiki:page:other:intro-2".to_owned()),
+                        note: None,
+                    },
+                    PageCitationDto {
+                        kind: "link".to_owned(),
+                        syntax: Some("wiki".to_owned()),
+                        target: Some("Setup".to_owned()),
+                        fragment: None,
+                        raw: "[[Setup]]".to_owned(),
+                        redacted: false,
+                        status: "ambiguous".to_owned(),
+                        match_kind: Some("filename".to_owned()),
+                        page: None,
+                        section: None,
+                        candidates: vec![PageCandidateDto {
+                            page_key: "ingest:doc:docs:setup.md".to_owned(),
+                            layers: vec![LayerId::new("shared").unwrap(), LayerId::new("team").unwrap()],
+                        }],
+                        layer: None,
+                        probably_stale: false,
+                        successor: None,
+                        note: Some("2 pages answer the link".to_owned()),
+                    },
+                ],
                 chunks: vec![PageChunkDto {
                     canonical_id: "ingest:doc:wiki:1:a".to_owned(),
                     index_known: false,
@@ -4180,6 +4465,7 @@ mod tests {
             }],
             section_count: 2,
             probably_stale_count: 1,
+            sections_without_cites: 1,
             hidden_decrees: vec![PageHiddenDecreeDto {
                 layer: LayerId::new("other").unwrap(),
                 strength: "binding".to_owned(),
@@ -4189,6 +4475,44 @@ mod tests {
         };
         let json = serde_json::to_string(&view).unwrap();
         assert_eq!(serde_json::from_str::<PageGetResponse>(&json).unwrap(), view);
+        // The match kind goes over the wire as `match`.
+        assert!(json.contains(r#""match":"filename""#), "{json}");
+    }
+
+    #[test]
+    fn a_citation_from_an_older_server_reads_as_a_cite_and_a_list_request_accepts_a_namespace() {
+        let citation: PageCitationDto =
+            serde_json::from_str(r#"{"target":"wiki:page:a","fragment":"x","raw":"r","status":"resolved"}"#).unwrap();
+        assert_eq!(citation.kind, "cite");
+        assert!(citation.candidates.is_empty() && !citation.redacted && citation.match_kind.is_none());
+        let request: PageListRequest = serde_json::from_str(r#"{"namespace":"wiki:page:"}"#).unwrap();
+        assert_eq!(request.namespace.as_deref(), Some("wiki:page:"));
+        assert!(serde_json::from_str::<PageListRequest>(r#"{"bogus":1}"#).is_err());
+        // A row from an older server has no summary.
+        let row: PageSummaryDto = serde_json::from_str(
+            r#"{"page_key":"k","chosen_layer":"a","chosen_by":"priority","holders":[],"section_count":1}"#,
+        )
+        .unwrap();
+        assert_eq!((row.summary, row.sections_without_cites), (None, 0));
+    }
+
+    #[test]
+    fn a_backlinks_request_is_strict_and_its_response_ignores_unknown_fields() {
+        let request: PageBacklinksRequest =
+            serde_json::from_str(r#"{"target":"t","layer_id":"shared","after":"k","limit":5}"#).unwrap();
+        assert_eq!((request.after.as_deref(), request.limit), (Some("k"), Some(5)));
+        assert!(serde_json::from_str::<PageBacklinksRequest>(r#"{"target":"t","future":1}"#).is_err());
+        assert!(serde_json::from_str::<PageBacklinksRequest>(r#"{}"#).is_err());
+        let reply: PageBacklinksResponse = serde_json::from_str(
+            r#"{"page_key":"k","rows":[{"page_key":"c","layer":"shared","entries":[
+                {"section":"s","kind":"link","match":"filename","status":"resolved","future":1}]}],"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.rows[0].entries[0].match_kind.as_deref(), Some("filename"));
+        assert_eq!((reply.sections_without_cites, reply.target_live), (0, false));
+        let json = serde_json::to_string(&reply).unwrap();
+        assert!(json.contains(r#""match":"filename""#), "{json}");
+        assert_eq!(serde_json::from_str::<PageBacklinksResponse>(&json).unwrap(), reply);
     }
 
     #[test]

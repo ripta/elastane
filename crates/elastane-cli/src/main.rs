@@ -42,7 +42,9 @@ mod oidc;
 mod otlp;
 #[cfg(test)]
 mod page_bench;
+mod page_cmd;
 mod page_links;
+mod page_metrics;
 mod page_service;
 mod page_write_service;
 mod policy_cmd;
@@ -549,6 +551,12 @@ enum Command {
         action: memory_cmd::MemoryAction,
     },
 
+    /// Read pages and the links between them.
+    Page {
+        #[command(subcommand)]
+        action: page_cmd::PageAction,
+    },
+
     /// Structural graph queries (neighbors, path, orphans).
     Graph {
         #[command(subcommand)]
@@ -1025,9 +1033,9 @@ enum DbAction {
         action: gc_cmd::GcAction,
     },
 
-    /// Seed deterministic cross-reference edges from ingested docs: to the
-    /// proposals and decision records they cite, and to the wiki pages they
-    /// link (markdown `[text](other.md)` and wiki-link `[[page]]`).
+    /// Seed deterministic cross-reference edges from ingested docs to the
+    /// proposals and decision records they cite. Also removes the page-link
+    /// edges that older runs wrote, from chunks that carry `cites`.
     Crossref {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
         #[arg(default_value = "default")]
@@ -1041,7 +1049,7 @@ enum DbAction {
         #[arg(long, default_value_t = false)]
         all_layers: bool,
 
-        /// Skip inter-page link resolution; seed only stable-reference tokens.
+        /// Deprecated and ignored. Page links no longer come from crossref.
         #[arg(long, default_value_t = false)]
         no_links: bool,
 
@@ -1883,7 +1891,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 all_layers,
                 no_links,
                 dry_run,
-            } => crossref_cmd::cmd_db_crossref(&name, layer.as_deref(), all_layers, !no_links, dry_run),
+            } => crossref_cmd::cmd_db_crossref(&name, layer.as_deref(), all_layers, no_links, dry_run),
             DbAction::EnrichDocs {
                 name,
                 layer,
@@ -1998,6 +2006,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::SharedLayer { action } => shared_layer_cmd::run_shared_layer(action),
         Command::Idp { action } => idp_cmd::run_idp(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
+        Command::Page { action } => page_cmd::run_page(action),
         Command::Graph { action } => graph_cmd::run_graph(action),
         Command::IngestRuns { action } => ingest_run_cmd::run_ingest_runs(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),
@@ -7728,9 +7737,21 @@ new_parent_layer_id = "shared"
                 assert_eq!(name, "mydb");
                 assert_eq!(layer.as_deref(), Some("L1"));
                 assert!(!all_layers);
-                assert!(!no_links, "links default on");
+                assert!(!no_links);
                 assert!(dry_run);
             }
+            other => panic!("expected db crossref command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_still_accepts_the_deprecated_no_links_flag() {
+        let cli = Cli::parse_from(["elastane", "db", "crossref", "mydb", "--all-layers", "--no-links"]);
+
+        match cli.command {
+            Command::Db {
+                action: DbAction::Crossref { no_links, .. },
+            } => assert!(no_links),
             other => panic!("expected db crossref command, got {other:?}"),
         }
     }

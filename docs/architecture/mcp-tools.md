@@ -12,12 +12,12 @@ binary's `tools/list` response; this document is a higher-level reference.
 
 ## Access-control categories
 
-The twenty-two tools fall into four categories that map onto the operation
+The twenty-three tools fall into four categories that map onto the operation
 classes in [access-control.md](access-control.md):
 
 | Category | Behavior | Tools |
 |----------|----------|-------|
-| **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `page_list`, `page_get`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
+| **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `page_list`, `page_get`, `page_backlinks`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
 | **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize`, `page_put`, `page_delete`, `page_rename`, `page_restore` |
 | **Write to another layer** | A page tool that names a layer other than the writable one. Passes the target layer's write-scope check, or needs a `page_publish` grant on it. | `page_publish`, and `page_delete`, `page_rename`, `page_restore` with `layer` |
 | **Cross-layer copy** | Reads from one layer, writes a derived copy to the writable layer. The write half goes through the same authorization as a `memory_add`. | `elastane_internalize` |
@@ -105,13 +105,32 @@ ingested documents and from agents that wrote them with [`page_put`](#page_put).
 Search hits from a page show the page key, the section anchor and the title, so
 an agent can go from a hit to its page.
 
-Rows are sorted by page key in UTF-8 byte order. Each row shows the page key,
-the title and source URL, the layer the page is read from, its live section
-count, the probably-stale count, every layer that holds it with that layer's
-section count, and the number of decree sections the chosen version hides. A
-page that an agent wrote also shows each holder's version token. The holder that
-is your own writable layer is marked. The reply ends with a cursor or the end of
-the list, and the count of ingested IDs that form no page.
+Rows are sorted by page key in UTF-8 byte order. This is the catalog of the
+corpus. The MCP tool prints one line for each page, with the page key, the title
+and a one-line summary. Over HTTP each row also shows the source URL, the layer
+the page is read from, its live section count, the probably-stale count, every
+layer that holds it with that layer's section count, and the number of decree
+sections the chosen version hides. A page that an agent wrote also shows each
+holder's version token. The holder that is your own writable layer is marked.
+The reply ends with a cursor or the end of the list, and the count of ingested
+IDs that form no page.
+
+The summary is the page's frontmatter `summary`, else its frontmatter
+`description`, else its first prose paragraph. The reply names which one it used,
+as `frontmatter.summary`, `frontmatter.description`, `first_paragraph` or `none`.
+A page whose text cannot be read has no summary and the source `unreadable`, and
+the listing still succeeds.
+A frontmatter value that is not a string counts as absent. The paragraph is the
+first blank-line-delimited block that is not a list, fence, indented code, table,
+HTML block, heading, image or badge line, link definition or thematic break. The search reads at most 8 sections, and skips a
+section whose text came back unstripped. A line is cut to 200 characters, at the
+last word boundary. Nothing is stored. Each call reads the summary again from the
+chosen version, and a page set from frontmatter has no paragraph read.
+
+The title, the source URL and the frontmatter line come from the first section of
+the chosen version that is not flagged probably stale. When every section is
+flagged, the first section supplies them. A stale chunk at an old position
+cannot win the title.
 
 A page whose version cannot be decided, because a section has a malformed decree
 strength, is not listed. The reply names it with the reason, and it does not
@@ -120,14 +139,29 @@ count against the limit. `page_get` fails for that page.
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `layer` | no | Restrict to the pages this layer holds, each read from it. An unknown or invisible layer is refused by name |
+| `namespace` | no | Restrict to the pages whose key starts with this prefix. It must end in `:` or `/`, so it matches whole segments |
 | `after` | no | The cursor from the previous page |
 | `limit` | no | Rows per page. Default 50, at most 200 |
 
-Every call scans the live memories of every visible layer, whatever the cursor.
+A `namespace` such as `wiki:page:` lists the agent-written pages. One such as
+`ingest:doc:@repo/github.com/org/web:` lists one repo, and does not match
+`.../org/webapp:` or `.../org/web2:`. A value that does not end in `:` or `/` is
+refused, and the error names the rule. The prefix is one key range, so it works
+with `after` and the sort order. Under the older ID form, a basename namespace
+such as `ingest:doc:docs:` spans every repo that has a `docs` directory.
+
+Every call scans the live memories of every visible layer, whatever the cursor
+or the namespace.
+
+Each row also counts the sections of the chosen version that carry no `cites`
+list. A page ingested before links were extracted has none, and so does a page
+that an older client re-ingested. A full re-ingest adds it. The MCP tool prints
+the total after the lines.
 
 Over HTTP this is `POST /page/list`, with `layer_id` in place of `layer`. The
 response carries `next_after`, `unparseable_ids` and `undecidable`. Each row
-carries `version`, and each holder carries `version` and `writable`.
+carries `version`, `summary`, `summary_source` and `sections_without_cites`, and
+each holder carries `version` and `writable`.
 
 Your own layer is the least authoritative one, so once a more authoritative layer
 holds the same page, a listing without `layer` shows that layer's copy. List your
@@ -167,13 +201,19 @@ It also shows the chunk IDs, and flags that say how far to trust it:
 | `layer` | no | Read this layer's version. An unknown or invisible layer is refused by name |
 
 A section that cites other sections with `elastane:` links shows one
-`Citation` line for each. The read resolves each citation by its page key and
-section anchor, through the same page rule, so the layer that answers can be a
-different one from the layer the citing page was read from. A citation has one
-of these statuses:
+`Citation` line for each. A section that links to other pages with `.md` links
+or `[[wiki-links]]` shows one `Link` line for each. This holds for a whole page
+and for a read by `anchor`, which is the only way to read the links of a page
+that is too large to read whole. The read resolves each entry through the same
+page rule, so the layer that answers can be a different one from the layer the
+citing page was read from. An entry has one of these statuses:
 
-- **resolved:** the chosen copy of the cited page holds the section. The line
-  names that layer, and says if the section is probably stale.
+- **resolved:** the chosen copy of the cited page holds the section. For a link,
+  exactly one live page answers. The line names that layer, and says if the
+  section is probably stale.
+- **ambiguous:** more than one page answers a link, for example when a file has
+  both a path-form page and a page-ID page, or when two files share a name. The
+  line names each page with the layers that hold it. Nothing is picked.
 - **retired:** the chosen copy no longer holds the section, and a retired copy
   does. The line names the live node that superseded it, when the lineage walk
   finds one. The walk follows at most 8 links, and it reads the retired copies
@@ -183,14 +223,46 @@ of these statuses:
   is common.
 - **missing:** no visible layer holds the section, live or retired. A copy of
   the page in a less authoritative layer does not count, since that copy is
-  hidden as a unit.
-- **unchecked:** the read did not resolve the citation. Either the cited page
-  holds a malformed decree and has no decided version, or the page cites more
-  than 100 distinct sections. Read the section alone with `anchor` to resolve
-  the rest.
+  hidden as a unit. A link that names no page the citing file can reach, such
+  as a `.md` link from an agent-written page, is missing too, and says so.
+- **unchecked:** the read did not resolve the entry. Either the cited page
+  holds a malformed decree and has no decided version, the server redacted the
+  entry for a secret so its target is not stored, or the page holds more than
+  100 distinct entries. Read the section alone with `anchor` to resolve the rest.
 
-Links of other kinds are not resolved here and are not listed. Their text stays
-in the section.
+A link says how its target was found:
+
+- **exact:** the page key the entry names, or a key built from its text. A `.md`
+  link names a page key. It also reaches a page-ID page whose path alias is
+  that key. A `[[name]]` link from a page-ID page tries the page-ID key in the
+  citing page's source system. It then tries the paths `name` and `name.md` in
+  the citing file's namespace. A file that has no page ID has no source system. In
+  a wiki page it tries `wiki:page:name` when `name` is already a page slug.
+- **filename:** a `[[name]]` link from an ingested page. A page in the same
+  namespace matches when its path ends in `/name` or `/name.md`, or when its
+  file stem is `name`. The comparison ignores case.
+- **slug:** a `[[Name]]` link from a wiki page, with the name normalized to a
+  page slug. `[[Foo Bar]]` and `[[foo-bar]]` both reach `wiki:page:foo-bar`, and
+  this match kind tells them apart.
+- **alias:** a page in the same namespace declares the name in its frontmatter
+  `aliases`. A single string counts as one name. The comparison ignores case.
+
+The first step with any live page decides. Titles are never matched, since an
+ingested page has a title only when its frontmatter sets one. A `.md` link
+tries only its exact step. A link with a `#fragment` is matched to a section by
+the last heading in the fragment. The fragment is slugged the way the page's
+namespace slugs headings, and percent escapes are decoded. A unique match
+names the section. No match, or several, leaves the link on the page, and the
+note says which.
+
+A link whose page has no live section but has retired ones is `retired`, with
+the live successor when the lineage walk finds one. The walk starts from at most
+8 sections of the page. Only the pages that a link's own text names are looked
+for among the retired, so a retired page is not found by file name or alias.
+
+The page also reports how many of the returned sections carry no `cites` list.
+Their links are unknown. A page ingested before links were extracted has none,
+and so does a page that an older client re-ingested. A full re-ingest adds it.
 
 A whole-page reply over 1 MiB, or over 1000 chunks, is refused, and the error
 lists the section anchors. The chunk bound applies to every page, whoever wrote
@@ -212,9 +284,104 @@ layer's copy hides from a read without `layer`. Read it with `layer` set to the
 Over HTTP this is `POST /page/get`, with `layer_id` in place of `layer`. A bad
 target is a 400, a missing page, section or layer is a 404, and an oversized
 page is a 413. The response carries `version` and `page_frontmatter`, and each
-holder carries `version` and `writable`. Each section carries `citations`, a list
-of `{target, fragment, raw, status, layer, probably_stale, successor, note}`.
-The list is absent when the section cites nothing.
+holder carries `version` and `writable`. The response also carries
+`sections_without_cites`. Each section carries `citations`, a list of `{kind,
+syntax, target, fragment, raw, redacted, status, match, page, section,
+candidates, layer, probably_stale, successor, note}`. `kind` is `cite` or
+`link`. `probably_stale` flags the target section. The flag of the citing
+section is on the section. `candidates` lists the pages of an `ambiguous` entry.
+The list is absent when the section holds no entries.
+
+The server records how long each `page_get` call takes in the page service, as
+the `elastane_page_get_duration_seconds` histogram with an `outcome` label of
+`ok` or `error`. It is exported on the `--metrics-bind` listener. Every call
+scans the visible layers and builds its name index from that scan. A p95 above two
+seconds is the signal to store a link index.
+
+#### `page_backlinks`
+
+List the pages that link to a page or to one of its sections. Use it to see
+what depends on a page before you change, rename or delete it.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `target` | yes | A page key, or the ID of one of its sections. A section ID keeps only the links that resolve to that section |
+| `layer` | no | Read the citing pages from this layer only. An unknown or invisible layer is refused by name |
+| `after` | no | The `next_after` cursor from the previous page |
+| `limit` | no | Citing pages per call. Defaults to 50. At most 200 |
+
+The links live on the citing sections, as their `cites` entries, so the call
+reads them from every visible layer and resolves each one that could name the
+target. It uses the same page rule and the same resolution as `page_get`. An
+entry counts when it resolves to the target page, when it is `ambiguous` among
+pages that include the target, or when it is `retired` and names a page or
+section that the target replaced.
+
+A citing page is read from the version that `page_get` would read. A draft that
+a more authoritative layer's copy hides counts only when you pass `layer`. A
+page never counts as linking to itself.
+
+The reply has one row for each citing page, sorted by page key. A row lists the
+entries of its sections that name the target. Each entry gives the citing
+section, the kind of link, how the target was found (`exact`, `filename`,
+`slug` or `alias`), the fragment, the status, and whether the citing section is
+probably stale. The status is one of `resolved`, `ambiguous`, `retired` or
+`missing`. A `retired` entry names the live successor when the lineage walk
+finds one.
+
+The target page's own history is walked as well. A link to the old key of a
+renamed page is returned as `retired`, with the successor. The walk follows at
+most 8 steps and 64 nodes from the target's sections, reads the retired copies
+of each step, and the reply lists the pages it found as `predecessors`. When
+the walk stops at a bound with more to follow, `predecessors_truncated` is set
+and a link to an older name may be missing.
+
+Each row and the reply name the layers that hold the citing page and the
+target, with their live section counts, so a reader can see the copies that the
+chosen version hides.
+
+A link that could name the target but could not be resolved is not listed. The
+reply counts these as `entries_withheld`, for example when a page it would
+resolve to has a malformed decree. A link that the server redacted for a secret
+holds no target, so it cannot be told apart and is not counted.
+
+A server that predates this tool answers 404 with no message. The CLI and the
+MCP bridge report that the server must be upgraded.
+
+A target that no visible layer holds live still answers. The rows are the
+entries that name its key, as `retired` when its sections are retired and
+`missing` when it never existed. A deleted page then shows who still links to
+it. `target_live` is false in that reply.
+
+A section ID returns the entries whose fragment or `elastane:` address resolves
+to that section. A page key returns both kinds.
+
+The reply counts the live sections that carry no `cites` list. It counts the
+version that a read of each page picks, or that `layer` names, for every page the
+scan holds. That includes the target's own page, pages that link to nothing, and
+pages before the cursor, so the count is the same on every cursor page. A page
+whose version cannot be decided is left out. Their links are unknown, so they
+cannot be returned. A full re-ingest adds the list.
+
+Pass `next_after` back as `after` for the next page. The scan covers every
+layer on every call, and the cursor and limit bound only the resolving. A call
+costs more than `page_list`.
+
+Over HTTP this is `POST /page/backlinks`, with `layer_id` in place of `layer`. A
+bad target is a 400, and an unknown or invisible layer is a 404. The request
+rejects unknown fields. The response carries `rows`, each with `page_key`,
+`title`, `layer`, `holders` and `entries`, and `target_live`, `target_layer`,
+`target_holders`, `predecessors`, `predecessors_truncated`, `entries_withheld`,
+`next_after`, `sections_without_cites` and `undecidable`. An
+entry carries `{section, kind, syntax, match, fragment, raw, status, page,
+target_section, successor, note, probably_stale}`. The CLI form is
+`elastane page backlinks TARGET`, with `--layer`, `--after` and `--limit`.
+
+The server records how long each call takes in the page service, as the
+`elastane_page_backlinks_duration_seconds` histogram with an `outcome` label of
+`ok` or `error`. It is exported on the `--metrics-bind` listener beside the
+`page_get` histogram. A p95 above two seconds is the signal to store a link
+index.
 
 #### Metadata filters
 
@@ -609,7 +776,7 @@ same authorization as [`page_publish`](#page_publish).
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `slug` | yes | The page's name |
-| `to_version` | yes | The version token of the version to bring back. Take it from a `page_get`, `page_list` or an earlier write reply for the copy in the layer you act on |
+| `to_version` | yes | The version token of the version to bring back. Take it from a `page_get` or an earlier write reply for the copy in the layer you act on |
 | `expected_version` | yes | The version token of the copy in the layer you act on now, or `absent` after a `page_delete` |
 | `layer` | no | The layer to restore the page in. Omit it for your own writable layer |
 
