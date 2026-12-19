@@ -22,6 +22,12 @@ const CONFIG: &str = "[project.selectors]\nproject = \"web\"\n\n[ingest]\ndefaul
 
 fn git(repo: &Path, args: &[&str]) {
     let output = Command::new("git")
+        .args([
+            "-c",
+            "user.name=Elastane Test",
+            "-c",
+            "user.email=test@elastane.invalid",
+        ])
         .args(args)
         .current_dir(repo)
         .output()
