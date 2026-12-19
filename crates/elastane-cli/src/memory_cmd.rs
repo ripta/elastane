@@ -8,13 +8,14 @@ use serde::Serialize;
 
 use elastane_core::LayerId;
 use elastane_protocol::{
-    ClearDecreeRequest, ClearDecreeResponse, DiversityPolicyDto, InternalizeRequest, InternalizeResponse,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
-    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
-    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
-    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListRequest, MemoryListResponse,
-    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto, RankingPolicyDto,
+    CertificationStatusDto, CertifyRequest, CertifyResponse, ClearDecreeRequest, ClearDecreeResponse,
+    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
+    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
+    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
+    MemoryImportResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, PerLayerFusionDto, RankingPolicyDto, RevokeCertificationRequest, RevokeCertificationResponse,
     TextQueryDto,
 };
 
@@ -135,6 +136,10 @@ pub(crate) enum MemoryAction {
         /// Include derived/materialized memories.
         #[arg(long)]
         include_derivations: bool,
+
+        /// Return only facts with a current certification.
+        #[arg(long)]
+        certified_only: bool,
 
         /// Cross-layer ranking: "rrf", "priority-weighted", or "relevance-only".
         #[arg(long)]
@@ -304,6 +309,56 @@ pub(crate) enum MemoryAction {
         /// Actor performing the clear (defaults to system username).
         #[arg(long)]
         actor: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Certify a memory: mark it reviewed-and-validated. Requires a certifier
+    /// grant on the layer.
+    Certify {
+        /// Canonical ID of the memory to certify.
+        id: String,
+
+        /// Layer holding the fact to certify.
+        #[arg(long)]
+        layer: String,
+
+        /// Optional non-secret external review reference (a ticket ID or URL).
+        #[arg(long = "ref")]
+        reference: Option<String>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Revoke a memory's certification. The fact survives; only the review
+    /// marker is removed.
+    RevokeCertification {
+        /// Canonical ID of the memory whose certification to revoke.
+        id: String,
+
+        /// Layer holding the certified fact.
+        #[arg(long)]
+        layer: String,
 
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
@@ -526,6 +581,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
             diversity_fetch_k,
             per_layer_fusion,
             include_derivations,
+            certified_only,
             ranking,
             explain,
             output,
@@ -542,6 +598,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 diversity_fetch_k,
                 per_layer_fusion.as_deref(),
                 include_derivations,
+                certified_only,
                 ranking.as_deref(),
                 explain,
                 output,
@@ -605,6 +662,16 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
         }
         MemoryAction::ClearDecree { id, actor, output, .. } => {
             cmd_clear_decree(&transport, session_id.as_deref(), &id, actor, output).await
+        }
+        MemoryAction::Certify {
+            id,
+            layer,
+            reference,
+            output,
+            ..
+        } => cmd_certify(&transport, session_id.as_deref(), &id, &layer, reference, output).await,
+        MemoryAction::RevokeCertification { id, layer, output, .. } => {
+            cmd_revoke_certification(&transport, session_id.as_deref(), &id, &layer, output).await
         }
         MemoryAction::Delete { id, actor, output, .. } => {
             cmd_delete(&transport, session_id.as_deref(), &id, actor, output).await
@@ -676,6 +743,8 @@ fn extract_common(action: &MemoryAction) -> (Option<&Path>, Option<&str>) {
         | MemoryAction::Add { project, instance, .. }
         | MemoryAction::Update { project, instance, .. }
         | MemoryAction::ClearDecree { project, instance, .. }
+        | MemoryAction::Certify { project, instance, .. }
+        | MemoryAction::RevokeCertification { project, instance, .. }
         | MemoryAction::Delete { project, instance, .. }
         | MemoryAction::DeleteAll { project, instance, .. }
         | MemoryAction::Internalize { project, instance, .. }
@@ -779,6 +848,7 @@ async fn cmd_search(
     diversity_fetch_k: Option<usize>,
     per_layer_fusion: Option<&str>,
     include_derivations: bool,
+    certified_only: bool,
     ranking: Option<&str>,
     explain: bool,
     output: OutputFormat,
@@ -849,6 +919,7 @@ async fn cmd_search(
         tier_names: tier,
         min_score,
         explain,
+        certified_only,
     };
 
     let bytes = post_json(transport, "/search", &request, session_id)
@@ -864,16 +935,22 @@ async fn cmd_search(
             }
         }
         OutputFormat::Table => {
-            let headers = &["ID", "SCORE", "LAYER", "CONTENT"];
+            let headers = &["ID", "SCORE", "LAYER", "CERT", "CONTENT"];
             let rows: Vec<Vec<String>> = response
                 .hits
                 .iter()
                 .map(|hit| {
                     let content = hit.properties.get("body").and_then(|v| v.as_str()).unwrap_or("-");
+                    let cert = match hit.certification {
+                        Some(CertificationStatusDto::Current) => "current",
+                        Some(CertificationStatusDto::Stale) => "stale",
+                        None => "-",
+                    };
                     vec![
                         hit.canonical_id.as_deref().unwrap_or("-").to_owned(),
                         format!("{:.4}", hit.score),
                         hit.source_layer.as_str().to_owned(),
+                        cert.to_owned(),
                         truncate(content, 60),
                     ]
                 })
@@ -1168,6 +1245,69 @@ async fn cmd_clear_decree(
             println!("ID:              {}", response.canonical_id);
             println!("Layer:           {}", response.layer_id.as_str());
             println!("Cleared decree:  {}", response.previous_strength);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_certify(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    layer: &str,
+    reference: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let layer_id = LayerId::new(layer).map_err(CliError::Core)?;
+
+    let request = CertifyRequest {
+        layer_id,
+        canonical_id: id.to_string(),
+        reference,
+    };
+    let bytes = post_json(transport, "/memory/certify", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: CertifyResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("ID:            {}", response.canonical_id);
+            println!("Layer:         {}", response.layer_id.as_str());
+            println!("Certified by:  {}", response.certified_by);
+            if let Some(reference) = &response.reference {
+                println!("Review ref:    {reference}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_revoke_certification(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    layer: &str,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let layer_id = LayerId::new(layer).map_err(CliError::Core)?;
+
+    let request = RevokeCertificationRequest {
+        layer_id,
+        canonical_id: id.to_string(),
+    };
+    let bytes = post_json(transport, "/memory/revoke-certification", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: RevokeCertificationResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("ID:    {}", response.canonical_id);
+            println!("Layer: {}", response.layer_id.as_str());
+            println!("Certification revoked.");
         }
     }
     Ok(())

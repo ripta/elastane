@@ -31,16 +31,19 @@ pub use policy::{
 };
 pub use registry::{
     AllowlistRecord, AllowlistScope, AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig,
-    GranteeKind, IdentityMapping, LayerGrant, LayerRegistry, OidcAttributeClaimRecord, OidcIssuerRecord,
-    OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, allowlist_scope_applies, compile_in_scope_allowlist,
+    GrantCapability, GranteeKind, IdentityMapping, LayerGrant, LayerRegistry, OidcAttributeClaimRecord,
+    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, allowlist_scope_applies,
+    compile_in_scope_allowlist,
 };
 pub use templates::StarterTemplate;
 pub use types::{
-    AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
-    ConsensusConfig, ConsensusDecision, CrossLayerFusionExplain, DecreeStrength, DiversityPolicy, ExpansionExplain,
-    ExpansionPolicy, ExpansionRequest, GraphExpansionConfig, HitClassification, HitExplain, ImportMetadata,
-    ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult, MaterializationStrategy,
-    PerLayerFusion, PerLayerFusionExplain, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome,
-    SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery, TierConfig, TierConfigMap,
-    TierHierarchy, TierName, VectorQuery, decompose_fusion_contributions, decree_strength_from,
+    AgreementGroup, CERTIFICATION_CERTIFIED_AT, CERTIFICATION_CERTIFIED_BY, CERTIFICATION_FINGERPRINT,
+    CERTIFICATION_REF, CERTIFICATION_SOURCE_INSTANCE, CascadeMaterializationResult, Certification, ConflictPolicy,
+    ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig, ConsensusDecision, CrossLayerFusionExplain,
+    DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, ExpansionRequest, GraphExpansionConfig,
+    HitClassification, HitExplain, ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity,
+    LayeredQueryResult, MaterializationStrategy, PerLayerFusion, PerLayerFusionExplain, Priority, Provenance,
+    RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor,
+    SyncMetadata, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery, certification_from,
+    content_fingerprint, decompose_fusion_contributions, decree_strength_from,
 };
