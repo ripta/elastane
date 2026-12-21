@@ -745,16 +745,6 @@ impl PageCopies {
     }
 }
 
-/// The write time of the next page write in the layer: the clock, or one past the layer's last write when the clock is
-/// not past it. Write times are strictly increasing per layer, so a page version is the set live at one of them.
-///
-/// The last write is the latest stamp on any node of the layer, not only on a page copy. A summarize stamps plain
-/// memories with its write time and keys its audit events by it. A page write at the same time would key its events the
-/// same way, and the timeline copy would skip them.
-fn next_write_time(layer: &dyn Layer) -> Result<i64, PageWriteError> {
-    layer.next_layer_write_time().map_err(storage)
-}
-
 /// Reads the copies of `page_key` in `layer`, retired ones included.
 pub(crate) fn load_page_copies(layer: &dyn Layer, page_key: &str) -> Result<PageCopies, PageWriteError> {
     load_copies(layer, page_key, false)
@@ -1160,17 +1150,18 @@ fn finish_page_write(
             "page version `{version}` is live now but may not survive power loss. Retry with the same token once writes resume: {error}"
         )));
     }
-    if let Err(error) = stack.drain_page_outbox(layer_id) {
+    if let Err(error) = stack.drain_after_write(layer_id) {
         tracing::error!(layer = layer_id, error = %error, "page write is durable; audit outbox remains pending");
         // A fence stops every copy, so only a restart moves the entries. Otherwise the next page write to the layer or
         // the next server start copies them.
-        let when = if stack.get_layer(layer_id).and_then(Layer::fence_cause).is_some() {
+        let when = if error.fenced {
             "Stop the server and start it again to copy them"
         } else {
             "They are copied at the next server start or page write to this layer"
         };
         return Err(PageWriteError::WrittenAuditPending(format!(
-            "page version `{version}` was written and is durable, but its audit entries remain pending. {when}: {error}"
+            "page version `{version}` was written and is durable, but its audit entries remain pending. {when}: {}",
+            error.cause
         )));
     }
     Ok(())
@@ -1402,14 +1393,14 @@ fn commit_prepared_page(
         }
     }
 
-    let write_time = next_write_time(target_layer(target)?)?;
     let now_ms = now_epoch_millis();
     let non_diffable = non_diffable_keys();
 
     let mut outcome = outcome_base(PutStatus::Unchanged, current);
     let layer_id = write_target.layer_id;
     let actor = write_target.actor;
-    let transaction = write_target.stack.begin_write(layer_id, write_time).map_err(storage)?;
+    let transaction = write_target.stack.begin_write(layer_id).map_err(storage)?;
+    let write_time = transaction.write_time();
     let target = &PageWriteTarget {
         stack: &transaction,
         layer_id,
@@ -1616,15 +1607,11 @@ fn upsert_section(
         )
         .map_err(storage)?;
     if matches!(upserted, UpsertOutcome::Unchanged) {
-        // The primitive writes nothing for an unchanged node, so the stamp is touched directly.
-        let mut params = HashMap::new();
-        params.insert("cid".to_owned(), Value::String(id.clone().into()));
-        params.insert("now".to_owned(), Value::Int64(now_ms));
-        layer
-            .execute_query_with_params(
-                "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL SET n.last_ingested_at = $now",
-                params,
-            )
+        // The primitive writes nothing for an unchanged node, so the stamp is touched through the named method that
+        // serves recomputed keys only.
+        target
+            .stack
+            .touch_recomputed_keys(target.layer_id, &id, &[("last_ingested_at", Value::Int64(now_ms))])
             .map_err(storage)?;
     }
     Ok((id, upserted))
@@ -1716,11 +1703,11 @@ pub(crate) fn commit_page_delete(
     }
     check_instances_unambiguous(&page_key, &before.copies)?;
 
-    let write_time = next_write_time(target_layer(target)?)?;
     let mut retired = Vec::with_capacity(live.len());
     let layer_id = write_target.layer_id;
     let actor = write_target.actor;
-    let transaction = write_target.stack.begin_write(layer_id, write_time).map_err(storage)?;
+    let transaction = write_target.stack.begin_write(layer_id).map_err(storage)?;
+    let write_time = transaction.write_time();
     let target = &PageWriteTarget {
         stack: &transaction,
         layer_id,
@@ -2346,12 +2333,12 @@ pub(crate) fn commit_page_rename(
         })?);
     }
 
-    let write_time = next_write_time(target_layer(target)?)?;
     let now_ms = now_epoch_millis();
     let non_diffable = non_diffable_keys();
     let layer_id = write_target.layer_id;
     let actor = write_target.actor;
-    let transaction = write_target.stack.begin_write(layer_id, write_time).map_err(storage)?;
+    let transaction = write_target.stack.begin_write(layer_id).map_err(storage)?;
+    let write_time = transaction.write_time();
     let target = &PageWriteTarget {
         stack: &transaction,
         layer_id,
@@ -2612,7 +2599,7 @@ mod tests {
     const SECRET: &str = "AKIAIOSFODNN7EXAMPLE";
 
     fn stack() -> LayerStack {
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         for (name, priority) in [("shared", 0), (LAYER, 10)] {
             stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
                 LayerId::new(name).unwrap(),
@@ -5711,9 +5698,11 @@ mod tests {
         let v1 = put(&mut stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
         // Retire the page through the stack, as a delete would.
         let write_time = v1.write_time.unwrap() + 1;
-        stack
+        let write = stack.begin_write(LAYER).unwrap();
+        write
             .remove_node_at(LAYER, "wiki:page:p:a", "tester", Some(write_time))
             .unwrap();
+        write.finish().unwrap();
         let copies = copies_of(&stack, "p");
         assert_eq!(copies.current_token(), ABSENT_VERSION);
         let versions = page_versions(&copies.copies);

@@ -170,6 +170,19 @@ pub fn scan_layer_orphans(layer: &dyn Layer, config: &OrphanScanConfig) -> Resul
     })
 }
 
+/// The operator field of an entry a GC pass records, built from the identity that ran the pass.
+///
+/// The fixed actor keeps the exact-match join. This field says who ran the pass and how that identity was established.
+pub fn gc_operator(identity: &elastane_core::OperatorIdentity) -> elastane_timeline::EntryOperator {
+    elastane_timeline::EntryOperator {
+        identity: identity.identity.clone(),
+        source: match identity.source {
+            elastane_core::OperatorIdentitySource::Authenticated => elastane_timeline::OperatorSource::Authenticated,
+            elastane_core::OperatorIdentitySource::LocalOs => elastane_timeline::OperatorSource::LocalOs,
+        },
+    }
+}
+
 /// Outcome of an `apply_orphan_marks` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrphanMarkResult {
@@ -195,42 +208,91 @@ pub struct OrphanMarkResult {
 /// This primitive does not consult [`OrphanScanResult::would_exceed_threshold`]
 /// or emit per-node logging — the threshold gate, dry-run, and structured
 /// stderr output are operator-UX concerns layered on top by callers.
-pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result<OrphanMarkResult> {
+///
+/// The stack should be an audit-only stack, so the marks reach the timeline without reaching the change feed. The
+/// marks commit in bounded transactions, one per chunk of [`crate::WRITE_CHUNK_SIZE`] nodes.
+pub fn apply_orphan_marks(stack: &mut LayerStack, scan: &OrphanScanResult) -> Result<OrphanMarkResult> {
     // A presence candidate lists every chunk of its page, so one the high-water pass also flags is marked once.
     let high_water: std::collections::HashSet<&str> = scan.candidates.iter().map(|c| c.canonical_id.as_str()).collect();
-    let ids = scan.candidates.iter().map(|c| c.canonical_id.as_str()).chain(
-        scan.presence_candidates
-            .iter()
-            .map(|c| c.canonical_id.as_str())
-            .filter(|id| !high_water.contains(id)),
-    );
-    retire_nodes(stack, &scan.layer_id, ids, GC_ORPHAN_SCAN_ACTOR, None)
-}
+    let ids: Vec<&str> = scan
+        .candidates
+        .iter()
+        .map(|c| c.canonical_id.as_str())
+        .chain(
+            scan.presence_candidates
+                .iter()
+                .map(|c| c.canonical_id.as_str())
+                .filter(|id| !high_water.contains(id)),
+        )
+        .collect();
 
-/// Soft-marks `ids` in `layer_id` under `actor`, stamping every `retired_at` with one `write_time`.
-///
-/// This is the marking step of a deliberate retire. It is the same primitive GC marks with, so the nodes it retires are
-/// revived by `db gc revive`, and each retire keeps to the per-copy rule: only the live copy of an ID is stamped. The
-/// caller picks the actor, which keeps a deliberate retire apart from GC's ingestion-drift marks in the timeline. A
-/// timeline records that actor only when `stack` has one attached.
-///
-/// An ID with no live copy is counted in `already_retired` and records nothing.
-pub fn retire_nodes<'a>(
-    stack: &LayerStack,
-    layer_id: &LayerId,
-    ids: impl IntoIterator<Item = &'a str>,
-    actor: &str,
-    write_time: Option<i64>,
-) -> Result<OrphanMarkResult> {
     let mut marked: u64 = 0;
     let mut already_retired: u64 = 0;
-    for canonical_id in ids {
-        if stack.remove_node_at(layer_id.as_str(), canonical_id, actor, write_time)? {
+    stack.write_in_chunks(scan.layer_id.as_str(), &ids, |chunk_stack, write_time, canonical_id| {
+        if chunk_stack.remove_node_at(
+            scan.layer_id.as_str(),
+            canonical_id,
+            GC_ORPHAN_SCAN_ACTOR,
+            Some(write_time),
+        )? {
             marked += 1;
         } else {
             already_retired += 1;
         }
-    }
+        Ok(())
+    })?;
+    Ok(OrphanMarkResult {
+        layer_id: scan.layer_id.clone(),
+        marked,
+        already_retired,
+    })
+}
+
+/// Soft-marks `ids` in `layer_id` under `actor`, in bounded transactions of [`crate::WRITE_CHUNK_SIZE`] IDs.
+///
+/// This is the marking step of a deliberate retire. It is the same primitive GC marks with, so the nodes it retires are
+/// revived by `db gc revive`, and each retire keeps to the per-copy rule: only the live copy of an ID is stamped. The
+/// caller picks the actor, which keeps a deliberate retire apart from GC's ingestion-drift marks in the timeline. The
+/// entries are fed, so a retire reaches sync targets.
+///
+/// Every `retired_at` of a chunk carries the chunk's one write time. A failure rolls its chunk back and stops the
+/// retire. Earlier chunks stay committed, and the error says how many IDs they covered.
+///
+/// The error does not say how to undo them. `db gc revive` does, and a retire caller adds that hint.
+///
+/// An ID with no live copy is counted in `already_retired` and records nothing.
+pub fn retire_nodes(
+    stack: &mut LayerStack,
+    layer_id: &LayerId,
+    ids: &[String],
+    actor: &str,
+) -> Result<OrphanMarkResult> {
+    retire_nodes_in_chunks_of(crate::WRITE_CHUNK_SIZE, stack, layer_id, ids, actor)
+}
+
+/// As [`retire_nodes`], with the chunk size given. A test passes a small one to cross chunk boundaries.
+pub(crate) fn retire_nodes_in_chunks_of(
+    chunk_size: usize,
+    stack: &mut LayerStack,
+    layer_id: &LayerId,
+    ids: &[String],
+    actor: &str,
+) -> Result<OrphanMarkResult> {
+    let mut marked: u64 = 0;
+    let mut already_retired: u64 = 0;
+    stack.write_in_chunks_of(
+        chunk_size,
+        layer_id.as_str(),
+        ids,
+        |chunk_stack, write_time, canonical_id| {
+            if chunk_stack.remove_node_at(layer_id.as_str(), canonical_id, actor, Some(write_time))? {
+                marked += 1;
+            } else {
+                already_retired += 1;
+            }
+            Ok(())
+        },
+    )?;
     Ok(OrphanMarkResult {
         layer_id: layer_id.clone(),
         marked,
@@ -277,7 +339,7 @@ pub struct ScanOutcome {
 /// `registry` supplies the listing state for the presence check. Without one, or with `request.presence` off, the
 /// check does not run.
 pub fn scan_and_mark(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     registry: Option<&elastane_core::LayerRegistry>,
     layer_id: &str,
     request: &ScanRequest<'_>,
@@ -331,7 +393,17 @@ pub fn scan_and_mark(
 ///
 /// An agent-written page section is refused. Reviving one section builds a version of the page that never existed:
 /// the section comes back beside the edited text of its siblings. A page is restored as a unit instead.
-pub fn revive_orphan(stack: &LayerStack, layer_id: &str, canonical_id: &str) -> Result<bool> {
+pub fn revive_orphan(stack: &mut LayerStack, layer_id: &str, canonical_id: &str) -> Result<bool> {
+    refuse_page_owned_revive(canonical_id)?;
+    let mut revived = false;
+    stack.write_in_chunks(layer_id, &[canonical_id], |chunk_stack, _write_time, canonical_id| {
+        revived = chunk_stack.unretire_node(layer_id, canonical_id, GC_REVIVE_ACTOR)?;
+        Ok(())
+    })?;
+    Ok(revived)
+}
+
+fn refuse_page_owned_revive(canonical_id: &str) -> Result<()> {
     if canonical_id.starts_with(WIKI_PAGE_ID_PREFIX) {
         return Err(Error::PageOwnedOperation {
             canonical_id: canonical_id.to_owned(),
@@ -339,7 +411,24 @@ pub fn revive_orphan(stack: &LayerStack, layer_id: &str, canonical_id: &str) -> 
             remedy: "restore a prior version of the whole page with `page_restore`",
         });
     }
-    stack.unretire_node(layer_id, canonical_id, GC_REVIVE_ACTOR)
+    Ok(())
+}
+
+/// Revives each of `canonical_ids` as [`revive_orphan`] does, in bounded transactions of [`crate::WRITE_CHUNK_SIZE`]
+/// IDs. Returns, for each ID in order, whether a retired copy came back.
+///
+/// A page-owned ID is refused before any write. A failure stops the pass. Earlier chunks stay committed and the chunk
+/// that failed rolls back. The error says how many IDs the earlier chunks covered.
+pub fn revive_orphans(stack: &mut LayerStack, layer_id: &str, canonical_ids: &[String]) -> Result<Vec<bool>> {
+    for canonical_id in canonical_ids {
+        refuse_page_owned_revive(canonical_id)?;
+    }
+    let mut outcomes = Vec::with_capacity(canonical_ids.len());
+    stack.write_in_chunks(layer_id, canonical_ids, |chunk_stack, _write_time, canonical_id| {
+        outcomes.push(chunk_stack.unretire_node(layer_id, canonical_id, GC_REVIVE_ACTOR)?);
+        Ok(())
+    })?;
+    Ok(outcomes)
 }
 
 /// One parsed scan row.

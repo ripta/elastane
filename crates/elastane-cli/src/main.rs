@@ -2861,7 +2861,10 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
         );
     }
 
-    let stack = manager.build_layer_stack()?;
+    // Unaudited: the only write is the `embedding_config_id` stamp, a key every write recomputes. A change to it never
+    // changes what a fact says, and a fed entry would push this database's own config ID to a sync target whose
+    // reembed would then skip those nodes.
+    let stack = manager.build_unaudited_layer_stack()?;
 
     let mut total_stamped: u64 = 0;
 
@@ -2996,7 +2999,9 @@ fn cmd_db_reembed(
         provider,
     } = open_local_embedding(registry, &runtime)?;
 
-    let stack = manager.build_layer_stack()?;
+    // Unaudited: reembed writes only vectors and their `embedding_config_id`. Vector values and that key are exempt,
+    // since a fed entry would push this database's vectors and config ID to a sync target that holds another model's.
+    let stack = manager.build_unaudited_layer_stack()?;
 
     let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
         let reg = state
@@ -3187,7 +3192,7 @@ fn cmd_db_dedup(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_ru
             reason: "embedding provider unavailable; run `db embedding` first".to_string(),
         })?;
 
-    let stack = manager.build_layer_stack()?;
+    let mut stack = manager.build_layer_stack()?;
 
     let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
         let reg = state
@@ -3234,7 +3239,7 @@ fn cmd_db_dedup(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_ru
         }
 
         let result = runtime.block_on(elastane_engine::dedup_layer(
-            &stack,
+            &mut stack,
             layer_reg.layer_id.as_str(),
             provider.as_ref(),
             &cfg,
@@ -3357,7 +3362,7 @@ fn cmd_db_fact_dedup(
             reason: "no extraction provider configured; the fact verifier requires one".to_string(),
         })?;
 
-    let stack = manager.build_layer_stack()?;
+    let mut stack = manager.build_layer_stack()?;
 
     let targets: Vec<&LayerRegistration> = if let Some(id) = layer_filter {
         let reg = state
@@ -3414,7 +3419,7 @@ fn cmd_db_fact_dedup(
         }
 
         let result = runtime.block_on(elastane_engine::fact_dedup_layer(
-            &stack,
+            &mut stack,
             layer_id,
             verifier.as_ref(),
             &dedup_cfg,
@@ -3760,7 +3765,7 @@ fn cmd_materialize_dry_run(name: &str, canonical_id: &str, trigger_layer: &str) 
 }
 
 fn cmd_materialize_trigger(name: &str, canonical_id: &str, trigger_layer: &str, actor: &str) -> CliResult<()> {
-    let (stack, _state) = open_db_with_context(name)?;
+    let (mut stack, _state) = open_db_with_context(name)?;
 
     match stack.materialize_by_consensus(canonical_id, trigger_layer, actor, None) {
         Ok(Some(result)) => {
@@ -3799,7 +3804,7 @@ fn cmd_materialize_trigger(name: &str, canonical_id: &str, trigger_layer: &str, 
 fn cmd_materialize_page_copies(name: &str, layer_filter: Option<&str>, all_layers: bool, json: bool) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
 
-    let mut manager = transport::open_existing(&db_dir)?;
+    let manager = transport::open_existing(&db_dir)?;
     let state = registry_state_from_manager(&manager, &db_dir)?;
 
     let layer_ids: Vec<String> = if let Some(id) = layer_filter {
@@ -3815,9 +3820,8 @@ fn cmd_materialize_page_copies(name: &str, layer_filter: Option<&str>, all_layer
     };
 
     let stack = manager.build_layer_stack()?;
-    let timeline_db = manager.open_timeline()?;
-    let timeline = elastane_timeline::Timeline::from_db(timeline_db).map_err(elastane_engine::Error::Timeline)?;
-    let copies = elastane_engine::list_page_copies(&stack, Some(&timeline), &layer_ids)?;
+    let timeline = manager.existing_timeline()?;
+    let copies = elastane_engine::list_page_copies(&stack, timeline.as_deref(), &layer_ids)?;
 
     println!("{}", format_page_copies(&copies, json)?);
     Ok(())
@@ -5501,7 +5505,7 @@ mod tests {
 
     #[test]
     fn configured_sync_recovery_keeps_custom_config_and_quotes_the_rule() {
-        use elastane_timeline::{ChangeAction, EntityKind, Timeline};
+        use elastane_timeline::{ChangeAction, EntityKind};
         use grafeo::Value;
         use std::collections::HashMap;
 
@@ -5516,7 +5520,7 @@ mod tests {
                 .unwrap();
         }
         {
-            let mut manager = DatabaseManager::open_existing(&source).unwrap();
+            let manager = DatabaseManager::open_existing(&source).unwrap();
             let stack = manager.build_layer_stack().unwrap();
             for id in ["first", "second"] {
                 stack
@@ -5528,7 +5532,8 @@ mod tests {
                     )
                     .unwrap();
             }
-            Timeline::from_db(manager.open_timeline().unwrap())
+            manager
+                .timeline()
                 .unwrap()
                 .record(
                     "fixture",
@@ -5580,10 +5585,11 @@ mod tests {
         assert!(error.contains(&format!("{command} --dry-run")), "{error}");
         assert!(error.contains(&format!("{command} --force")), "{error}");
         {
-            let mut manager = DatabaseManager::open_existing(&source).unwrap();
+            let manager = DatabaseManager::open_existing(&source).unwrap();
             manager
-                .open_timeline()
+                .timeline()
                 .unwrap()
+                .db()
                 .session()
                 .execute("MATCH (n:ChangelogEntry) SET n.entity_id = 'fork'")
                 .unwrap();
@@ -7320,6 +7326,20 @@ new_parent_layer_id = "shared"
             elastane_layer::SeparateDbLayer::from_db(shared_db, LayerId::new("shared").unwrap(), Priority::new(10));
         let node = shared_layer.node_by_canonical_id("mem::setup-guide").unwrap();
         assert!(node.is_some());
+
+        // The materialization committed its entry with the data, under the caller's actor, and left nothing pending.
+        let timeline = manager.timeline().unwrap();
+        let entries = timeline.query_entity("mem::setup-guide").unwrap();
+        let materialized: Vec<_> = entries
+            .iter()
+            .filter(|entry| matches!(entry.action, elastane_timeline::ChangeAction::Materialize { .. }))
+            .collect();
+        assert_eq!(materialized.len(), 1, "{entries:?}");
+        assert_eq!(materialized[0].actor, "test");
+        assert!(
+            entries.iter().all(|entry| entry.actor != "outbox-recovery"),
+            "{entries:?}"
+        );
     }
 
     // ── Embedding model lock tests ──────────────────────────────────

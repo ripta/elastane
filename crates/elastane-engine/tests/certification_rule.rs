@@ -13,7 +13,7 @@ use elastane_core::{
 };
 use elastane_engine::DatabaseManager;
 use elastane_engine::certification_rule::{read_rule_marker, write_rule_marker};
-use elastane_timeline::{ChangeAction, Timeline};
+use elastane_timeline::ChangeAction;
 
 fn hierarchy() -> TierHierarchy {
     let names = ["shared", "user"].map(|t| TierName::new(t).unwrap());
@@ -107,8 +107,8 @@ fn insert_certified(db: &GrafeoDB, cid: &str, mut props: HashMap<String, Value>,
 }
 
 fn timeline_entries(dir: &Path, cid: &str) -> Vec<elastane_timeline::ChangelogEntry> {
-    let mut manager = DatabaseManager::open_existing(dir).unwrap();
-    let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+    let manager = DatabaseManager::open_existing(dir).unwrap();
+    let timeline = manager.timeline().unwrap();
     timeline.query_entity(cid).unwrap()
 }
 
@@ -248,10 +248,10 @@ fn certify_with_timeline(manager: &mut DatabaseManager, at_certification: HashMa
     props.insert("canonical_id".to_owned(), Value::String("c1".into()));
     insert_node(&db, "Memory", &props);
 
-    let timeline = Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
     let mut stack = manager.build_layer_stack().unwrap();
-    stack.set_timeline(Arc::clone(&timeline));
-    stack.certify("c1", "alice", "reviewer", None).unwrap();
+    let write = stack.begin_write("alice").unwrap();
+    write.certify("c1", "alice", "reviewer", None).unwrap();
+    write.finish().unwrap();
 }
 
 /// Rewrites the certification the way the earlier rule stamped it, then
@@ -303,6 +303,18 @@ fn recovery_restamps_a_certification_that_a_reingest_made_stale() {
     assert_eq!(recoveries[0].layer, alice());
     assert!(recoveries[0].before.is_some());
     assert!(recoveries[0].after.is_some());
+
+    // The entry committed with the fingerprint through the layer's outbox. Nothing waits to be copied, and the copy
+    // needed no recovery entry of its own.
+    assert!(entries.iter().all(|e| e.actor != "outbox-recovery"));
+    let manager = DatabaseManager::open_existing(dir.path()).unwrap();
+    let stack = manager.build_layer_stack().unwrap();
+    assert_eq!(
+        elastane_engine::pending_outbox_count(stack.get_layer("alice").unwrap()).unwrap(),
+        0
+    );
+    drop(stack);
+    drop(manager);
 
     // Opening again recovers nothing more.
     let again = timeline_entries(dir.path(), "c1");
@@ -373,7 +385,7 @@ fn a_fresh_certifications_after_snapshot_reproduces_its_fingerprint() {
     let mut manager = create(dir.path());
     certify_with_timeline(&mut manager, content("db failover", 20));
 
-    let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+    let timeline = manager.timeline().unwrap();
     let entry = timeline
         .query_entity("c1")
         .unwrap()

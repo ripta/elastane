@@ -8,7 +8,7 @@ use elastane_core::{
     LayerRegistration, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, RankingPolicy,
     SearchRequest, Subgraph, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
 };
-use elastane_engine::LayerStack;
+use elastane_engine::{AuditMode, LayerStack};
 use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
@@ -22,12 +22,32 @@ fn cdc_layer(name: &str, priority: i32) -> SeparateDbLayer {
     SeparateDbLayer::new_in_memory_with_cdc(id, Priority::new(priority)).unwrap()
 }
 
-/// Builds a stack with "shared" (priority=0) and "private" (priority=10).
-fn build_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+/// Builds an unaudited stack with "shared" (priority=0) and "private" (priority=10).
+///
+/// A test that checks what a stack operation does to the layers, and writes outside a transaction, builds this one. No
+/// audit entry is under test there. A test that checks an audit entry builds an audited stack and writes in a
+/// transaction.
+fn build_unaudited_stack() -> LayerStack {
+    let mut stack = LayerStack::with_audit_mode(AuditMode::Unaudited);
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack
+}
+
+/// Builds a stack with "shared" (priority=0) and "private" (priority=10).
+fn build_stack() -> LayerStack {
+    let mut stack = LayerStack::in_memory_audited();
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
+    stack
+}
+
+/// Runs `body` in one write transaction on `layer_id`, commits it, and copies its entries to the timeline.
+fn in_transaction<T>(stack: &mut LayerStack, layer_id: &str, body: impl FnOnce(&LayerStack) -> T) -> T {
+    let write = stack.begin_write(layer_id).unwrap();
+    let out = body(&write);
+    write.finish().unwrap();
+    out
 }
 
 /// Inserts a node into a layer via the Layer trait.
@@ -61,7 +81,7 @@ fn assert_layer_ids(actual: &[LayerId], expected: &[&str]) {
 
 #[test]
 fn insert_node_collision_is_its_own_error_that_names_the_id() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let mut props = HashMap::new();
     props.insert("canonical_id".to_owned(), Value::String("note:taken".into()));
     props.insert("body".to_owned(), Value::String("first".into()));
@@ -90,7 +110,7 @@ fn insert_node_collision_is_its_own_error_that_names_the_id() {
 
 #[test]
 fn scan_consensus_candidates_returns_matches_from_user_layers_only() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("private", 10)));
@@ -144,7 +164,7 @@ fn scan_consensus_candidates_returns_matches_from_user_layers_only() {
 
 #[test]
 fn scan_consensus_candidates_skips_absent_and_retired_nodes() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("private_a", 10)));
@@ -190,7 +210,7 @@ fn scan_consensus_candidates_errors_for_missing_shared_layer() {
 
 #[test]
 fn evaluate_consensus_returns_quorum_match_for_three_agreeing_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -227,7 +247,7 @@ fn evaluate_consensus_returns_quorum_match_for_three_agreeing_layers() {
 
 #[test]
 fn evaluate_consensus_requires_winning_group_to_meet_quorum_k() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -261,7 +281,7 @@ fn evaluate_consensus_requires_winning_group_to_meet_quorum_k() {
 
 #[test]
 fn evaluate_consensus_requires_minimum_total_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -289,7 +309,7 @@ fn evaluate_consensus_requires_minimum_total_layers() {
 
 #[test]
 fn evaluate_consensus_reports_dissenting_layers_when_quorum_met() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -324,7 +344,7 @@ fn evaluate_consensus_reports_dissenting_layers_when_quorum_met() {
 
 #[test]
 fn evaluate_consensus_treats_label_mismatch_as_disagreement() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -360,7 +380,7 @@ fn evaluate_consensus_treats_label_mismatch_as_disagreement() {
 
 #[test]
 fn evaluate_consensus_ignores_system_properties_when_grouping() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -408,7 +428,7 @@ fn evaluate_consensus_ignores_system_properties_when_grouping() {
 
 #[test]
 fn evaluate_consensus_breaks_ties_by_highest_priority_group() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team_a", 5)));
     stack.add_layer(Box::new(layer("team_b", 10)));
@@ -463,7 +483,7 @@ fn evaluate_consensus_errors_for_missing_shared_layer() {
 
 /// Builds a stack with shared (0) and three user layers for consensus tests.
 fn build_consensus_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -473,7 +493,7 @@ fn build_consensus_stack() -> LayerStack {
 
 #[test]
 fn promote_by_consensus_succeeds_when_quorum_met() {
-    let stack = build_consensus_stack();
+    let mut stack = build_consensus_stack();
 
     for layer_id in ["team", "alice", "bob"] {
         insert_node_with_properties(
@@ -521,7 +541,7 @@ fn promote_by_consensus_succeeds_when_quorum_met() {
 
 #[test]
 fn promote_by_consensus_returns_none_when_quorum_not_met() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -590,7 +610,7 @@ fn promote_by_consensus_records_dissenting_layers() {
 
 #[test]
 fn promote_by_consensus_source_nodes_remain() {
-    let stack = build_consensus_stack();
+    let mut stack = build_consensus_stack();
 
     for layer_id in ["team", "alice", "bob"] {
         insert_named_node(stack.get_layer(layer_id).unwrap(), "cp-4", "Concept", "same");
@@ -614,12 +634,11 @@ fn promote_by_consensus_source_nodes_remain() {
 #[test]
 fn promote_by_consensus_records_timeline_entry() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("shared", 0)));
     stack.add_layer(Box::new(cdc_layer("team", 5)));
     stack.add_layer(Box::new(cdc_layer("alice", 10)));
     stack.add_layer(Box::new(cdc_layer("bob", 20)));
-    stack.set_timeline(Arc::clone(&timeline));
 
     for layer_id in ["team", "alice", "bob"] {
         insert_named_node(stack.get_layer(layer_id).unwrap(), "cp-5", "Concept", "agreed");
@@ -649,24 +668,37 @@ fn promote_by_consensus_records_timeline_entry() {
 }
 
 #[test]
-fn promote_by_consensus_without_timeline() {
-    let stack = build_consensus_stack();
+fn promote_by_consensus_on_an_audited_stack_with_no_timeline_is_refused_before_it_writes() {
+    let mut stack = LayerStack::new();
+    for (id, priority) in [("shared", 0), ("team", 5), ("alice", 10), ("bob", 20)] {
+        stack.add_layer(Box::new(cdc_layer(id, priority)));
+    }
 
     for layer_id in ["team", "alice", "bob"] {
         insert_named_node(stack.get_layer(layer_id).unwrap(), "cp-6", "Concept", "agreed");
     }
 
-    let (_, import) = stack
+    let error = stack
         .promote_by_consensus("cp-6", "shared", ConsensusConfig::default(), "system")
-        .unwrap()
-        .expect("quorum should be met");
+        .unwrap_err();
 
-    assert_eq!(import.canonical_id, "cp-6");
+    assert!(
+        matches!(error, elastane_engine::Error::AuditUnavailable { .. }),
+        "{error}"
+    );
+    assert!(
+        stack
+            .get_layer("shared")
+            .unwrap()
+            .node_by_canonical_id("cp-6")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
 fn promote_by_consensus_errors_for_missing_shared_layer() {
-    let stack = build_consensus_stack();
+    let mut stack = build_consensus_stack();
 
     let err = stack
         .promote_by_consensus("cp-7", "missing-shared", ConsensusConfig::default(), "system")
@@ -725,7 +757,7 @@ fn report_conflicts_shows_all_groups_when_quorum_met() {
 
 #[test]
 fn report_conflicts_shows_competing_groups_when_quorum_not_met() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team_a", 5)));
     stack.add_layer(Box::new(layer("team_b", 10)));
@@ -817,7 +849,7 @@ fn report_conflicts_no_candidates() {
 
 #[test]
 fn report_conflicts_three_way_split() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -865,7 +897,7 @@ fn report_conflicts_three_way_split() {
 
 #[test]
 fn report_conflicts_group_properties_exclude_system_fields() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -956,7 +988,7 @@ fn report_conflicts_errors_for_missing_shared_layer() {
 
 #[test]
 fn promote_copies_node_to_target() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-1", "Concept");
@@ -969,12 +1001,13 @@ fn promote_copies_node_to_target() {
     assert!(shared.node_by_canonical_id("node-1").unwrap().is_some());
 
     // Node still exists in source (copy semantics).
+    let private = stack.get_layer("private").unwrap();
     assert!(private.node_by_canonical_id("node-1").unwrap().is_some());
 }
 
 #[test]
 fn promote_sets_provenance_fields() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-2", "Concept");
@@ -1010,7 +1043,7 @@ fn promote_sets_provenance_fields() {
 
 #[test]
 fn promote_wrong_direction_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "node-3", "Concept");
@@ -1022,7 +1055,7 @@ fn promote_wrong_direction_errors() {
 
 #[test]
 fn promote_nonexistent_source_layer_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let err = stack.promote("node-4", "nonexistent", "shared", "alice").unwrap_err();
     let msg = err.to_string();
@@ -1031,7 +1064,7 @@ fn promote_nonexistent_source_layer_errors() {
 
 #[test]
 fn promote_nonexistent_target_layer_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-5", "Concept");
@@ -1043,7 +1076,7 @@ fn promote_nonexistent_target_layer_errors() {
 
 #[test]
 fn promote_nonexistent_node_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let err = stack.promote("no-such-node", "private", "shared", "alice").unwrap_err();
     let msg = err.to_string();
@@ -1052,7 +1085,7 @@ fn promote_nonexistent_node_errors() {
 
 #[test]
 fn promote_reports_dropped_edges() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "src-node", "Concept");
@@ -1071,7 +1104,7 @@ fn promote_reports_dropped_edges() {
 
 #[test]
 fn promote_imports_edges_to_existing_targets() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "a", "Concept");
@@ -1091,7 +1124,7 @@ fn promote_imports_edges_to_existing_targets() {
 
 #[test]
 fn demote_copies_node_to_target() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "node-d1", "Concept");
@@ -1104,12 +1137,13 @@ fn demote_copies_node_to_target() {
     assert!(private.node_by_canonical_id("node-d1").unwrap().is_some());
 
     // Node still exists in source.
+    let shared = stack.get_layer("shared").unwrap();
     assert!(shared.node_by_canonical_id("node-d1").unwrap().is_some());
 }
 
 #[test]
 fn demote_sets_provenance_fields() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "node-d2", "Concept");
@@ -1137,7 +1171,7 @@ fn demote_sets_provenance_fields() {
 
 #[test]
 fn demote_wrong_direction_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "node-d3", "Concept");
@@ -1149,7 +1183,7 @@ fn demote_wrong_direction_errors() {
 
 #[test]
 fn demote_reports_dropped_edges() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "d-src", "Concept");
@@ -1177,7 +1211,7 @@ fn upsert_props(canonical_id: &str, body: &str) -> HashMap<String, Value> {
 
 #[test]
 fn upsert_node_creates_when_absent() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let (cid, outcome) = stack
         .upsert_node("private", "Memory", upsert_props("up-1", "first"), &[], "alice")
@@ -1194,7 +1228,7 @@ fn upsert_node_creates_when_absent() {
 
 #[test]
 fn upsert_node_returns_unchanged_when_diff_is_empty() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     stack
         .upsert_node("private", "Memory", upsert_props("up-2", "same"), &[], "alice")
@@ -1208,7 +1242,7 @@ fn upsert_node_returns_unchanged_when_diff_is_empty() {
 
 #[test]
 fn upsert_node_returns_unchanged_when_only_non_diffable_keys_differ() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let mut first = upsert_props("up-3", "stable");
     first.insert("embedding".to_owned(), Value::from(vec![1.0_f32, 2.0, 3.0].as_slice()));
@@ -1237,7 +1271,7 @@ fn upsert_node_returns_unchanged_when_only_non_diffable_keys_differ() {
 
 #[test]
 fn upsert_node_replaces_properties_on_real_update() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     stack
         .upsert_node("private", "Memory", upsert_props("up-4", "old"), &[], "alice")
@@ -1255,7 +1289,7 @@ fn upsert_node_replaces_properties_on_real_update() {
 
 #[test]
 fn upsert_node_is_layer_scoped() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     insert_node_with_properties(
         stack.get_layer("shared").unwrap(),
@@ -1310,7 +1344,7 @@ fn upsert_node_returns_layer_not_found_for_unknown_layer() {
 
 #[test]
 fn upsert_node_returns_invalid_canonical_id_when_missing() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let mut props = HashMap::new();
     props.insert("body".to_owned(), Value::String("orphan".into()));
@@ -1323,13 +1357,13 @@ fn upsert_node_returns_invalid_canonical_id_when_missing() {
 #[test]
 fn upsert_node_records_create_timeline_entry_on_first_insert() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
-    stack.set_timeline(Arc::clone(&timeline));
 
-    let (_, outcome) = stack
-        .upsert_node("private", "Memory", upsert_props("up-tl1", "first"), &[], "alice")
-        .unwrap();
+    let (_, outcome) = in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl1", "first"), &[], "alice")
+            .unwrap()
+    });
     assert_eq!(outcome, elastane_engine::UpsertOutcome::Created);
 
     let entries = timeline.query_entity("up-tl1").unwrap();
@@ -1341,18 +1375,19 @@ fn upsert_node_records_create_timeline_entry_on_first_insert() {
 #[test]
 fn upsert_node_records_no_timeline_entry_on_unchanged() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
-    stack.set_timeline(Arc::clone(&timeline));
 
-    stack
-        .upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
-        .unwrap();
-    // Drain the Create entry so the next assertion reflects only the no-op call.
+    in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
+            .unwrap();
+    });
+    // The first transaction copied its Create entry, so the next assertion reflects only the no-op call.
     let before = timeline.query_entity("up-tl2").unwrap().len();
-    let (_, outcome) = stack
-        .upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
-        .unwrap();
+    let (_, outcome) = in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
+            .unwrap()
+    });
     assert_eq!(outcome, elastane_engine::UpsertOutcome::Unchanged);
 
     let after = timeline.query_entity("up-tl2").unwrap().len();
@@ -1362,16 +1397,17 @@ fn upsert_node_records_no_timeline_entry_on_unchanged() {
 #[test]
 fn upsert_node_records_update_timeline_entry_on_real_change() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
-    stack.set_timeline(Arc::clone(&timeline));
 
-    stack
-        .upsert_node("private", "Memory", upsert_props("up-tl3", "old"), &[], "alice")
-        .unwrap();
-    let (_, outcome) = stack
-        .upsert_node("private", "Memory", upsert_props("up-tl3", "new"), &[], "alice")
-        .unwrap();
+    in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl3", "old"), &[], "alice")
+            .unwrap();
+    });
+    let (_, outcome) = in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl3", "new"), &[], "alice")
+            .unwrap()
+    });
     assert_eq!(outcome, elastane_engine::UpsertOutcome::Updated);
 
     let entries = timeline.query_entity("up-tl3").unwrap();
@@ -1402,7 +1438,7 @@ fn copies_property(layer: &dyn Layer, canonical_id: &str, key: &str) -> Vec<Valu
 
 #[test]
 fn upsert_node_at_stamps_the_new_copy_and_retires_the_old_one_at_one_time() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     stack
@@ -1428,7 +1464,7 @@ fn upsert_node_at_stamps_the_new_copy_and_retires_the_old_one_at_one_time() {
 
 #[test]
 fn upsert_node_without_a_write_time_uses_one_clock_reading_for_both_stamps() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     stack
@@ -1449,7 +1485,7 @@ fn upsert_node_without_a_write_time_uses_one_clock_reading_for_both_stamps() {
 
 #[test]
 fn an_unchanged_upsert_adds_no_copy_and_keeps_inserted_at() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     stack
@@ -1479,7 +1515,7 @@ fn an_unchanged_upsert_adds_no_copy_and_keeps_inserted_at() {
 
 #[test]
 fn insert_node_at_and_remove_node_at_take_the_callers_write_time() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     stack
@@ -1493,7 +1529,7 @@ fn insert_node_at_and_remove_node_at_take_the_callers_write_time() {
 
 #[test]
 fn two_rewrites_at_one_requested_time_still_get_distinct_stamps() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     for version in ["v1", "v2", "v3"] {
@@ -1528,7 +1564,7 @@ fn two_rewrites_at_one_requested_time_still_get_distinct_stamps() {
 #[test]
 fn rewrites_stamp_above_a_copy_inserted_in_the_future() {
     let ahead = elastane_core::now_epoch_millis() + 3_600_000;
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let shared = stack.get_layer("shared").unwrap();
 
     shared
@@ -1555,7 +1591,7 @@ fn rewrites_stamp_above_a_copy_inserted_in_the_future() {
 #[test]
 fn clear_decree_stamps_above_a_copy_inserted_in_the_future() {
     let ahead = elastane_core::now_epoch_millis() + 3_600_000;
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let shared = stack.get_layer("shared").unwrap();
 
     let mut properties = upsert_props("wt-7", "v1");
@@ -1576,13 +1612,12 @@ fn clear_decree_stamps_above_a_copy_inserted_in_the_future() {
 #[test]
 fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
-    stack.set_timeline(Arc::clone(&timeline));
 
-    for (version, at) in [("old", 100), ("new", 200)] {
-        stack
-            .upsert_node_at(
+    in_transaction(&mut stack, "private", |tx| {
+        for (version, at) in [("old", 100), ("new", 200)] {
+            tx.upsert_node_at(
                 "private",
                 "Memory",
                 upsert_props("sec", version),
@@ -1591,11 +1626,11 @@ fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
                 Some(at),
             )
             .unwrap();
-    }
-    stack
-        .upsert_node_at("private", "Memory", upsert_props("gone", "v1"), &[], "alice", Some(100))
-        .unwrap();
-    stack.remove_node_at("private", "gone", "alice", Some(150)).unwrap();
+        }
+        tx.upsert_node_at("private", "Memory", upsert_props("gone", "v1"), &[], "alice", Some(100))
+            .unwrap();
+        tx.remove_node_at("private", "gone", "alice", Some(150)).unwrap();
+    });
 
     let from = elastane_core::NodeInstance {
         canonical_id: "sec",
@@ -1605,20 +1640,20 @@ fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
         canonical_id: "gone",
         inserted_at: 100,
     };
-    assert!(
-        stack
-            .insert_edge_between_instances("private", &from, &to, "SUPERSEDES", HashMap::new(), "alice")
-            .unwrap()
-    );
     let stale = elastane_core::NodeInstance {
         canonical_id: "gone",
         inserted_at: 101,
     };
-    assert!(
-        !stack
-            .insert_edge_between_instances("private", &from, &stale, "SUPERSEDES", HashMap::new(), "alice")
-            .unwrap()
-    );
+    in_transaction(&mut stack, "private", |tx| {
+        assert!(
+            tx.insert_edge_between_instances("private", &from, &to, "SUPERSEDES", HashMap::new(), "alice")
+                .unwrap()
+        );
+        assert!(
+            !tx.insert_edge_between_instances("private", &from, &stale, "SUPERSEDES", HashMap::new(), "alice")
+                .unwrap()
+        );
+    });
 
     let private = stack.get_layer("private").unwrap();
     let edges = private
@@ -1633,7 +1668,7 @@ fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
 
 #[test]
 fn double_promote_succeeds() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "dp-1", "Concept");
@@ -1651,7 +1686,7 @@ fn double_promote_succeeds() {
 
 #[test]
 fn promote_then_demote_roundtrip_preserves_data() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private_a", 10)));
     stack.add_layer(Box::new(layer("private_b", 20)));
@@ -1711,7 +1746,7 @@ fn promote_then_demote_roundtrip_preserves_data() {
 
 #[test]
 fn promote_after_edge_target_retired() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "ret-a", "Concept");
@@ -1732,7 +1767,7 @@ fn promote_after_edge_target_retired() {
 
 #[test]
 fn promote_retired_node_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "gone-1", "Concept");
@@ -1752,15 +1787,19 @@ fn concurrent_promotions_from_different_sources() {
         insert_node(private, &format!("cp-{i}"), "Concept");
     }
 
+    // A transfer needs the stack exclusively, so the threads take turns the way the manager's lock makes them.
+    let stack = std::sync::Mutex::new(stack);
     std::thread::scope(|s| {
         for i in 0..8 {
             let stack = &stack;
             s.spawn(move || {
+                let mut stack = stack.lock().unwrap();
                 stack.promote(&format!("cp-{i}"), "private", "shared", "alice").unwrap();
             });
         }
     });
 
+    let stack = stack.into_inner().unwrap();
     let shared = stack.get_layer("shared").unwrap();
     for i in 0..8 {
         assert!(
@@ -1777,15 +1816,18 @@ fn concurrent_promote_same_node() {
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "race-1", "Concept");
 
+    let stack = std::sync::Mutex::new(stack);
     std::thread::scope(|s| {
         for _ in 0..4 {
             let stack = &stack;
             s.spawn(move || {
+                let mut stack = stack.lock().unwrap();
                 stack.promote("race-1", "private", "shared", "alice").unwrap();
             });
         }
     });
 
+    let stack = stack.into_inner().unwrap();
     let shared = stack.get_layer("shared").unwrap();
     assert!(shared.node_by_canonical_id("race-1").unwrap().is_some());
 
@@ -1915,7 +1957,7 @@ fn query_decree_wins_under_higher_priority_wins() {
 
 #[test]
 fn query_decree_wins_under_most_recent_wins() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -1953,7 +1995,7 @@ fn query_decree_wins_under_most_recent_wins() {
 
 #[test]
 fn query_decree_overrides_custom_resolver() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     // A resolver that would always pick the private copy.
@@ -1993,7 +2035,7 @@ fn query_decree_overrides_custom_resolver() {
 
 #[test]
 fn query_return_all_keeps_shadowed_decree_copies() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
@@ -2050,7 +2092,7 @@ fn query_returns_results_from_all_layers() {
 
 #[test]
 fn query_empty_stack_returns_empty() {
-    let stack = LayerStack::new();
+    let stack = LayerStack::in_memory_audited();
 
     let result = stack.query("MATCH (n) RETURN n.canonical_id").unwrap();
 
@@ -2060,7 +2102,7 @@ fn query_empty_stack_returns_empty() {
 
 #[test]
 fn query_three_layers_priority_ordering() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("private", 10)));
@@ -2138,7 +2180,7 @@ fn insert_timestamped_node(layer: &dyn Layer, canonical_id: &str, label: &str, n
 
 #[test]
 fn query_most_recent_wins() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -2162,7 +2204,7 @@ fn query_most_recent_wins() {
 
 #[test]
 fn query_most_recent_wins_higher_priority_breaks_tie() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -2184,7 +2226,7 @@ fn query_most_recent_wins_higher_priority_breaks_tie() {
 
 #[test]
 fn query_most_recent_wins_falls_back_without_timestamps() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -2208,7 +2250,7 @@ fn query_most_recent_wins_falls_back_without_timestamps() {
 
 #[test]
 fn query_return_all() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
@@ -2233,7 +2275,7 @@ fn query_return_all() {
 
 #[test]
 fn query_return_all_preserves_no_canonical_id() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
@@ -2252,7 +2294,7 @@ fn query_return_all_preserves_no_canonical_id() {
 
 #[test]
 fn query_custom_policy() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
 
@@ -2282,7 +2324,7 @@ fn query_custom_policy() {
 
 #[test]
 fn query_custom_policy_skips_single_entity_groups() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
 
@@ -2310,7 +2352,7 @@ fn query_custom_policy_skips_single_entity_groups() {
 
 #[test]
 fn query_parallel_many_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     // 10 layers, each with a unique node.
     for i in 0..10 {
@@ -2331,7 +2373,7 @@ fn query_parallel_many_layers() {
 
 #[test]
 fn query_parallel_dedup_across_many_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     // 10 layers, all containing the same canonical_id.
     for i in 0..10 {
@@ -2354,7 +2396,7 @@ fn query_parallel_dedup_across_many_layers() {
 
 #[test]
 fn query_parallel_return_all_many_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     for i in 0..10 {
         let name = format!("layer-{i}");
@@ -2376,7 +2418,7 @@ fn query_parallel_return_all_many_layers() {
 
 #[test]
 fn query_parallel_most_recent_wins_many_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     for i in 0..10 {
         let name = format!("layer-{i}");
@@ -2403,7 +2445,7 @@ fn query_parallel_most_recent_wins_many_layers() {
 
 #[test]
 fn query_policy_switch() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
 
@@ -2431,16 +2473,15 @@ fn query_policy_switch() {
 
 fn build_stack_with_timeline() -> (LayerStack, Arc<Timeline>) {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("shared", 0)));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
-    stack.set_timeline(Arc::clone(&timeline));
     (stack, timeline)
 }
 
 #[test]
 fn promote_records_changelog_entry() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-p1", "Concept");
@@ -2467,7 +2508,7 @@ fn promote_records_changelog_entry() {
 
 #[test]
 fn demote_records_changelog_entry() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "tl-d1", "Concept");
@@ -2491,22 +2532,32 @@ fn demote_records_changelog_entry() {
 }
 
 #[test]
-fn transfer_without_timeline_still_works() {
-    let stack = build_stack();
+fn transfer_on_an_audited_stack_with_no_timeline_is_refused_before_it_writes() {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(cdc_layer("shared", 0)));
+    stack.add_layer(Box::new(cdc_layer("private", 10)));
+    insert_node(stack.get_layer("private").unwrap(), "no-tl-1", "Concept");
 
-    let private = stack.get_layer("private").unwrap();
-    insert_node(private, "no-tl-1", "Concept");
+    let error = stack.promote("no-tl-1", "private", "shared", "alice").unwrap_err();
 
-    let result = stack.promote("no-tl-1", "private", "shared", "alice").unwrap();
-    assert_eq!(result.canonical_id, "no-tl-1");
-
-    let shared = stack.get_layer("shared").unwrap();
-    assert!(shared.node_by_canonical_id("no-tl-1").unwrap().is_some());
+    assert!(
+        matches!(error, elastane_engine::Error::AuditUnavailable { .. }),
+        "{error}"
+    );
+    assert!(
+        stack
+            .get_layer("shared")
+            .unwrap()
+            .node_by_canonical_id("no-tl-1")
+            .unwrap()
+            .is_none(),
+        "a refused transfer must leave the target as it was"
+    );
 }
 
 #[test]
 fn promote_changelog_captures_provenance_in_after() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-prov1", "Concept");
@@ -2531,7 +2582,7 @@ fn promote_changelog_captures_provenance_in_after() {
 
 #[test]
 fn double_promote_records_two_entries() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
 
     let private = stack.get_layer("private").unwrap();
     insert_node(private, "tl-dp1", "Concept");
@@ -2624,7 +2675,7 @@ fn create_search_indexes(layer: &dyn Layer) {
 
 /// Builds a 3-layer stack for federated search tests (indexes created separately after data).
 fn build_search_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("personal", 10)));
@@ -2916,7 +2967,7 @@ fn federated_search_excludes_soft_deleted_nodes() {
 
 #[test]
 fn federated_search_after_promotion() {
-    let stack = build_search_stack();
+    let mut stack = build_search_stack();
 
     // Insert in personal, then promote to shared.
     insert_search_hybrid(
@@ -5292,7 +5343,7 @@ fn build_tiered_stack(user_threshold: usize) -> LayerStack {
         },
     );
 
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.set_tier_configs(configs);
     stack.add_layer_with_tier(Box::new(layer("shared", 0)), tier("shared"));
     stack.add_layer_with_tier(Box::new(layer("alice", 10)), tier("user"));
@@ -5386,7 +5437,7 @@ fn evaluate_consensus_for_tier_falls_back_to_default() {
 
 #[test]
 fn promote_by_consensus_for_tier_promotes_with_k2() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     let mut configs = TierConfigMap::new();
     configs.insert(
         tier("user"),
@@ -5422,7 +5473,7 @@ fn promote_by_consensus_for_tier_promotes_with_k2() {
 
 #[test]
 fn promote_by_consensus_for_tier_skips_with_insufficient_agreement() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     let mut configs = TierConfigMap::new();
     configs.insert(
         tier("user"),
@@ -5504,7 +5555,7 @@ fn reg(id: &str, tier_name: &str, parent: Option<&str>) -> LayerRegistration {
 ///     └── charlie (priority=15, tier=user)
 /// ```
 fn build_context_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("global", 0)));
     stack.add_layer(Box::new(layer("team-foo", 5)));
     stack.add_layer(Box::new(layer("team-bar", 5)));
@@ -5658,7 +5709,7 @@ fn report_conflicts_in_context_groups_only_siblings() {
 
 #[test]
 fn promote_in_context_targets_parent() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     for id in ["alice", "bob"] {
         let l = stack.get_layer(id).unwrap();
@@ -5686,7 +5737,7 @@ fn promote_in_context_targets_parent() {
 
 #[test]
 fn promote_in_context_errors_for_root_layer() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     let global = stack.get_layer("global").unwrap();
     insert_node(global, "ctx-8", "Concept");
@@ -5740,7 +5791,7 @@ fn scan_in_context_trigger_layer_included_in_candidates() {
 
 #[test]
 fn promote_in_context_records_provenance() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     for id in ["alice", "bob"] {
         let l = stack.get_layer(id).unwrap();
@@ -5770,7 +5821,7 @@ fn promote_in_context_records_provenance() {
 
 #[test]
 fn promote_in_context_for_tier_works() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     for id in ["alice", "bob"] {
         let l = stack.get_layer(id).unwrap();
@@ -5845,7 +5896,7 @@ fn resolve_target_errors_without_context_tree() {
 #[test]
 fn resolve_target_errors_for_no_shared_ancestor() {
     // Build a forest with two independent roots.
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("root-a", 0)));
     stack.add_layer(Box::new(layer("root-b", 0)));
     stack.add_layer(Box::new(layer("child-a", 10)));
@@ -5873,7 +5924,7 @@ fn resolve_target_errors_for_no_shared_ancestor() {
 
 #[test]
 fn promote_in_context_uses_ancestry_target() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     // Insert the same fact in team-foo and team-bar (team-tier layers).
     let team_foo = stack.get_layer("team-foo").unwrap();
@@ -5902,7 +5953,7 @@ fn promote_in_context_uses_ancestry_target() {
 
 #[test]
 fn materialize_creates_entity_in_target_with_own_identity() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     let alice = stack.get_layer("alice").unwrap();
     insert_node(alice, "mat-1", "Concept");
@@ -5921,13 +5972,15 @@ fn materialize_creates_entity_in_target_with_own_identity() {
     assert!(node.is_some(), "materialized entity should exist in team-foo");
 
     // Source entities remain untouched.
+    let alice = stack.get_layer("alice").unwrap();
+    let bob = stack.get_layer("bob").unwrap();
     assert!(alice.node_by_canonical_id("mat-1").unwrap().is_some());
     assert!(bob.node_by_canonical_id("mat-1").unwrap().is_some());
 }
 
 #[test]
 fn materialize_records_materialization_provenance() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     let alice = stack.get_layer("alice").unwrap();
     insert_node(alice, "mat-2", "Concept");
@@ -5965,7 +6018,7 @@ fn materialize_records_materialization_provenance() {
 
 #[test]
 fn materialize_copy_winner_uses_highest_priority() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     // Both layers agree on the same properties (required for consensus).
     // alice has priority 10 (higher priority = lower number), bob has 20.
@@ -6122,7 +6175,7 @@ fn materialize_rejects_synthesis_without_synthesizer() {
 
 #[test]
 fn materialize_source_entities_unchanged() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     let alice = stack.get_layer("alice").unwrap();
     insert_node_with_properties(alice, "mat-6", "Concept", &[("name", Value::String("original".into()))]);
@@ -6138,8 +6191,8 @@ fn materialize_source_entities_unchanged() {
         .unwrap();
 
     // Source entities are identical after materialization.
-    let alice_after = alice.export_subgraph("mat-6").unwrap();
-    let bob_after = bob.export_subgraph("mat-6").unwrap();
+    let alice_after = stack.get_layer("alice").unwrap().export_subgraph("mat-6").unwrap();
+    let bob_after = stack.get_layer("bob").unwrap().export_subgraph("mat-6").unwrap();
 
     assert_eq!(alice_before.properties, alice_after.properties);
     assert_eq!(bob_before.properties, bob_after.properties);
@@ -6147,7 +6200,7 @@ fn materialize_source_entities_unchanged() {
 
 #[test]
 fn materialize_no_quorum_returns_none() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     // Only one layer has the entity — quorum not met.
     let alice = stack.get_layer("alice").unwrap();
@@ -6176,7 +6229,7 @@ fn materialize_no_quorum_returns_none() {
 ///     └── dave (priority=25, tier=user)
 /// ```
 fn build_cascade_context_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("global", 0)));
     stack.add_layer(Box::new(layer("team-foo", 5)));
     stack.add_layer(Box::new(layer("team-bar", 5)));
@@ -6220,7 +6273,7 @@ fn build_cascade_context_stack() -> LayerStack {
 
 #[test]
 fn cascade_materializes_through_two_tiers() {
-    let stack = build_cascade_context_stack();
+    let mut stack = build_cascade_context_stack();
 
     // Insert directly into team-foo and team-bar (simulating prior user-tier
     // materialization) to test team-tier cascading in isolation.
@@ -6244,7 +6297,7 @@ fn cascade_materializes_through_two_tiers() {
 
 #[test]
 fn cascade_full_three_level() {
-    let stack = build_cascade_context_stack();
+    let mut stack = build_cascade_context_stack();
 
     // All four user layers agree.
     for id in ["alice", "bob", "charlie", "dave"] {
@@ -6289,7 +6342,7 @@ fn cascade_full_three_level() {
 
 #[test]
 fn cascade_stops_when_parent_quorum_not_met() {
-    let stack = build_cascade_context_stack();
+    let mut stack = build_cascade_context_stack();
 
     // Only alice and bob agree — team-bar has nothing.
     let alice = stack.get_layer("alice").unwrap();
@@ -6318,7 +6371,7 @@ fn cascade_stops_when_parent_quorum_not_met() {
 #[test]
 fn cascade_stops_at_root() {
     // Two-tier hierarchy: global and user (no intermediate team tier).
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("root", 0)));
     stack.add_layer(Box::new(layer("u1", 10)));
     stack.add_layer(Box::new(layer("u2", 20)));
@@ -6401,7 +6454,7 @@ fn build_auto_gate_stack(team_auto: bool, global_auto: bool) -> LayerStack {
 #[test]
 fn auto_materialize_on_write_promotes_when_destination_tier_enabled() {
     // Destination of a user-tier write is the team tier; enable it.
-    let stack = build_auto_gate_stack(true, false);
+    let mut stack = build_auto_gate_stack(true, false);
 
     let alice = stack.get_layer("alice").unwrap();
     insert_node(alice, "auto-1", "Concept");
@@ -6424,7 +6477,7 @@ fn auto_materialize_on_write_promotes_when_destination_tier_enabled() {
 fn auto_materialize_on_write_suppressed_when_destination_tier_disabled() {
     // Team tier (the destination) has auto off — the trigger is suppressed even
     // though quorum is met.
-    let stack = build_auto_gate_stack(false, false);
+    let mut stack = build_auto_gate_stack(false, false);
 
     let alice = stack.get_layer("alice").unwrap();
     insert_node(alice, "auto-2", "Concept");
@@ -6450,7 +6503,7 @@ fn auto_materialize_on_write_suppressed_when_destination_tier_disabled() {
 fn auto_materialize_per_step_gate_stops_cascade_at_disabled_tier() {
     // team tier enabled, global tier disabled: the user→team step fires but the
     // team→global cascade step is blocked.
-    let stack = build_auto_gate_stack(true, false);
+    let mut stack = build_auto_gate_stack(true, false);
 
     // Populate both team layers so team-tier quorum would otherwise be met, and
     // both alice/bob so the user-tier step fires.
@@ -6476,7 +6529,7 @@ fn auto_materialize_per_step_gate_stops_cascade_at_disabled_tier() {
 
 #[test]
 fn auto_materialize_per_step_gate_allows_full_cascade_when_all_enabled() {
-    let stack = build_auto_gate_stack(true, true);
+    let mut stack = build_auto_gate_stack(true, true);
 
     for id in ["alice", "bob"] {
         insert_node(stack.get_layer(id).unwrap(), "auto-4", "Concept");
@@ -6496,7 +6549,7 @@ fn auto_materialize_per_step_gate_allows_full_cascade_when_all_enabled() {
 #[test]
 fn manual_materialize_ignores_auto_gate() {
     // Both destination tiers have auto off, yet the manual entry still promotes.
-    let stack = build_auto_gate_stack(false, false);
+    let mut stack = build_auto_gate_stack(false, false);
 
     let alice = stack.get_layer("alice").unwrap();
     insert_node(alice, "auto-5", "Concept");
@@ -6573,7 +6626,7 @@ fn cascade_different_strategies_per_tier() {
 
 #[test]
 fn cascade_guard_prevents_same_tier_reentry() {
-    let stack = build_cascade_context_stack();
+    let mut stack = build_cascade_context_stack();
 
     let team_foo = stack.get_layer("team-foo").unwrap();
     insert_node(team_foo, "casc-6", "Concept");
@@ -6600,13 +6653,30 @@ fn cascade_guard_prevents_same_tier_reentry() {
     }
 }
 
+#[test]
+fn a_write_transaction_shares_the_materialization_guards_of_its_stack() {
+    let mut stack = build_cascade_context_stack();
+    let key = ("casc-7".to_owned(), "team".to_owned());
+    stack.materialization_guards().lock().unwrap().insert(key.clone());
+
+    let write = stack.begin_write("global").unwrap();
+    assert!(
+        write.materialization_guards().lock().unwrap().contains(&key),
+        "a cascade writes one tier per transaction, so the guards it holds must survive each begin_write"
+    );
+    write.materialization_guards().lock().unwrap().remove(&key);
+    write.commit().unwrap();
+
+    assert!(stack.materialization_guards().lock().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Re-materialization tests
 // ---------------------------------------------------------------------------
 
 #[test]
 fn rematerialize_updates_content_when_consensus_holds() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     let alice = stack.get_layer("alice").unwrap();
     insert_node_with_properties(alice, "remat-1", "Concept", &[("name", Value::String("v1".into()))]);
@@ -6620,6 +6690,7 @@ fn rematerialize_updates_content_when_consensus_holds() {
 
     // Update alice's entity — consensus should still hold (alice and bob both
     // have "name" but we update a system field that's excluded from consensus).
+    let alice = stack.get_layer("alice").unwrap();
     alice.remove_node("remat-1").unwrap();
     insert_node_with_properties(
         alice,
@@ -6648,7 +6719,7 @@ fn rematerialize_updates_content_when_consensus_holds() {
 
 #[test]
 fn rematerialize_retires_when_consensus_breaks() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     let alice = stack.get_layer("alice").unwrap();
     insert_node(alice, "remat-2", "Concept");
@@ -6665,6 +6736,7 @@ fn rematerialize_retires_when_consensus_breaks() {
     assert!(team_foo.node_by_canonical_id("remat-2").unwrap().is_some());
 
     // Remove bob's entity — breaks consensus.
+    let bob = stack.get_layer("bob").unwrap();
     bob.remove_node("remat-2").unwrap();
 
     let outcome = stack
@@ -6680,12 +6752,13 @@ fn rematerialize_retires_when_consensus_breaks() {
     }
 
     // team-foo entity is soft-deleted (excluded from reads).
+    let team_foo = stack.get_layer("team-foo").unwrap();
     assert!(team_foo.node_by_canonical_id("remat-2").unwrap().is_none());
 }
 
 #[test]
 fn retirement_cascades_upward() {
-    let stack = build_cascade_context_stack();
+    let mut stack = build_cascade_context_stack();
 
     // Build materialization at two tiers:
     // 1. User tier: alice+bob → team-foo, charlie+dave → team-bar.
@@ -6706,8 +6779,14 @@ fn retirement_cascades_upward() {
         .unwrap();
     assert!(result.is_some(), "team-tier materialization should succeed");
 
-    let global = stack.get_layer("global").unwrap();
-    assert!(global.node_by_canonical_id("remat-3").unwrap().is_some());
+    assert!(
+        stack
+            .get_layer("global")
+            .unwrap()
+            .node_by_canonical_id("remat-3")
+            .unwrap()
+            .is_some()
+    );
 
     // Break consensus at user tier under team-foo: remove bob's entity.
     let bob = stack.get_layer("bob").unwrap();
@@ -6736,6 +6815,7 @@ fn retirement_cascades_upward() {
     // Both team-foo and global entities are soft-deleted.
     let team_foo = stack.get_layer("team-foo").unwrap();
     assert!(team_foo.node_by_canonical_id("remat-3").unwrap().is_none());
+    let global = stack.get_layer("global").unwrap();
     assert!(global.node_by_canonical_id("remat-3").unwrap().is_none());
 }
 
@@ -6743,7 +6823,7 @@ fn retirement_cascades_upward() {
 
 #[test]
 fn internalize_copies_node_to_target() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "int-1", "Concept", "shared fact");
@@ -6768,7 +6848,7 @@ fn internalize_copies_node_to_target() {
 
 #[test]
 fn internalize_does_not_modify_source() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "int-2", "Concept", "original text");
@@ -6776,6 +6856,7 @@ fn internalize_does_not_modify_source() {
     stack.internalize("int-2", "shared", "private", "alice", None).unwrap();
 
     // Source entity is unchanged.
+    let shared = stack.get_layer("shared").unwrap();
     let source_sg = shared.export_subgraph("int-2").unwrap();
     assert_eq!(
         source_sg.properties.get("name"),
@@ -6791,7 +6872,7 @@ fn internalize_does_not_modify_source() {
 
 #[test]
 fn internalize_sets_provenance_fields() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "int-3", "Concept");
@@ -6826,7 +6907,7 @@ fn internalize_sets_provenance_fields() {
 
 #[test]
 fn internalize_with_text_override() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "int-4", "Concept", "original");
@@ -6844,6 +6925,7 @@ fn internalize_with_text_override() {
     );
 
     // Source retains original text.
+    let shared = stack.get_layer("shared").unwrap();
     let source_sg = shared.export_subgraph("int-4").unwrap();
     assert_eq!(
         source_sg.properties.get("name"),
@@ -6853,7 +6935,7 @@ fn internalize_with_text_override() {
 
 #[test]
 fn internalize_nonexistent_source_layer_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let err = stack
         .internalize("int-5", "nonexistent", "private", "alice", None)
@@ -6864,7 +6946,7 @@ fn internalize_nonexistent_source_layer_errors() {
 
 #[test]
 fn internalize_nonexistent_target_layer_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "int-6", "Concept");
@@ -6878,7 +6960,7 @@ fn internalize_nonexistent_target_layer_errors() {
 
 #[test]
 fn internalize_nonexistent_node_errors() {
-    let stack = build_stack();
+    let mut stack = build_stack();
 
     let err = stack
         .internalize("no-such-node", "shared", "private", "alice", None)
@@ -6889,7 +6971,7 @@ fn internalize_nonexistent_node_errors() {
 
 #[test]
 fn internalize_records_changelog_entry() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
 
     let shared = stack.get_layer("shared").unwrap();
     insert_node(shared, "int-tl1", "Concept");
@@ -6922,7 +7004,7 @@ fn internalize_records_changelog_entry() {
 /// canonical_id into a lower-authority layer, and no copy is created.
 #[test]
 fn insert_blocked_by_higher_binding_decree() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-1", "policy", "binding");
 
     let err = stack
@@ -6944,7 +7026,7 @@ fn insert_blocked_by_higher_binding_decree() {
 /// A binding decree refuses an upsert that would create a fresh lower-layer copy.
 #[test]
 fn upsert_create_blocked_by_higher_binding_decree() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-2", "policy", "binding");
 
     let err = stack
@@ -6957,7 +7039,7 @@ fn upsert_create_blocked_by_higher_binding_decree() {
 /// lower-layer copy of the same canonical_id.
 #[test]
 fn upsert_update_blocked_by_higher_binding_decree() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     // A lower copy already exists (seeded directly, before any decree).
     insert_named_node(stack.get_layer("private").unwrap(), "dw-3", "Memory", "old");
     // A binding decree later appears in a higher layer.
@@ -6972,7 +7054,7 @@ fn upsert_update_blocked_by_higher_binding_decree() {
 /// An advisory decree does not block a lower-layer write.
 #[test]
 fn advisory_decree_does_not_block_write() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-4", "advice", "advisory");
 
     let (_, outcome) = stack
@@ -6984,7 +7066,7 @@ fn advisory_decree_does_not_block_write() {
 /// With no higher decree, an ordinary lower-layer write still succeeds.
 #[test]
 fn write_succeeds_without_higher_decree() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let cid = stack
         .insert_node("private", "Memory", upsert_props("dw-5", "free"), "alice")
@@ -6996,7 +7078,7 @@ fn write_succeeds_without_higher_decree() {
 /// only strictly higher-authority layers, so a same-layer revise is allowed.
 #[test]
 fn write_into_decree_own_layer_is_not_blocked() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-6", "policy", "binding");
 
     let mut props = upsert_props("dw-6", "revised");
@@ -7009,7 +7091,7 @@ fn write_into_decree_own_layer_is_not_blocked() {
 /// layer; no copy lands in the target.
 #[test]
 fn internalize_binding_decree_is_refused() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "di-1", "policy", "binding");
 
     let err = stack
@@ -7031,7 +7113,7 @@ fn internalize_binding_decree_is_refused() {
 /// `_decree_*` property and records a decree-derived provenance mark.
 #[test]
 fn internalize_advisory_decree_strips_status_and_marks_provenance() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "di-2", "advice", "advisory");
 
     stack.internalize("di-2", "shared", "private", "bob", None).unwrap();
@@ -7053,7 +7135,7 @@ fn internalize_advisory_decree_strips_status_and_marks_provenance() {
 /// properties (the knowledge survives), and returns the cleared strength.
 #[test]
 fn clear_decree_strips_status_and_keeps_other_props() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-1", "policy", "binding");
 
     let cleared = stack.clear_decree("dc-1", "shared", "svc").unwrap();
@@ -7075,7 +7157,7 @@ fn clear_decree_strips_status_and_keeps_other_props() {
 /// canonical_id is no longer refused: the node is now an ordinary fact.
 #[test]
 fn clear_decree_demotes_so_lower_write_is_no_longer_blocked() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-2", "policy", "binding");
 
     // While the binding decree stands, the lower-layer write is refused.
@@ -7096,7 +7178,7 @@ fn clear_decree_demotes_so_lower_write_is_no_longer_blocked() {
 /// Clearing a node that carries no decree is a loud error, not a silent no-op.
 #[test]
 fn clear_decree_on_non_decree_is_a_loud_error() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "dc-3", "Concept", "plain");
 
     let err = stack.clear_decree("dc-3", "shared", "svc").unwrap_err();
@@ -7106,7 +7188,7 @@ fn clear_decree_on_non_decree_is_a_loud_error() {
 /// Clearing a decree that does not exist surfaces a not-found error.
 #[test]
 fn clear_decree_missing_node_is_not_found() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let err = stack.clear_decree("dc-missing", "shared", "svc").unwrap_err();
     assert!(err.to_string().contains("node not found"), "got: {err}");
@@ -7116,10 +7198,12 @@ fn clear_decree_missing_node_is_not_found() {
 /// before/after snapshots, so the audit shows an explicit un-decree.
 #[test]
 fn clear_decree_records_changelog_entry() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-4", "policy", "binding");
 
-    stack.clear_decree("dc-4", "shared", "svc").unwrap();
+    in_transaction(&mut stack, "shared", |tx| {
+        tx.clear_decree("dc-4", "shared", "svc").unwrap();
+    });
 
     let entries = timeline.query_entity("dc-4").unwrap();
     let entry = entries.last().expect("a changelog entry should exist");
@@ -7138,7 +7222,7 @@ fn clear_decree_records_changelog_entry() {
 /// content-matching fingerprint and leaves the fact's own properties intact.
 #[test]
 fn certify_stamps_current_certification() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-1", "Memory", "runbook");
 
     let cert = stack.certify("cert-1", "shared", "alice", None).unwrap();
@@ -7166,7 +7250,7 @@ fn certify_stamps_current_certification() {
 /// An optional external review reference is stored when supplied.
 #[test]
 fn certify_records_optional_reference() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-ref", "Memory", "api contract");
 
     stack
@@ -7182,7 +7266,7 @@ fn certify_records_optional_reference() {
 /// accumulating markers.
 #[test]
 fn certify_replaces_existing_certification() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-2", "Memory", "policy");
 
     stack.certify("cert-2", "shared", "alice", Some("REVIEW-1")).unwrap();
@@ -7200,7 +7284,7 @@ fn certify_replaces_existing_certification() {
 /// same canonical_id still succeeds.
 #[test]
 fn certify_is_inert_to_resolution() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-3", "Memory", "shared fact");
 
     stack.certify("cert-3", "shared", "alice", None).unwrap();
@@ -7214,7 +7298,7 @@ fn certify_is_inert_to_resolution() {
 /// Revoking strips every `_certification_*` property and keeps the fact.
 #[test]
 fn revoke_certification_strips_marker_and_keeps_fact() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-4", "Memory", "runbook");
     stack.certify("cert-4", "shared", "alice", Some("REVIEW-1")).unwrap();
 
@@ -7236,7 +7320,7 @@ fn revoke_certification_strips_marker_and_keeps_fact() {
 /// Revoking a fact that carries no certification is a loud error.
 #[test]
 fn revoke_certification_on_uncertified_is_a_loud_error() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-5", "Memory", "plain");
 
     let err = stack.revoke_certification("cert-5", "shared", "alice").unwrap_err();
@@ -7246,7 +7330,7 @@ fn revoke_certification_on_uncertified_is_a_loud_error() {
 /// Revoking a certification on a missing node surfaces a not-found error.
 #[test]
 fn revoke_certification_missing_node_is_not_found() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let err = stack
         .revoke_certification("cert-missing", "shared", "alice")
@@ -7258,10 +7342,12 @@ fn revoke_certification_missing_node_is_not_found() {
 /// server-derived actor and before/after snapshots.
 #[test]
 fn certify_and_revoke_record_changelog_entries() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-6", "Memory", "runbook");
 
-    stack.certify("cert-6", "shared", "alice", None).unwrap();
+    in_transaction(&mut stack, "shared", |tx| {
+        tx.certify("cert-6", "shared", "alice", None).unwrap();
+    });
     let after_certify = timeline.query_entity("cert-6").unwrap();
     let entry = after_certify.last().expect("a certify entry should exist");
     assert_eq!(entry.actor, "alice");
@@ -7270,7 +7356,9 @@ fn certify_and_revoke_record_changelog_entries() {
     assert!(entry.before.is_some());
     assert!(entry.after.is_some());
 
-    stack.revoke_certification("cert-6", "shared", "bob").unwrap();
+    in_transaction(&mut stack, "shared", |tx| {
+        tx.revoke_certification("cert-6", "shared", "bob").unwrap();
+    });
     let after_revoke = timeline.query_entity("cert-6").unwrap();
     let entry = after_revoke.last().expect("a revoke entry should exist");
     assert_eq!(entry.actor, "bob");
@@ -7296,13 +7384,15 @@ fn certification_state(stack: &LayerStack, layer_id: &str, canonical_id: &str) -
 /// and an uncertified sibling with the same content still agree.
 #[test]
 fn certifying_a_source_does_not_break_consensus() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     for id in ["alice", "bob"] {
         let l = stack.get_layer(id).unwrap();
         insert_node_with_properties(l, "cert-consensus", "Concept", &[("name", Value::String("v1".into()))]);
     }
-    stack.certify("cert-consensus", "alice", "reviewer", None).unwrap();
+    in_transaction(&mut stack, "alice", |tx| {
+        tx.certify("cert-consensus", "alice", "reviewer", None).unwrap();
+    });
 
     let config = ConsensusConfig {
         quorum_k: 2,
@@ -7321,7 +7411,7 @@ fn certifying_a_source_does_not_break_consensus() {
 /// silently inherited by the derived fact.
 #[test]
 fn materialize_does_not_inherit_source_certification() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     for id in ["alice", "bob"] {
         let l = stack.get_layer(id).unwrap();
@@ -7329,8 +7419,11 @@ fn materialize_does_not_inherit_source_certification() {
     }
     // Certify both sources so the winner carries a certification regardless of
     // agreeing-layer ordering.
-    stack.certify("mat-cert", "alice", "reviewer", None).unwrap();
-    stack.certify("mat-cert", "bob", "reviewer", None).unwrap();
+    for id in ["alice", "bob"] {
+        in_transaction(&mut stack, id, |tx| {
+            tx.certify("mat-cert", id, "reviewer", None).unwrap();
+        });
+    }
 
     stack
         .materialize_by_consensus("mat-cert", "alice", "test-actor", None)
@@ -7353,7 +7446,7 @@ fn materialize_does_not_inherit_source_certification() {
 /// fact's own certification current.
 #[test]
 fn rematerialize_keeps_certification_current_when_content_unchanged() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     for id in ["alice", "bob"] {
         let l = stack.get_layer(id).unwrap();
@@ -7364,7 +7457,9 @@ fn rematerialize_keeps_certification_current_when_content_unchanged() {
         .unwrap();
 
     // A reviewer certifies the materialized fact itself.
-    stack.certify("remat-cert-cur", "team-foo", "reviewer", None).unwrap();
+    in_transaction(&mut stack, "team-foo", |tx| {
+        tx.certify("remat-cert-cur", "team-foo", "reviewer", None).unwrap();
+    });
     assert_eq!(certification_state(&stack, "team-foo", "remat-cert-cur"), Some(true));
 
     // Touch only an excluded field on the winner, so the semantic content is
@@ -7393,7 +7488,7 @@ fn rematerialize_keeps_certification_current_when_content_unchanged() {
 /// marks it stale: the fingerprint no longer matches the refreshed content.
 #[test]
 fn rematerialize_marks_certification_stale_when_content_changes() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     for id in ["alice", "bob"] {
         let l = stack.get_layer(id).unwrap();
@@ -7408,7 +7503,9 @@ fn rematerialize_marks_certification_stale_when_content_changes() {
         .materialize_by_consensus("remat-cert-stale", "alice", "test-actor", None)
         .unwrap();
 
-    stack.certify("remat-cert-stale", "team-foo", "reviewer", None).unwrap();
+    in_transaction(&mut stack, "team-foo", |tx| {
+        tx.certify("remat-cert-stale", "team-foo", "reviewer", None).unwrap();
+    });
     assert_eq!(certification_state(&stack, "team-foo", "remat-cert-stale"), Some(true));
 
     // Change the semantic content on both sources so consensus still holds but
@@ -7475,7 +7572,7 @@ fn page_owned_ids_are_never_consensus_candidates() {
 
 #[test]
 fn automatic_materialization_skips_a_page_owned_id_without_error() {
-    let stack = stack_with_agreeing_page_sections(true);
+    let mut stack = stack_with_agreeing_page_sections(true);
 
     let result = stack
         .auto_materialize_on_write(PAGE_SECTION_ID, "alice", "test-actor", None)
@@ -7489,7 +7586,7 @@ fn automatic_materialization_skips_a_page_owned_id_without_error() {
 #[test]
 fn manual_materialization_refuses_a_page_owned_id_before_any_scan() {
     // No node exists anywhere. An empty scan would otherwise read as "quorum not met".
-    let stack = build_auto_gate_stack(false, false);
+    let mut stack = build_auto_gate_stack(false, false);
 
     let err = stack
         .materialize_by_consensus(PAGE_SECTION_ID, "alice", "test-actor", None)
@@ -7525,7 +7622,7 @@ fn dry_run_and_status_refuse_a_page_owned_id() {
 
 #[test]
 fn every_manual_promotion_entry_refuses_a_page_owned_id() {
-    let stack = stack_with_agreeing_page_sections(false);
+    let mut stack = stack_with_agreeing_page_sections(false);
     let config = ConsensusConfig {
         quorum_k: 2,
         min_layers: 2,
@@ -7559,7 +7656,7 @@ fn every_manual_promotion_entry_refuses_a_page_owned_id() {
 
 #[test]
 fn rematerialize_refuses_a_page_owned_id_and_keeps_the_copy() {
-    let stack = stack_with_agreeing_page_sections(false);
+    let mut stack = stack_with_agreeing_page_sections(false);
     insert_node(stack.get_layer("team-foo").unwrap(), PAGE_SECTION_ID, "Memory");
 
     let err = stack
@@ -7572,7 +7669,7 @@ fn rematerialize_refuses_a_page_owned_id_and_keeps_the_copy() {
 
 #[test]
 fn non_page_ids_still_materialize() {
-    let stack = build_auto_gate_stack(true, false);
+    let mut stack = build_auto_gate_stack(true, false);
     let ids = ["5f0e0f6c-0000-0000-0000-000000000001", "fact:abc"];
     for layer_id in ["alice", "bob"] {
         for id in ids {
@@ -7590,7 +7687,7 @@ fn non_page_ids_still_materialize() {
     }
 
     // The manual path accepts them too.
-    let stack = build_auto_gate_stack(false, false);
+    let mut stack = build_auto_gate_stack(false, false);
     for layer_id in ["alice", "bob"] {
         insert_node(stack.get_layer(layer_id).unwrap(), "fact:def", "Memory");
     }
@@ -7719,4 +7816,518 @@ fn page_copies_report_finds_provenance_and_timeline_only_copies() {
 
     let err = elastane_engine::list_page_copies(&stack, None, &["nope".to_owned()]).unwrap_err();
     assert!(matches!(err, elastane_engine::Error::LayerNotFound { .. }));
+}
+
+// ── Transfer-family writes commit their entries with their data ────────────
+
+fn stack_timeline(stack: &LayerStack) -> Arc<Timeline> {
+    stack.existing_timeline().unwrap().expect("the stack holds a timeline")
+}
+
+fn actions(timeline: &Timeline, entity: &str) -> Vec<ChangeAction> {
+    timeline
+        .query_entity(entity)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.action)
+        .collect()
+}
+
+fn assert_no_recovery_entry(timeline: &Timeline, entity: &str) {
+    for entry in timeline.query_entity(entity).unwrap() {
+        assert_ne!(entry.actor, "outbox-recovery", "{entity}: {:?}", entry.action);
+    }
+}
+
+fn grant() -> elastane_timeline::WriteProvenance {
+    elastane_timeline::WriteProvenance {
+        principal_type: "interactive".to_owned(),
+        grant_id: "grant-1".to_owned(),
+        grantee_kind: "identity".to_owned(),
+        grantee_key: "identity".to_owned(),
+        grantee_value: "alice".to_owned(),
+    }
+}
+
+struct TransferCase {
+    name: &'static str,
+    build: fn() -> LayerStack,
+    run: fn(&mut LayerStack),
+    entity: &'static str,
+    target: &'static str,
+    action: fn(&ChangeAction) -> bool,
+}
+
+/// Catches a transfer-family write that records straight to the timeline, outside the transaction that holds its data.
+/// Such a write leaves no entry to roll back with the data, or a recovery entry when the copier finds the two apart.
+/// It cannot prove that a failed after-image read rolls the write back, since no fixture makes that read fail.
+#[test]
+fn each_transfer_family_write_commits_one_entry_without_grant_provenance() {
+    let cases = [
+        TransferCase {
+            name: "promote",
+            build: build_stack,
+            run: |stack| {
+                insert_node(stack.get_layer("private").unwrap(), "dir-1", "Concept");
+                stack.promote("dir-1", "private", "shared", "actor").unwrap();
+            },
+            entity: "dir-1",
+            target: "shared",
+            action: |action| matches!(action, ChangeAction::Promote { .. }),
+        },
+        TransferCase {
+            name: "demote",
+            build: build_stack,
+            run: |stack| {
+                insert_node(stack.get_layer("shared").unwrap(), "dir-2", "Concept");
+                stack.demote("dir-2", "shared", "private", "actor").unwrap();
+            },
+            entity: "dir-2",
+            target: "private",
+            action: |action| matches!(action, ChangeAction::Demote { .. }),
+        },
+        TransferCase {
+            name: "internalize",
+            build: build_stack,
+            run: |stack| {
+                insert_node(stack.get_layer("shared").unwrap(), "dir-3", "Concept");
+                stack.internalize("dir-3", "shared", "private", "actor", None).unwrap();
+            },
+            entity: "dir-3",
+            target: "private",
+            action: |action| matches!(action, ChangeAction::Internalize { .. }),
+        },
+        TransferCase {
+            name: "promote by consensus",
+            build: build_consensus_stack,
+            run: |stack| {
+                for layer_id in ["team", "alice", "bob"] {
+                    insert_named_node(stack.get_layer(layer_id).unwrap(), "dir-4", "Concept", "agreed");
+                }
+                stack
+                    .promote_by_consensus("dir-4", "shared", ConsensusConfig::default(), "actor")
+                    .unwrap()
+                    .expect("quorum is met");
+            },
+            entity: "dir-4",
+            target: "shared",
+            action: |action| matches!(action, ChangeAction::ConsensusPromote { .. }),
+        },
+        TransferCase {
+            name: "materialize",
+            build: build_context_stack,
+            run: |stack| {
+                for layer_id in ["alice", "bob"] {
+                    insert_node(stack.get_layer(layer_id).unwrap(), "dir-5", "Concept");
+                }
+                stack
+                    .materialize_by_consensus("dir-5", "alice", "actor", None)
+                    .unwrap()
+                    .expect("quorum is met");
+            },
+            entity: "dir-5",
+            target: "team-foo",
+            action: |action| matches!(action, ChangeAction::Materialize { .. }),
+        },
+    ];
+
+    for case in cases {
+        let mut stack = (case.build)();
+        stack.set_write_provenance(Some(grant()));
+
+        (case.run)(&mut stack);
+
+        let timeline = stack_timeline(&stack);
+        let entries = timeline.query_entity(case.entity).unwrap();
+        assert_eq!(entries.len(), 1, "{}: {entries:?}", case.name);
+        assert!(
+            (case.action)(&entries[0].action),
+            "{}: {:?}",
+            case.name,
+            entries[0].action
+        );
+        assert_eq!(entries[0].actor, "actor", "{}", case.name);
+        assert_eq!(entries[0].layer.as_str(), case.target, "{}", case.name);
+        assert!(entries[0].provenance.is_none(), "{}: no grant authorized it", case.name);
+        assert!(!entries[0].audit_only, "{}", case.name);
+        assert_eq!(
+            elastane_engine::pending_outbox_count(stack.get_layer(case.target).unwrap()).unwrap(),
+            0,
+            "{}: the entry was copied after the commit",
+            case.name
+        );
+    }
+}
+
+/// Catches a cascade that writes every tier through one transaction, or records a tier outside its own.
+#[test]
+fn a_cascade_commits_each_tier_in_its_own_transaction_with_its_own_entry() {
+    let mut stack = build_cascade_context_stack();
+    for layer_id in ["alice", "bob", "team-bar"] {
+        insert_node(stack.get_layer(layer_id).unwrap(), "cas-e", "Concept");
+    }
+
+    let cascade = stack
+        .materialize_by_consensus("cas-e", "alice", "actor", None)
+        .unwrap()
+        .expect("the cascade materializes");
+    assert_eq!(cascade.tiers.len(), 2, "user to team, then team to global");
+
+    let timeline = stack_timeline(&stack);
+    let entries = timeline.query_entity("cas-e").unwrap();
+    let layers: Vec<&str> = entries.iter().map(|entry| entry.layer.as_str()).collect();
+    assert_eq!(layers, ["team-foo", "global"]);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| matches!(entry.action, ChangeAction::Materialize { .. }))
+    );
+    assert_no_recovery_entry(&timeline, "cas-e");
+    assert_eq!(stack.materialization_guards().lock().unwrap().len(), 0);
+}
+
+/// Catches a rematerialization whose retirement and rebuild land apart, which draws a recovery entry at the copy.
+#[test]
+fn a_rematerialization_retires_and_rebuilds_in_one_transaction() {
+    let mut stack = build_context_stack();
+    for layer_id in ["alice", "bob"] {
+        insert_node_with_properties(
+            stack.get_layer(layer_id).unwrap(),
+            "rm-a",
+            "Concept",
+            &[("name", Value::String("v1".into()))],
+        );
+    }
+    stack.materialize_by_consensus("rm-a", "alice", "actor", None).unwrap();
+
+    let alice = stack.get_layer("alice").unwrap();
+    alice.remove_node("rm-a").unwrap();
+    insert_node_with_properties(
+        alice,
+        "rm-a",
+        "Concept",
+        &[("name", Value::String("v1".into())), ("updated_at", Value::Int64(999))],
+    );
+    let outcome = stack.rematerialize_on_update("rm-a", "alice", "actor", None).unwrap();
+    assert!(matches!(outcome, elastane_core::RematerializationOutcome::Updated(_)));
+
+    let timeline = stack_timeline(&stack);
+    let recorded = actions(&timeline, "rm-a");
+    assert!(matches!(recorded[0], ChangeAction::Materialize { .. }), "{recorded:?}");
+    assert_eq!(recorded[1], ChangeAction::Delete, "{recorded:?}");
+    assert!(matches!(recorded[2], ChangeAction::Materialize { .. }), "{recorded:?}");
+    assert_eq!(recorded.len(), 3, "{recorded:?}");
+    assert_no_recovery_entry(&timeline, "rm-a");
+}
+
+/// Catches a retirement with no new copy after it that goes unrecorded.
+#[test]
+fn a_rematerialization_that_loses_consensus_records_a_delete_for_each_retired_parent() {
+    let mut stack = build_cascade_context_stack();
+    for id in ["alice", "bob", "charlie", "dave"] {
+        insert_node(stack.get_layer(id).unwrap(), "rm-b", "Concept");
+    }
+    stack.materialize_by_consensus("rm-b", "alice", "actor", None).unwrap();
+    stack
+        .materialize_by_consensus("rm-b", "charlie", "actor", None)
+        .unwrap();
+    stack
+        .materialize_by_consensus("rm-b", "team-foo", "actor", None)
+        .unwrap();
+
+    stack.get_layer("bob").unwrap().remove_node("rm-b").unwrap();
+    let outcome = stack.rematerialize_on_update("rm-b", "alice", "actor", None).unwrap();
+    assert!(matches!(outcome, elastane_core::RematerializationOutcome::Retired(_)));
+
+    let timeline = stack_timeline(&stack);
+    let deletes: Vec<String> = timeline
+        .query_entity("rm-b")
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.action == ChangeAction::Delete)
+        .map(|entry| entry.layer.as_str().to_owned())
+        .collect();
+    assert_eq!(deletes, ["team-foo", "global"]);
+    assert_no_recovery_entry(&timeline, "rm-b");
+}
+
+/// Catches a held re-entrancy guard that leaves the stale copy retired without a record of it.
+#[test]
+fn a_held_guard_still_commits_and_records_the_retirement() {
+    let mut stack = build_context_stack();
+    for layer_id in ["alice", "bob"] {
+        insert_node(stack.get_layer(layer_id).unwrap(), "rm-g", "Concept");
+    }
+    stack.materialize_by_consensus("rm-g", "alice", "actor", None).unwrap();
+    stack
+        .materialization_guards()
+        .lock()
+        .unwrap()
+        .insert(("rm-g".to_owned(), "user".to_owned()));
+
+    let outcome = stack.rematerialize_on_update("rm-g", "alice", "actor", None).unwrap();
+
+    assert!(matches!(outcome, elastane_core::RematerializationOutcome::NoChange));
+    assert!(
+        stack
+            .get_layer("team-foo")
+            .unwrap()
+            .node_by_canonical_id("rm-g")
+            .unwrap()
+            .is_none()
+    );
+    let timeline = stack_timeline(&stack);
+    let recorded = actions(&timeline, "rm-g");
+    assert!(matches!(recorded[0], ChangeAction::Materialize { .. }), "{recorded:?}");
+    assert_eq!(recorded[1..], [ChangeAction::Delete]);
+    assert_no_recovery_entry(&timeline, "rm-g");
+}
+
+// ── Named per-write methods ────────────────────────────────────────────────
+
+fn memory_properties(canonical_id: &str) -> HashMap<String, Value> {
+    HashMap::from([
+        ("canonical_id".to_owned(), Value::String(canonical_id.into())),
+        ("name".to_owned(), Value::String("fact".into())),
+    ])
+}
+
+fn live_property(stack: &LayerStack, layer_id: &str, canonical_id: &str, key: &str) -> Option<Value> {
+    stack
+        .get_layer(layer_id)
+        .unwrap()
+        .export_subgraph(canonical_id)
+        .unwrap()
+        .properties
+        .get(key)
+        .cloned()
+}
+
+/// Catches a touch that writes content unrecorded, writes a retired copy, or draws a recovery entry when it follows
+/// a Create that is still pending in the same transaction.
+#[test]
+fn touch_recomputed_keys_writes_only_recomputed_keys_on_live_copies_and_records_nothing() {
+    let mut stack = build_stack();
+    insert_node(stack.get_layer("private").unwrap(), "tk-old", "Memory");
+    stack.get_layer("private").unwrap().remove_node("tk-old").unwrap();
+
+    let write = stack.begin_write("private").unwrap();
+    write
+        .insert_node("private", "Memory", memory_properties("tk-1"), "actor")
+        .unwrap();
+
+    assert!(
+        write
+            .touch_recomputed_keys("private", "tk-1", &[("last_ingested_at", Value::Int64(5))])
+            .unwrap()
+    );
+    for key in ["body", "name", "_coord_path", "updated_at"] {
+        let error = write
+            .touch_recomputed_keys("private", "tk-1", &[(key, Value::Int64(1))])
+            .unwrap_err();
+        assert!(
+            matches!(error, elastane_engine::Error::KeyNotServed { .. }),
+            "{key}: {error}"
+        );
+    }
+    assert!(
+        !write
+            .touch_recomputed_keys("private", "tk-old", &[("last_ingested_at", Value::Int64(5))])
+            .unwrap(),
+        "a retired copy is not touched"
+    );
+    write.finish().unwrap();
+
+    assert_eq!(
+        live_property(&stack, "private", "tk-1", "last_ingested_at"),
+        Some(Value::Int64(5))
+    );
+    let timeline = stack_timeline(&stack);
+    assert_eq!(actions(&timeline, "tk-1"), [ChangeAction::Create]);
+    assert!(actions(&timeline, "tk-old").is_empty());
+    assert_no_recovery_entry(&timeline, "tk-1");
+}
+
+/// Catches a coordinate write that records an Update for a value that did not change, writes a key it does not serve,
+/// or draws a recovery entry when it follows a Create in the same transaction.
+#[test]
+fn set_server_keys_serves_coordinates_only_and_records_an_update_only_on_change() {
+    let mut stack = build_stack();
+    let mut properties = memory_properties("sk-1");
+    properties.insert("_coord_source".to_owned(), Value::String("repo".into()));
+    properties.insert("_coord_path".to_owned(), Value::String("a.md".into()));
+    in_transaction(&mut stack, "private", |tx| {
+        tx.insert_node_at("private", "Memory", properties, "actor", None)
+            .unwrap();
+    });
+    let timeline = stack_timeline(&stack);
+
+    let write = stack.begin_write("private").unwrap();
+    assert!(
+        !write
+            .set_server_keys(
+                "private",
+                "sk-1",
+                &[("_coord_source", Value::String("repo".into()))],
+                &[],
+                "actor",
+            )
+            .unwrap(),
+        "the same value changes nothing"
+    );
+    assert!(
+        !write
+            .set_server_keys("private", "sk-1", &[], &["_coord_base_url"], "actor")
+            .unwrap(),
+        "removing an absent key changes nothing"
+    );
+    for key in [
+        "body",
+        "embedding",
+        "inserted_at",
+        "_sync_edges_complete",
+        "updated_at",
+        "last_ingested_at",
+        "name",
+    ] {
+        let error = write
+            .set_server_keys("private", "sk-1", &[(key, Value::Int64(1))], &[], "actor")
+            .unwrap_err();
+        assert!(
+            matches!(error, elastane_engine::Error::KeyNotServed { .. }),
+            "{key}: {error}"
+        );
+    }
+    assert!(
+        write
+            .set_server_keys(
+                "private",
+                "sk-1",
+                &[("_coord_path", Value::String("b.md".into()))],
+                &["_coord_source"],
+                "actor",
+            )
+            .unwrap()
+    );
+    write.finish().unwrap();
+
+    assert_eq!(
+        live_property(&stack, "private", "sk-1", "_coord_path"),
+        Some(Value::String("b.md".into()))
+    );
+    assert_eq!(live_property(&stack, "private", "sk-1", "_coord_source"), None);
+    assert_eq!(actions(&timeline, "sk-1"), [ChangeAction::Create, ChangeAction::Update]);
+
+    let write = stack.begin_write("private").unwrap();
+    write
+        .insert_node("private", "Memory", memory_properties("sk-2"), "actor")
+        .unwrap();
+    write
+        .set_server_keys(
+            "private",
+            "sk-2",
+            &[("_coord_path", Value::String("c.md".into()))],
+            &[],
+            "actor",
+        )
+        .unwrap();
+    write.finish().unwrap();
+    assert_eq!(actions(&timeline, "sk-2"), [ChangeAction::Create, ChangeAction::Update]);
+    assert_no_recovery_entry(&timeline, "sk-2");
+}
+
+/// Catches a property write that sets a key the server owns, or records an Update for an unchanged value.
+#[test]
+fn set_caller_properties_refuses_server_keys_and_records_an_update_only_on_change() {
+    let mut stack = build_stack();
+    in_transaction(&mut stack, "private", |tx| {
+        tx.insert_node_at("private", "Run", memory_properties("cp-run"), "actor", None)
+            .unwrap();
+    });
+    let timeline = stack_timeline(&stack);
+
+    let write = stack.begin_write("private").unwrap();
+    for key in ["body", "_coord_path", "last_ingested_at", "inserted_at"] {
+        let error = write
+            .set_caller_properties("private", "cp-run", &[(key, Value::Int64(1))], "actor")
+            .unwrap_err();
+        assert!(
+            matches!(error, elastane_engine::Error::KeyNotServed { .. }),
+            "{key}: {error}"
+        );
+    }
+    let report = [("report", Value::String("{}".into()))];
+    assert!(
+        write
+            .set_caller_properties("private", "cp-run", &report, "actor")
+            .unwrap()
+    );
+    assert!(
+        !write
+            .set_caller_properties("private", "cp-run", &report, "actor")
+            .unwrap(),
+        "the same value changes nothing"
+    );
+    write.finish().unwrap();
+
+    assert_eq!(
+        live_property(&stack, "private", "cp-run", "report"),
+        Some(Value::String("{}".into()))
+    );
+    assert_eq!(
+        actions(&timeline, "cp-run"),
+        [ChangeAction::Create, ChangeAction::Update]
+    );
+}
+
+/// Catches a coordinate write on a synced copy that the change feed would serve. A fed write to a copy that arrived by
+/// sync replaces the origin's own node over a two-way rule. A native node still gets the fed form.
+#[test]
+fn set_server_keys_files_the_audit_only_form_for_a_synced_copy_and_the_fed_form_for_a_native_one() {
+    let mut stack = build_stack();
+    let mut synced = memory_properties("sk-synced");
+    synced.insert(
+        "_provenance_sync_source_instance".to_owned(),
+        Value::String("origin".into()),
+    );
+    in_transaction(&mut stack, "private", |tx| {
+        tx.insert_node_at("private", "Memory", synced, "actor", None).unwrap();
+        tx.insert_node_at("private", "Memory", memory_properties("sk-native"), "actor", None)
+            .unwrap();
+    });
+    let timeline = stack_timeline(&stack);
+
+    let write = stack.begin_write("private").unwrap();
+    for id in ["sk-synced", "sk-native"] {
+        assert!(
+            write
+                .set_server_keys(
+                    "private",
+                    id,
+                    &[("_coord_path", Value::String("moved.md".into()))],
+                    &[],
+                    "actor",
+                )
+                .unwrap()
+        );
+    }
+    write.finish().unwrap();
+
+    let fed: Vec<String> = timeline
+        .query_layer_after_entry_id(&LayerId::new("private").unwrap(), 0)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.entity_id)
+        .collect();
+    assert_eq!(fed.iter().filter(|id| *id == "sk-native").count(), 2, "{fed:?}");
+    assert_eq!(
+        fed.iter().filter(|id| *id == "sk-synced").count(),
+        1,
+        "only its create is fed: {fed:?}"
+    );
+
+    let history = timeline.query_entity("sk-synced").unwrap();
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[1].action, ChangeAction::Update);
+    assert!(history[1].audit_only);
 }

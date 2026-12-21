@@ -18,6 +18,23 @@ fn lock_holder_suffix(holder: Option<u32>) -> String {
     }
 }
 
+/// Renders [`Error::AuditEntriesPending`], saying when the entries are copied.
+fn audit_pending_text(layer_id: &str, fenced: bool, before_write: bool, cause: &str) -> String {
+    let when = if fenced {
+        "Stop the server and start it again to copy them"
+    } else {
+        "They are copied at the next server start or the next write to this layer"
+    };
+    if before_write {
+        format!(
+            "layer `{layer_id}` holds audit entries from an earlier write that are not copied to the timeline yet, so \
+             this write was refused and nothing was written. {when}: {cause}"
+        )
+    } else {
+        format!("the write is durable, but its audit entries for layer `{layer_id}` remain pending. {when}: {cause}")
+    }
+}
+
 /// Errors produced by `elastane-engine`.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -192,6 +209,119 @@ pub enum Error {
         remedy: &'static str,
     },
 
+    /// A write was made on a stack that audits its writes but holds no timeline to record them in.
+    #[error(
+        "`{operation}` on layer `{layer_id}` would write with no audit record: this stack is {mode} but has no \
+         timeline. Build the stack through the database manager, or through its unaudited constructor with a reason \
+         when the write is exempt"
+    )]
+    AuditUnavailable {
+        operation: String,
+        layer_id: String,
+        mode: &'static str,
+    },
+
+    /// A write on an audited stack was made outside a write transaction.
+    #[error(
+        "`{operation}` on layer `{layer_id}` was made outside a write transaction: this stack is {mode}, and only a \
+         transaction commits an audit entry with its data. Begin one with `begin_write`, or build the stack through \
+         its unaudited constructor with a reason when the write is exempt"
+    )]
+    AuditOutsideTransaction {
+        operation: String,
+        layer_id: String,
+        mode: &'static str,
+    },
+
+    /// An edge write changed an edge whose source has no live copy to carry the audit entry.
+    #[error(
+        "the `{edge_type}` edge from `{canonical_id}` in layer `{layer_id}` cannot be recorded: the source has no live \
+         copy, so no entry could carry its state. Rewrite an edge on a retired source with \
+         `rewrite_retired_source_edge`"
+    )]
+    EdgeSourceNotLive {
+        layer_id: String,
+        canonical_id: String,
+        edge_type: String,
+    },
+
+    /// The retired-source edge rewrite was asked to touch a source that has a live copy.
+    #[error(
+        "`rewrite_retired_source_edge` refuses `{canonical_id}` in layer `{layer_id}`: the source has a live copy, and \
+         a rewrite of its edges is a change a reader sees. Use `insert_edge` or `remove_edge` so the change is recorded"
+    )]
+    LiveSourceEdgeRewrite { layer_id: String, canonical_id: String },
+
+    /// A named per-write method was asked for an edge it does not serve.
+    #[error("`{method}` does not write the `{edge_type}` edge to `{target}`: {reason}. Use {instead}")]
+    EdgeNotServed {
+        method: &'static str,
+        edge_type: String,
+        target: String,
+        reason: &'static str,
+        instead: &'static str,
+    },
+
+    /// A named per-write method was called on a stack whose audit mode it does not serve.
+    #[error(
+        "`{method}` needs {required} stack but this one is {mode}: {reason}. Build the stack through the database \
+         manager's {required} constructor"
+    )]
+    WrongAuditMode {
+        method: &'static str,
+        required: &'static str,
+        mode: &'static str,
+        reason: &'static str,
+    },
+
+    /// A rematerialization step reported no quorum for a consensus that was already decided.
+    #[error(
+        "rematerializing `{canonical_id}` in layer `{layer_id}` found no quorum for a decided consensus: the layers \
+         changed during the call. Run the rematerialization again"
+    )]
+    RematerializationRaced { canonical_id: String, layer_id: String },
+
+    /// A named per-write method was asked to write a key it does not serve.
+    #[error("`{method}` does not write the key `{key}`: {reason}. Use {instead}")]
+    KeyNotServed {
+        method: &'static str,
+        key: String,
+        reason: &'static str,
+        instead: &'static str,
+    },
+
+    /// A write transaction on one layer was asked to write another layer.
+    #[error(
+        "write transaction on layer `{transaction_layer}` cannot write layer `{target_layer}`: a transaction covers \
+         one layer and files its audit entries there. Commit this transaction and begin one on `{target_layer}`"
+    )]
+    WrongTransactionLayer {
+        transaction_layer: String,
+        target_layer: String,
+    },
+
+    /// Audit entries could not be copied to the timeline. A write that committed leaves its own entries pending. A
+    /// write that has not begun finds an earlier write's entries pending and is refused.
+    #[error("{}", audit_pending_text(.layer_id, *.fenced, *.before_write, .cause))]
+    AuditEntriesPending {
+        layer_id: String,
+        /// Whether the layer's database is fenced, which only a restart clears.
+        fenced: bool,
+        /// Whether the entries are an earlier write's and this write was refused.
+        before_write: bool,
+        cause: String,
+    },
+
+    /// A bulk write failed after earlier chunks committed. Each chunk is one transaction, so the committed items stay
+    /// committed. A failure with nothing committed is not wrapped.
+    #[error("stopped with {committed} of {total} items committed, and they stay committed: {source}")]
+    ChunkedWriteStopped {
+        committed: usize,
+        total: usize,
+        #[source]
+        source: Box<Error>,
+    },
+
     /// The page filter could not decide which layer's version of a page the reader sees.
     #[error("page version lookup failed: {0}")]
     PageVersion(String),
@@ -359,6 +489,17 @@ pub enum Error {
     /// decree's guaranteed authority.
     #[error("decree resolution failed: winning decree layer for `{canonical_id}` is not among its grouped candidates")]
     DecreeWinnerUnresolved { canonical_id: String },
+}
+
+impl Error {
+    /// The failure itself, with any [`Error::ChunkedWriteStopped`] wrapper removed. A caller that decides on the kind of
+    /// failure, such as an HTTP status, looks through the wrapper.
+    pub fn without_chunk_context(&self) -> &Error {
+        match self {
+            Error::ChunkedWriteStopped { source, .. } => source.without_chunk_context(),
+            other => other,
+        }
+    }
 }
 
 #[cfg(test)]

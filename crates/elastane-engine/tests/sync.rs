@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use grafeo::Value;
 
@@ -7,7 +6,6 @@ use elastane_core::{Layer, LayerId, TierHierarchy, TierName};
 use elastane_engine::{
     DatabaseManager, Error, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, sync_local_layers,
 };
-use elastane_timeline::Timeline;
 
 fn hierarchy() -> TierHierarchy {
     TierHierarchy::new(
@@ -153,7 +151,8 @@ fn sync_edge_completion_is_property_aware_and_pins_live_copies() {
         .unwrap()
         .database_id()
         .unwrap();
-    with_layer(target.path(), "shared", |layer| {
+    with_sync_transaction(target.path(), "shared", |stack| {
+        let layer = stack.get_layer("shared").unwrap();
         let copy = layer.export_subgraph("a").unwrap();
         assert_eq!(copy.edges.len(), 2);
         let completion = elastane_core::SyncEdgeCompletion {
@@ -168,7 +167,9 @@ fn sync_edge_completion_is_property_aware_and_pins_live_copies() {
             source_instance: source.path().display().to_string(),
             source_layer: LayerId::new("alice").unwrap(),
         };
-        elastane_engine::complete_sync_edges(layer, "a", &filter, &completion).unwrap();
+        stack
+            .complete_sync_edges_recorded("shared", "a", &filter, &completion, "sync:test")
+            .unwrap();
         assert_eq!(layer.export_subgraph("a").unwrap().edges.len(), 2);
         let retired_new_edges = layer
             .execute_query("MATCH (a)-[r]->(b) WHERE a.retired_at IS NOT NULL AND b.retired_at IS NULL RETURN type(r)")
@@ -178,7 +179,11 @@ fn sync_edge_completion_is_property_aware_and_pins_live_copies() {
             inserted_at: Some(-1),
             edges: Vec::new(),
         };
-        assert!(elastane_engine::complete_sync_edges(layer, "a", &filter, &stale).is_err());
+        assert!(
+            stack
+                .complete_sync_edges_recorded("shared", "a", &filter, &stale, "sync:test")
+                .is_err()
+        );
         layer
             .execute_query("MATCH (n {canonical_id: 'a'}) REMOVE n._sync_edges_complete")
             .unwrap();
@@ -188,7 +193,11 @@ fn sync_edge_completion_is_property_aware_and_pins_live_copies() {
             edge_type: "RELATES_TO".into(),
             properties: HashMap::new(),
         });
-        assert!(elastane_engine::complete_sync_edges(layer, "a", &filter, &interrupted).is_err());
+        assert!(
+            stack
+                .complete_sync_edges_recorded("shared", "a", &filter, &interrupted, "sync:test")
+                .is_err()
+        );
         assert!(
             !layer
                 .export_subgraph("a")
@@ -196,7 +205,9 @@ fn sync_edge_completion_is_property_aware_and_pins_live_copies() {
                 .properties
                 .contains_key(elastane_core::SYNC_EDGES_COMPLETE)
         );
-        elastane_engine::complete_sync_edges(layer, "a", &filter, &completion).unwrap();
+        stack
+            .complete_sync_edges_recorded("shared", "a", &filter, &completion, "sync:test")
+            .unwrap();
         assert_eq!(layer.export_subgraph("a").unwrap().edges.len(), 2);
     });
 }
@@ -321,7 +332,10 @@ fn sync_refuses_exhausted_copy_timestamps_without_inserting_a_duplicate_pin() {
         layer.remove_node_at("a", Some(i64::MAX)).unwrap();
     });
     let error = sync_local_layers(&full_options(source.path(), target.path())).unwrap_err();
-    assert!(error.to_string().contains("cannot advance write time"), "{error}");
+    assert!(
+        error.to_string().contains("cannot advance the layer's write time"),
+        "{error}"
+    );
     with_layer(target.path(), "shared", |layer| {
         assert!(layer.node_by_canonical_id("a").unwrap().is_none())
     });
@@ -361,8 +375,10 @@ fn incoming_failure_retry(conflict: SyncConflictStrategy) {
         layer
             .execute_query("INSERT (:Concept {canonical_id: 'native', inserted_at: 1, duplicate: true})")
             .unwrap();
-        let result = elastane_engine::import_sync_subgraph(
-            layer,
+    });
+    with_sync_transaction(target.path(), "shared", |stack| {
+        let result = stack.import_sync_copy(
+            "shared",
             &elastane_core::Subgraph {
                 canonical_id: "a".into(),
                 label: "Concept".into(),
@@ -370,9 +386,13 @@ fn incoming_failure_retry(conflict: SyncConflictStrategy) {
                 edges: Vec::new(),
             },
             &metadata,
+            true,
+            "sync:test",
         );
         let error = result.unwrap_err();
         assert!(error.to_string().contains("ambiguous"), "{error}");
+    });
+    with_layer(target.path(), "shared", |layer| {
         layer
             .execute_query("MATCH (n {canonical_id: 'native'}) WHERE n.duplicate = true DELETE n")
             .unwrap();
@@ -454,6 +474,16 @@ fn source_key(source: &std::path::Path, manager: &DatabaseManager, rule: &str) -
     }
 }
 
+/// Runs `f` in one audit-only write transaction on `layer_id`, the way a sync run writes, and commits it.
+fn with_sync_transaction<T>(dir: &std::path::Path, layer_id: &str, f: impl FnOnce(&LayerStack) -> T) -> T {
+    let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+    let mut stack = manager.build_audit_only_layer_stack().unwrap();
+    let transaction = stack.begin_write(layer_id).unwrap();
+    let out = f(&transaction);
+    transaction.finish().unwrap();
+    out
+}
+
 fn init_db(dir: &std::path::Path, layer_id: &str) {
     let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
     let id = LayerId::new(layer_id).unwrap();
@@ -472,15 +502,16 @@ where
     f(layer);
 }
 
-fn with_timeline_stack<F>(dir: &std::path::Path, f: F)
+/// Runs `f` in one fed write transaction on `layer_id`, so its entries reach the timeline the change feed serves.
+fn with_timeline_stack<F>(dir: &std::path::Path, layer_id: &str, f: F)
 where
     F: FnOnce(&LayerStack),
 {
-    let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
-    let timeline = Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
+    let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
     let mut stack = manager.build_layer_stack().unwrap();
-    stack.set_timeline(timeline);
-    f(&stack);
+    let write = stack.begin_write(layer_id).unwrap();
+    f(&write);
+    write.finish().unwrap();
 }
 
 fn insert_node(layer: &dyn Layer, canonical_id: &str, name: &str, updated_at: Option<i64>) {
@@ -494,7 +525,7 @@ fn insert_node(layer: &dyn Layer, canonical_id: &str, name: &str, updated_at: Op
 }
 
 fn stack_insert_node(dir: &std::path::Path, layer_id: &str, canonical_id: &str, name: &str, updated_at: Option<i64>) {
-    with_timeline_stack(dir, |stack| {
+    with_timeline_stack(dir, layer_id, |stack| {
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
         props.insert("name".to_owned(), Value::String(name.into()));
@@ -506,13 +537,13 @@ fn stack_insert_node(dir: &std::path::Path, layer_id: &str, canonical_id: &str, 
 }
 
 fn stack_remove_node(dir: &std::path::Path, layer_id: &str, canonical_id: &str) {
-    with_timeline_stack(dir, |stack| {
+    with_timeline_stack(dir, layer_id, |stack| {
         assert!(stack.remove_node(layer_id, canonical_id, "alice").unwrap());
     });
 }
 
 fn stack_insert_edge(dir: &std::path::Path, layer_id: &str, from: &str, to: &str, edge_type: &str) {
-    with_timeline_stack(dir, |stack| {
+    with_timeline_stack(dir, layer_id, |stack| {
         stack
             .insert_edge(layer_id, from, to, edge_type, HashMap::new(), "alice")
             .unwrap();
@@ -1141,8 +1172,8 @@ fn full_sync_persists_the_source_checkpoint_before_incremental_replay() {
             .unwrap()
             .expect("full sync persists its checkpoint");
         assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 1);
-        let mut source_manager = DatabaseManager::open_existing(source.path()).unwrap();
-        let timeline = Timeline::from_db(source_manager.open_timeline().unwrap()).unwrap();
+        let source_manager = DatabaseManager::open_existing(source.path()).unwrap();
+        let timeline = source_manager.timeline().unwrap();
         let entries = timeline.query_layer_after_entry_id(&options.source_layer, 0).unwrap();
         assert_eq!(
             cursor.checkpoint.as_ref().unwrap().timestamp_ms,
@@ -1566,8 +1597,8 @@ fn full_removal_cap_and_preview_leave_imports_cursor_and_watermark_unchanged() {
     )
     .unwrap();
     assert_eq!(report.deleted, 3);
-    let mut manager = DatabaseManager::open_existing(target.path()).unwrap();
-    let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+    let manager = DatabaseManager::open_existing(target.path()).unwrap();
+    let timeline = manager.timeline().unwrap();
     let entries = timeline.query_layer_after_entry_id(&options.target_layer, 0).unwrap();
     assert_eq!(entries.len(), 3);
     assert!(
@@ -1652,8 +1683,9 @@ fn fork_watermark_guards_other_rules_before_writes_and_accept_fork_resets_it() {
         let mut options = full_options(source.path(), target.path());
         sync_local_layers(&options).unwrap();
         {
-            let mut manager = DatabaseManager::open_existing(source.path()).unwrap();
-            let db = manager.open_timeline().unwrap();
+            let manager = DatabaseManager::open_existing(source.path()).unwrap();
+            let timeline = manager.timeline().unwrap();
+            let db = timeline.db();
             let value = if field == "timestamp_ms" {
                 Value::Int64(1)
             } else {
@@ -1828,4 +1860,206 @@ fn preview_does_not_create_a_source_timeline_or_target_cursor() {
             .unwrap()
             .is_none()
     );
+}
+
+// ── Audit-only sync writes ──────────────────────────────────────────────────
+
+fn route(
+    from: &std::path::Path,
+    from_layer: &str,
+    to: &std::path::Path,
+    to_layer: &str,
+    rule: &str,
+    mode: SyncMode,
+) -> SyncOptions {
+    SyncOptions {
+        source_db_dir: from.to_path_buf(),
+        source_layer: LayerId::new(from_layer).unwrap(),
+        target_db_dir: to.to_path_buf(),
+        target_layer: LayerId::new(to_layer).unwrap(),
+        rule_id: Some(rule.into()),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode,
+    }
+}
+
+fn stack_upsert_node(dir: &std::path::Path, layer_id: &str, canonical_id: &str, name: &str) {
+    with_timeline_stack(dir, layer_id, |stack| {
+        let props = HashMap::from([
+            ("canonical_id".to_owned(), Value::String(canonical_id.into())),
+            ("name".to_owned(), Value::String(name.into())),
+        ]);
+        stack.upsert_node(layer_id, "Concept", props, &[], "alice").unwrap();
+    });
+}
+
+/// Writes one node the way GC does: audit-only, so the change feed never serves it.
+fn audit_only_insert_node(dir: &std::path::Path, layer_id: &str, canonical_id: &str) {
+    let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+    let mut stack = manager.build_audit_only_layer_stack().unwrap();
+    let write = stack.begin_write(layer_id).unwrap();
+    let props = HashMap::from([
+        ("canonical_id".to_owned(), Value::String(canonical_id.into())),
+        ("name".to_owned(), Value::String("hidden".into())),
+    ]);
+    write
+        .insert_node(layer_id, "Concept", props, "system:gc:orphan-scan")
+        .unwrap();
+    write.finish().unwrap();
+}
+
+fn name_of(dir: &std::path::Path, layer_id: &str, canonical_id: &str) -> Value {
+    let mut name = Value::Null;
+    with_layer(dir, layer_id, |layer| {
+        name = layer
+            .export_subgraph(canonical_id)
+            .unwrap()
+            .properties
+            .get("name")
+            .cloned()
+            .unwrap_or(Value::Null);
+    });
+    name
+}
+
+/// Catches an import that the target's change feed serves. Two rules make a pair, A to B and B to A. If B's import of
+/// A's node were fed, the reverse rule would export B's stale copy and, under `SourceWins`, overwrite the edit A made
+/// since. The test cannot show a three-database chain, which does not pass imports on by design.
+#[test]
+fn a_two_way_pair_under_source_wins_does_not_echo_an_import_back() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    init_db(a.path(), "alice");
+    init_db(b.path(), "shared");
+    stack_insert_node(a.path(), "alice", "go-1", "golang", None);
+    let forward = |mode| route(a.path(), "alice", b.path(), "shared", "a-to-b", mode);
+    let reverse = |mode| route(b.path(), "shared", a.path(), "alice", "b-to-a", mode);
+
+    sync_local_layers(&reverse(SyncMode::Full)).unwrap();
+    assert_eq!(sync_local_layers(&forward(SyncMode::Full)).unwrap().imported, 1);
+    stack_upsert_node(a.path(), "alice", "go-1", "golang-v2");
+
+    let back = sync_local_layers(&reverse(SyncMode::Incremental)).unwrap();
+
+    assert_eq!(back.scanned, 0, "B's feed serves nothing for the imported node");
+    assert_eq!(back.imported, 0);
+    assert_eq!(
+        name_of(a.path(), "alice", "go-1"),
+        Value::String("golang-v2".into()),
+        "A's newer edit is not overwritten"
+    );
+    let b_manager = DatabaseManager::open_existing(b.path()).unwrap();
+    let timeline = b_manager.existing_timeline().unwrap().expect("B recorded the import");
+    let shared = LayerId::new("shared").unwrap();
+    assert!(timeline.query_layer_after_entry_id(&shared, 0).unwrap().is_empty());
+    let history = timeline.query_entity("go-1").unwrap();
+    assert!(!history.is_empty());
+    assert!(
+        history
+            .iter()
+            .all(|entry| entry.audit_only && entry.actor == "sync:a-to-b"),
+        "{history:?}"
+    );
+}
+
+/// Catches a fork check that lands on an audit-only entry, or a cursor that names one. The source holds an audit-only
+/// entry between two fed ones, so the cursor's checkpoint sits beside it. A rule that has not run yet checks the
+/// shared watermark against the source's timeline before it writes. It cannot show the duplicate IDs an older build
+/// can mint after a rollback.
+#[test]
+fn fork_check_holds_beside_audit_only_entries_and_still_catches_a_tampered_checkpoint() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    stack_insert_node(source.path(), "alice", "first", "one", None);
+    audit_only_insert_node(source.path(), "alice", "quiet");
+    stack_insert_node(source.path(), "alice", "second", "two", None);
+    audit_only_insert_node(source.path(), "alice", "trailing");
+    let mut options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+
+    {
+        let manager = DatabaseManager::open_existing(target.path()).unwrap();
+        let cursor = manager
+            .get_database_sync_cursor(&source_key(source.path(), &manager, "rule"))
+            .unwrap()
+            .expect("the full sync saved a cursor");
+        let checkpoint = cursor.checkpoint.expect("the source has fed entries");
+        assert_eq!(checkpoint.entity_id, "second");
+        assert_eq!(
+            checkpoint.entry_id, 3,
+            "the audit-only entries hold IDs 2 and 4 and are never a checkpoint, even the newest entry"
+        );
+    }
+
+    options.rule_id = Some("other-rule".into());
+    options.mode = SyncMode::Incremental;
+    sync_local_layers(&options).unwrap();
+
+    {
+        let manager = DatabaseManager::open_existing(source.path()).unwrap();
+        manager
+            .timeline()
+            .unwrap()
+            .db()
+            .session()
+            .execute("MATCH (n:ChangelogEntry) SET n.timestamp_ms = 1")
+            .unwrap();
+    }
+    options.rule_id = Some("third-rule".into());
+    let error = sync_local_layers(&options).unwrap_err().to_string();
+    assert!(error.contains("timeline fork"), "{error}");
+}
+
+/// Catches an entity merge whose re-anchored mentions never reach a target. The merge rewrites the facts that mentioned
+/// the loser. If those rewrites record nothing, an incremental sync has no entry for the facts, and the target's facts
+/// keep mentioning the removed loser.
+#[test]
+fn an_entity_merge_on_a_source_reaches_the_target_facts_by_incremental_sync() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_timeline_stack(source.path(), "alice", |tx| {
+        for (label, cid) in [("Entity", "e:survivor"), ("Entity", "e:loser"), ("Memory", "fact:1")] {
+            let props = HashMap::from([
+                ("canonical_id".to_owned(), Value::String(cid.into())),
+                ("name".to_owned(), Value::String(cid.into())),
+            ]);
+            tx.insert_node("alice", label, props, "alice").unwrap();
+        }
+        tx.insert_edge("alice", "fact:1", "e:loser", "MENTIONS", HashMap::new(), "alice")
+            .unwrap();
+    });
+    let mut options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        let mentioned: Vec<_> = layer
+            .export_subgraph("fact:1")
+            .unwrap()
+            .edges
+            .into_iter()
+            .map(|edge| edge.target_canonical_id)
+            .collect();
+        assert_eq!(mentioned, ["e:loser"]);
+    });
+
+    with_timeline_stack(source.path(), "alice", |tx| {
+        elastane_engine::merge_entities_with_survivor(tx, "alice", "e:survivor", "e:loser", "alice").unwrap();
+    });
+    options.mode = SyncMode::Incremental;
+    sync_local_layers(&options).unwrap();
+
+    with_layer(target.path(), "shared", |layer| {
+        let mentioned: Vec<_> = layer
+            .export_subgraph("fact:1")
+            .unwrap()
+            .edges
+            .into_iter()
+            .map(|edge| edge.target_canonical_id)
+            .collect();
+        assert_eq!(mentioned, ["e:survivor"], "the fact follows the merge");
+        assert!(layer.node_by_canonical_id("e:loser").unwrap().is_none());
+    });
 }

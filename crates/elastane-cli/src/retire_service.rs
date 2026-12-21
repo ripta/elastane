@@ -4,8 +4,8 @@
 //! soft-marks through the same primitive GC marks with, so `db gc revive` undoes it. It names its own actor, built from
 //! the verified operator identity, so a deliberate retire stays apart from the drift GC flags.
 //!
-//! The service takes a stack and does not open a database. The caller attaches a timeline to the stack. Without one the
-//! actor reaches only the log.
+//! The service takes a stack and does not open a database. The stack must carry a timeline. A retire on a stack with
+//! none fails before it marks anything.
 //!
 //! Wiki pages are not retired here. `page_delete` removes a whole wiki page with version checks, and `db gc revive`
 //! refuses wiki pages, so a retire would leave no undo.
@@ -14,7 +14,7 @@ use grafeo::Value;
 
 use elastane_core::{
     COMMIT_CANONICAL_ID_PREFIX, COORDINATE_SOURCE_KEY, DOC_CANONICAL_ID_PREFIX, INGEST_ID_PREFIX, Layer, LayerId,
-    PAGE_ID_PREFIX, PageNamespace, WIKI_PAGE_ID_PREFIX, now_epoch_millis, parse_section_id,
+    PAGE_ID_PREFIX, PageNamespace, WIKI_PAGE_ID_PREFIX, parse_section_id,
 };
 use elastane_engine::{LayerStack, gc};
 
@@ -112,9 +112,11 @@ impl From<elastane_core::Error> for RetireError {
 /// Retires the nodes `target` names in `layer_id`, or previews the retire.
 ///
 /// The target is checked and the caps are applied before any write, so a refused retire changes nothing. An apply
-/// stamps every node with one write time.
+/// commits in transactions of at most [`elastane_engine::WRITE_CHUNK_SIZE`] nodes. It stamps every node of a
+/// transaction with that transaction's write time. A failure rolls its transaction back, and earlier ones stay
+/// committed.
 pub(crate) fn retire(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     layer_id: &LayerId,
     target: RetireTarget<'_>,
     actor: &str,
@@ -167,13 +169,7 @@ pub(crate) fn retire(
         });
     }
 
-    let mark = gc::retire_nodes(
-        stack,
-        layer_id,
-        matched_ids.iter().map(String::as_str),
-        actor,
-        Some(now_epoch_millis()),
-    )?;
+    let mark = gc::retire_nodes(stack, layer_id, &matched_ids, actor).map_err(|error| retire_failure(&error))?;
     Ok(RetireReport {
         layer_id: layer_id.clone(),
         applied: true,
@@ -183,6 +179,18 @@ pub(crate) fn retire(
         without_coordinates,
         commit_nodes,
     })
+}
+
+/// A retire failure as the operator reads it. A retire that stopped partway left some nodes retired, and `db gc revive`
+/// undoes exactly those. Other bulk writers have no such undo, so the shared error does not carry the hint.
+fn retire_failure(error: &elastane_engine::Error) -> RetireError {
+    match error {
+        elastane_engine::Error::ChunkedWriteStopped { .. } => RetireError::Storage(format!(
+            "{error}. Undo the committed retirements with `elastane db gc revive --layer <layer> <id>...` on the \
+             database's host"
+        )),
+        _ => RetireError::Storage(error.to_string()),
+    }
 }
 
 fn wiki_page_refusal(id: &str) -> String {
@@ -374,15 +382,31 @@ mod tests {
         Value::String(text.into())
     }
 
+    /// Catches a retire that stopped partway and leaves the operator without the undo. Only the stopped-partway error
+    /// gets the hint, because a failure with nothing committed has nothing to revive.
+    #[test]
+    fn a_retire_that_stopped_partway_tells_the_operator_how_to_undo_the_committed_part() {
+        let stopped = elastane_engine::Error::ChunkedWriteStopped {
+            committed: 500,
+            total: 501,
+            source: Box::new(elastane_engine::Error::Gc("injected".to_owned())),
+        };
+        let message = retire_failure(&stopped).message().to_owned();
+        assert!(message.contains("500 of 501 items committed"), "{message}");
+        assert!(message.contains("db gc revive"), "{message}");
+
+        let bare = retire_failure(&elastane_engine::Error::Gc("injected".to_owned()));
+        assert!(!bare.message().contains("revive"), "{bare}");
+    }
+
     fn layer_id() -> LayerId {
         LayerId::new(LAYER).unwrap()
     }
 
     fn stack() -> (LayerStack, Arc<Timeline>) {
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(layer_id(), Priority::new(0))));
-        let timeline = Arc::new(Timeline::in_memory().unwrap());
-        stack.set_timeline(Arc::clone(&timeline));
+        let timeline = stack.timeline().unwrap().unwrap();
         (stack, timeline)
     }
 
@@ -421,7 +445,7 @@ mod tests {
     }
 
     fn do_retire(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         target: RetireTarget<'_>,
         options: &RetireOptions,
     ) -> Result<RetireReport, RetireError> {
@@ -430,7 +454,7 @@ mod tests {
 
     #[test]
     fn an_id_list_over_the_node_cap_is_refused_before_any_lookup() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         // None of these exist. A lookup would report them missing, so an over-cap refusal proves none ran.
         let ids: Vec<String> = (0..4).map(|n| format!("ingest:doc:docs:nope.md:s{n}")).collect();
         let options = RetireOptions {
@@ -438,7 +462,7 @@ mod tests {
             ..apply()
         };
 
-        let err = do_retire(&stack, RetireTarget::Ids(&ids), &options).unwrap_err();
+        let err = do_retire(&mut stack, RetireTarget::Ids(&ids), &options).unwrap_err();
 
         assert!(matches!(err, RetireError::OverCap(_)), "{err:?}");
         assert!(
@@ -449,13 +473,13 @@ mod tests {
 
     #[test]
     fn a_page_retire_marks_every_live_section_and_only_that_page() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         put(&stack, &format!("{PAGE}:intro"), None);
         put(&stack, &format!("{PAGE}:usage#a1b2c3d4"), None);
         put(&stack, "ingest:doc:docs:other.md:intro", None);
         put(&stack, "notes:a", None);
 
-        let report = do_retire(&stack, RetireTarget::Page(PAGE), &apply()).unwrap();
+        let report = do_retire(&mut stack, RetireTarget::Page(PAGE), &apply()).unwrap();
 
         assert_eq!(report.retired, 2);
         assert_eq!(
@@ -470,10 +494,10 @@ mod tests {
 
     #[test]
     fn a_preview_writes_nothing() {
-        let (stack, timeline) = stack();
+        let (mut stack, timeline) = stack();
         put(&stack, &format!("{PAGE}:intro"), None);
 
-        let report = do_retire(&stack, RetireTarget::Page(PAGE), &preview()).unwrap();
+        let report = do_retire(&mut stack, RetireTarget::Page(PAGE), &preview()).unwrap();
 
         assert!(!report.applied);
         assert_eq!(report.matched_ids.len(), 1);
@@ -484,18 +508,23 @@ mod tests {
 
     #[test]
     fn a_retire_records_its_own_actor_and_revive_undoes_it() {
-        let (stack, timeline) = stack();
+        let (mut stack, timeline) = stack();
         let id = format!("{PAGE}:intro");
         put(&stack, &id, None);
 
-        do_retire(&stack, RetireTarget::Page(PAGE), &apply()).unwrap();
+        do_retire(&mut stack, RetireTarget::Page(PAGE), &apply()).unwrap();
 
         let entries = timeline.query_entity(&id).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].actor, "retire:alice");
         assert!(!entries[0].actor.starts_with("system:gc:"));
+        assert!(!entries[0].audit_only, "an operator retire stays in the change feed");
+        assert!(
+            entries[0].outbox_key.is_some(),
+            "the entry commits through the layer's outbox"
+        );
 
-        assert!(gc::revive_orphan(&stack, LAYER, &id).unwrap());
+        assert!(gc::revive_orphan(&mut stack, LAYER, &id).unwrap());
         assert!(live(&stack, &id));
     }
 
@@ -506,12 +535,12 @@ mod tests {
 
     #[test]
     fn a_retire_stamps_every_node_with_one_write_time() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         for anchor in ["a", "b", "c"] {
             put(&stack, &format!("{PAGE}:{anchor}"), None);
         }
 
-        do_retire(&stack, RetireTarget::Page(PAGE), &apply()).unwrap();
+        do_retire(&mut stack, RetireTarget::Page(PAGE), &apply()).unwrap();
 
         let rows = stack
             .get_layer(LAYER)
@@ -532,13 +561,17 @@ mod tests {
 
     #[test]
     fn a_retire_stamps_only_the_live_copy() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         let id = format!("{PAGE}:intro");
         put(&stack, &id, None);
-        stack.remove_node_at(LAYER, &id, "earlier", Some(1_000)).unwrap();
+        stack
+            .get_layer(LAYER)
+            .unwrap()
+            .remove_node_at(&id, Some(1_000))
+            .unwrap();
         put(&stack, &id, None);
 
-        do_retire(&stack, RetireTarget::Ids(std::slice::from_ref(&id)), &apply()).unwrap();
+        do_retire(&mut stack, RetireTarget::Ids(std::slice::from_ref(&id)), &apply()).unwrap();
 
         let rows = stack
             .get_layer(LAYER)
@@ -561,14 +594,14 @@ mod tests {
 
     #[test]
     fn ids_cover_commits_and_refuse_wiki_pages_page_nodes_and_plain_memories() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         put(&stack, "ingest:commit:repo:abc123", None);
         put(&stack, "wiki:page:notes:intro", None);
         put(&stack, "page:x", None);
         put(&stack, "notes:a", None);
 
         let ok = do_retire(
-            &stack,
+            &mut stack,
             RetireTarget::Ids(&["ingest:commit:repo:abc123".to_owned()]),
             &apply(),
         )
@@ -576,7 +609,7 @@ mod tests {
         assert_eq!(ok.retired, 1);
 
         let err = do_retire(
-            &stack,
+            &mut stack,
             RetireTarget::Ids(&[
                 "wiki:page:notes:intro".to_owned(),
                 "page:x".to_owned(),
@@ -601,11 +634,11 @@ mod tests {
 
     #[test]
     fn an_id_list_with_a_missing_id_retires_nothing() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         put(&stack, &format!("{PAGE}:intro"), None);
 
         let err = do_retire(
-            &stack,
+            &mut stack,
             RetireTarget::Ids(&[format!("{PAGE}:intro"), format!("{PAGE}:typo")]),
             &apply(),
         )
@@ -618,7 +651,7 @@ mod tests {
 
     #[test]
     fn a_page_key_must_be_an_ingested_page_key() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         put(&stack, &format!("{PAGE}:intro"), None);
 
         let section = format!("{PAGE}:intro");
@@ -629,7 +662,7 @@ mod tests {
             ("notes:a", "not an ingested page key"),
             (section.as_str(), PAGE),
         ] {
-            let err = do_retire(&stack, RetireTarget::Page(key), &apply()).unwrap_err();
+            let err = do_retire(&mut stack, RetireTarget::Page(key), &apply()).unwrap_err();
             assert!(matches!(err, RetireError::Refused(_)), "{key}: {err:?}");
             assert!(err.message().contains(needle), "{key}: {err}");
         }
@@ -638,16 +671,16 @@ mod tests {
 
     #[test]
     fn a_page_the_layer_does_not_hold_is_reported() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
 
-        let err = do_retire(&stack, RetireTarget::Page(PAGE), &apply()).unwrap_err();
+        let err = do_retire(&mut stack, RetireTarget::Page(PAGE), &apply()).unwrap_err();
 
         assert!(matches!(err, RetireError::NothingToRetire(_)), "{err:?}");
     }
 
     #[test]
     fn the_node_cap_refuses_a_call_over_it_with_the_count_and_changes_nothing() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         for n in 0..4 {
             put(&stack, &format!("{PAGE}:s{n}"), None);
         }
@@ -656,7 +689,7 @@ mod tests {
             ..apply()
         };
 
-        let err = do_retire(&stack, RetireTarget::Page(PAGE), &options).unwrap_err();
+        let err = do_retire(&mut stack, RetireTarget::Page(PAGE), &options).unwrap_err();
 
         assert!(matches!(err, RetireError::OverCap(_)), "{err:?}");
         assert!(
@@ -666,7 +699,7 @@ mod tests {
         assert!(live(&stack, &format!("{PAGE}:s0")));
 
         let ok = do_retire(
-            &stack,
+            &mut stack,
             RetireTarget::Page(PAGE),
             &RetireOptions {
                 node_cap: Some(4),
@@ -679,7 +712,7 @@ mod tests {
 
     #[test]
     fn a_source_retire_matches_by_coordinates_and_counts_chunks_without_them() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         for n in 0..3 {
             put(
                 &stack,
@@ -700,7 +733,7 @@ mod tests {
             put(&stack, &format!("notes:filler{n}"), None);
         }
 
-        let report = do_retire(&stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
+        let report = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
 
         assert_eq!(report.retired, 3);
         assert_eq!(report.without_coordinates, 1);
@@ -717,7 +750,7 @@ mod tests {
 
     #[test]
     fn a_source_retire_over_the_layer_cap_needs_force() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         for n in 0..3 {
             put(
                 &stack,
@@ -729,7 +762,7 @@ mod tests {
             put(&stack, &format!("notes:filler{n}"), None);
         }
 
-        let err = do_retire(&stack, RetireTarget::Source(SOURCE), &apply()).unwrap_err();
+        let err = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap_err();
         assert!(matches!(err, RetireError::OverCap(_)), "{err:?}");
         assert!(
             err.message().contains("3 of 10") && err.message().contains("cap = 1") && err.message().contains("--force"),
@@ -738,7 +771,7 @@ mod tests {
         assert!(live(&stack, "ingest:doc:@repo/github.com/org/web:p0.md:intro"));
 
         let forced = do_retire(
-            &stack,
+            &mut stack,
             RetireTarget::Source(SOURCE),
             &RetireOptions { force: true, ..apply() },
         )
@@ -748,10 +781,10 @@ mod tests {
 
     #[test]
     fn an_unknown_source_lists_the_sources_the_layer_holds() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
         put(&stack, "ingest:doc:@repo/github.com/org/web:p.md:intro", Some(SOURCE));
 
-        let err = do_retire(&stack, RetireTarget::Source("@repo/github.com/org/typo"), &apply()).unwrap_err();
+        let err = do_retire(&mut stack, RetireTarget::Source("@repo/github.com/org/typo"), &apply()).unwrap_err();
 
         assert!(matches!(err, RetireError::NothingToRetire(_)), "{err:?}");
         assert!(err.message().contains(SOURCE), "{err}");
@@ -759,10 +792,10 @@ mod tests {
 
     #[test]
     fn a_missing_layer_is_reported() {
-        let (stack, _) = stack();
+        let (mut stack, _) = stack();
 
         let err = retire(
-            &stack,
+            &mut stack,
             &LayerId::new("nope").unwrap(),
             RetireTarget::Page(PAGE),
             "retire:alice",

@@ -404,7 +404,7 @@ pub(crate) fn check_run_revision(
 /// A page the step retires loses its skip entry, so the file is read as changed if its old content comes back. So does
 /// a file whose own page is not live.
 pub(crate) fn migrate_forms(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     registry: &LayerRegistry,
     layer_id: &LayerId,
     migration: &FormMigrationRequest,
@@ -852,11 +852,11 @@ mod tests {
                 std::collections::HashMap::from([("canonical_id".to_owned(), grafeo::Value::String(id.into()))]);
             grafeo_layer.insert_node("Memory", props).unwrap();
         }
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         stack.add_layer(Box::new(grafeo_layer));
         let request = migration(vec![(page("@repo/r", "docs/a.md"), page("docs", "a.md"))]);
 
-        let dry = migrate_forms(&stack, &registry, &layer, &request, true).unwrap();
+        let dry = migrate_forms(&mut stack, &registry, &layer, &request, true).unwrap();
         assert_eq!(dry.targets, 1);
         assert_eq!(
             registry.load_doc_skip(&layer, "docs").unwrap().len(),
@@ -864,7 +864,7 @@ mod tests {
             "a dry run clears nothing"
         );
 
-        let report = migrate_forms(&stack, &registry, &layer, &request, false).unwrap();
+        let report = migrate_forms(&mut stack, &registry, &layer, &request, false).unwrap();
         assert_eq!(report.retired_nodes, 1);
         assert!(registry.load_doc_skip(&layer, "docs").unwrap().is_empty());
         assert_eq!(

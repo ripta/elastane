@@ -12,20 +12,19 @@ use std::time::UNIX_EPOCH;
 use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_engine::LayerStack;
 use elastane_engine::lineage::{
     GC_LINEAGE_ACTOR, GC_LINEAGE_REVERT_ACTOR, LineageApplyConfig, LineageScanConfig, apply_lineage_edges,
     revert_lineage_edges, scan_layer_lineage,
 };
+use elastane_engine::{AuditMode, LayerStack};
 use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, Timeline};
 
 fn stack_with_timeline(layer_name: &str) -> (LayerStack, Arc<Timeline>) {
-    let mut stack = LayerStack::new();
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
+    let mut stack = LayerStack::with_timeline(AuditMode::AuditOnly, Arc::clone(&timeline));
     let id = LayerId::new(layer_name).unwrap();
     stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(id, Priority::new(0))));
-    let timeline = Arc::new(Timeline::in_memory().unwrap());
-    stack.set_timeline(Arc::clone(&timeline));
     (stack, timeline)
 }
 
@@ -57,7 +56,7 @@ fn count_supersedes_edges(l: &dyn Layer, from: &str) -> usize {
 fn seed_one_edge(layer_name: &str) -> (LayerStack, Arc<Timeline>, &'static str, &'static str) {
     let orphan: &'static str = "ingest:doc:docs:guide.md:setup/old";
     let successor: &'static str = "ingest:doc:docs:guide.md:setup/new";
-    let (stack, timeline) = stack_with_timeline(layer_name);
+    let (mut stack, timeline) = stack_with_timeline(layer_name);
     {
         let l = stack.get_layer(layer_name).unwrap();
         insert_soft_marked_orphan(l, orphan, "x");
@@ -66,7 +65,7 @@ fn seed_one_edge(layer_name: &str) -> (LayerStack, Arc<Timeline>, &'static str, 
     let l = stack.get_layer(layer_name).unwrap();
     let scan = scan_layer_lineage(l, &LineageScanConfig::default()).unwrap();
     let result = apply_lineage_edges(
-        &stack,
+        &mut stack,
         &scan,
         GC_LINEAGE_ACTOR,
         &LineageApplyConfig {
@@ -81,11 +80,11 @@ fn seed_one_edge(layer_name: &str) -> (LayerStack, Arc<Timeline>, &'static str, 
 
 #[test]
 fn revert_drops_specific_edge_and_records_timeline() {
-    let (stack, timeline, orphan, successor) = seed_one_edge("rv_specific");
+    let (mut stack, timeline, orphan, successor) = seed_one_edge("rv_specific");
     let l = stack.get_layer("rv_specific").unwrap();
     assert_eq!(count_supersedes_edges(l, successor), 1);
 
-    let result = revert_lineage_edges(&stack, "rv_specific", successor, Some(orphan)).unwrap();
+    let result = revert_lineage_edges(&mut stack, "rv_specific", successor, Some(orphan)).unwrap();
     assert_eq!(result.edges_dropped, 1);
     assert_eq!(result.not_found, 0);
     assert_eq!(result.dropped.len(), 1);
@@ -105,7 +104,7 @@ fn revert_drops_specific_edge_and_records_timeline() {
 #[test]
 fn revert_drops_all_outgoing_edges_when_target_omitted() {
     let successor = "ingest:doc:docs:guide.md:setup/new";
-    let (stack, timeline) = stack_with_timeline("rv_bulk");
+    let (mut stack, timeline) = stack_with_timeline("rv_bulk");
     {
         let l = stack.get_layer("rv_bulk").unwrap();
         insert_doc_node(l, successor, "new");
@@ -117,7 +116,7 @@ fn revert_drops_all_outgoing_edges_when_target_omitted() {
     let l = stack.get_layer("rv_bulk").unwrap();
     let scan = scan_layer_lineage(l, &LineageScanConfig::default()).unwrap();
     let apply = apply_lineage_edges(
-        &stack,
+        &mut stack,
         &scan,
         GC_LINEAGE_ACTOR,
         &LineageApplyConfig {
@@ -128,7 +127,7 @@ fn revert_drops_all_outgoing_edges_when_target_omitted() {
     .unwrap();
     assert_eq!(apply.edges_emitted, 3);
 
-    let result = revert_lineage_edges(&stack, "rv_bulk", successor, None).unwrap();
+    let result = revert_lineage_edges(&mut stack, "rv_bulk", successor, None).unwrap();
     assert_eq!(result.edges_dropped, 3);
     assert_eq!(result.not_found, 0);
     assert_eq!(result.dropped.len(), 3);
@@ -145,14 +144,14 @@ fn revert_drops_all_outgoing_edges_when_target_omitted() {
 fn revert_is_noop_on_missing_edge_and_records_no_timeline_entry() {
     let successor = "ingest:doc:docs:guide.md:setup/new";
     let orphan = "ingest:doc:docs:guide.md:setup/old";
-    let (stack, timeline) = stack_with_timeline("rv_missing");
+    let (mut stack, timeline) = stack_with_timeline("rv_missing");
     {
         let l = stack.get_layer("rv_missing").unwrap();
         insert_doc_node(l, successor, "new");
         insert_soft_marked_orphan(l, orphan, "old");
     }
 
-    let result = revert_lineage_edges(&stack, "rv_missing", successor, Some(orphan)).unwrap();
+    let result = revert_lineage_edges(&mut stack, "rv_missing", successor, Some(orphan)).unwrap();
     assert_eq!(result.edges_dropped, 0);
     assert_eq!(result.not_found, 1);
     assert!(result.dropped.is_empty());
@@ -164,13 +163,13 @@ fn revert_is_noop_on_missing_edge_and_records_no_timeline_entry() {
 #[test]
 fn revert_bulk_noop_when_source_has_no_outgoing_edges() {
     let successor = "ingest:doc:docs:guide.md:setup/new";
-    let (stack, timeline) = stack_with_timeline("rv_bulk_empty");
+    let (mut stack, timeline) = stack_with_timeline("rv_bulk_empty");
     {
         let l = stack.get_layer("rv_bulk_empty").unwrap();
         insert_doc_node(l, successor, "new");
     }
 
-    let result = revert_lineage_edges(&stack, "rv_bulk_empty", successor, None).unwrap();
+    let result = revert_lineage_edges(&mut stack, "rv_bulk_empty", successor, None).unwrap();
     assert_eq!(result.edges_dropped, 0);
     assert_eq!(result.not_found, 1);
     assert!(result.dropped.is_empty());
@@ -184,19 +183,19 @@ fn revert_bulk_noop_when_source_has_no_outgoing_edges() {
 
 #[test]
 fn revert_is_idempotent_when_re_run() {
-    let (stack, _timeline, orphan, successor) = seed_one_edge("rv_idempotent");
+    let (mut stack, _timeline, orphan, successor) = seed_one_edge("rv_idempotent");
 
-    let first = revert_lineage_edges(&stack, "rv_idempotent", successor, Some(orphan)).unwrap();
+    let first = revert_lineage_edges(&mut stack, "rv_idempotent", successor, Some(orphan)).unwrap();
     assert_eq!(first.edges_dropped, 1);
 
-    let second = revert_lineage_edges(&stack, "rv_idempotent", successor, Some(orphan)).unwrap();
+    let second = revert_lineage_edges(&mut stack, "rv_idempotent", successor, Some(orphan)).unwrap();
     assert_eq!(second.edges_dropped, 0);
     assert_eq!(second.not_found, 1);
 }
 
 #[test]
 fn apply_dry_run_populates_skipped_already_linked_without_inserting() {
-    let (stack, _timeline, orphan, successor) = seed_one_edge("rv_dry_run_skip");
+    let (mut stack, _timeline, orphan, successor) = seed_one_edge("rv_dry_run_skip");
     let l = stack.get_layer("rv_dry_run_skip").unwrap();
     assert_eq!(count_supersedes_edges(l, successor), 1);
 
@@ -205,7 +204,7 @@ fn apply_dry_run_populates_skipped_already_linked_without_inserting() {
     // should be inserted.
     let scan = scan_layer_lineage(l, &LineageScanConfig::default()).unwrap();
     let result = apply_lineage_edges(
-        &stack,
+        &mut stack,
         &scan,
         GC_LINEAGE_ACTOR,
         &LineageApplyConfig {

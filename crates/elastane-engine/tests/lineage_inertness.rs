@@ -101,7 +101,9 @@ fn insert_supersedes(stack: &LayerStack, layer_id: &str, from_cid: &str, to_cid:
 }
 
 fn build_search_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    // No audit entry is under test. The tests write lineage edges outside a transaction, so the stack is declared
+    // unaudited.
+    let mut stack = LayerStack::with_audit_mode(elastane_engine::AuditMode::Unaudited);
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("personal", 10)));
@@ -109,7 +111,7 @@ fn build_search_stack() -> LayerStack {
 }
 
 fn build_consensus_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_audit_mode(elastane_engine::AuditMode::Unaudited);
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -368,14 +370,14 @@ fn promote_by_consensus_unchanged_by_supersedes_edges() {
         d.clone()
     }
 
-    let baseline_stack = build_consensus_stack();
+    let mut baseline_stack = build_consensus_stack();
     seed_promote_corpus(&baseline_stack);
     let (baseline_decision, baseline_import) = baseline_stack
         .promote_by_consensus("cp-x", "shared", ConsensusConfig::default(), "system")
         .unwrap()
         .expect("quorum should be met");
 
-    let with_edges_stack = build_consensus_stack();
+    let mut with_edges_stack = build_consensus_stack();
     seed_promote_corpus(&with_edges_stack);
     for layer_id in ["team", "alice", "bob"] {
         insert_supersedes(&with_edges_stack, layer_id, "cp-x", "cp-x-old");

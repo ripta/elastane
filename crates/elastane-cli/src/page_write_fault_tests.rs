@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use elastane_core::testing::{Boundary, with_observer};
 use elastane_core::{Database, FenceGroup, LayerId};
-use elastane_engine::DatabaseManager;
+use elastane_engine::{AuditMode, DatabaseManager};
 use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, Timeline};
 use grafeo::{Config, DurabilityMode};
@@ -128,7 +128,7 @@ impl Fixture {
         let timeline_db = Arc::new(Database::with_config(config(&dir.join("_timeline.grafeo"), durability)).unwrap());
         timeline_db.attach_fence_group(Arc::clone(&group), true);
         let timeline = Arc::new(Timeline::from_db(timeline_db).unwrap());
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
         for (name, database, priority) in [
             (LAYER, Arc::clone(&db), 10),
             (
@@ -143,7 +143,6 @@ impl Fixture {
             layer.create_vector_index("Memory", "embedding", Some(4), None).unwrap();
             stack.add_layer(Box::new(layer));
         }
-        stack.set_timeline(Arc::clone(&timeline));
         Self { stack, db, timeline }
     }
 
@@ -630,8 +629,8 @@ fn recover(dir: &Path) -> (DatabaseManager, Fixture) {
     let mut manager = DatabaseManager::open(dir).unwrap();
     let db = manager.open_layer(&LayerId::new(LAYER).unwrap()).unwrap();
     manager.open_layer(&LayerId::new("shared").unwrap()).unwrap();
-    let timeline = Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
-    let mut stack = LayerStack::new();
+    let timeline = manager.timeline().unwrap();
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     for (name, priority) in [(LAYER, 10), ("shared", 0)] {
         let database = manager.get_layer(&LayerId::new(name).unwrap()).unwrap();
         let layer = SeparateDbLayer::from_db(database, LayerId::new(name).unwrap(), Priority::new(priority));
@@ -639,7 +638,6 @@ fn recover(dir: &Path) -> (DatabaseManager, Fixture) {
         layer.create_vector_index("Memory", "embedding", Some(4), None).unwrap();
         stack.add_layer(Box::new(layer));
     }
-    stack.set_timeline(Arc::clone(&timeline));
     manager.drain_page_outboxes().unwrap();
     (manager, Fixture { stack, db, timeline })
 }
@@ -978,6 +976,42 @@ fn an_already_applied_retry_syncs_the_layer_before_it_replies() {
         panic!("expected written-not-durable, got {result:?}");
     };
     assert!(message.contains(&work.page.token), "{message}");
+}
+
+/// Catches a writer whose follow-on work is skipped when the layer sync fails after the commit. The data has landed,
+/// so the follow-on runs and the sync error still comes back. The audit entries are not copied for data that may not
+/// be durable, so they stay in the outbox.
+#[test]
+fn a_layer_sync_failure_after_the_commit_still_runs_the_follow_on_and_reports_the_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::open(directory.path(), batch());
+    let followed = Rc::new(RefCell::new(false));
+    let ran = Rc::clone(&followed);
+    let id = "memory:sync-failure";
+    let properties = std::collections::HashMap::from([
+        ("canonical_id".to_owned(), grafeo::Value::String(id.into())),
+        ("body".to_owned(), grafeo::Value::String("body".into())),
+    ]);
+
+    let result = with_observer(
+        |event| {
+            if event.point == "sync.before" && is_database(event, "alice.grafeo") {
+                return Err(grafeo::Error::Internal("injected layer sync failure".into()));
+            }
+            Ok(())
+        },
+        || {
+            let transaction = fixture.stack.begin_write(LAYER).unwrap();
+            transaction.insert_node(LAYER, "Memory", properties, "actor").unwrap();
+            transaction.finish_then(|| *ran.borrow_mut() = true)
+        },
+    );
+
+    assert!(result.is_err(), "the sync failure must come back");
+    assert!(*followed.borrow(), "the data landed, so the follow-on work runs");
+    assert!(layer(&fixture).node_by_canonical_id(id).unwrap().is_some());
+    assert!(elastane_engine::pending_outbox_count(layer(&fixture)).unwrap() > 0);
+    assert!(fixture.timeline.query_entity(id).unwrap().is_empty());
 }
 
 #[test]
