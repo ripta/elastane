@@ -35,7 +35,9 @@ use elastane_engine::lineage::{
 use elastane_engine::{LayerStack, UpsertOutcome};
 use elastane_inference::{EmbedKind, EmbeddingProvider};
 use elastane_layer::{PROVENANCE_PUBLISHED_AT, PROVENANCE_PUBLISHED_BY, PROVENANCE_PUBLISHED_FROM_LAYER};
-use elastane_secret_scanner::{Allowlist, SecretScanPolicy};
+use elastane_secret_scanner::Allowlist;
+#[cfg(test)]
+use elastane_secret_scanner::SecretScanPolicy;
 use grafeo::Value;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
@@ -50,7 +52,7 @@ use crate::memory_ingest::IngestError;
 use crate::memory_write::{MemoryDraft, compose_properties, gate_metadata_keys, scan_write};
 use crate::page_links::{self, CITES_KEY, Citer, Mode, RefDefs};
 use crate::page_service::{PAGE_GET_MAX_BYTES, PAGE_MAX_CHUNKS};
-use crate::secret_scan::{self, PersistedScanHit};
+use crate::secret_scan::{self, PersistedScanHit, SecretScanSettings};
 use crate::source_document::{SourceChunk, SourceDocument, SourceSection, chunk_metadata_with_alias};
 
 /// The reserved `expected_version` of a page that does not exist in the layer.
@@ -230,8 +232,8 @@ fn frontmatter_reason(error: CliError) -> String {
 #[derive(Clone, Copy)]
 pub(crate) struct ScanSettings<'a> {
     pub allowlist: &'a Allowlist,
-    pub policy: SecretScanPolicy,
-    pub context_chars: usize,
+    /// The one snapshot of the live settings that this write scans under.
+    pub settings: SecretScanSettings,
 }
 
 /// A page to write.
@@ -368,8 +370,7 @@ pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<Prepare
                 chunk.body.clone(),
                 metadata,
                 input.scan.allowlist,
-                input.scan.policy,
-                input.scan.context_chars,
+                input.scan.settings,
                 &page_key,
             )
             .await?;
@@ -399,7 +400,7 @@ pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<Prepare
     let mut prepared = Vec::with_capacity(scanned.len());
     for (chunk, embedding) in scanned.into_iter().zip(embeddings) {
         prepared.push(PreparedSection {
-            scan: secret_scan::persisted_scan_properties(&chunk.hits, input.scan.policy),
+            scan: secret_scan::persisted_scan_properties(&chunk.hits, input.scan.settings.policy),
             canonical_id: chunk.canonical_id,
             body: chunk.body,
             caller_keys: chunk.metadata,
@@ -446,15 +447,7 @@ async fn redacted_frontmatter(
     let Some(block) = raw_block else {
         return Ok((Frontmatter::default(), None, Vec::new()));
     };
-    let scanned = scan_write(
-        block,
-        HashMap::new(),
-        scan.allowlist,
-        scan.policy,
-        scan.context_chars,
-        page_key,
-    )
-    .await?;
+    let scanned = scan_write(block, HashMap::new(), scan.allowlist, scan.settings, page_key).await?;
     let frontmatter = parse_frontmatter_block(&scanned.content).map_err(|e| {
         invalid(format!(
             "page {page_key} has frontmatter that is not valid once secrets are redacted: {}",
@@ -1915,14 +1908,13 @@ pub(crate) async fn rescan_moved_sections(
     sections: &mut [PreparedSection],
     scan: &ScanSettings<'_>,
 ) -> Result<(), PageWriteError> {
-    let current_action = secret_scan::policy_action_name(scan.policy);
+    let current_action = secret_scan::policy_action_name(scan.settings.policy);
     for section in sections.iter_mut() {
         let result = scan_write(
             section.body.clone(),
             section.caller_keys.clone(),
             scan.allowlist,
-            scan.policy,
-            scan.context_chars,
+            scan.settings,
             label,
         )
         .await
@@ -1955,7 +1947,7 @@ pub(crate) async fn rescan_moved_sections(
             })?;
         }
         hits.extend(result.hits);
-        section.scan = secret_scan::persisted_scan_properties(&hits, scan.policy);
+        section.scan = secret_scan::persisted_scan_properties(&hits, scan.settings.policy);
     }
     Ok(())
 }
@@ -2673,8 +2665,7 @@ mod tests {
             markdown,
             scan: ScanSettings {
                 allowlist: &allowlist,
-                policy,
-                context_chars: 32,
+                settings: test_settings(policy),
             },
             embedder,
             embedding_config_id: embedder.map(|_| 7),
@@ -4043,11 +4034,18 @@ mod tests {
 
     // ── Rename ──────────────────────────────────────────────────────
 
+    fn test_settings(policy: SecretScanPolicy) -> SecretScanSettings {
+        SecretScanSettings {
+            policy,
+            context_chars: 32,
+            scan_on_sync: false,
+        }
+    }
+
     fn scan_settings(allowlist: &Allowlist, policy: SecretScanPolicy) -> ScanSettings<'_> {
         ScanSettings {
             allowlist,
-            policy,
-            context_chars: 32,
+            settings: test_settings(policy),
         }
     }
 

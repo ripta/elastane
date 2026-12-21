@@ -174,20 +174,21 @@ fn cmd_set_local(
         reason: "database has no registry".to_string(),
     })?;
 
-    if let Some(p) = policy {
-        registry.store_secret_scan_policy(p).map_err(CliError::Core)?;
-    }
-    if let Some(s) = scan_on_sync {
-        registry.store_sync_scan_enabled(s).map_err(CliError::Core)?;
-    }
-    if let Some(c) = context_chars {
-        registry.store_secret_scan_context_chars(c).map_err(CliError::Core)?;
-    }
+    let current = crate::secret_scan::SecretScanSettings::load(registry).map_err(CliError::Core)?;
+    registry
+        .store_secret_scan_config(
+            policy.unwrap_or(current.policy),
+            context_chars.unwrap_or(current.context_chars),
+            scan_on_sync.unwrap_or(current.scan_on_sync),
+        )
+        .map_err(CliError::Core)?;
 
-    let effective_policy = registry.load_secret_scan_policy().map_err(CliError::Core)?;
-    let effective_sync = registry.load_sync_scan_enabled().map_err(CliError::Core)?;
-    let effective_chars = registry.load_secret_scan_context_chars().map_err(CliError::Core)?;
-    print_set(effective_policy.as_str(), effective_sync, effective_chars);
+    let effective = crate::secret_scan::SecretScanSettings::load(registry).map_err(CliError::Core)?;
+    print_set(
+        effective.policy.as_str(),
+        effective.scan_on_sync,
+        effective.context_chars,
+    );
     Ok(())
 }
 

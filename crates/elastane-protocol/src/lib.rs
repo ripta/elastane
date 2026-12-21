@@ -3529,9 +3529,8 @@ pub struct AdminAllowlistImportResponse {
 
 /// Snapshot of the per-instance secret-scan configuration.
 ///
-/// The values reflect what the registry will hand to the next server-startup
-/// load; in-flight server processes cache these at startup and require a
-/// restart to pick up changes.
+/// The values are what the registry holds. A running server enforces the same
+/// values: a successful `set` updates its live copy in the same request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminSecretPolicyGetResponse {
     pub policy: String,
@@ -3557,11 +3556,17 @@ pub struct AdminSecretPolicySetRequest {
 /// Effective configuration after the partial update lands. Mirrors
 /// [`AdminSecretPolicyGetResponse`] so callers can confirm the persisted
 /// state without a follow-up `get`.
+///
+/// `applied_live` is true when the server that answered also updated the
+/// settings it enforces, so the change needs no restart. A server that
+/// predates the field omits it, and it reads as false.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminSecretPolicySetResponse {
     pub policy: String,
     pub scan_on_sync: bool,
     pub context_chars: usize,
+    #[serde(default)]
+    pub applied_live: bool,
 }
 
 /// Snapshot of the per-instance graph-expansion configuration. Because the
@@ -4074,6 +4079,20 @@ pub struct AdminGcLineageRevertResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server older than the field sends no `applied_live`. It must read as false, so a new CLI
+    /// never reports a change as live against a server that did not apply it.
+    #[test]
+    fn secret_policy_set_response_without_applied_live_reads_as_not_live() {
+        let old: AdminSecretPolicySetResponse =
+            serde_json::from_str(r#"{"policy":"redact","scan_on_sync":true,"context_chars":20}"#).unwrap();
+        assert!(!old.applied_live);
+
+        let new: AdminSecretPolicySetResponse =
+            serde_json::from_str(r#"{"policy":"redact","scan_on_sync":true,"context_chars":20,"applied_live":true}"#)
+                .unwrap();
+        assert!(new.applied_live);
+    }
 
     #[test]
     fn layer_info_dto_omits_parent_when_none() {

@@ -20,13 +20,166 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::{Arc, RwLock};
 
-use elastane_core::{AllowlistRecord, LayerId, allowlist_scope_applies, compile_in_scope_allowlist};
+use elastane_core::{AllowlistRecord, LayerId, LayerRegistry, allowlist_scope_applies, compile_in_scope_allowlist};
 use elastane_inference::ExtractionResult;
 use elastane_secret_scanner::{
     Allowlist, Hit, RedactionTuple, Ruleset, SecretScanPolicy, elide_context, redact_text, scan_with_allowlist,
 };
 use grafeo::Value;
+
+/// The per-instance secret-scan settings as one request sees them.
+///
+/// The three values change together on a running server, so a request takes one copy and uses only
+/// that copy. Reading them one at a time could pair a policy with the context size or the sync
+/// opt-in of another version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SecretScanSettings {
+    pub policy: SecretScanPolicy,
+    pub context_chars: usize,
+    pub scan_on_sync: bool,
+}
+
+impl Default for SecretScanSettings {
+    fn default() -> Self {
+        Self {
+            policy: SecretScanPolicy::default(),
+            context_chars: elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+            scan_on_sync: false,
+        }
+    }
+}
+
+impl SecretScanSettings {
+    /// Reads the three values from the registry, failing on the first read error.
+    pub(crate) fn load(registry: &LayerRegistry) -> elastane_core::Result<Self> {
+        Ok(Self {
+            policy: registry.load_secret_scan_policy()?,
+            context_chars: registry.load_secret_scan_context_chars()?,
+            scan_on_sync: registry.load_sync_scan_enabled()?,
+        })
+    }
+
+    /// Reads the three values for a startup or a local run, where an unreadable value falls back to
+    /// its default rather than blocking the process. A missing registry gives the defaults.
+    pub(crate) fn load_or_default(registry: Option<&LayerRegistry>) -> Self {
+        let Some(registry) = registry else {
+            return Self::default();
+        };
+        let defaults = Self::default();
+        Self {
+            policy: registry.load_secret_scan_policy().unwrap_or(defaults.policy),
+            context_chars: registry
+                .load_secret_scan_context_chars()
+                .unwrap_or(defaults.context_chars),
+            scan_on_sync: registry.load_sync_scan_enabled().unwrap_or(defaults.scan_on_sync),
+        }
+    }
+}
+
+/// The live copy of the secret-scan settings on a running server.
+pub(crate) type SharedSecretScanSettings = Arc<RwLock<SecretScanSettings>>;
+
+/// Why a settings snapshot or update failed.
+#[derive(Debug)]
+pub(crate) enum SecretScanSettingsError {
+    /// The settings lock was poisoned by a panic in another thread.
+    Poisoned(String),
+    /// The registry refused a read or the store.
+    Registry(elastane_core::Error),
+}
+
+impl fmt::Display for SecretScanSettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Poisoned(reason) => write!(f, "secret-scan settings lock poisoned: {reason}"),
+            Self::Registry(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// Copies the live settings. The read guard drops before this returns, so a caller never holds it
+/// across an await or while it waits for the database lock.
+pub(crate) fn snapshot_settings(
+    live: &RwLock<SecretScanSettings>,
+) -> Result<SecretScanSettings, SecretScanSettingsError> {
+    live.read()
+        .map(|guard| *guard)
+        .map_err(|e| SecretScanSettingsError::Poisoned(e.to_string()))
+}
+
+/// A partial change to the settings. An absent field keeps its current registry value.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SecretScanUpdate {
+    pub policy: Option<SecretScanPolicy>,
+    pub context_chars: Option<usize>,
+    pub scan_on_sync: Option<bool>,
+}
+
+/// Applies a partial change to the registry and to the live copy.
+///
+/// The caller holds the database lock, so no other set can run between the store and the cache
+/// write, and the lock order is always database first, settings second. The cache is written from a
+/// fresh registry read, not from the request, so it equals what `get` reports and what the next
+/// start loads. That holds when the store fails too: the cache is refreshed before the error is
+/// returned, so a failed set never leaves the server enforcing something the registry does not hold.
+pub(crate) fn apply_settings_update(
+    registry: &LayerRegistry,
+    live: &RwLock<SecretScanSettings>,
+    update: SecretScanUpdate,
+) -> Result<SecretScanSettings, SecretScanSettingsError> {
+    apply_settings_update_with(registry, live, update, |registry, merged| {
+        registry.store_secret_scan_config(merged.policy, merged.context_chars, merged.scan_on_sync)
+    })
+}
+
+fn apply_settings_update_with(
+    registry: &LayerRegistry,
+    live: &RwLock<SecretScanSettings>,
+    update: SecretScanUpdate,
+    store: impl FnOnce(&LayerRegistry, SecretScanSettings) -> elastane_core::Result<()>,
+) -> Result<SecretScanSettings, SecretScanSettingsError> {
+    apply_settings_update_seams(registry, live, update, store, SecretScanSettings::load)
+}
+
+/// The update with its store and its reload read injectable, so a test can fail either one.
+fn apply_settings_update_seams(
+    registry: &LayerRegistry,
+    live: &RwLock<SecretScanSettings>,
+    update: SecretScanUpdate,
+    store: impl FnOnce(&LayerRegistry, SecretScanSettings) -> elastane_core::Result<()>,
+    reload: impl FnOnce(&LayerRegistry) -> elastane_core::Result<SecretScanSettings>,
+) -> Result<SecretScanSettings, SecretScanSettingsError> {
+    let current = SecretScanSettings::load(registry).map_err(SecretScanSettingsError::Registry)?;
+    let merged = SecretScanSettings {
+        policy: update.policy.unwrap_or(current.policy),
+        context_chars: update.context_chars.unwrap_or(current.context_chars),
+        scan_on_sync: update.scan_on_sync.unwrap_or(current.scan_on_sync),
+    };
+    let stored = store(registry, merged);
+    let reloaded = reload(registry);
+
+    // A committed store holds exactly the merged values, so they stand in when the read back fails.
+    // A failed store with a failed read leaves nothing known to write.
+    let known = match (&reloaded, &stored) {
+        (Ok(settings), _) => Some(*settings),
+        (Err(_), Ok(())) => Some(merged),
+        (Err(_), Err(_)) => None,
+    };
+    let written = match known {
+        Some(settings) => live
+            .write()
+            .map(|mut guard| *guard = settings)
+            .map_err(|e| SecretScanSettingsError::Poisoned(e.to_string())),
+        None => Ok(()),
+    };
+
+    // The store error comes first, since a poisoned lock is secondary to a failed write.
+    stored.map_err(SecretScanSettingsError::Registry)?;
+    written?;
+    reloaded.map_err(SecretScanSettingsError::Registry)
+}
 
 /// Filters a slice of registry-loaded allowlist records to those that apply
 /// to a scan with the given layer and canonical-id context, then compiles
@@ -689,16 +842,15 @@ pub(crate) enum DocumentScanOutcome {
 pub(crate) fn enforce_document_scan(
     text: &str,
     hits: Vec<Hit>,
-    policy: SecretScanPolicy,
+    settings: SecretScanSettings,
     document: &str,
-    context_chars: usize,
 ) -> DocumentScanOutcome {
     if hits.is_empty() {
         return DocumentScanOutcome::Pass;
     }
-    match policy {
+    match settings.policy {
         SecretScanPolicy::Reject => DocumentScanOutcome::Reject {
-            details: RejectionDetails::from_hit(text, &hits[0], document, context_chars),
+            details: RejectionDetails::from_hit(text, &hits[0], document, settings.context_chars),
         },
         SecretScanPolicy::Redact => {
             let (redacted_text, tuples) = redact_text(text, &hits);
@@ -797,13 +949,12 @@ pub(crate) struct MemoryFlagTuple {
 pub(crate) fn enforce_memory_scan(
     result: &mut ExtractionResult,
     hits: Vec<MemoryHit>,
-    policy: SecretScanPolicy,
-    context_chars: usize,
+    settings: SecretScanSettings,
 ) -> MemoryScanOutcome {
     if hits.is_empty() {
         return MemoryScanOutcome::Pass;
     }
-    match policy {
+    match settings.policy {
         SecretScanPolicy::Reject => {
             let first = &hits[0];
             // The field's own text is the source for the elided context: a
@@ -812,7 +963,8 @@ pub(crate) fn enforce_memory_scan(
             // (shouldn't happen — the hit was just produced from it), fall
             // back to an empty string so elide_context returns just `[...]`.
             let field_text = extract_field(result, &first.field).unwrap_or("");
-            let details = RejectionDetails::from_hit(field_text, &first.hit, first.field.to_string(), context_chars);
+            let details =
+                RejectionDetails::from_hit(field_text, &first.hit, first.field.to_string(), settings.context_chars);
             MemoryScanOutcome::Reject { details }
         }
         SecretScanPolicy::Redact => {
@@ -965,14 +1117,13 @@ pub(crate) enum SubgraphScanOutcome {
 pub(crate) fn enforce_subgraph_scan(
     properties: &mut HashMap<String, Value>,
     hits: Vec<SubgraphHit>,
-    policy: SecretScanPolicy,
+    settings: SecretScanSettings,
     canonical_id: &str,
-    context_chars: usize,
 ) -> SubgraphScanOutcome {
     if hits.is_empty() {
         return SubgraphScanOutcome::Pass;
     }
-    match policy {
+    match settings.policy {
         SecretScanPolicy::Reject => {
             let first = &hits[0];
             // The property's own text is the source for the elided context,
@@ -984,7 +1135,7 @@ pub(crate) fn enforce_subgraph_scan(
                 _ => String::new(),
             };
             let document = format!("{canonical_id}.{}", first.property_key);
-            let details = RejectionDetails::from_hit(&property_text, &first.hit, document, context_chars);
+            let details = RejectionDetails::from_hit(&property_text, &first.hit, document, settings.context_chars);
             SubgraphScanOutcome::Reject { details }
         }
         SecretScanPolicy::Redact => {
@@ -1170,8 +1321,7 @@ fn with_string_at(value: &Value, path: &[PathSeg], replacement: &str) -> Value {
 pub(crate) fn enforce_metadata_scan(
     metadata: &mut HashMap<String, Value>,
     hits: Vec<MetadataHit>,
-    policy: SecretScanPolicy,
-    context_chars: usize,
+    settings: SecretScanSettings,
 ) -> SubgraphScanOutcome {
     if hits.is_empty() {
         return SubgraphScanOutcome::Pass;
@@ -1186,13 +1336,13 @@ pub(crate) fn enforce_metadata_scan(
             .unwrap_or("")
             .to_owned()
     };
-    match policy {
+    match settings.policy {
         SecretScanPolicy::Reject => {
             let first = &hits[0];
             let text = text_of(metadata, &first.path);
             let document = format!("metadata:{}", render_path(&first.path));
             SubgraphScanOutcome::Reject {
-                details: RejectionDetails::from_hit(&text, &first.hit, document, context_chars),
+                details: RejectionDetails::from_hit(&text, &first.hit, document, settings.context_chars),
             }
         }
         SecretScanPolicy::Redact => {
@@ -1596,14 +1746,195 @@ mod tests {
     /// so test churn doesn't depend on the upstream constant.
     const TEST_CONTEXT_CHARS: usize = 20;
 
+    fn registry_with(policy: SecretScanPolicy, context_chars: usize, scan_on_sync: bool) -> LayerRegistry {
+        let registry = LayerRegistry::in_memory().unwrap();
+        registry
+            .store_secret_scan_config(policy, context_chars, scan_on_sync)
+            .unwrap();
+        registry
+    }
+
+    fn live_of(registry: &LayerRegistry) -> RwLock<SecretScanSettings> {
+        RwLock::new(SecretScanSettings::load(registry).unwrap())
+    }
+
+    #[test]
+    fn a_partial_update_keeps_the_other_values_and_refreshes_the_live_copy() {
+        let registry = registry_with(SecretScanPolicy::Reject, 40, false);
+        let live = live_of(&registry);
+
+        let applied = apply_settings_update(
+            &registry,
+            &live,
+            SecretScanUpdate {
+                scan_on_sync: Some(true),
+                ..SecretScanUpdate::default()
+            },
+        )
+        .unwrap();
+
+        let expected = SecretScanSettings {
+            policy: SecretScanPolicy::Reject,
+            context_chars: 40,
+            scan_on_sync: true,
+        };
+        assert_eq!(applied, expected);
+        assert_eq!(snapshot_settings(&live).unwrap(), expected);
+        assert_eq!(SecretScanSettings::load(&registry).unwrap(), expected);
+    }
+
+    /// A store that fails after it already wrote one value leaves the registry half changed. The live
+    /// copy has to follow the registry, not the request, or the server would enforce a policy that
+    /// `get` and the next start do not report.
+    #[test]
+    fn a_store_that_fails_partway_leaves_the_live_copy_equal_to_the_registry() {
+        let registry = registry_with(SecretScanPolicy::Reject, 40, false);
+        let live = live_of(&registry);
+
+        let outcome = apply_settings_update_with(
+            &registry,
+            &live,
+            SecretScanUpdate {
+                policy: Some(SecretScanPolicy::Flag),
+                context_chars: Some(7),
+                scan_on_sync: Some(true),
+            },
+            |registry, merged| {
+                registry.store_secret_scan_policy(merged.policy)?;
+                Err(elastane_core::Error::InvalidCanonicalId(
+                    "injected store failure".to_owned(),
+                ))
+            },
+        );
+
+        assert!(matches!(outcome, Err(SecretScanSettingsError::Registry(_))));
+        let stored = SecretScanSettings::load(&registry).unwrap();
+        assert_eq!(
+            stored,
+            SecretScanSettings {
+                policy: SecretScanPolicy::Flag,
+                context_chars: 40,
+                scan_on_sync: false,
+            },
+            "the injected failure must leave one of the three values stored"
+        );
+        assert_eq!(snapshot_settings(&live).unwrap(), stored);
+    }
+
+    /// A store that committed but whose read back fails must still reach the live copy, or the server
+    /// would enforce the old values while the registry holds the new ones.
+    #[test]
+    fn a_failed_reload_after_a_committed_store_still_updates_the_live_copy() {
+        let registry = registry_with(SecretScanPolicy::Reject, 40, false);
+        let live = live_of(&registry);
+        let update = SecretScanUpdate {
+            policy: Some(SecretScanPolicy::Redact),
+            context_chars: Some(9),
+            scan_on_sync: Some(true),
+        };
+
+        let outcome = apply_settings_update_seams(
+            &registry,
+            &live,
+            update,
+            |registry, merged| {
+                registry.store_secret_scan_config(merged.policy, merged.context_chars, merged.scan_on_sync)
+            },
+            |_| {
+                Err(elastane_core::Error::InvalidCanonicalId(
+                    "injected reload failure".to_owned(),
+                ))
+            },
+        );
+
+        assert!(matches!(outcome, Err(SecretScanSettingsError::Registry(_))));
+        let stored = SecretScanSettings::load(&registry).unwrap();
+        assert_eq!(stored.policy, SecretScanPolicy::Redact);
+        assert_eq!(snapshot_settings(&live).unwrap(), stored);
+    }
+
+    #[test]
+    fn a_poisoned_live_lock_does_not_hide_a_store_error() {
+        let registry = registry_with(SecretScanPolicy::Reject, 40, false);
+        let live = live_of(&registry);
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _guard = live.write().unwrap();
+                    panic!("poison the settings lock");
+                })
+                .join();
+        });
+
+        let outcome = apply_settings_update_with(&registry, &live, SecretScanUpdate::default(), |_, _| {
+            Err(elastane_core::Error::InvalidCanonicalId(
+                "injected store failure".to_owned(),
+            ))
+        });
+
+        assert!(
+            matches!(outcome, Err(SecretScanSettingsError::Registry(_))),
+            "{outcome:?}"
+        );
+    }
+
+    /// The caller holds the database lock around each update. Two threads that race through that
+    /// lock must leave the live copy equal to the last registry write, whichever thread wrote it.
+    #[test]
+    fn concurrent_updates_leave_the_live_copy_equal_to_the_registry() {
+        let database = std::sync::Mutex::new(registry_with(SecretScanPolicy::Reject, 40, false));
+        let live = RwLock::new(SecretScanSettings::default());
+        let updates = [
+            SecretScanUpdate {
+                policy: Some(SecretScanPolicy::Redact),
+                context_chars: Some(11),
+                scan_on_sync: Some(true),
+            },
+            SecretScanUpdate {
+                policy: Some(SecretScanPolicy::Flag),
+                context_chars: Some(22),
+                scan_on_sync: Some(false),
+            },
+        ];
+
+        let (database, live) = (&database, &live);
+        for _ in 0..25 {
+            std::thread::scope(|scope| {
+                for update in updates {
+                    scope.spawn(move || {
+                        let registry = database.lock().unwrap();
+                        apply_settings_update(&registry, live, update).unwrap();
+                    });
+                }
+            });
+
+            let registry = database.lock().unwrap();
+            let stored = SecretScanSettings::load(&registry).unwrap();
+            assert_eq!(snapshot_settings(live).unwrap(), stored);
+            assert!(
+                updates.iter().any(|u| u.policy == Some(stored.policy)
+                    && u.context_chars == Some(stored.context_chars)
+                    && u.scan_on_sync == Some(stored.scan_on_sync)),
+                "the stored settings must be one whole update, not a mix: {stored:?}"
+            );
+        }
+    }
+
+    fn test_settings(policy: SecretScanPolicy) -> SecretScanSettings {
+        SecretScanSettings {
+            policy,
+            context_chars: TEST_CONTEXT_CHARS,
+            scan_on_sync: false,
+        }
+    }
+
     #[test]
     fn enforce_document_scan_pass_when_no_hits() {
         let outcome = enforce_document_scan(
             "nothing to see here",
             Vec::new(),
-            SecretScanPolicy::Reject,
+            test_settings(SecretScanPolicy::Reject),
             "<doc>",
-            TEST_CONTEXT_CHARS,
         );
         assert!(matches!(outcome, DocumentScanOutcome::Pass));
     }
@@ -1616,9 +1947,8 @@ mod tests {
         let outcome = enforce_document_scan(
             &text,
             vec![aws_hit(start, end)],
-            SecretScanPolicy::Reject,
+            test_settings(SecretScanPolicy::Reject),
             "<doc>",
-            TEST_CONTEXT_CHARS,
         );
         match outcome {
             DocumentScanOutcome::Reject { details } => {
@@ -1640,9 +1970,8 @@ mod tests {
         let outcome = enforce_document_scan(
             &text,
             vec![aws_hit(start, end)],
-            SecretScanPolicy::Redact,
+            test_settings(SecretScanPolicy::Redact),
             "<doc>",
-            TEST_CONTEXT_CHARS,
         );
         match outcome {
             DocumentScanOutcome::Redact { redacted_text, tuples } => {
@@ -1663,9 +1992,8 @@ mod tests {
         let outcome = enforce_document_scan(
             &text,
             vec![aws_hit(start, end)],
-            SecretScanPolicy::Flag,
+            test_settings(SecretScanPolicy::Flag),
             "<doc>",
-            TEST_CONTEXT_CHARS,
         );
         match outcome {
             DocumentScanOutcome::Flag { tuples } => {
@@ -1680,7 +2008,7 @@ mod tests {
     #[test]
     fn enforce_memory_scan_pass_when_no_hits() {
         let mut result = ExtractionResult::default();
-        let outcome = enforce_memory_scan(&mut result, Vec::new(), SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
+        let outcome = enforce_memory_scan(&mut result, Vec::new(), test_settings(SecretScanPolicy::Reject));
         assert!(matches!(outcome, MemoryScanOutcome::Pass));
     }
 
@@ -1693,7 +2021,7 @@ mod tests {
             ..ExtractionResult::default()
         };
         let hits = scan_extraction_result(&result, &Allowlist::empty());
-        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
+        let outcome = enforce_memory_scan(&mut result, hits, test_settings(SecretScanPolicy::Reject));
         match outcome {
             MemoryScanOutcome::Reject { details } => {
                 assert_eq!(details.rule_id, "aws-access-token");
@@ -1716,7 +2044,7 @@ mod tests {
             ..ExtractionResult::default()
         };
         let hits = scan_extraction_result(&result, &Allowlist::empty());
-        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Redact, TEST_CONTEXT_CHARS);
+        let outcome = enforce_memory_scan(&mut result, hits, test_settings(SecretScanPolicy::Redact));
         match outcome {
             MemoryScanOutcome::Redact { tuples } => {
                 assert!(!result.facts[0].text.contains(SYNTHETIC_AKIA_KEY));
@@ -1739,7 +2067,7 @@ mod tests {
         };
         let original_name = result.entities[0].name.clone();
         let hits = scan_extraction_result(&result, &Allowlist::empty());
-        let outcome = enforce_memory_scan(&mut result, hits, SecretScanPolicy::Flag, TEST_CONTEXT_CHARS);
+        let outcome = enforce_memory_scan(&mut result, hits, test_settings(SecretScanPolicy::Flag));
         match outcome {
             MemoryScanOutcome::Flag { tuples } => {
                 assert_eq!(result.entities[0].name, original_name);
@@ -1826,9 +2154,8 @@ mod tests {
         let outcome = enforce_subgraph_scan(
             &mut p,
             Vec::new(),
-            SecretScanPolicy::Reject,
+            test_settings(SecretScanPolicy::Reject),
             "imported-node",
-            TEST_CONTEXT_CHARS,
         );
         assert!(matches!(outcome, SubgraphScanOutcome::Pass));
     }
@@ -1844,9 +2171,8 @@ mod tests {
         let outcome = enforce_subgraph_scan(
             &mut p,
             vec![aws_subgraph_hit("body", start, end)],
-            SecretScanPolicy::Reject,
+            test_settings(SecretScanPolicy::Reject),
             "imported-node",
-            TEST_CONTEXT_CHARS,
         );
         match outcome {
             SubgraphScanOutcome::Reject { details } => {
@@ -1876,9 +2202,8 @@ mod tests {
         let outcome = enforce_subgraph_scan(
             &mut p,
             vec![aws_subgraph_hit("body", start, end)],
-            SecretScanPolicy::Redact,
+            test_settings(SecretScanPolicy::Redact),
             "imported-node",
-            TEST_CONTEXT_CHARS,
         );
         match outcome {
             SubgraphScanOutcome::Redact { tuples } => {
@@ -1908,9 +2233,8 @@ mod tests {
         let outcome = enforce_subgraph_scan(
             &mut p,
             vec![aws_subgraph_hit("body", start, end)],
-            SecretScanPolicy::Flag,
+            test_settings(SecretScanPolicy::Flag),
             "imported-node",
-            TEST_CONTEXT_CHARS,
         );
         match outcome {
             SubgraphScanOutcome::Flag { tuples } => {
@@ -2035,7 +2359,7 @@ mod tests {
     async fn enforce_metadata_scan_redacts_nested_strings_in_place() {
         let mut m = nested_metadata();
         let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
-        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Redact, TEST_CONTEXT_CHARS);
+        let outcome = enforce_metadata_scan(&mut m, hits, test_settings(SecretScanPolicy::Redact));
         let persisted = metadata_outcome_hits(&outcome);
         assert_eq!(persisted.len(), 2);
         assert!(persisted.iter().all(|h| h.source == "metadata"));
@@ -2056,7 +2380,7 @@ mod tests {
     async fn enforce_metadata_scan_reject_names_the_path_without_the_bytes() {
         let mut m = nested_metadata();
         let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
-        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
+        let outcome = enforce_metadata_scan(&mut m, hits, test_settings(SecretScanPolicy::Reject));
         let SubgraphScanOutcome::Reject { details } = outcome else {
             panic!("expected reject");
         };
@@ -2070,7 +2394,7 @@ mod tests {
         let mut m = nested_metadata();
         let before = format!("{m:?}").len();
         let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
-        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Flag, TEST_CONTEXT_CHARS);
+        let outcome = enforce_metadata_scan(&mut m, hits, test_settings(SecretScanPolicy::Flag));
         assert_eq!(format!("{m:?}").len(), before);
         let persisted = metadata_outcome_hits(&outcome);
         assert_eq!(persisted.len(), 2);
@@ -2094,7 +2418,7 @@ mod tests {
     async fn redacting_a_cites_entry_with_a_hit_leaves_only_a_marker() {
         let mut m = cites_metadata();
         let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
-        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Redact, TEST_CONTEXT_CHARS);
+        let outcome = enforce_metadata_scan(&mut m, hits, test_settings(SecretScanPolicy::Redact));
         let persisted = metadata_outcome_hits(&outcome);
         let fields: Vec<&str> = persisted.iter().filter_map(|h| h.field.as_deref()).collect();
         assert!(
@@ -2132,7 +2456,7 @@ mod tests {
     async fn a_cites_hit_under_reject_names_the_entry_without_the_bytes() {
         let mut m = cites_metadata();
         let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
-        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
+        let outcome = enforce_metadata_scan(&mut m, hits, test_settings(SecretScanPolicy::Reject));
         let SubgraphScanOutcome::Reject { details } = outcome else {
             panic!("expected reject");
         };
@@ -2146,7 +2470,7 @@ mod tests {
         let mut m = cites_metadata();
         let before = format!("{m:?}");
         let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
-        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Flag, TEST_CONTEXT_CHARS);
+        let outcome = enforce_metadata_scan(&mut m, hits, test_settings(SecretScanPolicy::Flag));
         assert_eq!(format!("{m:?}"), before);
         let fields: Vec<String> = metadata_outcome_hits(&outcome)
             .into_iter()

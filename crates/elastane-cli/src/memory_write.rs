@@ -19,7 +19,7 @@ use elastane_secret_scanner::{Allowlist, Hit, SecretScanPolicy};
 use grafeo::Value;
 
 use crate::memory_ingest::IngestError;
-use crate::secret_scan::{self, PersistedScanHit, RejectionDetails};
+use crate::secret_scan::{self, PersistedScanHit, RejectionDetails, SecretScanSettings};
 
 /// The longest metadata `canonical_id`, in bytes. Matches the cap on ingestion's deterministic IDs.
 pub(crate) const MAX_METADATA_CANONICAL_ID_BYTES: usize = 2048;
@@ -390,8 +390,7 @@ pub(crate) enum MetadataScan {
 pub(crate) async fn scan_caller_metadata(
     metadata: &mut HashMap<String, Value>,
     allowlist: &Allowlist,
-    policy: SecretScanPolicy,
-    context_chars: usize,
+    settings: SecretScanSettings,
 ) -> Result<MetadataScan, IngestError> {
     if metadata.is_empty() {
         return Ok(MetadataScan::Hits(Vec::new()));
@@ -399,7 +398,7 @@ pub(crate) async fn scan_caller_metadata(
     let hits = secret_scan::scan_metadata_values(metadata, allowlist)
         .await
         .map_err(IngestError::Message)?;
-    let outcome = secret_scan::enforce_metadata_scan(metadata, hits, policy, context_chars);
+    let outcome = secret_scan::enforce_metadata_scan(metadata, hits, settings);
     match outcome {
         secret_scan::SubgraphScanOutcome::Reject { details } => Ok(MetadataScan::Rejected(details)),
         other => Ok(MetadataScan::Hits(secret_scan::metadata_outcome_hits(&other))),
@@ -415,13 +414,12 @@ pub(crate) async fn scan_write(
     content: String,
     mut metadata: HashMap<String, Value>,
     allowlist: &Allowlist,
-    policy: SecretScanPolicy,
-    context_chars: usize,
+    settings: SecretScanSettings,
     document: &str,
 ) -> Result<ScannedWrite, IngestError> {
-    let (content, mut hits, redacted_spans) = scan_body(content, allowlist, policy, context_chars, document).await?;
+    let (content, mut hits, redacted_spans) = scan_body(content, allowlist, settings, document).await?;
 
-    match scan_caller_metadata(&mut metadata, allowlist, policy, context_chars).await? {
+    match scan_caller_metadata(&mut metadata, allowlist, settings).await? {
         MetadataScan::Rejected(details) => return Err(IngestError::Invalid(details.render_message())),
         MetadataScan::Hits(metadata_hits) => hits.extend(metadata_hits),
     }
@@ -439,19 +437,18 @@ pub(crate) async fn scan_write(
 async fn scan_body(
     content: String,
     allowlist: &Allowlist,
-    policy: SecretScanPolicy,
-    context_chars: usize,
+    settings: SecretScanSettings,
     document: &str,
 ) -> Result<(String, Vec<PersistedScanHit>, Vec<Hit>), IngestError> {
     let doc_hits = secret_scan::scan_document_text(&content, allowlist.clone())
         .await
         .map_err(IngestError::Message)?;
-    let redacted_spans = if matches!(policy, SecretScanPolicy::Redact) {
+    let redacted_spans = if matches!(settings.policy, SecretScanPolicy::Redact) {
         doc_hits.clone()
     } else {
         Vec::new()
     };
-    let doc_outcome = secret_scan::enforce_document_scan(&content, doc_hits, policy, document, context_chars);
+    let doc_outcome = secret_scan::enforce_document_scan(&content, doc_hits, settings, document);
     let hits = secret_scan::document_outcome_hits(&doc_outcome);
     let content = match doc_outcome {
         secret_scan::DocumentScanOutcome::Reject { details } => {
@@ -579,15 +576,14 @@ pub(crate) async fn scan_update(
     body: UpdateBody<'_>,
     mut metadata: HashMap<String, Value>,
     allowlist: &Allowlist,
-    policy: SecretScanPolicy,
-    context_chars: usize,
+    settings: SecretScanSettings,
     document: &str,
 ) -> Result<ScannedUpdate, IngestError> {
     // The spans a redaction of this update's body removed. Empty when the body was not redacted.
     let mut redacted_spans: Vec<Hit> = Vec::new();
     let (content, body_changed, mut hits) = match body {
         UpdateBody::New(content) => {
-            let (content, hits, spans) = scan_body(content, allowlist, policy, context_chars, document).await?;
+            let (content, hits, spans) = scan_body(content, allowlist, settings, document).await?;
             redacted_spans = spans;
             (content, true, hits)
         }
@@ -596,7 +592,7 @@ pub(crate) async fn scan_update(
             stored_action,
             stored_hits_json,
         } => {
-            let kept_hits = (stored_action == secret_scan::policy_action_name(policy))
+            let kept_hits = (stored_action == secret_scan::policy_action_name(settings.policy))
                 .then(|| match stored_hits_json {
                     Some(json) => secret_scan::parse_persisted_hits(json),
                     None => Some(Vec::new()),
@@ -609,20 +605,14 @@ pub(crate) async fn scan_update(
                     (body.to_owned(), false, body_hits)
                 }
                 None => {
-                    let (rescanned, hits, spans) = scan_body(
-                        body.to_owned(),
-                        allowlist,
-                        policy,
-                        context_chars,
-                        document,
-                    )
-                    .await
-                    .map_err(|e| match e {
-                        IngestError::Invalid(m) => IngestError::Invalid(format!(
-                            "{m}. The stored content now matches the secret-scan policy: resend corrected `content`"
-                        )),
-                        other => other,
-                    })?;
+                    let (rescanned, hits, spans) = scan_body(body.to_owned(), allowlist, settings, document)
+                        .await
+                        .map_err(|e| match e {
+                            IngestError::Invalid(m) => IngestError::Invalid(format!(
+                                "{m}. The stored content now matches the secret-scan policy: resend corrected `content`"
+                            )),
+                            other => other,
+                        })?;
                     redacted_spans = spans;
                     let changed = rescanned != body;
                     (rescanned, changed, hits)
@@ -631,7 +621,7 @@ pub(crate) async fn scan_update(
         }
     };
 
-    match scan_caller_metadata(&mut metadata, allowlist, policy, context_chars).await? {
+    match scan_caller_metadata(&mut metadata, allowlist, settings).await? {
         MetadataScan::Rejected(details) => {
             return Err(IngestError::Invalid(format!(
                 "{}. Re-check the value, or {REMOVE_HINT}",
@@ -877,6 +867,14 @@ mod tests {
     use grafeo_common::types::PropertyKey;
 
     use super::*;
+
+    fn settings(policy: SecretScanPolicy, context_chars: usize) -> SecretScanSettings {
+        SecretScanSettings {
+            policy,
+            context_chars,
+            scan_on_sync: false,
+        }
+    }
 
     fn s(v: &str) -> Value {
         Value::String(v.into())
@@ -1482,8 +1480,7 @@ mod tests {
             format!("body {SYNTHETIC_AKIA_KEY}"),
             metadata,
             &Allowlist::empty(),
-            SecretScanPolicy::Flag,
-            32,
+            settings(SecretScanPolicy::Flag, 32),
             "doc",
         )
         .await
@@ -1502,8 +1499,7 @@ mod tests {
             format!("body {SYNTHETIC_AKIA_KEY}"),
             typed(&[("tags", nested)]),
             &Allowlist::empty(),
-            SecretScanPolicy::Redact,
-            32,
+            settings(SecretScanPolicy::Redact, 32),
             "doc",
         )
         .await
@@ -1520,8 +1516,7 @@ mod tests {
             "clean body".to_owned(),
             typed(&[("tags", nested)]),
             &Allowlist::empty(),
-            SecretScanPolicy::Reject,
-            32,
+            settings(SecretScanPolicy::Reject, 32),
             "doc",
         )
         .await
@@ -1541,8 +1536,7 @@ mod tests {
             format!("body {SYNTHETIC_AKIA_KEY}"),
             HashMap::new(),
             &Allowlist::empty(),
-            SecretScanPolicy::Reject,
-            32,
+            settings(SecretScanPolicy::Reject, 32),
             "note-1",
         )
         .await
@@ -1914,8 +1908,7 @@ mod tests {
             },
             typed(&[("plain", s("ok"))]),
             &Allowlist::empty(),
-            SecretScanPolicy::Flag,
-            32,
+            settings(SecretScanPolicy::Flag, 32),
             "doc",
         )
         .await
@@ -1942,8 +1935,7 @@ mod tests {
             kept(Some("flagged")),
             HashMap::new(),
             &Allowlist::empty(),
-            SecretScanPolicy::Reject,
-            32,
+            settings(SecretScanPolicy::Reject, 32),
             "doc",
         )
         .await
@@ -1959,8 +1951,7 @@ mod tests {
             kept(Some("flagged")),
             HashMap::new(),
             &Allowlist::empty(),
-            SecretScanPolicy::Redact,
-            32,
+            settings(SecretScanPolicy::Redact, 32),
             "doc",
         )
         .await
@@ -1974,8 +1965,7 @@ mod tests {
             kept(None),
             HashMap::new(),
             &Allowlist::empty(),
-            SecretScanPolicy::Flag,
-            32,
+            settings(SecretScanPolicy::Flag, 32),
             "doc",
         )
         .await
@@ -1994,8 +1984,7 @@ mod tests {
             },
             HashMap::new(),
             &Allowlist::empty(),
-            SecretScanPolicy::Reject,
-            32,
+            settings(SecretScanPolicy::Reject, 32),
             "doc",
         )
         .await
@@ -2015,8 +2004,7 @@ mod tests {
             },
             typed(&[("tags", nested)]),
             &Allowlist::empty(),
-            SecretScanPolicy::Reject,
-            32,
+            settings(SecretScanPolicy::Reject, 32),
             "doc",
         )
         .await
@@ -2035,8 +2023,7 @@ mod tests {
             UpdateBody::New(format!("new {SYNTHETIC_AKIA_KEY}")),
             HashMap::new(),
             &Allowlist::empty(),
-            SecretScanPolicy::Redact,
-            32,
+            settings(SecretScanPolicy::Redact, 32),
             "doc",
         )
         .await
@@ -2061,8 +2048,7 @@ mod tests {
             body,
             typed(&[("body_offset", s(&offset.to_string()))]),
             &Allowlist::empty(),
-            SecretScanPolicy::Redact,
-            32,
+            settings(SecretScanPolicy::Redact, 32),
             "doc",
         )
         .await
@@ -2080,8 +2066,7 @@ mod tests {
             body,
             typed(&[("body_offset", s(&offset.to_string()))]),
             &Allowlist::empty(),
-            SecretScanPolicy::Flag,
-            32,
+            settings(SecretScanPolicy::Flag, 32),
             "doc",
         )
         .await
@@ -2096,8 +2081,7 @@ mod tests {
             UpdateBody::New(body),
             typed(&[("body_offset", s(&offset.to_string()))]),
             &Allowlist::empty(),
-            SecretScanPolicy::Redact,
-            32,
+            settings(SecretScanPolicy::Redact, 32),
             "doc",
         )
         .await
@@ -2119,8 +2103,7 @@ mod tests {
             },
             typed(&[("body_offset", s(&offset.to_string()))]),
             &Allowlist::empty(),
-            SecretScanPolicy::Redact,
-            32,
+            settings(SecretScanPolicy::Redact, 32),
             "doc",
         )
         .await
@@ -2143,8 +2126,7 @@ mod tests {
             },
             typed(&[("body_offset", s(&offset.to_string()))]),
             &Allowlist::empty(),
-            SecretScanPolicy::Redact,
-            32,
+            settings(SecretScanPolicy::Redact, 32),
             "doc",
         )
         .await

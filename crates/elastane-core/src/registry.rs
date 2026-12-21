@@ -1382,6 +1382,17 @@ impl LayerRegistry {
         self.upsert_secret_scan_config(policy, existing_chars, existing_sync)
     }
 
+    /// Persists all three secret-scan values in one registry update, so a reader sees either the
+    /// old config or the new one and never a mix. Replaces any existing config.
+    pub fn store_secret_scan_config(
+        &self,
+        policy: SecretScanPolicy,
+        context_chars: usize,
+        scan_on_sync: bool,
+    ) -> Result<()> {
+        self.upsert_secret_scan_config(policy, context_chars, scan_on_sync)
+    }
+
     /// Loads the persisted secret-scan policy, defaulting to
     /// [`SecretScanPolicy::Reject`] when no config node exists. Operators
     /// must opt out of the safe default explicitly via
@@ -1456,26 +1467,39 @@ impl LayerRegistry {
 
     /// Internal helper that does the DELETE+INSERT for the singleton
     /// `_SecretScanConfig` node, writing the policy, context size, and
-    /// sync-import opt-in in one atomic-from-the-caller's-perspective pair
-    /// of statements.
+    /// sync-import opt-in. The pair of statements runs in one transaction, so a failure
+    /// between them rolls the delete back instead of leaving the registry with no config node,
+    /// which would load as the defaults.
     fn upsert_secret_scan_config(
         &self,
         policy: SecretScanPolicy,
         context_chars: usize,
         scan_on_sync: bool,
     ) -> Result<()> {
-        let session = self.db.session();
-        session.execute("MATCH (n:_SecretScanConfig) DELETE n")?;
+        let mut session = self.db.session();
+        session.begin_transaction()?;
 
-        let mut params = HashMap::new();
-        params.insert("p0".to_owned(), Value::String(policy.as_str().into()));
-        params.insert("p1".to_owned(), Value::Int64(context_chars as i64));
-        params.insert("p2".to_owned(), Value::Int64(if scan_on_sync { 1 } else { 0 }));
-        session.execute_with_params(
-            "INSERT (:_SecretScanConfig {policy: $p0, context_chars: $p1, scan_on_sync: $p2})",
-            params,
-        )?;
-        Ok(())
+        let written = (|| -> Result<()> {
+            session.execute("MATCH (n:_SecretScanConfig) DELETE n")?;
+
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::String(policy.as_str().into()));
+            params.insert("p1".to_owned(), Value::Int64(context_chars as i64));
+            params.insert("p2".to_owned(), Value::Int64(if scan_on_sync { 1 } else { 0 }));
+            session.execute_with_params(
+                "INSERT (:_SecretScanConfig {policy: $p0, context_chars: $p1, scan_on_sync: $p2})",
+                params,
+            )?;
+            Ok(())
+        })();
+
+        match written {
+            Ok(()) => Ok(session.commit()?),
+            Err(error) => {
+                let _ = session.rollback();
+                Err(error)
+            }
+        }
     }
 
     // ── Graph-expansion config operations ─────────────────────────
@@ -6319,6 +6343,28 @@ mod tests {
         reg.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
 
         assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Redact);
+    }
+
+    #[test]
+    fn store_secret_scan_config_writes_all_three_values_and_replaces_the_node() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_secret_scan_config(SecretScanPolicy::Flag, 64, true).unwrap();
+        assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Flag);
+        assert_eq!(reg.load_secret_scan_context_chars().unwrap(), 64);
+        assert!(reg.load_sync_scan_enabled().unwrap());
+
+        reg.store_secret_scan_config(SecretScanPolicy::Redact, 12, false)
+            .unwrap();
+        assert_eq!(reg.load_secret_scan_policy().unwrap(), SecretScanPolicy::Redact);
+        assert_eq!(reg.load_secret_scan_context_chars().unwrap(), 12);
+        assert!(!reg.load_sync_scan_enabled().unwrap());
+
+        let nodes = reg
+            .db
+            .session()
+            .execute("MATCH (n:_SecretScanConfig) RETURN n")
+            .unwrap();
+        assert_eq!(nodes.rows().len(), 1, "the config stays a singleton node");
     }
 
     #[test]
