@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod certification_rule;
+pub mod commit_source_backfill;
 mod database_manager;
 pub mod entity_dedup;
 pub mod entity_fuzzy;
@@ -70,7 +71,7 @@ pub use graph_traversal::{
 };
 pub use layer_stack::{
     AuditMode, EdgeRewrite, LayerStack, PAGE_FILTER_MAX_REFETCHES, PageShadowFilter, PendingAudit, WRITE_CHUNK_SIZE,
-    changes_consensus_compared_property, diff_properties_match,
+    carries_sync_source, changes_consensus_compared_property, diff_properties_match,
 };
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};

@@ -769,6 +769,19 @@ pub const FINGERPRINT_RULE_VERSION: i64 = 2;
 /// without it still holds fingerprints from the earlier rule.
 pub const FINGERPRINT_RULE_MARKER: &str = "fingerprint_rule";
 
+/// The commit-source backfill the engine runs today. A layer's metadata sentinel records it once every live commit in
+/// the layer has been brought to the source its own properties derive.
+///
+/// The marker test is equality. A build that finds another version runs the pass again, so a rollback and a
+/// roll-forward re-cover whatever the other build wrote.
+pub const COMMIT_SOURCE_BACKFILL_VERSION: i64 = 2;
+
+/// The sentinel property that records [`COMMIT_SOURCE_BACKFILL_VERSION`]. A layer without it has not been backfilled.
+pub const COMMIT_SOURCE_BACKFILL_MARKER: &str = "commit_source_backfill";
+
+/// The actor on timeline entries the commit-source backfill writes.
+pub const COMMIT_SOURCE_BACKFILL_ACTOR: &str = "backfill:commit-source";
+
 /// The actor on the timeline entry that records a recovered certification.
 pub const CERTIFICATION_RECOVERY_ACTOR: &str = "system:certification:recover";
 
@@ -1554,6 +1567,9 @@ pub struct ImportResult {
     /// Edges dropped because their target canonical IDs were not found in the
     /// destination layer. Each entry is `(target_canonical_id, edge_type)`.
     pub dropped_edges: Vec<(String, String)>,
+    /// How many commit copies arrived carrying a `_coord_source` that the copy did not keep, because it was dropped or
+    /// replaced by the value the copy's own properties derive. It is 0 or 1 for one node.
+    pub discarded_commit_sources: usize,
 }
 
 /// A single result row from a federated query, annotated with its source layer.

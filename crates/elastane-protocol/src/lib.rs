@@ -185,11 +185,28 @@ pub struct InternalizeResponse {
     pub canonical_id: String,
     pub edges_imported: usize,
     pub dropped_edges: Vec<(String, String)>,
+    /// Whether the internalize dropped or replaced a carried commit `_coord_source`: 1 for a commit that did, 0 for any
+    /// copy that did not. A server built before the field omits it, and a client then shows the count as not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discarded_commit_sources: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckResponse {
     pub ok: bool,
+}
+
+/// The reply to `/sync/import-subgraph`.
+///
+/// The count is optional because a server built before commits carried a source key sends only `ok`. A client reads
+/// that reply as a successful import whose count was not reported, which is not the same as zero.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncImportResponse {
+    pub ok: bool,
+    /// Commit copies whose carried `_coord_source` the import did not keep, because it was dropped or replaced by the
+    /// value the copy's own properties derive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discarded_commit_sources: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2019,6 +2036,11 @@ pub struct MemoryImportRequest {
 pub struct MemoryImportResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
+    /// Whether the import dropped or replaced a carried commit `_coord_source`: 1 for a commit that did, 0 for any
+    /// import that did not. A server built before the field omits it, and a client then shows the count as not
+    /// reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discarded_commit_sources: Option<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -5080,6 +5102,92 @@ mod tests {
         assert!(!serde_json::to_string(&plain).unwrap().contains("write_revision"));
         // Unknown fields still fail loudly.
         assert!(serde_json::from_str::<MemoryAddRequest>(r#"{"content":"x","actor":"me","bogus":1}"#).is_err());
+    }
+
+    /// Catches a new client that reads an old server's reply as a failure or as a count of zero. The old shapes carry no
+    /// count, so the field must read as absent.
+    #[test]
+    fn an_import_reply_without_the_discard_count_reads_as_not_reported() {
+        let memory: MemoryImportResponse =
+            serde_json::from_str(r#"{"canonical_id":"notes:a","layer_id":"shared"}"#).unwrap();
+        assert_eq!(memory.discarded_commit_sources, None);
+
+        let sync: SyncImportResponse = serde_json::from_str(r#"{"ok":true}"#).unwrap();
+        assert!(sync.ok);
+        assert_eq!(sync.discarded_commit_sources, None);
+
+        let zero: SyncImportResponse = serde_json::from_str(r#"{"ok":true,"discarded_commit_sources":0}"#).unwrap();
+        assert_eq!(zero.discarded_commit_sources, Some(0));
+    }
+
+    /// Catches a new client that reads an old server's internalize reply as a failure or as a count of zero, and a
+    /// new server whose reply an old client refuses. It cannot prove the server fills the count.
+    #[test]
+    fn an_internalize_reply_carries_the_discard_count_only_when_reported() {
+        #[derive(Deserialize)]
+        struct OldInternalize {
+            canonical_id: String,
+            edges_imported: usize,
+            dropped_edges: Vec<(String, String)>,
+        }
+
+        let old: InternalizeResponse =
+            serde_json::from_str(r#"{"canonical_id":"notes:a","edges_imported":2,"dropped_edges":[]}"#).unwrap();
+        assert_eq!(old.discarded_commit_sources, None);
+
+        let reported = serde_json::to_string(&InternalizeResponse {
+            canonical_id: "notes:a".to_owned(),
+            edges_imported: 2,
+            dropped_edges: Vec::new(),
+            discarded_commit_sources: Some(1),
+        })
+        .unwrap();
+        assert!(reported.contains(r#""discarded_commit_sources":1"#));
+        let seen_by_old: OldInternalize = serde_json::from_str(&reported).unwrap();
+        assert_eq!(seen_by_old.canonical_id, "notes:a");
+        assert_eq!(seen_by_old.edges_imported, 2);
+        assert!(seen_by_old.dropped_edges.is_empty());
+
+        let unreported = serde_json::to_string(&InternalizeResponse {
+            canonical_id: "notes:a".to_owned(),
+            edges_imported: 2,
+            dropped_edges: Vec::new(),
+            discarded_commit_sources: None,
+        })
+        .unwrap();
+        assert!(!unreported.contains("discarded_commit_sources"));
+    }
+
+    /// Catches a new server whose reply an old client refuses. The old client's reply types are `ok` alone and the
+    /// two original import fields alone, and neither denies unknown fields.
+    #[test]
+    fn an_import_reply_with_the_discard_count_still_reads_in_the_old_shape() {
+        #[derive(Deserialize)]
+        struct OldAck {
+            ok: bool,
+        }
+        #[derive(Deserialize)]
+        struct OldMemoryImport {
+            canonical_id: String,
+            layer_id: LayerId,
+        }
+
+        let sync = serde_json::to_string(&SyncImportResponse {
+            ok: true,
+            discarded_commit_sources: Some(2),
+        })
+        .unwrap();
+        assert!(serde_json::from_str::<OldAck>(&sync).unwrap().ok);
+
+        let memory = serde_json::to_string(&MemoryImportResponse {
+            canonical_id: "notes:a".to_owned(),
+            layer_id: LayerId::new("shared").unwrap(),
+            discarded_commit_sources: Some(1),
+        })
+        .unwrap();
+        let old: OldMemoryImport = serde_json::from_str(&memory).unwrap();
+        assert_eq!(old.canonical_id, "notes:a");
+        assert_eq!(old.layer_id.as_str(), "shared");
     }
 }
 

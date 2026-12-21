@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod backup_cmd;
+mod commit_source_cmd;
 mod connect;
 mod connector_config;
 mod connectors;
@@ -864,6 +865,30 @@ enum DbAction {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
         #[arg(default_value = "default")]
         name: String,
+
+        /// Preview what would change without modifying nodes.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+
+    /// Give stored commits the source key their own properties derive, so a
+    /// source retire reaches them. Runs cold (no server attached).
+    ///
+    /// The same backfill runs once per layer when a database opens. This
+    /// command ignores that marker, so run it after a rollback and a
+    /// roll-forward between builds. Use `--dry-run` to see the counts first.
+    BackfillCommitSources {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Backfill a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Backfill every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
 
         /// Preview what would change without modifying nodes.
         #[arg(long, default_value_t = false)]
@@ -1860,6 +1885,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 Ok(())
             }
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
+            DbAction::BackfillCommitSources {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+            } => commit_source_cmd::run_backfill_commit_sources(&name, layer.as_deref(), all_layers, dry_run),
             DbAction::RevertFingerprints { name } => fingerprint_cmd::run_revert_fingerprints(&name),
             DbAction::MigrateStorage {
                 name,
@@ -3782,6 +3813,13 @@ fn cmd_materialize_trigger(name: &str, canonical_id: &str, trigger_layer: &str, 
                     import.edges_imported,
                     if import.edges_imported == 1 { "" } else { "s" },
                 );
+                if import.discarded_commit_sources > 0 {
+                    println!(
+                        "    {} commit copy(ies) arrived with a source their own repository and SHA do not give, and \
+                         the target did not keep it.",
+                        import.discarded_commit_sources
+                    );
+                }
             }
             Ok(())
         }
@@ -4180,6 +4218,8 @@ fn cmd_sync(options: &SyncOptions, json: bool, run: SyncRunOptions) -> CliResult
             deleted: usize,
             edges_imported: usize,
             dropped_edges: Vec<DroppedEdge<'a>>,
+            /// Null when the target did not report the count, which is not the same as zero.
+            discarded_commit_sources: Option<usize>,
             dry_run: bool,
             removal_cap: Option<usize>,
             exceeds_removal_cap: bool,
@@ -4210,6 +4250,8 @@ fn cmd_sync(options: &SyncOptions, json: bool, run: SyncRunOptions) -> CliResult
             deleted: report.deleted,
             edges_imported: report.edges_imported,
             dropped_edges,
+            discarded_commit_sources: (!report.discarded_commit_sources_unreported)
+                .then_some(report.discarded_commit_sources),
             dry_run: report.dry_run,
             removal_cap: report.removal_cap,
             exceeds_removal_cap: report.exceeds_removal_cap,
@@ -4247,6 +4289,7 @@ fn cmd_sync(options: &SyncOptions, json: bool, run: SyncRunOptions) -> CliResult
             report.dropped_edges.len()
         );
         print_sync_changes("", &report);
+        print_discarded_commit_sources("", &report);
         print_page_decree_skips("", &report);
     }
 
@@ -4270,6 +4313,22 @@ fn print_sync_changes(prefix: &str, report: &elastane_engine::SyncReport) {
         for id in ids {
             println!("{prefix}{action}: {id}");
         }
+    }
+}
+
+/// Says how many commit copies did not keep the source they arrived with. The target derives a commit's source from the
+/// copy's own repository and SHA, so a carried value that disagrees is dropped or replaced.
+fn print_discarded_commit_sources(prefix: &str, report: &elastane_engine::SyncReport) {
+    if report.discarded_commit_sources_unreported {
+        println!(
+            "{prefix}Commit copies that arrived with a source the target did not keep: not reported. The target server \
+             predates the count."
+        );
+    } else if report.discarded_commit_sources > 0 {
+        println!(
+            "{prefix}{} commit copy(ies) arrived with a source their own repository and SHA do not give, and the target did not keep it.",
+            report.discarded_commit_sources
+        );
     }
 }
 
@@ -4395,6 +4454,7 @@ fn print_sync_rule_batch(batch: &SyncRuleBatch, json: bool) -> CliResult<()> {
             report.dropped_edges.len()
         );
         print_sync_changes(&format!("[{}] ", result.rule_id), report);
+        print_discarded_commit_sources(&format!("[{}] ", result.rule_id), report);
         print_page_decree_skips(&format!("[{}] ", result.rule_id), report);
     }
     Ok(())

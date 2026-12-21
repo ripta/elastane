@@ -162,6 +162,7 @@ the data it operates on:
 | `db layers` | Local-or-remote |
 | `db embedding` | Local-only |
 | `db migrate-metadata` | Local-only |
+| `db backfill-commit-sources` | Local-only |
 | `db revert-fingerprints` | Local-only |
 | `db reembed` | Local-only |
 | `db gc lineage-embedding` | Local-only (the admin endpoint serves a remote operator) |
@@ -382,6 +383,17 @@ The repo identity (origin URL or `--repo-name` override) is the namespace
 segment of every commit's deterministic canonical ID; keep it stable across
 machines so re-ingestion deduplicates correctly.
 
+Every commit node also carries its source in `_coord_source`, as
+`@repo/{repository}`, the same key a doc chunk of that repo carries. The server
+writes it and no caller can set it. The layer stack derives it from the commit's
+own `repository` property, and only after a check that `repository` and
+`commit_sha` rebuild the commit's ID. A write that fails that check is refused.
+A commit whose `commit_sha` is not a full SHA is stored without the key. So is a
+commit whose `repository` is unusable or starts with `@repo/` or `@corpus/`.
+[`retire source`](#elastane-retire) matches a repo's commits through this key.
+[`db backfill-commit-sources`](#elastane-db-backfill-commit-sources) gives the
+key to commits stored before it existed.
+
 Both ingest commands resolve the run's target layer before they read anything or write
 anything, and the run summary names that layer and its tier. The `--dry-run` of a remote
 run does this too. See [`elastane route add`](#elastane-route-add) for the rules. Both flags are
@@ -513,6 +525,15 @@ clearing the decree at the source. An advisory decree on such a node is stripped
 on the way in, by a local sync and by a remote server alike, and the copy is
 marked as derived from a decree, as `memory internalize` marks its copies.
 
+A copy of an `ingest:commit:` node never keeps a `_coord_source` that its own
+`repository` and `commit_sha` do not derive. The target sets the derived value, or
+drops the carried one. The summary prints how many commit copies lost a carried
+key, when the count is not zero, and the JSON report carries it as
+`discarded_commit_sources`. A remote target returns the same count from
+`/sync/import-subgraph`. A target server that predates the count returns none.
+The summary then says the count is not reported, and the JSON field is `null`.
+That is not the same as zero.
+
 ### elastane db create
 
 Create a new database with a tier hierarchy.
@@ -614,6 +635,48 @@ elastane db migrate-metadata [NAME] [--dry-run]
 |------|-------------|
 | `NAME` | Database slug (default: `default`) |
 | `--dry-run` | Report what would change without modifying nodes |
+
+### elastane db backfill-commit-sources
+
+Give stored commit nodes the `_coord_source` key their own `repository` and
+`commit_sha` derive, so that [`retire source`](#elastane-retire) reaches them.
+Idempotent. It sets a missing key, corrects a wrong one, and removes a key on a
+commit that derives none. A commit that already holds the key it derives is left
+alone. It never trusts a stored key, because a copy stored before the upgrade,
+or by an older build after a rollback, can carry a value no check ever saw.
+
+The same backfill runs once per layer when a database opens, before the server
+binds any listener. A marker on the layer records that it ran. This command
+ignores the marker. Run it after a rollback and a roll-forward between builds,
+where the open-time pass sees a current marker and skips the layer. After a
+clean apply it writes this build's marker version.
+
+```
+elastane db backfill-commit-sources [NAME] (--layer ID | --all-layers) [--dry-run]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer ID` | Backfill one layer. Conflicts with `--all-layers` |
+| `--all-layers` | Backfill every registered layer in sequence |
+| `--dry-run` | Report what would change without modifying nodes |
+
+It runs cold, with no server attached. The report counts, per layer, the commits
+read and the keys set, corrected and removed. It counts the commits that already
+hold the key they derive. It also counts how many of the changed commits are
+synced copies. A synced copy gets the same key as a native commit, and its
+timeline entry is audit-only, so the change feed never serves it and a two-way
+sync does not echo it back. It lists the unmatched commits by ID, up to 20. A
+commit is unmatched when no source can be derived for it. The report says which
+reason applies: no full SHA or no usable `repository`, or a `repository` and SHA
+that do not rebuild the ID. Remove an unmatched commit with `retire ids`.
+
+Each change is a timeline entry under the actor `backfill:commit-source`. The
+backfill keeps each commit's body, embedding and embedding configuration. It
+re-embeds nothing and leaves the catch-up tips alone. A node that fails is
+logged and named in a summary, and the layer keeps serving. A failure leaves the
+marker unwritten, so the next open tries again, and the command exits non-zero.
 
 ### elastane db revert-fingerprints
 
@@ -927,6 +990,12 @@ the node's `last_ingested_at` is not later than the entry, so a source ingested
 again after a copy was removed is not flagged. It is local-only and deletes nothing.
 Remove the copies by other means. `--json` prints an array with one object per copy, holding
 `layer`, `canonical_id`, `signals` and `materialized_from`.
+
+A promoted commit can arrive with a source key that its repository and SHA do
+not give. The target layer does not keep such a key. The manual `trigger` prints
+a line under the tier when it discarded one or more keys. It prints nothing when
+the count is zero. Automatic materialization logs a warning that names the
+target layer and the count.
 
 `config get` and `config set` control automatic promotion per tier. It is off by
 default. A `set` applies immediately to a running `elastane serve`; no restart is
@@ -1874,6 +1943,13 @@ A section of a page is refused: an ID that starts with `ingest:doc:`,
 `wiki:page:` or `page:`. One copied section would make a version of its page that
 wins over the full page in the target layer. The error names what to do instead.
 
+An internalized `ingest:commit:` node does not keep the `_coord_source` it carries.
+The server derives the key from the node's own `repository` and `commit_sha`. The
+table output shows `Commit source keys discarded`, which is `1` when the copy
+dropped or replaced a carried key and `0` otherwise. It reads `not reported`
+against a server that predates the count. The JSON output omits the field in that
+case.
+
 #### memory add-batch
 
 Bulk-add memories from stdin (a JSON array or JSONL stream). The defaults
@@ -1941,6 +2017,14 @@ under `memory internalize`: the root ID starts with `ingest:doc:`, `wiki:page:` 
 `page:`. The error names the remedy for that prefix. Only the root decides, so an
 exported fact that points at chunks still imports, and so does an `ingest:commit:`
 node.
+
+An imported `ingest:commit:` node does not keep the `_coord_source` it arrives
+with. The server derives the key from the node's own `repository` and
+`commit_sha`, and drops a carried key that does not derive. The table output ends
+with `Commit source keys discarded`, which is `1` when the import dropped or
+replaced a carried key and `0` otherwise. It reads `not reported` against a server
+that predates the count. That is not the same as `0`. The JSON output omits the
+field in that case.
 
 ### elastane page
 
@@ -2011,7 +2095,7 @@ Common flags:
 |--------|-----------------|
 | `page PAGE_KEY` | Every live section of one ingested page, such as `ingest:doc:docs:guide.md`. A section ID is refused, and the error names its page key |
 | `ids ID...` | Single nodes under `ingest:`, such as a section or an `ingest:commit:` node. Every ID must have a live copy in the layer, or nothing is retired |
-| `source SOURCE` | Every ingested chunk of one source in the layer, in the printed form `db gc scan --force-source` takes, such as `@repo/github.com/org/web`. Local only |
+| `source SOURCE` | Every ingested chunk and every commit of one source in the layer, in the printed form `db gc scan --force-source` takes, such as `@repo/github.com/org/web`. Local only |
 
 A `page` or `ids` retire runs against a local database or a remote instance. A
 local instance opens the database directly. A remote instance calls
@@ -2023,10 +2107,32 @@ refuses a remote instance.
 
 A `source` retire is held to the layer cap that `db gc scan` uses. It refuses to
 retire more than 10% of the layer's live nodes, rounded up, unless `--force` is
-passed. A chunk with no source coordinates cannot be attributed to a source. It
-is not retired. Commit nodes (`ingest:commit:`) are never matched, because commit
-ingest records no source coordinates. The command reports how many of each there
-are. Retire both by ID with `retire ids`.
+passed. The cap counts doc chunks and commits together. The preview and the
+apply report doc chunks and commits separately.
+
+A chunk with no source coordinates cannot be attributed to a source. It is not
+retired. The command reports how many there are, and `retire ids` removes them.
+
+A commit (`ingest:commit:`) matches when its stored `_coord_source` is the source
+and also equals the source its own `repository` and `commit_sha` derive. A synced
+copy follows the same rule as a native commit. The check reads those properties
+and parses no ID. A forged or stale key therefore never matches. The command
+counts three kinds of commit apart from the matched ones:
+
+- A commit whose stored key disagrees with the derived one is not matched. The
+  report names `db backfill-commit-sources`, which corrects the key.
+- A commit of the source that has no key yet would match once the backfill stamps
+  it. The report counts it and names the same command.
+- A commit that derives no source cannot be attributed to any source. It has no
+  full SHA, or its `repository` and SHA do not rebuild its ID, or its
+  `repository` is unusable or starts with a source marker. The report counts
+  these apart from chunks with no coordinates and names `retire ids`. They are
+  never re-normalized or guessed.
+
+A commit ingested under an older repo-identity normalization keeps the source it
+was ingested under. A retire of the current source does not reach it. Retire the
+old source to remove it, as `ingest-docs` suggests when it detects a renamed
+origin.
 
 Wiki pages are not retired here. Remove one with `page_delete` and bring it back
 with `page_restore`. `db gc revive` refuses wiki pages, so a retire there would
