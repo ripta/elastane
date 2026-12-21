@@ -169,11 +169,33 @@ elastane secret-policy set \
     --instance https://elastane.corp.example.com
 ```
 
-The running server caches all three values at startup, so a `set` change
-does **not** take effect until the next `elastane serve` restart. The CLI
-prints that reminder after every successful `set`. Plan the change window
-accordingly — the registry update is atomic, but the active server keeps
-running with the cached values until it's bounced.
+A `set` against a remote instance applies immediately to the running server.
+No restart is needed. The server writes the registry and the live values in
+the same request, and the CLI prints:
+
+```
+Note: the running `elastane serve` applied this change immediately; no restart needed.
+```
+
+With `--db-dir` or a `local://` instance, the CLI writes the registry
+directly. It does so only when no server holds the directory. The next
+`elastane serve` start on that directory applies the change, and the CLI
+prints the directory it wrote to:
+
+```
+Note: `elastane serve` reads these values at startup; the next server start on `<dir>` applies them.
+```
+
+A server that predates live reload reads all three values only at startup.
+Against such a server the registry is updated, but the running server keeps
+enforcing the old values until it restarts. The CLI says so:
+
+```
+Note: a running `elastane serve` caches these values at startup. Restart the server for the change to take effect.
+```
+
+All three values are written in one registry transaction. A failed `set`
+stores none of them, so the running server keeps enforcing what `get` reports.
 
 `reject` is the safe default: loud failure beats silent corruption when a
 credential is at stake. `redact` accepts ingest from sources known to
@@ -246,10 +268,10 @@ Toggle the opt-in via `elastane secret-policy`:
 elastane secret-policy set --scan-on-sync true --instance https://elastane.corp.example.com
 ```
 
-The change persists in `_registry.db` immediately, but the running server
-caches the value at startup — restart `elastane serve` for the new setting
-to take effect on incoming sync imports. The CLI prints that reminder after
-every successful `set`.
+A `set` against a remote instance applies to the next sync import with no
+restart. A local `set` takes effect at the next `elastane serve` start. A
+server that predates live reload still needs a restart. See Step 3 above
+for the notes the CLI prints in each case.
 
 ## Sharing an allowlist across personal instances
 

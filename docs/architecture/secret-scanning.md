@@ -41,10 +41,16 @@ stake.
 | `redact` | The matched span is replaced with a marker; the redacted text is stored. | Stored content + `secret_scan_action="redacted"` + `secret_scan_hits_json` carrying `{rule_id, offset, redacted_offset}` per hit. The matched bytes are never persisted. |
 | `flag` | The original text is stored unchanged with a marker that downstream queries can filter on. | Original content + `secret_scan_action="flagged"` + `secret_scan_hits_json` carrying `{rule_id, offset}` per hit. |
 
-Inspect or change the policy with `elastane secret-policy {get, set}`. The
-running server caches the policy at startup, so a `set` change does not
-take effect until the next `elastane serve` restart — the CLI prints that
-reminder after every successful set.
+Inspect or change the policy with `elastane secret-policy {get, set}`.
+A `set` against a remote instance applies to the running server at once, with
+no restart. A local `set` through `--db-dir` or a `local://` instance writes
+the registry directly, and the next `elastane serve` start applies it. A
+server that predates live reload reads the policy only at startup and needs a
+restart, and the CLI prints a note saying so.
+
+Each scanning request reads one copy of the policy, `scan_on_sync`, and the
+context window size. A change therefore never splits one ingest between two
+policies. Nodes that are already stored are not rescanned.
 
 ## On-hit contract
 
@@ -134,8 +140,9 @@ that the source instance allowlists may still fire on the target. Enabling
 it accepts that lossiness in exchange for defense-in-depth.
 
 Toggle `scan_on_sync` with `elastane secret-policy set --scan-on-sync true`
-(or `false`). Like the policy, the running server caches the value at
-startup, so the change only takes effect after a restart.
+(or `false`). Like the policy, a remote `set` applies to the next sync import
+with no restart. A local `set` applies at the next `elastane serve` start. A
+server that predates live reload needs a restart.
 
 ## Ruleset provenance
 
