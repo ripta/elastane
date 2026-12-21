@@ -17081,11 +17081,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Redact)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Redact, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -17129,11 +17125,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Flag)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Flag, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -17238,7 +17230,7 @@ mod tests {
                 dir.path().to_path_buf(),
                 None,
                 move |manager: &DatabaseManager| {
-                    manager.registry().unwrap().store_secret_scan_policy(policy).unwrap();
+                    seed_secret_scan(manager.registry().unwrap(), policy, None);
                 },
             );
             let client = reqwest::blocking::Client::new();
@@ -18032,11 +18024,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Redact)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Redact, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18073,11 +18061,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Flag)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Flag, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18114,11 +18098,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Flag)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Flag, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18376,11 +18356,7 @@ mod tests {
         init_search_db(dir.path());
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Reject)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Reject, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18566,8 +18542,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Reject).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Reject, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18609,8 +18584,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Redact, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18655,8 +18629,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Redact, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18690,8 +18663,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Flag, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18782,8 +18754,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Flag, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18880,8 +18851,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Reject).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Reject, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18929,11 +18899,7 @@ mod tests {
             dir.path().to_path_buf(),
             Some(provider),
             |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Redact)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Redact, None);
             },
         );
         let client = reqwest::blocking::Client::new();
@@ -20602,11 +20568,7 @@ mod tests {
         init_search_db(dir.path());
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Flag)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Flag, None);
             });
         let client = reqwest::blocking::Client::new();
         let cid = add_memory(
@@ -21193,9 +21155,18 @@ mod tests {
 
     // ── kept-body secret scan ───────────────────────────────────────
 
+    fn seed_secret_scan(registry: &LayerRegistry, policy: SecretScanPolicy, scan_on_sync: Option<bool>) {
+        let context_chars = registry.load_secret_scan_context_chars().unwrap();
+        let scan_on_sync = scan_on_sync.unwrap_or_else(|| registry.load_sync_scan_enabled().unwrap());
+
+        registry
+            .store_secret_scan_config(policy, context_chars, scan_on_sync)
+            .unwrap();
+    }
+
     fn server_with_policy(dir: &Path, policy: SecretScanPolicy) -> TestServer {
         spawn_server_with_extraction_and_setup(dir.to_path_buf(), None, move |manager: &DatabaseManager| {
-            manager.registry().unwrap().store_secret_scan_policy(policy).unwrap();
+            seed_secret_scan(manager.registry().unwrap(), policy, None);
         })
     }
 

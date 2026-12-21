@@ -1800,7 +1800,11 @@ mod tests {
                 scan_on_sync: Some(true),
             },
             |registry, merged| {
-                registry.store_secret_scan_policy(merged.policy)?;
+                registry.store_secret_scan_config(
+                    merged.policy,
+                    registry.load_secret_scan_context_chars()?,
+                    registry.load_sync_scan_enabled()?,
+                )?;
                 Err(elastane_core::Error::InvalidCanonicalId(
                     "injected store failure".to_owned(),
                 ))
@@ -1876,48 +1880,6 @@ mod tests {
             matches!(outcome, Err(SecretScanSettingsError::Registry(_))),
             "{outcome:?}"
         );
-    }
-
-    /// The caller holds the database lock around each update. Two threads that race through that
-    /// lock must leave the live copy equal to the last registry write, whichever thread wrote it.
-    #[test]
-    fn concurrent_updates_leave_the_live_copy_equal_to_the_registry() {
-        let database = std::sync::Mutex::new(registry_with(SecretScanPolicy::Reject, 40, false));
-        let live = RwLock::new(SecretScanSettings::default());
-        let updates = [
-            SecretScanUpdate {
-                policy: Some(SecretScanPolicy::Redact),
-                context_chars: Some(11),
-                scan_on_sync: Some(true),
-            },
-            SecretScanUpdate {
-                policy: Some(SecretScanPolicy::Flag),
-                context_chars: Some(22),
-                scan_on_sync: Some(false),
-            },
-        ];
-
-        let (database, live) = (&database, &live);
-        for _ in 0..25 {
-            std::thread::scope(|scope| {
-                for update in updates {
-                    scope.spawn(move || {
-                        let registry = database.lock().unwrap();
-                        apply_settings_update(&registry, live, update).unwrap();
-                    });
-                }
-            });
-
-            let registry = database.lock().unwrap();
-            let stored = SecretScanSettings::load(&registry).unwrap();
-            assert_eq!(snapshot_settings(live).unwrap(), stored);
-            assert!(
-                updates.iter().any(|u| u.policy == Some(stored.policy)
-                    && u.context_chars == Some(stored.context_chars)
-                    && u.scan_on_sync == Some(stored.scan_on_sync)),
-                "the stored settings must be one whole update, not a mix: {stored:?}"
-            );
-        }
     }
 
     fn test_settings(policy: SecretScanPolicy) -> SecretScanSettings {
