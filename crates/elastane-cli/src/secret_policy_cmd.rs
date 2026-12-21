@@ -1,3 +1,10 @@
+//! `elastane secret-policy` get and set.
+//!
+//! A remote set writes the registry and updates the running server in the same request. The CLI
+//! says so only when the response carries `applied_live`, and prints the restart note against an
+//! older server that omits it. A local set runs only when no server holds the directory's advisory
+//! lock, so the next `serve` start on that directory applies it.
+
 use std::path::{Path, PathBuf};
 
 use clap::{Subcommand, ValueEnum};
@@ -89,6 +96,46 @@ pub(crate) enum SecretPolicyAction {
 }
 
 // ---------------------------------------------------------------------------
+// Set disposition
+// ---------------------------------------------------------------------------
+
+/// What a completed set tells the operator about when the change takes effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SetApplied {
+    /// The server that answered also updated the settings it enforces.
+    Live,
+    /// The server predates live reload, so it keeps enforcing its startup values.
+    RestartRequired,
+    /// Local write against a stopped server. The directory is named because no server is running.
+    NextStart(PathBuf),
+}
+
+impl SetApplied {
+    fn from_response(response: &AdminSecretPolicySetResponse) -> Self {
+        if response.applied_live {
+            Self::Live
+        } else {
+            Self::RestartRequired
+        }
+    }
+
+    fn note(&self) -> String {
+        match self {
+            Self::Live => {
+                "Note: the running `elastane serve` applied this change immediately; no restart needed.".to_string()
+            }
+            Self::RestartRequired => "Note: a running `elastane serve` caches these values at startup. \
+         Restart the server for the change to take effect."
+                .to_string(),
+            Self::NextStart(dir) => format!(
+                "Note: `elastane serve` reads these values at startup; the next server start on `{}` applies them.",
+                dir.display()
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
 
@@ -137,11 +184,15 @@ async fn run_secret_policy_async(action: SecretPolicyAction) -> CliResult<()> {
             }
             let policy = policy.map(SecretScanPolicy::from);
             if let Some(dir) = db_dir {
-                return cmd_set_local(&dir, policy, scan_on_sync, context_chars);
+                return cmd_set_local(&dir, policy, scan_on_sync, context_chars).map(|_| ());
             }
             match connect_admin_transport(project.as_deref(), instance.as_deref()).await? {
-                AdminTarget::Local { db_dir } => cmd_set_local(&db_dir, policy, scan_on_sync, context_chars),
-                AdminTarget::Remote(transport) => cmd_set_remote(&transport, policy, scan_on_sync, context_chars).await,
+                AdminTarget::Local { db_dir } => {
+                    cmd_set_local(&db_dir, policy, scan_on_sync, context_chars).map(|_| ())
+                }
+                AdminTarget::Remote(transport) => cmd_set_remote(&transport, policy, scan_on_sync, context_chars)
+                    .await
+                    .map(|_| ()),
             }
         }
     }
@@ -168,7 +219,7 @@ fn cmd_set_local(
     policy: Option<SecretScanPolicy>,
     scan_on_sync: Option<bool>,
     context_chars: Option<usize>,
-) -> CliResult<()> {
+) -> CliResult<SetApplied> {
     let manager = open_existing(db_dir)?;
     let registry = manager.registry().ok_or_else(|| CliError::Server {
         reason: "database has no registry".to_string(),
@@ -184,12 +235,14 @@ fn cmd_set_local(
         .map_err(CliError::Core)?;
 
     let effective = crate::secret_scan::SecretScanSettings::load(registry).map_err(CliError::Core)?;
+    let applied = SetApplied::NextStart(db_dir.to_path_buf());
     print_set(
         effective.policy.as_str(),
         effective.scan_on_sync,
         effective.context_chars,
+        &applied,
     );
-    Ok(())
+    Ok(applied)
 }
 
 // ---------------------------------------------------------------------------
@@ -212,7 +265,7 @@ async fn cmd_set_remote(
     policy: Option<SecretScanPolicy>,
     scan_on_sync: Option<bool>,
     context_chars: Option<usize>,
-) -> CliResult<()> {
+) -> CliResult<SetApplied> {
     let request = AdminSecretPolicySetRequest {
         policy: policy.map(|p| p.as_str().to_owned()),
         scan_on_sync,
@@ -224,8 +277,14 @@ async fn cmd_set_remote(
     let response: AdminSecretPolicySetResponse = serde_json::from_slice(&body).map_err(|e| CliError::Server {
         reason: format!("failed to parse admin secret-policy-set response: {e}"),
     })?;
-    print_set(&response.policy, response.scan_on_sync, response.context_chars);
-    Ok(())
+    let applied = SetApplied::from_response(&response);
+    print_set(
+        &response.policy,
+        response.scan_on_sync,
+        response.context_chars,
+        &applied,
+    );
+    Ok(applied)
 }
 
 // ---------------------------------------------------------------------------
@@ -258,16 +317,13 @@ fn print_get(policy: &str, scan_on_sync: bool, context_chars: usize, format: Inf
     }
 }
 
-fn print_set(policy: &str, scan_on_sync: bool, context_chars: usize) {
+fn print_set(policy: &str, scan_on_sync: bool, context_chars: usize, applied: &SetApplied) {
     eprintln!("Updated secret-scan policy:");
     eprintln!("  policy:        {policy}");
     eprintln!("  scan_on_sync:  {scan_on_sync}");
     eprintln!("  context_chars: {context_chars}");
     eprintln!();
-    eprintln!(
-        "Note: a running `elastane serve` caches these values at startup. \
-         Restart the server for the change to take effect."
-    );
+    eprintln!("{}", applied.note());
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +408,51 @@ mod tests {
         cmd_get_local(dir.path(), InfoFormat::Json).unwrap();
     }
 
+    const RESTART_NOTE: &str = "Note: a running `elastane serve` caches these values at startup. \
+         Restart the server for the change to take effect.";
+
+    fn set_response_from_json(json: &str) -> AdminSecretPolicySetResponse {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn live_note_says_no_restart_needed() {
+        let response = set_response_from_json(
+            r#"{"policy":"reject","scan_on_sync":false,"context_chars":20,"applied_live":true}"#,
+        );
+        let applied = SetApplied::from_response(&response);
+        assert_eq!(applied, SetApplied::Live);
+        let note = applied.note();
+        assert!(note.contains("no restart needed"), "{note}");
+        assert!(!note.contains("Restart the server"), "{note}");
+    }
+
+    #[test]
+    fn response_without_applied_live_keeps_the_restart_note() {
+        let response = set_response_from_json(r#"{"policy":"reject","scan_on_sync":false,"context_chars":20}"#);
+        let applied = SetApplied::from_response(&response);
+        assert_eq!(applied, SetApplied::RestartRequired);
+        assert_eq!(applied.note(), RESTART_NOTE);
+    }
+
+    #[test]
+    fn next_start_note_names_the_directory_and_claims_no_running_server() {
+        let note = SetApplied::NextStart(PathBuf::from("/data/instance-a")).note();
+        assert!(note.contains("/data/instance-a"), "{note}");
+        assert!(note.contains("next server start"), "{note}");
+        assert!(!note.contains("running"), "{note}");
+    }
+
+    #[test]
+    fn local_set_reports_next_start_on_the_opened_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+
+        let applied = cmd_set_local(dir.path(), Some(SecretScanPolicy::Flag), None, None).unwrap();
+        assert_eq!(applied, SetApplied::NextStart(dir.path().to_path_buf()));
+        assert!(applied.note().contains(&dir.path().display().to_string()));
+    }
+
     #[test]
     fn local_set_persists_each_field() {
         let dir = tempfile::tempdir().unwrap();
@@ -404,9 +505,10 @@ mod tests {
         assert!(!initial.scan_on_sync);
 
         // Update everything and confirm via a follow-up GET.
-        cmd_set_remote(&transport, Some(SecretScanPolicy::Redact), Some(true), Some(50))
+        let applied = cmd_set_remote(&transport, Some(SecretScanPolicy::Redact), Some(true), Some(50))
             .await
             .unwrap();
+        assert_eq!(applied, SetApplied::Live);
 
         let body = post_json(&transport, "/admin/secret-policy/get", &serde_json::json!({}), None)
             .await
