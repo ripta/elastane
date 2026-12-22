@@ -75,8 +75,13 @@ restarting** with the new value in place.
 This is cheap because `elastane serve` installs a graceful-shutdown
 handler: on `SIGTERM` (and `SIGINT`) it stops accepting new connections and
 **drains in-flight requests** before exiting. So a `systemctl restart`,
-`docker restart`, or Kubernetes rolling restart drains rather than drops —
-and a rolling restart achieves zero-dropped-request rotation.
+`docker restart`, or Kubernetes restart drains rather than drops.
+
+The server is the one writer of its database directory, and it holds an
+exclusive lock on that directory while it runs. A second server on the same
+directory exits before it reports ready. A restart therefore stops the old
+process first, and has a short gap with no server. Requests that arrive in the
+gap fail, so clients should retry.
 
 ### Observability
 
@@ -337,6 +342,8 @@ metadata:
   name: elastane
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels: { app: elastane }
   template:
@@ -416,8 +423,13 @@ kubectl rollout restart deployment/elastane
 ```
 
 **Rotation.** Update the `Secret` and `kubectl rollout restart
-deployment/elastane`. The rolling restart plus graceful SIGTERM drain gives
-zero-dropped-request rotation.
+deployment/elastane`. The old pod drains on SIGTERM and stops, then the new pod
+starts with the new value. There is a short gap between the two.
+
+**One replica, `Recreate`.** Keep `replicas: 1` and `strategy.type: Recreate`.
+The default `RollingUpdate` strategy starts the new pod before it stops the old
+one. The new pod then cannot take the database lock and never becomes ready, so
+the rollout stalls and the old pod keeps serving with the old secret.
 
 **Health.** The `httpGet` probes target the dedicated health listener, which
 binds a routable interface (`0.0.0.0:9110`) so the kubelet can reach it on
