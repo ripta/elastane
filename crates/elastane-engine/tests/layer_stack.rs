@@ -8676,6 +8676,29 @@ fn import_re_derives_the_source_of_a_commit_copy_and_counts_what_it_discards() {
     assert_eq!(copied_source(&stack, &replaced), Some(Value::String("@repo/a".into())));
 }
 
+/// Catches an import over an ID the layer already holds live that leaves two live nodes with that ID. The imported
+/// copy must be the live one.
+#[test]
+fn an_import_over_a_live_id_leaves_one_live_node() {
+    let mut stack = build_stack();
+    insert_named_node(stack.get_layer("private").unwrap(), "imp-1", "Memory", "from-private");
+    insert_named_node(stack.get_layer("shared").unwrap(), "imp-1", "Memory", "already-shared");
+
+    let subgraph = stack.get_layer("private").unwrap().export_subgraph("imp-1").unwrap();
+    in_transaction(&mut stack, "shared", |write| {
+        write
+            .import_subgraph_recorded("shared", &subgraph, &elastane_core::ImportMetadata::empty(), "alice")
+            .unwrap()
+    });
+
+    let live = stack
+        .get_layer("shared")
+        .unwrap()
+        .execute_query("MATCH (n {canonical_id: 'imp-1'}) WHERE n.retired_at IS NULL RETURN n.name")
+        .unwrap();
+    assert_eq!(live.rows(), [[Value::String("from-private".into())]]);
+}
+
 /// Catches a dry run that predicts a write the real run would refuse.
 #[test]
 fn the_dry_run_predicts_the_refusal_and_the_outcome_of_the_real_write() {
