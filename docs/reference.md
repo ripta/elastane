@@ -2019,6 +2019,10 @@ retires that copy, so the layer keeps one live node with the ID.
 elastane memory import [--file PATH] [--layer ID] [--actor NAME]
 ```
 
+An export that carries a source coordinate (`_coord_source`, `_coord_path` or
+`_coord_base_url`) on anything but a commit is refused, since only the server
+writes those keys. Remove them from the subgraph and import it again.
+
 An export whose root is a section of a page is refused, for the reason given
 under `memory internalize`: the root ID starts with `ingest:doc:`, `wiki:page:` or
 `page:`. The error names the remedy for that prefix. Only the root decides, so an
