@@ -187,9 +187,9 @@ impl PageWriteError {
                 needed_for,
             } => format!(
                 "section `{canonical_id}` of page {page_key} is live and has no `inserted_at` stamp, so it cannot be \
-                {needed_for}. A server that predates page writes saved it, for example a replica that has not been \
-                upgraded yet. Finish the rollout so that no older replica takes writes. Then change that section's \
-                text and put the page, so the section is rewritten with a stamp, and repeat this call"
+                {needed_for}. It was written before the upgrade to a build that stamps sections, or after a rollback \
+                to an older build, or by a writer that predates the stamp. Change that section's text and put the \
+                page, so the section is rewritten with a stamp, and repeat this call"
             ),
             Self::Occupied { page_key, layer_id } => format!(
                 "page {page_key} already has live sections in layer `{layer_id}`, so the rename would overwrite it. \
@@ -4995,7 +4995,7 @@ mod tests {
     async fn a_live_section_an_older_server_saved_without_a_stamp_is_refused_with_a_remedy() {
         let mut stack = stack();
         let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
-        // An older replica rewrote the section, and its copy has no `inserted_at`. The stamp is not part of the token.
+        // An older build rewrote the section, and its copy has no `inserted_at`. The stamp is not part of the token.
         set_live(
             &stack,
             "wiki:page:old:guide/setup",
@@ -5011,7 +5011,10 @@ mod tests {
         assert!(matches!(err, PageWriteError::Unstamped { .. }), "{err:?}");
         let message = err.message();
         assert!(message.contains("wiki:page:old:guide/setup"), "{message}");
-        assert!(message.contains("rollout"), "{message}");
+        assert!(message.contains("after a rollback to an older build"), "{message}");
+        assert!(!message.contains("rollout"), "{message}");
+        assert!(!message.contains("replica"), "{message}");
+        assert!(message.contains("put the page"), "{message}");
         let err = rename(&mut stack, "old", "new", &v1.version).unwrap_err();
         assert!(matches!(err, PageWriteError::Unstamped { .. }), "{err:?}");
         assert!(err.message().contains("pinned by a lineage edge"), "{}", err.message());

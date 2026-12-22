@@ -688,14 +688,14 @@ layer is marked.
 
 A refusal leaves no partial page.
 
-**During an upgrade.** A server replica from before the page tools takes writes
-to `wiki:page:` IDs that the page tools were meant to own: `memory_update`,
+**A section with no stamp.** A build from before the page tools takes writes to
+`wiki:page:` IDs that the page tools were meant to own: `memory_update`,
 `memory_delete`, `memory_delete_all`, sync and `gc revive`. A section that such a
-replica saved has no `inserted_at` stamp. A put that would retire it, or a
-rename that would move it, is refused with a 409 that names the section. Finish
-the upgrade so that no older replica takes writes. Then change that section's
-text and put the page, which rewrites the section with a stamp, and repeat the
-call.
+build saved has no `inserted_at` stamp. It can be left over from before the
+upgrade, or written after a rollback to an older build. A put that would retire
+it, or a rename that would move it, is refused with a 409 that names the
+section. Change that section's text and put the page, which rewrites the section
+with a stamp, and repeat the call.
 
 Over HTTP this is `POST /page/put` with `slug`, `markdown` and
 `expected_version`. The request takes no other field. A bad request is a 400, an
