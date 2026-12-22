@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use elastane_core::{ROOT_SECTION_ANCHOR, assemble_doc_canonical_id, mint_doc_page_key};
+use elastane_core::{DocIdKeying, ROOT_SECTION_ANCHOR, assemble_doc_canonical_id, mint_doc_page_key};
 use elastane_protocol::SourceCoordinates;
 
 use crate::ingest_docs::{Frontmatter, SOURCE_DIR_BYTE_CAP, SOURCE_PAGE_ID_BYTE_CAP};
@@ -353,32 +353,25 @@ pub(crate) fn derive_canonical_id(
     occurrence: usize,
 ) -> CliResult<String> {
     let anchor = section_anchor(section);
-    let (seg_a, seg_a_label, seg_b, seg_b_label) = match &doc.source_page_id {
+    let keying = match &doc.source_page_id {
         Some(page_id) => {
             // The page-ID form's keying fields come from frontmatter / config, so
             // they are validated here at construction; the path form's fields keep
             // their existing colon/byte checks in the shared assemble step.
             validate_page_id_keying_field(&doc.source_system, "source_system", SOURCE_DIR_BYTE_CAP)?;
             validate_page_id_keying_field(page_id, "source_page_id", SOURCE_PAGE_ID_BYTE_CAP)?;
-            (
-                doc.source_system.as_str(),
-                "source_system",
-                page_id.as_str(),
-                "source_page_id",
-            )
+            DocIdKeying::PageId {
+                source_system: &doc.source_system,
+                source_page_id: page_id,
+            }
         }
-        None => (
-            doc.source_dir.as_str(),
-            "source_dir",
-            doc.relative_path.as_str(),
-            "relative_path",
-        ),
+        None => DocIdKeying::Path {
+            source_dir: &doc.source_dir,
+            relative_path: &doc.relative_path,
+        },
     };
     Ok(assemble_doc_canonical_id(
-        seg_a,
-        seg_a_label,
-        seg_b,
-        seg_b_label,
+        keying,
         &anchor,
         chunk.sub_chunk_total,
         &chunk.body,

@@ -3645,7 +3645,7 @@ async fn run_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use elastane_core::{DOC_CANONICAL_ID_PREFIX, assemble_doc_canonical_id, sub_chunk_hash};
+    use elastane_core::{DOC_CANONICAL_ID_PREFIX, DocIdKeying, assemble_doc_canonical_id, sub_chunk_hash};
 
     /// The legacy keying of a run over `dir`, whose basename is taken as `docs`.
     fn legacy_keying(dir: &Path) -> DocKeying {
@@ -4561,8 +4561,17 @@ mod tests {
 
     #[test]
     fn assemble_rejects_colon_in_first_keying_field() {
-        let err = assemble_doc_canonical_id("a:b", "source_dir", "guide.md", "relative_path", "_root", 1, "body", 0)
-            .unwrap_err();
+        let err = assemble_doc_canonical_id(
+            DocIdKeying::Path {
+                source_dir: "a:b",
+                relative_path: "guide.md",
+            },
+            "_root",
+            1,
+            "body",
+            0,
+        )
+        .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_dir"), "got: {msg}");
         assert!(msg.contains(':'), "got: {msg}");
@@ -4571,10 +4580,10 @@ mod tests {
     #[test]
     fn assemble_rejects_colon_in_second_keying_field() {
         let err = assemble_doc_canonical_id(
-            "docs",
-            "source_dir",
-            "weird:path.md",
-            "relative_path",
+            DocIdKeying::Path {
+                source_dir: "docs",
+                relative_path: "weird:path.md",
+            },
             "setup",
             1,
             "body",
@@ -4587,8 +4596,17 @@ mod tests {
 
     #[test]
     fn assemble_names_both_keying_fields_when_both_have_colon() {
-        let err = assemble_doc_canonical_id("a:b", "source_system", "c:d", "source_page_id", "_root", 1, "body", 0)
-            .unwrap_err();
+        let err = assemble_doc_canonical_id(
+            DocIdKeying::PageId {
+                source_system: "a:b",
+                source_page_id: "c:d",
+            },
+            "_root",
+            1,
+            "body",
+            0,
+        )
+        .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_system"), "got: {msg}");
         assert!(msg.contains("source_page_id"), "got: {msg}");
@@ -4600,10 +4618,10 @@ mod tests {
         // absorbs any colons there, so they do not break grouping and are allowed
         // (e.g. a source-provided section ID).
         let id = assemble_doc_canonical_id(
-            "docs",
-            "source_dir",
-            "guide.md",
-            "relative_path",
+            DocIdKeying::Path {
+                source_dir: "docs",
+                relative_path: "guide.md",
+            },
             "block:abc",
             1,
             "body",

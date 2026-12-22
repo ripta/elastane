@@ -57,10 +57,11 @@ pub use layer::{ContentSynthesizer, Layer, NodeInstance, NodeMatch, now_epoch_mi
 pub use metadata_filter::{FilterCondition, MetadataFilter};
 pub use page_key::{
     COMMIT_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_PREFIX, DOC_CORPUS_MARKER,
-    DOC_REPO_MARKER, PageKeyError, PageNamespace, REPO_NAME_BYTE_CAP, ROOT_SECTION_ANCHOR, SUB_CHUNK_HASH_LEN,
-    SectionId, WIKI_PAGE_ID_PREFIX, WIKI_SLUG_BYTE_CAP, assemble_doc_canonical_id, assemble_wiki_section_id,
-    is_scoped_first_segment, mint_commit_canonical_id, mint_doc_page_key, mint_wiki_page_key, normalize_relative_path,
-    page_key_of, parse_section_id, salted_sub_chunk_hash, strip_sub_chunk_suffix, sub_chunk_hash, wiki_section_anchor,
+    DOC_REPO_MARKER, DocIdKeying, PageKeyError, PageNamespace, REPO_NAME_BYTE_CAP, ROOT_SECTION_ANCHOR,
+    SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, WIKI_SLUG_BYTE_CAP, assemble_doc_canonical_id,
+    assemble_wiki_section_id, is_scoped_first_segment, mint_commit_canonical_id, mint_doc_page_key, mint_wiki_page_key,
+    normalize_relative_path, page_key_of, parse_section_id, salted_sub_chunk_hash, strip_sub_chunk_suffix,
+    sub_chunk_hash, wiki_section_anchor,
 };
 pub use page_slug::{UNICODE_TABLE_VERSIONS, UnicodeTableVersions, slug_segment};
 pub use policy::{
