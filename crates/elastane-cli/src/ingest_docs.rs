@@ -4561,7 +4561,7 @@ mod tests {
 
     #[test]
     fn assemble_rejects_colon_in_first_keying_field() {
-        let err = assemble_doc_canonical_id("a:b", "source_dir", "guide.md", "relative_path", "_root", 1, "body")
+        let err = assemble_doc_canonical_id("a:b", "source_dir", "guide.md", "relative_path", "_root", 1, "body", 0)
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_dir"), "got: {msg}");
@@ -4578,6 +4578,7 @@ mod tests {
             "setup",
             1,
             "body",
+            0,
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -4586,8 +4587,8 @@ mod tests {
 
     #[test]
     fn assemble_names_both_keying_fields_when_both_have_colon() {
-        let err =
-            assemble_doc_canonical_id("a:b", "source_system", "c:d", "source_page_id", "_root", 1, "body").unwrap_err();
+        let err = assemble_doc_canonical_id("a:b", "source_system", "c:d", "source_page_id", "_root", 1, "body", 0)
+            .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_system"), "got: {msg}");
         assert!(msg.contains("source_page_id"), "got: {msg}");
@@ -4606,6 +4607,7 @@ mod tests {
             "block:abc",
             1,
             "body",
+            0,
         )
         .unwrap();
         assert_eq!(id, "ingest:doc:docs:guide.md:block:abc");

@@ -23,7 +23,7 @@
 //! The structs are crate-internal; promoting them to a shared crate for
 //! external connectors is deferred until those connectors exist.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -343,10 +343,14 @@ pub(crate) fn section_anchor(section: &SourceSection) -> String {
 /// The branch keys only on the explicit presence of `source_page_id`, never on
 /// inference. Both forms route through the shared assemble/validate choke point,
 /// so byte-cap and empty-segment checks apply uniformly.
+///
+/// `occurrence` is the 0-based count of earlier chunks of the section with the same body. It keeps identical
+/// sub-chunks of a split section from minting one ID.
 pub(crate) fn derive_canonical_id(
     doc: &SourceDocument,
     section: &SourceSection,
     chunk: &SourceChunk,
+    occurrence: usize,
 ) -> CliResult<String> {
     let anchor = section_anchor(section);
     let (seg_a, seg_a_label, seg_b, seg_b_label) = match &doc.source_page_id {
@@ -378,6 +382,7 @@ pub(crate) fn derive_canonical_id(
         &anchor,
         chunk.sub_chunk_total,
         &chunk.body,
+        occurrence,
     )?)
 }
 
@@ -393,10 +398,17 @@ pub(crate) fn assign_canonical_ids(doc: &mut SourceDocument) -> CliResult<()> {
         .sections
         .iter()
         .map(|section| {
+            let mut seen_bodies: HashMap<&str, usize> = HashMap::new();
+
             section
                 .chunks
                 .iter()
-                .map(|chunk| derive_canonical_id(doc, section, chunk))
+                .map(|chunk| {
+                    let occurrence = seen_bodies.entry(chunk.body.as_str()).or_insert(0);
+                    let id = derive_canonical_id(doc, section, chunk, *occurrence);
+                    *occurrence += 1;
+                    id
+                })
                 .collect::<CliResult<Vec<_>>>()
         })
         .collect::<CliResult<Vec<_>>>()?;
@@ -627,7 +639,7 @@ mod tests {
         let doc = doc_with(None);
         let section = section_with(&["Setup", "Configure DB"], None);
         let chunk = chunk_with("body", 1);
-        let id = derive_canonical_id(&doc, &section, &chunk).unwrap();
+        let id = derive_canonical_id(&doc, &section, &chunk, 0).unwrap();
         assert_eq!(id, "ingest:doc:docs:guide.md:setup/configure-db");
     }
 
@@ -636,7 +648,7 @@ mod tests {
         let doc = doc_with(Some("12345"));
         let section = section_with(&["Setup", "Configure DB"], None);
         let chunk = chunk_with("body", 1);
-        let id = derive_canonical_id(&doc, &section, &chunk).unwrap();
+        let id = derive_canonical_id(&doc, &section, &chunk, 0).unwrap();
         // source_system + page_id replace source_dir + relative_path; the
         // section anchor is unchanged.
         assert_eq!(id, "ingest:doc:confluence:12345:setup/configure-db");
@@ -646,8 +658,8 @@ mod tests {
     fn page_id_and_path_forms_diverge_for_same_logical_chunk() {
         let section = section_with(&["Intro"], None);
         let chunk = chunk_with("body", 1);
-        let path_id = derive_canonical_id(&doc_with(None), &section, &chunk).unwrap();
-        let page_id = derive_canonical_id(&doc_with(Some("p1")), &section, &chunk).unwrap();
+        let path_id = derive_canonical_id(&doc_with(None), &section, &chunk, 0).unwrap();
+        let page_id = derive_canonical_id(&doc_with(Some("p1")), &section, &chunk, 0).unwrap();
         assert_ne!(path_id, page_id);
     }
 
@@ -701,7 +713,7 @@ mod tests {
     fn section_id_wins_over_heading_slug() {
         let section = section_with(&["Setup", "Configure DB"], Some("block-abc"));
         assert_eq!(section_anchor(&section), "block-abc");
-        let id = derive_canonical_id(&doc_with(None), &section, &chunk_with("body", 1)).unwrap();
+        let id = derive_canonical_id(&doc_with(None), &section, &chunk_with("body", 1), 0).unwrap();
         assert_eq!(id, "ingest:doc:docs:guide.md:block-abc");
     }
 
@@ -715,7 +727,7 @@ mod tests {
     fn root_anchor_when_no_heading_and_no_section_id() {
         let section = section_with(&[], None);
         assert_eq!(section_anchor(&section), "_root");
-        let id = derive_canonical_id(&doc_with(None), &section, &chunk_with("preamble", 1)).unwrap();
+        let id = derive_canonical_id(&doc_with(None), &section, &chunk_with("preamble", 1), 0).unwrap();
         assert_eq!(id, "ingest:doc:docs:guide.md:_root");
     }
 
@@ -725,11 +737,45 @@ mod tests {
     fn sub_chunk_hash_appended_only_when_split() {
         let doc = doc_with(None);
         let section = section_with(&["Big"], None);
-        let single = derive_canonical_id(&doc, &section, &chunk_with("first half", 1)).unwrap();
+        let single = derive_canonical_id(&doc, &section, &chunk_with("first half", 1), 0).unwrap();
         assert!(!single.contains('#'), "single chunk has no hash: {single}");
 
-        let split = derive_canonical_id(&doc, &section, &chunk_with("first half", 2)).unwrap();
+        let split = derive_canonical_id(&doc, &section, &chunk_with("first half", 2), 0).unwrap();
         assert!(split.starts_with("ingest:doc:docs:guide.md:big#"));
+    }
+
+    /// Two sub-chunks of one split section with the same text would otherwise mint one ID, and the later write would
+    /// replace the earlier. This covers the ingest path only. Sections that share an anchor are not covered.
+    #[test]
+    fn identical_sub_chunks_of_a_section_get_distinct_ids_and_the_first_keeps_the_plain_hash() {
+        let mut doc = doc_with(None);
+        let mut section = section_with(&["Big"], None);
+        section.chunks = vec![
+            chunk_with("same text", 3),
+            chunk_with("other text", 3),
+            chunk_with("same text", 3),
+        ];
+        doc.sections = vec![section];
+
+        assign_canonical_ids(&mut doc).unwrap();
+
+        let ids: Vec<&str> = doc.sections[0].chunks.iter().map(|c| c.canonical_id.as_str()).collect();
+        assert_eq!(
+            ids[0],
+            format!(
+                "ingest:doc:docs:guide.md:big#{}",
+                elastane_core::sub_chunk_hash("same text")
+            )
+        );
+        assert_eq!(
+            ids[1],
+            format!(
+                "ingest:doc:docs:guide.md:big#{}",
+                elastane_core::sub_chunk_hash("other text")
+            )
+        );
+        assert_ne!(ids[0], ids[2]);
+        assert!(ids[2].starts_with("ingest:doc:docs:guide.md:big#"));
     }
 
     // ── validation parity with the path form ────────────────────────
@@ -739,7 +785,7 @@ mod tests {
         // A non-ASCII heading slugs to "" — combined with a real heading it
         // produces an anchor with an empty segment.
         let section = section_with(&["日本語", "Setup"], None);
-        let err = derive_canonical_id(&doc_with(None), &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc_with(None), &section, &chunk_with("body", 1), 0).unwrap_err();
         assert!(err.to_string().contains("empty segment"), "got: {err}");
     }
 
@@ -748,7 +794,7 @@ mod tests {
         let mut doc = doc_with(None);
         doc.relative_path = "weird:path.md".into();
         let section = section_with(&["Intro"], None);
-        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("relative_path"), "got: {msg}");
     }
@@ -758,7 +804,7 @@ mod tests {
         let mut doc = doc_with(None);
         doc.source_dir = "weird:dir".into();
         let section = section_with(&["Intro"], None);
-        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_dir"), "got: {msg}");
     }
@@ -768,7 +814,7 @@ mod tests {
         let mut doc = doc_with(Some("ns:12345"));
         doc.source_system = "confluence".into();
         let section = section_with(&["Intro"], None);
-        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_page_id"), "got: {msg}");
     }
@@ -778,7 +824,7 @@ mod tests {
         // A source-provided section ID lands in the trailing anchor segment, which
         // may carry colons without breaking the orphan-GC namespace grouping.
         let section = section_with(&["Setup"], Some("block:abc"));
-        let id = derive_canonical_id(&doc_with(None), &section, &chunk_with("body", 1)).unwrap();
+        let id = derive_canonical_id(&doc_with(None), &section, &chunk_with("body", 1), 0).unwrap();
         assert_eq!(id, "ingest:doc:docs:guide.md:block:abc");
     }
 
@@ -789,7 +835,7 @@ mod tests {
         let mut doc = doc_with(Some(&"x".repeat(SOURCE_PAGE_ID_BYTE_CAP + 1)));
         doc.source_system = "s".into();
         let section = section_with(&["Intro"], None);
-        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_page_id"), "got: {msg}");
         assert!(msg.contains(&SOURCE_PAGE_ID_BYTE_CAP.to_string()), "got: {msg}");
@@ -799,7 +845,7 @@ mod tests {
     fn rejects_hash_in_page_id() {
         let doc = doc_with(Some("page#1"));
         let section = section_with(&["Intro"], None);
-        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_page_id"), "got: {msg}");
         assert!(msg.contains('#'), "got: {msg}");
@@ -809,7 +855,7 @@ mod tests {
     fn rejects_control_char_in_page_id() {
         let doc = doc_with(Some("page\nid"));
         let section = section_with(&["Intro"], None);
-        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_page_id"), "got: {msg}");
         assert!(msg.contains("control"), "got: {msg}");
@@ -819,7 +865,7 @@ mod tests {
     fn rejects_whitespace_only_page_id() {
         let doc = doc_with(Some("   "));
         let section = section_with(&["Intro"], None);
-        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
         assert!(err.to_string().contains("source_page_id"), "got: {err}");
     }
 
@@ -830,7 +876,7 @@ mod tests {
             let mut doc = doc_with(Some("p1"));
             doc.source_system = bad.into();
             let section = section_with(&["Intro"], None);
-            let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+            let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
             assert!(err.to_string().contains("source_system"), "input `{bad}`, got: {err}");
         }
     }
@@ -840,7 +886,7 @@ mod tests {
         let mut doc = doc_with(Some("p1"));
         doc.source_system = "s".repeat(SOURCE_DIR_BYTE_CAP + 1);
         let section = section_with(&["Intro"], None);
-        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_system"), "got: {msg}");
         assert!(msg.contains(&SOURCE_DIR_BYTE_CAP.to_string()), "got: {msg}");
@@ -854,7 +900,7 @@ mod tests {
         let mut doc = doc_with(None);
         doc.relative_path = "weird#path.md".into();
         let section = section_with(&["Intro"], None);
-        let id = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap();
+        let id = derive_canonical_id(&doc, &section, &chunk_with("body", 1), 0).unwrap();
         assert_eq!(id, "ingest:doc:docs:weird#path.md:intro");
     }
 
