@@ -805,6 +805,12 @@ beyond a tolerance (zero by default). A page that survived the latest full
 sweep clusters at the top of its namespace; one that was deleted from source
 is left behind and falls below the mark.
 
+The scan leaves out a copy that sync brought in. Sync carries the copy's
+`last_ingested_at` from its source, and an unchanged section's refresh there
+never syncs, so the stamp on a target says nothing about staleness. A copy
+counts neither as a candidate nor toward the mark. A copy whose source no longer
+holds it live is removed by the next full sync.
+
 Pruning the candidates is a loud, gated, destructive step:
 
 - It is capped at a fraction of the layer's live nodes (10% by default);

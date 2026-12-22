@@ -443,9 +443,13 @@ struct IngestDocRow {
 /// keeps the ones whose canonical ID has the `ingest:doc:` prefix and a
 /// well-formed namespace key. The `ingest:doc:` filter happens in Rust to
 /// avoid binding the scanner to any particular GQL string-operator dialect.
+///
+/// A copy that carries sync provenance is left out. Sync carries its `last_ingested_at` from the source, and an
+/// unchanged chunk's refresh there never syncs, so the stamp says nothing about staleness here. A copy the source no
+/// longer holds live is removed by a full sync's removal pass.
 fn read_ingest_doc_rows(layer: &dyn Layer) -> Result<Vec<IngestDocRow>> {
     let result = layer.execute_query(
-        "MATCH (n:Memory) WHERE n.retired_at IS NULL \
+        "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n._provenance_sync_source_instance IS NULL \
          RETURN n.canonical_id, n.last_ingested_at",
     )?;
 
