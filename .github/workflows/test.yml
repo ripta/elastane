@@ -41,3 +41,9 @@ jobs:
 
       - name: Run tests
         run: make test
+
+      # No other job turns the `ui` feature on, so this step is the only place CI builds and tests that code. It
+      # runs even when the step above fails, so a ui-only break is not hidden behind another failure.
+      - name: Run ui-feature tests
+        if: ${{ !cancelled() }}
+        run: make test-ui
