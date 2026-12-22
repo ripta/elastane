@@ -191,8 +191,12 @@ pub fn assemble_wiki_section_id(
 /// An anchor that contains empty `/`-separated segments (a non-ASCII or all-punctuation heading slugged to `""`) is
 /// rejected loudly here rather than risking collisions. The total byte length is capped.
 ///
+/// `occurrence` is the 0-based count of earlier sub-chunks with identical text in the same section. It salts the
+/// suffix per [`salted_sub_chunk_hash`], so the first copy keeps the ID it has always had.
+///
 /// A source-provided anchor that itself ends in `#` plus eight lowercase hex characters reads back as a sub-chunk
 /// suffix. The parse cannot tell the two apart.
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_doc_canonical_id(
     seg_a: &str,
     seg_a_label: &str,
@@ -201,6 +205,7 @@ pub fn assemble_doc_canonical_id(
     section_anchor: &str,
     sub_chunk_total: usize,
     content: &str,
+    occurrence: usize,
 ) -> Result<String, PageKeyError> {
     if section_anchor != ROOT_SECTION_ANCHOR && section_anchor.split('/').any(|seg| seg.is_empty()) {
         return Err(PageKeyError::new(format!(
@@ -230,7 +235,7 @@ pub fn assemble_doc_canonical_id(
 
     let mut id = format!("{DOC_CANONICAL_ID_PREFIX}{seg_a}:{seg_b}:{section_anchor}");
     if sub_chunk_total >= 2 {
-        let hash = sub_chunk_hash(content);
+        let hash = salted_sub_chunk_hash(content, occurrence);
         id.push('#');
         id.push_str(&hash);
     }
@@ -482,7 +487,7 @@ mod tests {
     use super::*;
 
     fn mint(a: &str, b: &str, anchor: &str, total: usize, content: &str) -> String {
-        assemble_doc_canonical_id(a, "source_dir", b, "relative_path", anchor, total, content).unwrap()
+        assemble_doc_canonical_id(a, "source_dir", b, "relative_path", anchor, total, content, 0).unwrap()
     }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -646,6 +651,7 @@ mod tests {
             "setup",
             1,
             "t",
+            0,
         )
         .unwrap();
         assert_eq!(page_key_of(&id), Some("ingest:doc:confluence:12345"));
@@ -868,12 +874,12 @@ mod tests {
 
     #[test]
     fn mint_keeps_its_checks() {
-        let colon = assemble_doc_canonical_id("a:b", "source_dir", "g.md", "relative_path", "_root", 1, "t");
+        let colon = assemble_doc_canonical_id("a:b", "source_dir", "g.md", "relative_path", "_root", 1, "t", 0);
         assert!(colon.unwrap_err().reason().contains("source_dir"));
-        let empty_seg = assemble_doc_canonical_id("a", "source_dir", "g.md", "relative_path", "a//b", 1, "t");
+        let empty_seg = assemble_doc_canonical_id("a", "source_dir", "g.md", "relative_path", "a//b", 1, "t", 0);
         assert!(empty_seg.unwrap_err().reason().contains("empty segment"));
         let long = "x".repeat(DOC_CANONICAL_ID_BYTE_CAP);
-        let over = assemble_doc_canonical_id("a", "source_dir", &long, "relative_path", "s", 1, "t");
+        let over = assemble_doc_canonical_id("a", "source_dir", &long, "relative_path", "s", 1, "t", 0);
         assert!(over.unwrap_err().reason().contains("exceeds"));
     }
 }

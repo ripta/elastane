@@ -199,7 +199,9 @@ section_id absent  -> heading-slug anchor, or _root before the first heading
 A section that is too large is split into ordered sub-chunks; when a section
 splits into two or more, each sub-chunk's canonical ID gets a `#{hash}`
 disambiguator (the first 8 hex characters of the body's SHA-256) so every
-sub-chunk is independently addressable.
+sub-chunk is independently addressable. When two sub-chunks of one section have
+identical text, the first keeps that hash and each later copy hashes its
+ordinal in as well.
 
 Editing a section's prose must not change its identity, so a content hash is
 deliberately *not* the identity basis. In the heading-slug fallback case a
