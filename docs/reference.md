@@ -2012,7 +2012,8 @@ Without `--layer`, the copy in the most authoritative visible layer is exported.
 Import a subgraph from stdin or a file. The import is recorded as a single
 fed timeline entry for the root node. The actor is the authenticated caller, or
 the OS user (`local_os`) when the server runs without tokens. The entry is a
-create, or an update when the layer already holds a live copy.
+create, or an update when the layer already holds a live copy. An update
+retires that copy, so the layer keeps one live node with the ID.
 
 ```
 elastane memory import [--file PATH] [--layer ID] [--actor NAME]
