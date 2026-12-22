@@ -10510,10 +10510,10 @@ mod tests {
     /// Opens the database at `dir` and hands the built stack to `f` for seeding,
     /// then drops it so the UI handler can reopen the same on-disk layers.
     #[cfg(feature = "ui")]
-    fn ui_seed<F: FnOnce(&elastane_engine::LayerStack)>(dir: &Path, f: F) {
+    fn ui_seed<F: FnOnce(&mut elastane_engine::LayerStack)>(dir: &Path, f: F) {
         let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        f(&stack);
+        let mut stack = manager.build_layer_stack().unwrap();
+        f(&mut stack);
     }
 
     #[cfg(feature = "ui")]
@@ -11134,7 +11134,9 @@ mod tests {
                 .insert_edge("fact:a", "chunk:a", "DERIVED_FROM", HashMap::new())
                 .unwrap();
             // Soft-retire the chunk: the read endpoint must still surface it.
-            stack.remove_node("team", "chunk:a", "test").unwrap();
+            let transaction = stack.begin_write("team").unwrap();
+            transaction.remove_node("team", "chunk:a", "test").unwrap();
+            transaction.finish().unwrap();
         });
 
         let state = ui_app_state(dir.path());
