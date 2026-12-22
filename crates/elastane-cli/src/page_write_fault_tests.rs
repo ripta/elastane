@@ -90,8 +90,11 @@ fn prepare(markdown: &str) -> PreparedPage {
             markdown,
             scan: ScanSettings {
                 allowlist: &Allowlist::empty(),
-                policy: SecretScanPolicy::Reject,
-                context_chars: 32,
+                settings: SecretScanSettings {
+                    policy: SecretScanPolicy::Reject,
+                    context_chars: 32,
+                    scan_on_sync: false,
+                },
             },
             embedder: Some(&Embedder),
             embedding_config_id: Some(7),

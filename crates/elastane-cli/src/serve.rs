@@ -101,6 +101,7 @@ use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
     check_ingest_gate, decide_write_scope, grant_matches, not_own_layer_message, resolve_route,
 };
+use crate::secret_scan::{SecretScanSettings, SharedSecretScanSettings};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
@@ -207,22 +208,18 @@ pub(crate) struct AppState {
     /// even in the no-tokens window so the data plane locks to 401.
     insecure: bool,
     embedding_config_id: Option<i64>,
-    /// Per-instance secret-scan action policy resolved at startup from
-    /// `_registry.db`. Defaults to [`SecretScanPolicy::Reject`] when no
-    /// policy node is stored. Read-only across the server's lifetime.
-    secret_scan_policy: SecretScanPolicy,
-    /// Per-instance elision context size (in characters) resolved at startup
-    /// from `_registry.db`. Drives the size of the surrounding-text window
-    /// emitted on every on-hit diagnostic. Read-only across the server's
-    /// lifetime; updates require a server restart.
-    secret_scan_context_chars: usize,
-    /// Per-instance opt-in for scanning content arriving via
-    /// `/sync/import-subgraph`. Defaults to `false`: the source instance is
-    /// trusted to have scanned at its own ingest time. Operators with high
-    /// trust asymmetry (a central instance receiving sync from many
-    /// less-trusted edges) can flip this on as defense-in-depth. Read-only
-    /// across the server's lifetime; updates require a server restart.
-    sync_scan_enabled: bool,
+    /// Per-instance secret-scan settings, resolved at startup from `_registry.db`
+    /// and refreshed in place by `/admin/secret-policy/set`: the action policy
+    /// (default [`SecretScanPolicy::Reject`]), the elision context size in characters
+    /// for on-hit diagnostics, and the opt-in for scanning content that arrives via
+    /// `/sync/import-subgraph` (default off, because the source instance is trusted to
+    /// have scanned at its own ingest time).
+    ///
+    /// State-preserving, so no restart is needed. The three values change together, so a
+    /// request reads them through [`scan_settings_snapshot`] exactly once and uses only
+    /// that copy. The set handler writes them while it holds the database lock, so the
+    /// lock order is database first, settings second.
+    secret_scan: SharedSecretScanSettings,
     /// Per-instance search-time graph-expansion config, resolved at startup
     /// from `_registry.db` (default ON). State-preserving: it only changes how
     /// future searches behave and makes no claim about persisted state, so the
@@ -237,8 +234,8 @@ pub(crate) struct AppState {
     /// OIDC/JWT validation runtime, resolved at startup from the issuer trust
     /// config in `_registry.db`. `None` when no issuer is configured, so a
     /// deployment that uses only static API keys behaves exactly as before.
-    /// Snapshotted at startup like [`AppState::secret_scan_policy`]: an issuer
-    /// change via the `/admin/idp/*` plane takes effect on the next restart.
+    /// Snapshotted at startup: an issuer change via the `/admin/idp/*` plane takes
+    /// effect on the next restart.
     oidc: Option<OidcRuntime>,
     /// Optional request header carrying the bearer token as a bare value (no
     /// `Bearer ` prefix), set once at startup from `serve --bearer-header`. When
@@ -1119,27 +1116,12 @@ pub(crate) async fn router(
         None => None,
     };
 
-    // Resolve the per-instance secret-scan action policy. Defaults to Reject
-    // when no policy node exists in the registry.
-    let (secret_scan_policy, secret_scan_context_chars, sync_scan_enabled) = match manager.registry() {
-        Some(registry) => (
-            registry
-                .load_secret_scan_policy()
-                .unwrap_or_else(|_| SecretScanPolicy::default()),
-            registry
-                .load_secret_scan_context_chars()
-                .unwrap_or(elastane_secret_scanner::DEFAULT_CONTEXT_CHARS),
-            registry.load_sync_scan_enabled().unwrap_or(false),
-        ),
-        None => (
-            SecretScanPolicy::default(),
-            elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
-            false,
-        ),
-    };
+    // Resolve the per-instance secret-scan settings. The policy defaults to Reject
+    // when no config node exists in the registry.
+    let secret_scan = SecretScanSettings::load_or_default(manager.registry());
 
     // Resolve the per-instance graph-expansion config. Defaults to OFF when no
-    // config node exists. Unlike the secret-scan trio this is hot-reloadable,
+    // config node exists. Like the secret-scan settings it is hot-reloadable,
     // so it lives behind an RwLock the admin mutator refreshes in place.
     let graph_expansion = match manager.registry() {
         Some(registry) => registry.load_graph_expansion_config().unwrap_or_default(),
@@ -1160,9 +1142,7 @@ pub(crate) async fn router(
         has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
         insecure,
         embedding_config_id,
-        secret_scan_policy,
-        secret_scan_context_chars,
-        sync_scan_enabled,
+        secret_scan: Arc::new(RwLock::new(secret_scan)),
         graph_expansion: Arc::new(RwLock::new(graph_expansion)),
         backup_root,
         oidc,
@@ -3741,33 +3721,45 @@ async fn admin_secret_policy_set(
         ));
     }
 
-    let (policy, scan_on_sync, context_chars) = {
+    let applied = {
         let manager = lock_manager(&state)?;
         let registry = manager
             .registry()
             .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
-
-        if let Some(p) = parsed_policy {
-            registry.store_secret_scan_policy(p).map_err(map_core_error)?;
-        }
-        if let Some(s) = req.scan_on_sync {
-            registry.store_sync_scan_enabled(s).map_err(map_core_error)?;
-        }
-        if let Some(c) = req.context_chars {
-            registry.store_secret_scan_context_chars(c).map_err(map_core_error)?;
-        }
-        (
-            registry.load_secret_scan_policy().map_err(map_core_error)?,
-            registry.load_sync_scan_enabled().map_err(map_core_error)?,
-            registry.load_secret_scan_context_chars().map_err(map_core_error)?,
+        crate::secret_scan::apply_settings_update(
+            registry,
+            &state.secret_scan,
+            crate::secret_scan::SecretScanUpdate {
+                policy: parsed_policy,
+                context_chars: req.context_chars,
+                scan_on_sync: req.scan_on_sync,
+            },
         )
+        .map_err(map_scan_settings_error)?
     };
 
     Ok(Json(AdminSecretPolicySetResponse {
-        policy: policy.as_str().to_owned(),
-        scan_on_sync,
-        context_chars,
+        policy: applied.policy.as_str().to_owned(),
+        scan_on_sync: applied.scan_on_sync,
+        context_chars: applied.context_chars,
+        applied_live: true,
     }))
+}
+
+/// Copies the live secret-scan settings. A request calls this once and uses only the copy, so one
+/// request never sees two versions of the settings, and it never holds the settings lock while it
+/// waits for the database lock.
+fn scan_settings_snapshot(state: &AppState) -> HandlerResult<SecretScanSettings> {
+    crate::secret_scan::snapshot_settings(&state.secret_scan).map_err(map_scan_settings_error)
+}
+
+fn map_scan_settings_error(error: crate::secret_scan::SecretScanSettingsError) -> (StatusCode, String) {
+    match error {
+        crate::secret_scan::SecretScanSettingsError::Registry(error) => map_core_error(error),
+        poisoned @ crate::secret_scan::SecretScanSettingsError::Poisoned(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, poisoned.to_string())
+        }
+    }
 }
 
 async fn admin_graph_expansion_get(State(state): State<AppState>) -> ApiResult<AdminGraphExpansionGetResponse> {
@@ -5541,6 +5533,10 @@ async fn import_subgraph(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(mut request): Json<elastane_protocol::SyncImportRequest>,
 ) -> ApiResult<elastane_protocol::SyncImportResponse> {
+    // One snapshot decides both whether to scan and how, so a concurrent settings change cannot
+    // scan with an empty allowlist or stamp an action that the body does not match.
+    let scan_settings = scan_settings_snapshot(&state)?;
+
     // Authorize and load any allowlist records before scanning, so the
     // manager lock does not span the (potentially off-thread) scan loop.
     // Allowlist records are pulled even when the scan is disabled is
@@ -5549,7 +5545,7 @@ async fn import_subgraph(
         let manager = lock_manager(&state)?;
         let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
         check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
-        if state.sync_scan_enabled {
+        if scan_settings.scan_on_sync {
             match manager.registry() {
                 Some(registry) => registry
                     .load_active_allowlist(now_epoch_ms())
@@ -5568,7 +5564,7 @@ async fn import_subgraph(
 
     refuse_or_strip_page_decree(&mut request.subgraph)?;
 
-    if state.sync_scan_enabled {
+    if scan_settings.scan_on_sync {
         let allowlist = crate::secret_scan::build_scan_allowlist(
             &allowlist_records,
             Some(&request.layer_id),
@@ -5588,9 +5584,8 @@ async fn import_subgraph(
         let outcome = crate::secret_scan::enforce_subgraph_scan(
             &mut request.subgraph.properties,
             hits,
-            state.secret_scan_policy,
+            scan_settings,
             request.subgraph.canonical_id.as_str(),
-            state.secret_scan_context_chars,
         );
         let persisted_hits = crate::secret_scan::subgraph_outcome_hits(&outcome);
         match outcome {
@@ -5603,14 +5598,14 @@ async fn import_subgraph(
             }
             crate::secret_scan::SubgraphScanOutcome::Redact { .. }
             | crate::secret_scan::SubgraphScanOutcome::Flag { .. } => {
-                if matches!(state.secret_scan_policy, SecretScanPolicy::Redact) {
+                if matches!(scan_settings.policy, SecretScanPolicy::Redact) {
                     crate::secret_scan::adjust_body_offset_property(&mut request.subgraph.properties, &body_spans);
                 }
                 // Properties were either mutated (Redact) or left intact
                 // (Flag); in both cases the audit JSON rides along on the
                 // imported node so downstream queries see the marker.
                 if let Some((action, hits_json)) =
-                    crate::secret_scan::persisted_scan_properties(&persisted_hits, state.secret_scan_policy)
+                    crate::secret_scan::persisted_scan_properties(&persisted_hits, scan_settings.policy)
                 {
                     request.subgraph.properties.insert(
                         crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
@@ -6531,8 +6526,7 @@ async fn memory_add(
     // secret scan and the extraction call, so a refused request never sends content to the LLM.
     let requested_id = crate::memory_write::validate_single_add(&request).map_err(map_ingest_error)?;
 
-    let policy = state.secret_scan_policy;
-    let context_chars = state.secret_scan_context_chars;
+    let scan_settings = scan_settings_snapshot(&state)?;
     let doc_label = memory_add_document_label(&request);
 
     // Refuse a server-written metadata key before any scan, extraction or write.
@@ -6565,8 +6559,7 @@ async fn memory_add(
         std::mem::take(&mut request.content),
         caller_metadata,
         &doc_allowlist,
-        policy,
-        context_chars,
+        scan_settings,
         &doc_label,
     )
     .await
@@ -6617,7 +6610,7 @@ async fn memory_add(
     let memory_persisted_hits: Vec<crate::secret_scan::PersistedScanHit> =
         if let Some(ref mut result) = extraction_result {
             let mem_hits = crate::secret_scan::scan_extraction_result(result, &mem_allowlist);
-            let outcome = crate::secret_scan::enforce_memory_scan(result, mem_hits, policy, context_chars);
+            let outcome = crate::secret_scan::enforce_memory_scan(result, mem_hits, scan_settings);
             let persisted = crate::secret_scan::memory_outcome_hits(&outcome);
             match outcome {
                 crate::secret_scan::MemoryScanOutcome::Reject { details, .. } => {
@@ -6635,7 +6628,8 @@ async fn memory_add(
         .into_iter()
         .chain(memory_persisted_hits.into_iter())
         .collect();
-    let scan_property_pair = crate::secret_scan::persisted_scan_properties(&combined_persisted_hits, policy);
+    let scan_property_pair =
+        crate::secret_scan::persisted_scan_properties(&combined_persisted_hits, scan_settings.policy);
 
     // Determine texts to embed: either extracted facts or the original content.
     let texts_to_embed: Vec<&str> = if let Some(ref result) = extraction_result {
@@ -6914,7 +6908,7 @@ async fn memory_update(
     // Scan the body and the final merged metadata together. New content is scanned in full. A kept
     // body keeps its stored hits only while they match the current policy, and is rescanned
     // otherwise. Carried metadata is rescanned as well.
-    let policy = state.secret_scan_policy;
+    let scan_settings = scan_settings_snapshot(&state)?;
     let body = match request.content.take() {
         Some(content) => crate::memory_write::UpdateBody::New(content),
         None => crate::memory_write::UpdateBody::Kept {
@@ -6927,13 +6921,12 @@ async fn memory_update(
         body,
         basis.merged.clone(),
         &allowlist,
-        policy,
-        state.secret_scan_context_chars,
+        scan_settings,
         &request.canonical_id,
     )
     .await
     .map_err(map_ingest_error)?;
-    let scan_property_pair = crate::secret_scan::persisted_scan_properties(&scanned.hits, policy);
+    let scan_property_pair = crate::secret_scan::persisted_scan_properties(&scanned.hits, scan_settings.policy);
 
     // Embed only a body that changed, redacted when the policy says so, before acquiring the lock.
     // A kept body keeps its vector and the config that made it.
@@ -7961,13 +7954,13 @@ async fn page_put(
     let allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&layer_id), None)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    let scan_settings = scan_settings_snapshot(&state)?;
     let prepared = prepare_page_put(&PagePutInput {
         slug: &request.slug,
         markdown: &request.markdown,
         scan: ScanSettings {
             allowlist: &allowlist,
-            policy: state.secret_scan_policy,
-            context_chars: state.secret_scan_context_chars,
+            settings: scan_settings,
         },
         embedder: state.embedding_provider.as_deref(),
         embedding_config_id: state.embedding_config_id,
@@ -8164,13 +8157,13 @@ async fn scan_moved_sections(
     };
     let allowlist = crate::secret_scan::build_scan_allowlist(allowlist_records, Some(layer_id), None)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let scan_settings = scan_settings_snapshot(state)?;
     rescan_moved_sections(
         label,
         &mut sections,
         &ScanSettings {
             allowlist: &allowlist,
-            policy: state.secret_scan_policy,
-            context_chars: state.secret_scan_context_chars,
+            settings: scan_settings,
         },
     )
     .await
@@ -8961,8 +8954,7 @@ async fn memory_add_batch(
     Json(request): Json<MemoryAddBatchRequest>,
 ) -> ApiResult<MemoryAddBatchResponse> {
     let dry_run = request.dry_run;
-    let policy = state.secret_scan_policy;
-    let context_chars = state.secret_scan_context_chars;
+    let scan_settings = scan_settings_snapshot(&state)?;
 
     crate::memory_write::check_write_revision(request.write_revision).map_err(map_ingest_error)?;
 
@@ -9058,8 +9050,7 @@ async fn memory_add_batch(
     let prepared = crate::memory_ingest::prepare_batch(
         request.items,
         &allowlist_records,
-        policy,
-        context_chars,
+        scan_settings,
         &default_layer_id,
         state.embedding_provider.as_ref(),
         state.embedding_config_id,
@@ -9155,7 +9146,7 @@ async fn memory_add_batch(
         operator.as_ref(),
         &actor,
         state.embedding_config_id,
-        policy,
+        scan_settings.policy,
         dry_run,
         now_ms,
         &mut on_committed_write,
@@ -9439,17 +9430,17 @@ async fn memory_summarize(
     // existing memories can reproduce a credential it would not have
     // generated from scratch. Matched bytes never appear in the error; the
     // `context` field of the rendered diagnostic carries the elided window.
-    let policy = state.secret_scan_policy;
-    let context_chars = state.secret_scan_context_chars;
+    let scan_settings = scan_settings_snapshot(&state)?;
     let memory_allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&layer_id), None)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let memory_hits = crate::secret_scan::scan_extraction_result(&result, &memory_allowlist);
-    let memory_outcome = crate::secret_scan::enforce_memory_scan(&mut result, memory_hits, policy, context_chars);
+    let memory_outcome = crate::secret_scan::enforce_memory_scan(&mut result, memory_hits, scan_settings);
     let memory_persisted_hits = crate::secret_scan::memory_outcome_hits(&memory_outcome);
     if let crate::secret_scan::MemoryScanOutcome::Reject { details, .. } = memory_outcome {
         return Err((StatusCode::BAD_REQUEST, details.render_message()));
     }
-    let scan_property_pair = crate::secret_scan::persisted_scan_properties(&memory_persisted_hits, policy);
+    let scan_property_pair =
+        crate::secret_scan::persisted_scan_properties(&memory_persisted_hits, scan_settings.policy);
 
     // Retiring every original for nothing would lose them all.
     if result.facts.is_empty() {
@@ -10494,9 +10485,7 @@ mod tests {
             has_active_tokens: Arc::new(AtomicBool::new(false)),
             insecure: true,
             embedding_config_id: None,
-            secret_scan_policy: SecretScanPolicy::default(),
-            secret_scan_context_chars: elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
-            sync_scan_enabled: false,
+            secret_scan: Arc::new(RwLock::new(SecretScanSettings::default())),
             graph_expansion: Arc::new(RwLock::new(GraphExpansionConfig::default())),
             backup_root: dir.join("_test_backups"),
             oidc: None,
@@ -11826,22 +11815,7 @@ mod tests {
                     Some(registry) => registry.current_embedding_config_id().unwrap_or(None),
                     None => None,
                 };
-                let (secret_scan_policy, secret_scan_context_chars, sync_scan_enabled) = match manager.registry() {
-                    Some(registry) => (
-                        registry
-                            .load_secret_scan_policy()
-                            .unwrap_or_else(|_| SecretScanPolicy::default()),
-                        registry
-                            .load_secret_scan_context_chars()
-                            .unwrap_or(elastane_secret_scanner::DEFAULT_CONTEXT_CHARS),
-                        registry.load_sync_scan_enabled().unwrap_or(false),
-                    ),
-                    None => (
-                        SecretScanPolicy::default(),
-                        elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
-                        false,
-                    ),
-                };
+                let secret_scan = SecretScanSettings::load_or_default(manager.registry());
                 let graph_expansion = match manager.registry() {
                     Some(registry) => registry.load_graph_expansion_config().unwrap_or_default(),
                     None => GraphExpansionConfig::default(),
@@ -11859,9 +11833,7 @@ mod tests {
                     has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
                     insecure,
                     embedding_config_id,
-                    secret_scan_policy,
-                    secret_scan_context_chars,
-                    sync_scan_enabled,
+                    secret_scan: Arc::new(RwLock::new(secret_scan)),
                     graph_expansion: Arc::new(RwLock::new(graph_expansion)),
                     // Tests keep the chain inside the slug's tempdir so it is
                     // cleaned up with the fixture, rather than the production
@@ -17111,11 +17083,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Redact)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Redact, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -17159,11 +17127,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Flag)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Flag, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -17268,7 +17232,7 @@ mod tests {
                 dir.path().to_path_buf(),
                 None,
                 move |manager: &DatabaseManager| {
-                    manager.registry().unwrap().store_secret_scan_policy(policy).unwrap();
+                    seed_secret_scan(manager.registry().unwrap(), policy, None);
                 },
             );
             let client = reqwest::blocking::Client::new();
@@ -18062,11 +18026,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Redact)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Redact, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18103,11 +18063,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Flag)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Flag, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18144,11 +18100,7 @@ mod tests {
 
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Flag)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Flag, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18212,6 +18164,191 @@ mod tests {
         })
     }
 
+    // ── secret-scan settings hot reload ──────────────────────────────
+
+    fn post_secret_policy_set(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        let resp = client
+            .post(format!("{}/admin/secret-policy/set", server.base_url))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "secret-policy set failed: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn get_secret_policy(server: &TestServer, client: &reqwest::blocking::Client, token: &str) -> serde_json::Value {
+        let resp = client
+            .post(format!("{}/admin/secret-policy/get", server.base_url))
+            .bearer_auth(token)
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.json().unwrap()
+    }
+
+    /// Ingests a memory whose body carries a synthetic key, on the same server a set just changed.
+    fn add_secret_memory(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        canonical_id: &str,
+        padding: usize,
+    ) -> (u16, String) {
+        let pad = "x".repeat(padding);
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "content": format!("{pad} aws_access_key_id = {SYNTHETIC_AKIA_KEY} {pad}"),
+                "actor": "a",
+                "canonical_id": canonical_id,
+            }))
+            .send()
+            .unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.text().unwrap_or_default())
+    }
+
+    fn import_secret_subgraph(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        canonical_id: &str,
+    ) -> u16 {
+        client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .bearer_auth(token)
+            .json(&import_subgraph_payload(
+                canonical_id,
+                &format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\""),
+            ))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    }
+
+    fn secret_scan_server(
+        dir: &Path,
+        policy: SecretScanPolicy,
+        context_chars: usize,
+        scan_on_sync: bool,
+    ) -> TestServer {
+        spawn_server_with_extraction_and_setup(dir.to_path_buf(), None, move |manager: &DatabaseManager| {
+            manager
+                .registry()
+                .unwrap()
+                .store_secret_scan_config(policy, context_chars, scan_on_sync)
+                .unwrap();
+        })
+    }
+
+    #[test]
+    fn secret_policy_set_changes_the_policy_the_same_server_enforces() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let token = store_admin_token(dir.path(), "admin@test");
+        let server = secret_scan_server(dir.path(), SecretScanPolicy::Reject, 40, false);
+        let client = reqwest::blocking::Client::new();
+
+        let (status, body) = add_secret_memory(&server, &client, &token, "scan:before", 10);
+        assert_eq!(status, 400, "the startup policy rejects: {body}");
+
+        let set = post_secret_policy_set(&server, &client, &token, serde_json::json!({ "policy": "flag" }));
+        assert_eq!(set["policy"], "flag");
+        assert_eq!(
+            set["applied_live"], true,
+            "the server must say the change is live: {set}"
+        );
+
+        let (status, body) = add_secret_memory(&server, &client, &token, "scan:after", 10);
+        assert_eq!(
+            status, 200,
+            "the same server must now flag instead of rejecting: {body}"
+        );
+    }
+
+    #[test]
+    fn secret_policy_set_changes_the_context_window_the_same_server_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let token = store_admin_token(dir.path(), "admin@test");
+        let server = secret_scan_server(dir.path(), SecretScanPolicy::Reject, 100, false);
+        let client = reqwest::blocking::Client::new();
+
+        let (status, wide) = add_secret_memory(&server, &client, &token, "scan:wide", 300);
+        assert_eq!(status, 400, "{wide}");
+
+        post_secret_policy_set(&server, &client, &token, serde_json::json!({ "context_chars": 5 }));
+
+        let (status, narrow) = add_secret_memory(&server, &client, &token, "scan:narrow", 300);
+        assert_eq!(status, 400, "{narrow}");
+        assert!(
+            narrow.len() + 100 < wide.len(),
+            "a 5 character window must be shorter than a 100 character one.\nwide: {wide}\nnarrow: {narrow}"
+        );
+        assert_no_match_bytes(&narrow, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn secret_policy_set_turns_on_sync_scanning_on_the_same_server() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let token = store_admin_token(dir.path(), "admin@test");
+        let server = secret_scan_server(dir.path(), SecretScanPolicy::Reject, 40, false);
+        let client = reqwest::blocking::Client::new();
+
+        assert_eq!(import_secret_subgraph(&server, &client, &token, "imported-before"), 200);
+
+        post_secret_policy_set(&server, &client, &token, serde_json::json!({ "scan_on_sync": true }));
+
+        assert_eq!(
+            import_secret_subgraph(&server, &client, &token, "imported-after"),
+            400,
+            "the same server must now scan what a peer sends"
+        );
+    }
+
+    /// Two sets race with opposite settings. Whichever lands last, the server must enforce what `get`
+    /// reports, so an operator who reads `reject` is protected by it.
+    #[test]
+    fn concurrent_secret_policy_sets_leave_the_server_enforcing_what_get_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let token = store_admin_token(dir.path(), "admin@test");
+        let server = secret_scan_server(dir.path(), SecretScanPolicy::Flag, 40, false);
+        let client = reqwest::blocking::Client::new();
+
+        let (server_ref, token_ref) = (&server, &token);
+        for round in 0..8 {
+            std::thread::scope(|scope| {
+                for policy in ["reject", "flag"] {
+                    scope.spawn(move || {
+                        let client = reqwest::blocking::Client::new();
+                        post_secret_policy_set(server_ref, &client, token_ref, serde_json::json!({ "policy": policy }));
+                    });
+                }
+            });
+
+            let reported = get_secret_policy(&server, &client, &token);
+            let (status, body) = add_secret_memory(&server, &client, &token, &format!("scan:round-{round}"), 10);
+            let expected = if reported["policy"] == "reject" { 400 } else { 200 };
+            assert_eq!(
+                status, expected,
+                "get reports {reported}, so ingestion must enforce it: {body}"
+            );
+        }
+    }
+
     #[test]
     fn import_subgraph_skips_scan_by_default() {
         // Default (scan_on_sync = false): even with a Reject policy stored,
@@ -18221,11 +18358,7 @@ mod tests {
         init_search_db(dir.path());
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Reject)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Reject, None);
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18411,8 +18544,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Reject).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Reject, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18454,8 +18586,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Redact, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18500,8 +18631,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Redact, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18535,8 +18665,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Flag, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18627,8 +18756,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Flag, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18725,8 +18853,7 @@ mod tests {
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
                 let registry = manager.registry().unwrap();
-                registry.store_secret_scan_policy(SecretScanPolicy::Reject).unwrap();
-                registry.store_sync_scan_enabled(true).unwrap();
+                seed_secret_scan(registry, SecretScanPolicy::Reject, Some(true));
             });
         let client = reqwest::blocking::Client::new();
 
@@ -18774,11 +18901,7 @@ mod tests {
             dir.path().to_path_buf(),
             Some(provider),
             |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Redact)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Redact, None);
             },
         );
         let client = reqwest::blocking::Client::new();
@@ -20447,11 +20570,7 @@ mod tests {
         init_search_db(dir.path());
         let server =
             spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
-                manager
-                    .registry()
-                    .unwrap()
-                    .store_secret_scan_policy(SecretScanPolicy::Flag)
-                    .unwrap();
+                seed_secret_scan(manager.registry().unwrap(), SecretScanPolicy::Flag, None);
             });
         let client = reqwest::blocking::Client::new();
         let cid = add_memory(
@@ -21038,9 +21157,18 @@ mod tests {
 
     // ── kept-body secret scan ───────────────────────────────────────
 
+    fn seed_secret_scan(registry: &LayerRegistry, policy: SecretScanPolicy, scan_on_sync: Option<bool>) {
+        let context_chars = registry.load_secret_scan_context_chars().unwrap();
+        let scan_on_sync = scan_on_sync.unwrap_or_else(|| registry.load_sync_scan_enabled().unwrap());
+
+        registry
+            .store_secret_scan_config(policy, context_chars, scan_on_sync)
+            .unwrap();
+    }
+
     fn server_with_policy(dir: &Path, policy: SecretScanPolicy) -> TestServer {
         spawn_server_with_extraction_and_setup(dir.to_path_buf(), None, move |manager: &DatabaseManager| {
-            manager.registry().unwrap().store_secret_scan_policy(policy).unwrap();
+            seed_secret_scan(manager.registry().unwrap(), policy, None);
         })
     }
 
@@ -22051,9 +22179,7 @@ mod tests {
             has_active_tokens: Arc::new(AtomicBool::new(false)),
             insecure: true,
             embedding_config_id: None,
-            secret_scan_policy: SecretScanPolicy::default(),
-            secret_scan_context_chars: elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
-            sync_scan_enabled: false,
+            secret_scan: Arc::new(RwLock::new(SecretScanSettings::default())),
             graph_expansion: Arc::new(RwLock::new(GraphExpansionConfig::default())),
             backup_root: dir.join("_test_backups"),
             oidc: None,

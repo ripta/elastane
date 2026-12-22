@@ -17,7 +17,6 @@ use elastane_protocol::{
     ListingEntry, ListingHistoryDto, ListingHistoryQuery, ListingSourceKind, MemoryAddBatchRequest,
     MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile, SourceCoordinates, UpsertOutcome,
 };
-use elastane_secret_scanner::SecretScanPolicy;
 
 use crate::git_lineage;
 use crate::git_tree::{self, UncommittedFile};
@@ -2895,21 +2894,13 @@ pub(crate) fn persist_documents_local(
     // Read the same secret-scan policy, context window, and allowlist the server
     // loads from the registry, so a local run scans, redacts, and rejects
     // identically to a remote one.
-    let (policy, context_chars, allowlist_records, embedding_config_id) = match manager.registry() {
+    let scan_settings = crate::secret_scan::SecretScanSettings::load_or_default(manager.registry());
+    let (allowlist_records, embedding_config_id) = match manager.registry() {
         Some(registry) => (
-            registry.load_secret_scan_policy().unwrap_or_default(),
-            registry
-                .load_secret_scan_context_chars()
-                .unwrap_or(elastane_secret_scanner::DEFAULT_CONTEXT_CHARS),
             registry.load_active_allowlist(now_ms).unwrap_or_default(),
             registry.current_embedding_config_id().ok().flatten(),
         ),
-        None => (
-            SecretScanPolicy::default(),
-            elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
-            Vec::new(),
-            None,
-        ),
+        None => (Vec::new(), None),
     };
 
     let mut stack = manager.build_layer_stack().map_err(|e| CliError::IngestDocs {
@@ -2936,8 +2927,7 @@ pub(crate) fn persist_documents_local(
         .block_on(crate::memory_ingest::prepare_batch(
             items,
             &allowlist_records,
-            policy,
-            context_chars,
+            scan_settings,
             &layer_id,
             None,
             embedding_config_id,
@@ -2954,7 +2944,7 @@ pub(crate) fn persist_documents_local(
         Some(&operator),
         &operator.identity,
         embedding_config_id,
-        policy,
+        scan_settings.policy,
         false,
         now_ms,
         &mut |_, _, _| {},

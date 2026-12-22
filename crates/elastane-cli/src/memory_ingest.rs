@@ -28,7 +28,7 @@ use elastane_secret_scanner::SecretScanPolicy;
 use crate::memory_write::{
     BatchItemPlan, MemoryDraft, MetadataScan, compose_properties, plan_batch_item, scan_caller_metadata,
 };
-use crate::secret_scan::{DocumentScanOutcome, PersistedScanHit};
+use crate::secret_scan::{DocumentScanOutcome, PersistedScanHit, SecretScanSettings};
 
 /// Error from the shared ingestion service. Callers map this onto their own
 /// transport: the HTTP handler onto `(StatusCode, String)` via the existing
@@ -177,8 +177,7 @@ fn non_diffable_keys() -> Vec<&'static str> {
 pub(crate) async fn prepare_batch(
     items: Vec<MemoryAddRequest>,
     allowlist_records: &[AllowlistRecord],
-    policy: SecretScanPolicy,
-    context_chars: usize,
+    settings: SecretScanSettings,
     default_layer_id: &LayerId,
     embedding_provider: Option<&Arc<dyn EmbeddingProvider>>,
     embedding_config_id: Option<i64>,
@@ -222,9 +221,8 @@ pub(crate) async fn prepare_batch(
         };
         // Redaction moves the raw content, so the chunk's `body_offset` follows the spans before it. The raw hits
         // carry the span ends, which the outcome's tuples do not.
-        let redacted_spans = matches!(policy, SecretScanPolicy::Redact).then(|| hits.clone());
-        let mut outcome =
-            crate::secret_scan::enforce_document_scan(&item.content, hits, policy, &document_label, context_chars);
+        let redacted_spans = matches!(settings.policy, SecretScanPolicy::Redact).then(|| hits.clone());
+        let mut outcome = crate::secret_scan::enforce_document_scan(&item.content, hits, settings, &document_label);
         if let (DocumentScanOutcome::Redact { .. }, Some(spans)) = (&outcome, &redacted_spans) {
             crate::secret_scan::adjust_body_offset_property(&mut plans[i].caller_keys, spans);
         }
@@ -232,7 +230,7 @@ pub(crate) async fn prepare_batch(
         // Metadata values are scanned too, including strings nested in lists
         // and maps. A rejection there rejects the item like a body hit does.
         if !matches!(outcome, DocumentScanOutcome::Reject { .. }) {
-            match scan_caller_metadata(&mut plans[i].caller_keys, &item_allowlist, policy, context_chars).await? {
+            match scan_caller_metadata(&mut plans[i].caller_keys, &item_allowlist, settings).await? {
                 MetadataScan::Rejected(details) => outcome = DocumentScanOutcome::Reject { details },
                 MetadataScan::Hits(found) => metadata_hits[i] = found,
             }
@@ -288,7 +286,7 @@ pub(crate) async fn prepare_batch(
                 &item_outcomes[i],
                 &plans[i],
                 &metadata_hits[i],
-                policy,
+                settings.policy,
                 embedding_config_id,
                 None,
                 None,
@@ -1030,8 +1028,11 @@ mod tests {
         rt.block_on(prepare_batch(
             items,
             &[],
-            SecretScanPolicy::default(),
-            64,
+            SecretScanSettings {
+                policy: SecretScanPolicy::default(),
+                context_chars: 64,
+                ..SecretScanSettings::default()
+            },
             layer,
             None,
             None,
@@ -2074,7 +2075,20 @@ mod tests {
         policy: SecretScanPolicy,
     ) -> Result<PreparedBatch, IngestError> {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(prepare_batch(items, &[], policy, 64, layer, None, None, None, false))
+        rt.block_on(prepare_batch(
+            items,
+            &[],
+            SecretScanSettings {
+                policy,
+                context_chars: 64,
+                ..SecretScanSettings::default()
+            },
+            layer,
+            None,
+            None,
+            None,
+            false,
+        ))
     }
 
     fn persist_prepared(
@@ -2126,8 +2140,11 @@ mod tests {
         let err = match rt.block_on(prepare_batch(
             items,
             &[],
-            SecretScanPolicy::default(),
-            64,
+            SecretScanSettings {
+                policy: SecretScanPolicy::default(),
+                context_chars: 64,
+                ..SecretScanSettings::default()
+            },
             &layer,
             Some(&dyn_provider),
             None,
@@ -2417,8 +2434,11 @@ mod tests {
         match rt.block_on(prepare_batch(
             items,
             &[],
-            policy,
-            64,
+            SecretScanSettings {
+                policy,
+                context_chars: 64,
+                ..SecretScanSettings::default()
+            },
             &layer,
             Some(provider),
             None,
@@ -2840,8 +2860,11 @@ mod tests {
         rt.block_on(prepare_batch(
             items,
             &[],
-            SecretScanPolicy::default(),
-            64,
+            SecretScanSettings {
+                policy: SecretScanPolicy::default(),
+                context_chars: 64,
+                ..SecretScanSettings::default()
+            },
             layer,
             Some(&dyn_provider),
             None,
@@ -2911,8 +2934,11 @@ mod tests {
         rt.block_on(prepare_batch(
             items,
             &[],
-            SecretScanPolicy::default(),
-            64,
+            SecretScanSettings {
+                policy: SecretScanPolicy::default(),
+                context_chars: 64,
+                ..SecretScanSettings::default()
+            },
             layer,
             dyn_provider.as_ref(),
             Some(config),

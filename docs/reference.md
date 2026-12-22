@@ -1512,7 +1512,7 @@ Inspect or update the per-instance secret-scan configuration: the action
 policy (`reject` | `redact` | `flag`), the `scan_on_sync` opt-in for
 `/sync/import-subgraph`, and the elision context window size. Values live
 in `_registry.db`. See [operations/secret-scanning.md](operations/secret-scanning.md)
-for when to use each policy and the server-restart caveat.
+for when to use each policy and where a change takes effect.
 
 Both subcommands accept `--db-dir PATH` for direct local access or
 `--instance URI` for an admin-API call against a server, plus
@@ -1549,9 +1549,15 @@ elastane secret-policy set [--policy reject|redact|flag] \
 | `--scan-on-sync` | Toggle scanning of `/sync/import-subgraph` payloads. |
 | `--context-chars` | Characters of surrounding text in the elided rejection context window. Must be greater than 0. |
 
-The registry update is atomic, but a running `elastane serve` caches all
-three values at startup — restart the server for the change to take
-effect.
+A `set` against a remote instance applies immediately to the running
+`elastane serve`. No restart is needed. With `--db-dir` or a `local://`
+instance, the CLI writes the registry directly. It does so only when no server
+holds the directory. The next `elastane serve` start applies the change. A
+server that predates live reload still reads the values only at startup and
+needs a restart. The CLI prints a note saying which of the three cases applied.
+
+All three values are written in one registry transaction, so a failed `set`
+stores none of them.
 
 ### elastane secret-rules
 
