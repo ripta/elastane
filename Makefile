@@ -14,7 +14,7 @@ lint: lint-rust lint-tracing ## Lint all code
 
 fix: fix-rust ## Fix linting issues in all code
 
-test: test-rust ## Run tests for all components
+test: test-ci-rerun-unstarted test-rust ## Run tests for all components
 
 build-rust: ## Build Rust workspace
 	cargo build --workspace
@@ -89,6 +89,15 @@ test-select: ## Run a chosen subset of tests by test-fn substring, e.g. make tes
 	mkdir -p $(E2E_BIN_DIR)
 	cp $(CARGO_TARGET_DIR)/debug/elastane $(E2E_BIN_DIR)/elastane
 	ELASTANE_E2E_BIN=$(abspath $(E2E_BIN_DIR)/elastane) cargo nextest run --workspace --no-tests=warn $(TESTS)
+
+# The rerun-unstarted workflow runs this with a token that can rerun a run. It reads RUN_ID and RUN_ATTEMPT.
+.PHONY: ci-rerun-unstarted
+ci-rerun-unstarted:
+	bash scripts/ci-rerun-unstarted.sh
+
+.PHONY: test-ci-rerun-unstarted
+test-ci-rerun-unstarted: ## Test which CI runs the rerun-unstarted workflow reruns (requires jq)
+	bash scripts/test-ci-rerun-unstarted.sh
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace --all-targets -- -D warnings

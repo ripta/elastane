@@ -1,0 +1,40 @@
+name: rerun-unstarted
+
+# GitHub cancels a macOS job when no runner takes it in time, and never tries again. This reruns such
+# jobs, so nobody has to watch for them.
+#
+# GitHub runs this file from main only. It checks out main's copy of the script and never the PR's, so a
+# PR cannot change what runs with the write token.
+on:
+  workflow_run:
+    workflows: [test, e2e]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: rerun-unstarted-${{ github.event.workflow_run.id }}
+
+jobs:
+  rerun:
+    name: rerun
+    if: github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Rerun the jobs no runner took
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: make ci-rerun-unstarted
