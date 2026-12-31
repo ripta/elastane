@@ -717,6 +717,9 @@ impl LayerStack {
     /// Imports an exported subgraph into `layer_id` and records a Create, or an Update when the layer already holds a
     /// live copy.
     ///
+    /// A live copy is retired before the import, as an upsert retires the copy it replaces. The layer then holds one
+    /// live node with the ID, and the retired copy keeps its edges.
+    ///
     /// The layer's own import decides which keys the copy carries, so the rule that copies re-derive trust keys is
     /// unchanged. The entry is the fed form under `actor`. A binding decree in a higher layer is not consulted, as
     /// before.
@@ -740,6 +743,11 @@ impl LayerStack {
         } else {
             ChangeAction::Create
         };
+
+        if before.is_some() {
+            let at = rewrite_time(layer.as_ref(), canonical_id, None)?;
+            layer.remove_node_at(canonical_id, Some(at))?;
+        }
 
         let result = layer.import_subgraph(subgraph, metadata)?;
         self.record_timeline_entry(actor, layer.id(), action, canonical_id, before, || {

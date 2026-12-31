@@ -2012,11 +2012,16 @@ Without `--layer`, the copy in the most authoritative visible layer is exported.
 Import a subgraph from stdin or a file. The import is recorded as a single
 fed timeline entry for the root node. The actor is the authenticated caller, or
 the OS user (`local_os`) when the server runs without tokens. The entry is a
-create, or an update when the layer already holds a live copy.
+create, or an update when the layer already holds a live copy. An update
+retires that copy, so the layer keeps one live node with the ID.
 
 ```
 elastane memory import [--file PATH] [--layer ID] [--actor NAME]
 ```
+
+An export that carries a source coordinate (`_coord_source`, `_coord_path` or
+`_coord_base_url`) on anything but a commit is refused, since only the server
+writes those keys. Remove them from the subgraph and import it again.
 
 An export whose root is a section of a page is refused, for the reason given
 under `memory internalize`: the root ID starts with `ingest:doc:`, `wiki:page:` or

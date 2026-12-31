@@ -9746,6 +9746,32 @@ async fn memory_import(
         ));
     }
 
+    // A source coordinate selects what `retire source` retires, so only the server writes one. A commit copy is let
+    // through, since the import re-derives its source from the copy's own properties.
+    if !request
+        .subgraph
+        .canonical_id
+        .starts_with(elastane_core::COMMIT_CANONICAL_ID_PREFIX)
+    {
+        let carried: Vec<String> = elastane_core::COORDINATE_KEYS
+            .iter()
+            .filter(|key| request.subgraph.properties.contains_key(**key))
+            .map(|key| format!("`{key}`"))
+            .collect();
+
+        if !carried.is_empty() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "`{}` carries {}, which only the server writes. Remove {} from the subgraph and import it again",
+                    request.subgraph.canonical_id,
+                    carried.join(", "),
+                    if carried.len() == 1 { "that key" } else { "those keys" },
+                ),
+            ));
+        }
+    }
+
     // An export from an older instance carries an earlier-rule fingerprint.
     elastane_core::convert_subgraph_fingerprint(&mut request.subgraph);
 
@@ -18884,6 +18910,39 @@ mod tests {
             assert_ne!(entries[0].actor, "someone-else", "the actor is the verified caller");
             assert!(entries[0].after.as_ref().unwrap().to_string().contains("imported body"));
         }
+    }
+
+    /// Catches an import that stores a source coordinate the caller wrote. `retire source` selects on that key, so a
+    /// caller could otherwise aim a source retire at a node it made up. Commit copies are not covered here. They
+    /// re-derive their own.
+    #[test]
+    fn memory_import_refuses_a_node_that_carries_source_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let mut payload = serde_json::json!({
+            "layer_id": "alice",
+            "actor": "alice",
+            "subgraph": certified_subgraph_json("ingest:run:planted", "planted body"),
+        });
+        payload["subgraph"]["properties"][elastane_core::COORDINATE_SOURCE_KEY] =
+            serde_json::json!({"String": "@repo/github.com/org/web"});
+        payload["subgraph"]["properties"][elastane_core::COORDINATE_PATH_KEY] =
+            serde_json::json!({"String": "docs/guide.md"});
+
+        let resp = client
+            .post(format!("{}/memory/import", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().unwrap();
+        assert!(body.contains("ingest:run:planted"), "{body}");
+        assert!(body.contains("`_coord_source`, `_coord_path`"), "{body}");
+
+        assert!(export_subgraph_node(&server, &client, "alice", "ingest:run:planted").is_none());
     }
 
     #[test]

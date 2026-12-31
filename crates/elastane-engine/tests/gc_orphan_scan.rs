@@ -91,6 +91,41 @@ fn picks_stale_node_against_namespace_high_water_mark() {
     assert_eq!(c.namespace_high_water_mark_ms, 20);
 }
 
+/// Catches a scan that judges a synced copy by the stamp sync carried from its source. An unchanged chunk's refresh
+/// never syncs, so a copy's stamp falls behind its changed siblings while the chunk is current at the source. A copy
+/// must be no candidate, and must not raise the mark for the layer's own chunks.
+///
+/// The nodes are built by hand. This does not run a sync.
+#[test]
+fn the_orphan_scan_leaves_synced_copies_out() {
+    let l = layer("gc_synced");
+    let synced = |canonical_id: &str, at: i64| {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("last_ingested_at".to_owned(), Value::Int64(at));
+        props.insert(
+            "_provenance_sync_source_instance".to_owned(),
+            Value::String("https://origin.example".into()),
+        );
+        l.insert_node("Memory", props).unwrap();
+    };
+
+    synced("ingest:doc:docs:guide.md:unchanged", 10);
+    synced("ingest:doc:docs:guide.md:changed", 20);
+
+    insert_doc_node(&l, "ingest:doc:docs:own.md:fresh", Some(5));
+    insert_doc_node(&l, "ingest:doc:docs:own.md:other", Some(5));
+    synced("ingest:doc:docs:own.md:copied", 50);
+
+    insert_doc_node(&l, "ingest:doc:docs:native.md:stale", Some(1));
+    insert_doc_node(&l, "ingest:doc:docs:native.md:fresh", Some(2));
+
+    let result = scan_layer_orphans(&l, &OrphanScanConfig::default()).unwrap();
+
+    let ids: Vec<&str> = result.candidates.iter().map(|c| c.canonical_id.as_str()).collect();
+    assert_eq!(ids, ["ingest:doc:docs:native.md:stale"]);
+}
+
 #[test]
 fn skips_nodes_without_last_ingested_at() {
     let l = layer("gc_legacy");
