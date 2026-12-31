@@ -181,27 +181,64 @@ pub fn assemble_wiki_section_id(
     Ok(id)
 }
 
+/// The two keying fields of a document ID, in the form the document is keyed by.
+///
+/// Each form knows the names of its own fields, so a diagnostic names the coordinate the caller set, and no caller can
+/// pair a value with the other form's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocIdKeying<'a> {
+    /// The path form: a document with no external page ID.
+    Path {
+        source_dir: &'a str,
+        relative_path: &'a str,
+    },
+    /// The page-ID form: a document whose source system gives it a stable page ID.
+    PageId {
+        source_system: &'a str,
+        source_page_id: &'a str,
+    },
+}
+
+impl<'a> DocIdKeying<'a> {
+    /// The first and second ID segments, each paired with its field name.
+    fn segments(self) -> [(&'a str, &'static str); 2] {
+        match self {
+            Self::Path {
+                source_dir,
+                relative_path,
+            } => [(source_dir, "source_dir"), (relative_path, "relative_path")],
+            Self::PageId {
+                source_system,
+                source_page_id,
+            } => [(source_system, "source_system"), (source_page_id, "source_page_id")],
+        }
+    }
+}
+
 /// Assemble and validate a document canonical ID of the shape `ingest:doc:{seg_a}:{seg_b}:{section_anchor}`, with a
 /// `#hash` suffix when the parent section was split into two or more sub-chunks.
 ///
 /// This is the single choke point both document ID forms route through: the path form (`source_dir` plus
-/// `relative_path`) and the external page-ID form (`source_system` plus `source_page_id`). `seg_a_label` and
-/// `seg_b_label` name the two keying fields, so overflow diagnostics report each caller's own coordinate names.
+/// `relative_path`) and the external page-ID form (`source_system` plus `source_page_id`). [`DocIdKeying`] carries
+/// the two keying fields and their names, so overflow diagnostics report each caller's own coordinate names.
 ///
 /// An anchor that contains empty `/`-separated segments (a non-ASCII or all-punctuation heading slugged to `""`) is
 /// rejected loudly here rather than risking collisions. The total byte length is capped.
 ///
+/// `occurrence` is the 0-based count of earlier sub-chunks with identical text in the same section. It salts the
+/// suffix per [`salted_sub_chunk_hash`], so the first copy keeps the ID it has always had.
+///
 /// A source-provided anchor that itself ends in `#` plus eight lowercase hex characters reads back as a sub-chunk
 /// suffix. The parse cannot tell the two apart.
 pub fn assemble_doc_canonical_id(
-    seg_a: &str,
-    seg_a_label: &str,
-    seg_b: &str,
-    seg_b_label: &str,
+    keying: DocIdKeying<'_>,
     section_anchor: &str,
     sub_chunk_total: usize,
     content: &str,
+    occurrence: usize,
 ) -> Result<String, PageKeyError> {
+    let [(seg_a, seg_a_label), (seg_b, seg_b_label)] = keying.segments();
+
     if section_anchor != ROOT_SECTION_ANCHOR && section_anchor.split('/').any(|seg| seg.is_empty()) {
         return Err(PageKeyError::new(format!(
             "section anchor {section_anchor:?} contains empty segment(s) \
@@ -230,7 +267,7 @@ pub fn assemble_doc_canonical_id(
 
     let mut id = format!("{DOC_CANONICAL_ID_PREFIX}{seg_a}:{seg_b}:{section_anchor}");
     if sub_chunk_total >= 2 {
-        let hash = sub_chunk_hash(content);
+        let hash = salted_sub_chunk_hash(content, occurrence);
         id.push('#');
         id.push_str(&hash);
     }
@@ -481,8 +518,15 @@ fn split_sub_chunk_suffix(tail: &str) -> (&str, Option<&str>) {
 mod tests {
     use super::*;
 
+    fn path_keying<'a>(source_dir: &'a str, relative_path: &'a str) -> DocIdKeying<'a> {
+        DocIdKeying::Path {
+            source_dir,
+            relative_path,
+        }
+    }
+
     fn mint(a: &str, b: &str, anchor: &str, total: usize, content: &str) -> String {
-        assemble_doc_canonical_id(a, "source_dir", b, "relative_path", anchor, total, content).unwrap()
+        assemble_doc_canonical_id(path_keying(a, b), anchor, total, content, 0).unwrap()
     }
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -639,13 +683,14 @@ mod tests {
     #[test]
     fn page_id_form_round_trips() {
         let id = assemble_doc_canonical_id(
-            "confluence",
-            "source_system",
-            "12345",
-            "source_page_id",
+            DocIdKeying::PageId {
+                source_system: "confluence",
+                source_page_id: "12345",
+            },
             "setup",
             1,
             "t",
+            0,
         )
         .unwrap();
         assert_eq!(page_key_of(&id), Some("ingest:doc:confluence:12345"));
@@ -868,12 +913,12 @@ mod tests {
 
     #[test]
     fn mint_keeps_its_checks() {
-        let colon = assemble_doc_canonical_id("a:b", "source_dir", "g.md", "relative_path", "_root", 1, "t");
+        let colon = assemble_doc_canonical_id(path_keying("a:b", "g.md"), "_root", 1, "t", 0);
         assert!(colon.unwrap_err().reason().contains("source_dir"));
-        let empty_seg = assemble_doc_canonical_id("a", "source_dir", "g.md", "relative_path", "a//b", 1, "t");
+        let empty_seg = assemble_doc_canonical_id(path_keying("a", "g.md"), "a//b", 1, "t", 0);
         assert!(empty_seg.unwrap_err().reason().contains("empty segment"));
         let long = "x".repeat(DOC_CANONICAL_ID_BYTE_CAP);
-        let over = assemble_doc_canonical_id("a", "source_dir", &long, "relative_path", "s", 1, "t");
+        let over = assemble_doc_canonical_id(path_keying("a", &long), "s", 1, "t", 0);
         assert!(over.unwrap_err().reason().contains("exceeds"));
     }
 }
