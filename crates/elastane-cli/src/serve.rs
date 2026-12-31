@@ -223,7 +223,7 @@ pub(crate) struct AppState {
     /// Per-instance search-time graph-expansion config, resolved at startup
     /// from `_registry.db` (default ON). State-preserving: it only changes how
     /// future searches behave and makes no claim about persisted state, so the
-    /// admin mutator hot-reloads it in place via [`refresh_graph_expansion`]
+    /// admin mutator hot-reloads it in place via [`apply_graph_expansion_update`]
     /// rather than requiring a restart.
     graph_expansion: Arc<RwLock<GraphExpansionConfig>>,
     /// Directory holding this slug's Grafeo backup chain. Resolved at startup
@@ -3805,26 +3805,16 @@ async fn admin_graph_expansion_set(
             .registry()
             .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
 
-        // Merge the partial update over the existing config so unset fields are
-        // preserved across the registry's full-replace store.
-        let mut config = registry.load_graph_expansion_config().map_err(map_core_error)?;
-        if let Some(enabled) = req.enabled {
-            config.enabled = enabled;
-        }
-        if let Some(decay) = req.decay {
-            config.decay = decay;
-        }
-        if let Some(cap) = req.max_per_anchor {
-            config.max_per_anchor = cap;
-        }
-        registry
-            .store_graph_expansion_config(config.clone())
-            .map_err(map_core_error)?;
-        config
+        apply_graph_expansion_update(
+            registry,
+            &state.graph_expansion,
+            GraphExpansionUpdate {
+                enabled: req.enabled,
+                decay: req.decay,
+                max_per_anchor: req.max_per_anchor,
+            },
+        )?
     };
-
-    // Hot-reload the cached value so the change is live without a restart.
-    refresh_graph_expansion(&state)?;
 
     Ok(Json(AdminGraphExpansionSetResponse {
         enabled: config.enabled,
@@ -4450,35 +4440,90 @@ fn refresh_auth_required(state: &AppState) -> HandlerResult<()> {
     Ok(())
 }
 
-/// Re-reads the graph-expansion config from the registry into the cached
-/// `AppState` value. Called after the admin mutator writes so the change takes
-/// effect on the next search without a restart. Safe to hot-reload because the
-/// config is state-preserving: it governs future query behavior only and makes
-/// no claim about persisted state.
-fn refresh_graph_expansion(state: &AppState) -> HandlerResult<()> {
-    let config = {
-        let manager = lock_manager(state)?;
-        match manager.registry() {
-            Some(registry) => registry.load_graph_expansion_config().map_err(map_core_error)?,
-            None => GraphExpansionConfig::default(),
-        }
+/// A partial change to the graph-expansion config. An absent field keeps its current registry value.
+#[derive(Debug, Clone, Copy, Default)]
+struct GraphExpansionUpdate {
+    enabled: Option<bool>,
+    decay: Option<f64>,
+    max_per_anchor: Option<usize>,
+}
+
+/// Applies a partial change to the registry and to the cached config, so it takes effect on the next search without
+/// a restart. Safe to hot-reload because the config is state-preserving: it governs future query behavior only and
+/// makes no claim about persisted state.
+///
+/// The caller holds the database lock, which is what lends it the registry. No other set can then run between the
+/// store and the cache write, and the lock order is always database first, cache second. Search takes only the
+/// cache's read guard, and never while it holds the database lock, so the order cannot deadlock.
+///
+/// The cache is written from a fresh registry read, not from the request, so it equals what `get` reports and what
+/// the next start loads. That holds when the store fails too: the cache is refreshed before the error is returned.
+fn apply_graph_expansion_update(
+    registry: &LayerRegistry,
+    live: &RwLock<GraphExpansionConfig>,
+    update: GraphExpansionUpdate,
+) -> HandlerResult<GraphExpansionConfig> {
+    apply_graph_expansion_update_seams(
+        registry,
+        live,
+        update,
+        |registry, merged| registry.store_graph_expansion_config(merged),
+        LayerRegistry::load_graph_expansion_config,
+    )
+}
+
+/// The update with its store and its reload read injectable, so a test can fail either one.
+fn apply_graph_expansion_update_seams(
+    registry: &LayerRegistry,
+    live: &RwLock<GraphExpansionConfig>,
+    update: GraphExpansionUpdate,
+    store: impl FnOnce(&LayerRegistry, GraphExpansionConfig) -> elastane_core::Result<()>,
+    reload: impl FnOnce(&LayerRegistry) -> elastane_core::Result<GraphExpansionConfig>,
+) -> HandlerResult<GraphExpansionConfig> {
+    // The store replaces the whole config, so an absent field is filled from the stored one.
+    let mut merged = registry.load_graph_expansion_config().map_err(map_core_error)?;
+    if let Some(enabled) = update.enabled {
+        merged.enabled = enabled;
+    }
+    if let Some(decay) = update.decay {
+        merged.decay = decay;
+    }
+    if let Some(cap) = update.max_per_anchor {
+        merged.max_per_anchor = cap;
+    }
+
+    let stored = store(registry, merged.clone());
+    let reloaded = reload(registry);
+
+    // A committed store holds exactly the merged values, so they stand in when the read back fails.
+    // A failed store with a failed read leaves nothing known to write.
+    let known = match (&reloaded, &stored) {
+        (Ok(config), _) => Some(config.clone()),
+        (Err(_), Ok(())) => Some(merged),
+        (Err(_), Err(_)) => None,
     };
-    let mut cached = state.graph_expansion.write().map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("expansion lock poisoned: {e}"),
-        )
-    })?;
-    *cached = config;
-    Ok(())
+    let written = match known {
+        Some(config) => live.write().map(|mut cached| *cached = config).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("expansion lock poisoned: {e}"),
+            )
+        }),
+        None => Ok(()),
+    };
+
+    // The store error comes first, since a poisoned lock is secondary to a failed write.
+    stored.map_err(map_core_error)?;
+    written?;
+    reloaded.map_err(map_core_error)
 }
 
 /// Swaps the live extraction provider in `AppState` to `provider`, the
-/// state-preserving extraction analogue of [`refresh_graph_expansion`]: the
+/// state-preserving extraction analogue of [`apply_graph_expansion_update`]: the
 /// swap is safe without a restart because changing the provider only affects
 /// future extractions and makes no claim about already-stored memories.
 ///
-/// Unlike `refresh_graph_expansion`, this does not re-read the registry and
+/// Unlike `apply_graph_expansion_update`, this does not re-read the registry and
 /// rebuild — it takes the already-built provider. The extraction build reads
 /// `api_key_env` and can fail, so the admin handler builds and validates it
 /// against the server's environment *before* committing anything (build-then-
@@ -22191,6 +22236,194 @@ mod tests {
             #[cfg(feature = "ui")]
             authcode_client: Arc::new(crate::oidc::HttpOidcClient::new().unwrap()),
         }
+    }
+
+    fn graph_expansion_set_request(max_per_anchor: usize) -> AdminGraphExpansionSetRequest {
+        AdminGraphExpansionSetRequest {
+            enabled: None,
+            decay: None,
+            max_per_anchor: Some(max_per_anchor),
+        }
+    }
+
+    fn stored_graph_expansion(state: &AppState) -> GraphExpansionConfig {
+        let manager = state.manager.lock().unwrap();
+        manager.registry().unwrap().load_graph_expansion_config().unwrap()
+    }
+
+    /// Catches a set that releases the database lock before it writes the cached config. A second set could then
+    /// store and cache its own value in between, and the first would overwrite the cache with a config the registry
+    /// no longer holds.
+    ///
+    /// The test holds the cache's write lock, so the handler cannot finish. The database lock must then never be free
+    /// while the registry already holds the new config. On a correct handler the lock stays held, and the test reads
+    /// that from a bounded window of real time. A stalled machine can only make it pass, never fail.
+    #[test]
+    fn a_graph_expansion_set_holds_the_database_lock_until_the_cache_is_written() {
+        const HELD_FOR: std::time::Duration = std::time::Duration::from_millis(250);
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let state = page_test_state(dir.path(), manager);
+        let new_cap = stored_graph_expansion(&state).max_per_anchor + 7;
+
+        let cache = state.graph_expansion.write().unwrap();
+        let handler_state = state.clone();
+        let handler = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(admin_graph_expansion_set(
+                    State(handler_state),
+                    Json(graph_expansion_set_request(new_cap)),
+                ))
+                .map(|Json(response)| response.max_per_anchor)
+        });
+
+        let mut held_since: Option<std::time::Instant> = None;
+        loop {
+            match state.manager.try_lock() {
+                Ok(manager) => {
+                    held_since = None;
+                    let stored = manager.registry().unwrap().load_graph_expansion_config().unwrap();
+                    assert_ne!(
+                        stored.max_per_anchor, new_cap,
+                        "the database lock is free while the registry holds the new config and the cache the old one"
+                    );
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if held_since.get_or_insert_with(std::time::Instant::now).elapsed() >= HELD_FOR {
+                        break;
+                    }
+                }
+                Err(std::sync::TryLockError::Poisoned(error)) => panic!("database lock poisoned: {error}"),
+            }
+            assert!(!handler.is_finished(), "the set returned while the cache lock was held");
+            std::thread::yield_now();
+        }
+        drop(cache);
+
+        assert_eq!(handler.join().unwrap().unwrap(), new_cap);
+        assert_eq!(*state.graph_expansion.read().unwrap(), stored_graph_expansion(&state));
+        assert_eq!(stored_graph_expansion(&state).max_per_anchor, new_cap);
+    }
+
+    /// Catches concurrent sets that leave the cache holding a config the registry does not. It cannot force the
+    /// interleaving, so a pass here does not prove the ordering. The lock test above does.
+    #[test]
+    fn concurrent_graph_expansion_sets_leave_the_cache_equal_to_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let state = page_test_state(dir.path(), manager);
+
+        for round in 0..8 {
+            std::thread::scope(|scope| {
+                for cap in [3 + round, 30 + round] {
+                    let state = state.clone();
+                    scope.spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .unwrap()
+                            .block_on(admin_graph_expansion_set(
+                                State(state),
+                                Json(graph_expansion_set_request(cap)),
+                            ))
+                            .map(|_| ())
+                            .unwrap();
+                    });
+                }
+            });
+
+            assert_eq!(
+                *state.graph_expansion.read().unwrap(),
+                stored_graph_expansion(&state),
+                "round {round}"
+            );
+        }
+    }
+
+    fn injected_registry_failure(what: &str) -> elastane_core::Error {
+        elastane_core::Error::InvalidCanonicalId(format!("injected {what} failure"))
+    }
+
+    /// Catches a failed store that leaves the cache ahead of the registry, or behind it.
+    #[test]
+    fn a_failed_graph_expansion_store_leaves_the_cache_equal_to_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let registry = manager.registry().unwrap();
+        let before = registry.load_graph_expansion_config().unwrap();
+        let live = RwLock::new(GraphExpansionConfig {
+            max_per_anchor: before.max_per_anchor + 1,
+            ..before.clone()
+        });
+
+        let outcome = apply_graph_expansion_update_seams(
+            registry,
+            &live,
+            GraphExpansionUpdate {
+                max_per_anchor: Some(before.max_per_anchor + 7),
+                ..GraphExpansionUpdate::default()
+            },
+            |_, _| Err(injected_registry_failure("store")),
+            LayerRegistry::load_graph_expansion_config,
+        );
+
+        assert!(outcome.is_err());
+        assert_eq!(registry.load_graph_expansion_config().unwrap(), before);
+        assert_eq!(*live.read().unwrap(), before);
+    }
+
+    /// Catches a store that committed but never reached the cache because the read back failed. Search would keep
+    /// the old config while the registry holds the new one.
+    #[test]
+    fn a_failed_reload_after_a_committed_graph_expansion_store_still_updates_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let registry = manager.registry().unwrap();
+        let before = registry.load_graph_expansion_config().unwrap();
+        let live = RwLock::new(before.clone());
+
+        let outcome = apply_graph_expansion_update_seams(
+            registry,
+            &live,
+            GraphExpansionUpdate {
+                enabled: Some(!before.enabled),
+                ..GraphExpansionUpdate::default()
+            },
+            |registry, merged| registry.store_graph_expansion_config(merged),
+            |_| Err(injected_registry_failure("reload")),
+        );
+
+        assert!(outcome.is_err());
+        let stored = registry.load_graph_expansion_config().unwrap();
+        assert_eq!(stored.enabled, !before.enabled);
+        assert_eq!(*live.read().unwrap(), stored);
+    }
+
+    /// Catches a set that writes a guess into the cache when neither the store nor the read back succeeded.
+    #[test]
+    fn a_graph_expansion_set_that_can_neither_store_nor_reload_leaves_the_cache_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let registry = manager.registry().unwrap();
+        let before = registry.load_graph_expansion_config().unwrap();
+        let live = RwLock::new(before.clone());
+
+        let outcome = apply_graph_expansion_update_seams(
+            registry,
+            &live,
+            GraphExpansionUpdate {
+                max_per_anchor: Some(before.max_per_anchor + 7),
+                ..GraphExpansionUpdate::default()
+            },
+            |_, _| Err(injected_registry_failure("store")),
+            |_| Err(injected_registry_failure("reload")),
+        );
+
+        let (_, message) = outcome.unwrap_err();
+        assert!(message.contains("injected store failure"), "{message}");
+        assert_eq!(*live.read().unwrap(), before);
     }
 
     fn notes_put_request() -> PagePutRequest {
